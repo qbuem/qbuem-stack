@@ -195,6 +195,13 @@ static void on_shutdown_signal(int) {
     g_app_instance->stop();
 }
 
+// ─── Request backing storage ─────────────────────────────────────────────────
+struct RequestStorage {
+  std::string raw;          // wire bytes: request line, headers, plain body
+  std::string chunked_body; // de-chunked body (Transfer-Encoding: chunked)
+  std::unordered_map<std::string, std::string> params; // route :params
+};
+
 // ─── Per-connection keep-alive state ────────────────────────────────────────
 // ConnCtx is heap-allocated per connection (shared_ptr).
 // Hot fields (timer IDs, handled count, sent_100) are grouped first to fit
@@ -206,9 +213,15 @@ struct ConnCtx {
   int  read_timer_id  = -1;  // per-request read timeout timer (-1 = none)
   int  handled        = 0;   // requests handled on this connection
   bool sent_100       = false; // already sent 100 Continue for current request
+  bool busy           = false; // an async handler owns the connection
+  bool parked         = false; // read interest dropped while busy
+  bool detached       = false; // fd closed or handed off; do not touch it
 
   // ── Cold fields (written once on accept, read rarely) ────────────────────
-  std::string buf;           // partial-read accumulation buffer
+  // Bytes received but not yet dispatched. A Request holds string_views into
+  // this storage, so a dispatched request takes the whole object with it and the
+  // connection continues on a fresh one (see App::serve_connection).
+  std::shared_ptr<RequestStorage> rx = std::make_shared<RequestStorage>();
   std::string client_ip;     // remote peer address (dotted-decimal or IPv6)
 
   static constexpr int MAX_REQUESTS    = 100;
@@ -217,6 +230,20 @@ struct ConnCtx {
   // Closes Slowloris-style attack vectors (very slow header delivery).
   static constexpr int READ_TIMEOUT_MS = 10'000; // 10 s
 };
+
+// ─── fail_response ───────────────────────────────────────────────────────────
+// Turn the exception being handled into a 500. Call from a catch block only.
+static void fail_response(Response &res, const char *where) {
+  try { throw; }
+  catch (const std::exception &ex) {
+    std::cerr << "[ERROR] " << where << " exception: " << ex.what() << "\n";
+  } catch (...) {
+    std::cerr << "[ERROR] " << where << " unknown exception\n";
+  }
+  if (res.is_streamed()) return; // the header is already on the wire
+  res = Response{};
+  res.status(500).body("Internal Server Error");
+}
 
 // ─── Async middleware chain runner ───────────────────────────────────────────
 // Executes the slice mws[idx..end) as a coroutine with next() semantics.
@@ -238,7 +265,10 @@ static Task<bool> run_mw_chain(
 
   const auto &mw = (*mws)[idx];
   if (std::holds_alternative<Middleware>(mw)) {
-    if (!std::get<Middleware>(mw)(*req_ptr, *res_ptr)) co_return false;
+    bool proceed = false;
+    try { proceed = std::get<Middleware>(mw)(*req_ptr, *res_ptr); }
+    catch (...) { fail_response(*res_ptr, "middleware"); }
+    if (!proceed) co_return false;
     co_return co_await run_mw_chain(mws, idx + 1, req_ptr, res_ptr, tail);
   } else {
     // AsyncMiddleware: provide next() as a coroutine that runs the rest of chain.
@@ -246,7 +276,14 @@ static Task<bool> run_mw_chain(
     NextFn next_fn = [mws, idx, req_ptr, res_ptr, tail]() mutable -> Task<void> {
       co_await run_mw_chain(mws, idx + 1, req_ptr, res_ptr, tail);
     };
-    co_return co_await std::get<AsyncMiddleware>(mw)(*req_ptr, *res_ptr, next_fn);
+    try {
+      auto task = std::get<AsyncMiddleware>(mw)(*req_ptr, *res_ptr, next_fn);
+      task.capture_exceptions(); // foreign code: contain it here
+      co_return co_await task;
+    } catch (...) {
+      fail_response(*res_ptr, "async middleware");
+    }
+    co_return false;
   }
 }
 
@@ -543,6 +580,536 @@ static int make_listen_socket(int port, bool ipv6) noexcept {
   return fd;
 }
 
+// ─── App::serve_connection ───────────────────────────────────────────────────
+// HTTP/1.x connection loop shared by the TCP and Unix-socket listeners.
+//
+// Invariants:
+//   - One request is in flight per connection. While an async handler is
+//     suspended the fd's read interest is dropped, so pipelined requests wait and
+//     responses keep their order, and nothing closes the fd under the handler.
+//   - A dispatched request owns its bytes (RequestStorage); later reads never
+//     touch memory its string_views point to.
+//   - Every close goes through close_conn, which cancels both timers first. A
+//     timer that outlived the fd would close whichever connection reused it.
+void App::serve_connection(Reactor *reactor, int client_fd,
+                           std::string_view peer_ip, WsRouteServers *ws_map) {
+  // Per-connection shared state (lives as long as any callback holds it).
+  // Custom deleter: decrement active-connection counter when the last
+  // reference is released (which happens after all callbacks for this
+  // fd are removed from the reactor).
+  cnt_active_.fetch_add(1, std::memory_order_relaxed);
+  auto ctx = std::shared_ptr<ConnCtx>(new ConnCtx{},
+      [this](ConnCtx *c) {
+        cnt_active_.fetch_sub(1, std::memory_order_relaxed);
+        delete c;
+      });
+  ctx->client_ip = std::string(peer_ip);
+
+  auto cancel_idle = [ctx, reactor]() {
+    if (ctx->idle_timer_id != -1) {
+      reactor->unregister_timer(ctx->idle_timer_id);
+      ctx->idle_timer_id = -1;
+    }
+  };
+  auto cancel_read_timeout = [ctx, reactor]() {
+    if (ctx->read_timer_id != -1) {
+      reactor->unregister_timer(ctx->read_timer_id);
+      ctx->read_timer_id = -1;
+    }
+  };
+  auto cancel_timers = [cancel_idle, cancel_read_timeout]() {
+    cancel_idle();
+    cancel_read_timeout();
+  };
+  auto close_conn = [ctx, cancel_timers, reactor, client_fd]() {
+    cancel_timers();
+    ctx->detached = true;
+    reactor->unregister_event(client_fd, EventType::Read);
+    close(client_fd);
+  };
+
+  // arm_idle: cancel current idle timer and start a fresh one.
+  // All callbacks for a given fd run on the same reactor thread,
+  // so there are no data races on ctx.
+  auto arm_idle = [ctx, reactor, cancel_idle, close_conn]() {
+    cancel_idle();
+    auto tres = reactor->register_timer(
+        ConnCtx::IDLE_TIMEOUT_MS, [ctx, close_conn](int) {
+          ctx->idle_timer_id = -1;
+          close_conn();
+        });
+    if (tres) ctx->idle_timer_id = *tres;
+  };
+
+  // arm_read_timeout: start per-request read timer (not reset on partial
+  // reads).  Fires if a full request is not received within READ_TIMEOUT_MS.
+  auto arm_read_timeout = [ctx, reactor, client_fd, close_conn]() {
+    if (ctx->read_timer_id != -1) return; // already armed
+    auto tres = reactor->register_timer(
+        ConnCtx::READ_TIMEOUT_MS, [ctx, client_fd, close_conn](int) {
+          ctx->read_timer_id = -1;
+          Response tout;
+          tout.status(408)
+              .header("Connection", "close")
+              .body("Request Timeout");
+          write_all(client_fd, tout.serialize());
+          close_conn();
+        });
+    if (tres) ctx->read_timer_id = *tres;
+  };
+
+  // (fd, readable): readable = false re-examines already buffered bytes without
+  // touching the socket (used when a suspended handler finishes).
+  using OnReadable = std::function<void(int, bool)>;
+
+  // Dispatch at most one buffered request. Returns true when the connection is
+  // ready for the next one, false when it must wait, was closed or handed off.
+  auto serve_one = [this, reactor, ctx, ws_map, arm_idle, arm_read_timeout,
+                    cancel_read_timeout, cancel_timers, close_conn](
+                       int cfd, const std::shared_ptr<OnReadable> &self) -> bool {
+    if (ctx->rx->raw.empty()) {
+      arm_idle();
+      return false;
+    }
+
+    // Re-parse the accumulated buffer from the beginning each time.
+    // This is simple and correct for typical request sizes.
+    HttpParser parser;
+    Request req;
+    auto parsed = parser.parse(ctx->rx->raw, req);
+
+    // ── Hard parse error ────────────────────────────────────────────────────
+    if (!parsed) [[unlikely]] {
+      int status = parser.error_status() != 0 ? parser.error_status() : 400;
+      Response err;
+      err.status(status)
+         .header("Connection", "close")
+         .header("Date", cached_http_date())
+         .body(status == 413   ? "Payload Too Large"
+               : status == 431 ? "Request Header Fields Too Large"
+               : status == 501 ? "Not Implemented"
+                               : "Bad Request");
+      write_all(cfd, err.serialize());
+      close_conn();
+      return false;
+    }
+
+    // ── Incomplete — wait for more data ─────────────────────────────────────
+    if (!parser.is_complete()) {
+      if (parser.headers_complete() && !ctx->sent_100 &&
+          ascii_iequals(req.header("Expect"), "100-continue")) {
+        static constexpr char k100[] = // NOLINT(modernize-avoid-c-arrays)
+            "HTTP/1.1 100 Continue\r\n\r\n";
+        [[maybe_unused]] ssize_t r100 = write(cfd, k100, sizeof(k100) - 1);
+        ctx->sent_100 = true;
+      }
+      arm_read_timeout();
+      arm_idle();
+      return false;
+    }
+
+    // Request is complete.  Cancel read timeout and reset state.
+    cancel_read_timeout();
+    ctx->sent_100 = false;
+
+    // Record request start time for access log duration.
+    auto req_start = std::chrono::steady_clock::now();
+
+    ctx->handled++;
+    cnt_requests_.fetch_add(1, std::memory_order_relaxed);
+
+    // ── Path traversal guard ────────────────────────────────────────────────
+    {
+      std::string_view p = req.path();
+      // Check for ../ and common percent-encoded variants
+      bool bad = (p.find("/../") != std::string_view::npos ||
+                  p.ends_with("/..")                       ||
+                  p.find("%2e%2e") != std::string_view::npos ||
+                  p.find("%2E%2E") != std::string_view::npos ||
+                  p.find("%2e.") != std::string_view::npos  ||
+                  p.find(".%2e") != std::string_view::npos);
+      if (bad) {
+        Response err;
+        err.status(400).body("Bad Request");
+        err.header("Date", cached_http_date());
+        err.header("Connection", "close");
+        write_all(cfd, err.serialize());
+        close_conn();
+        return false;
+      }
+    }
+
+    // ── WebSocket upgrade (app.ws routes) ───────────────────────
+    // If this is an Upgrade: websocket request to a registered ws()
+    // path, hand the fd off to this reactor's WsServer for that route.
+    // The WsServer performs the 101 handshake and re-registers its own
+    // (non-blocking) read callback on this fd — overwriting this HTTP
+    // callback. We cancel our timers and return without closing; the
+    // ConnCtx deleter then decrements the active count as usual.
+    if (ws_map != nullptr && !ws_map->empty()) {
+      std::string_view up = req.header("Upgrade");
+      bool is_ws = up.size() == 9;
+      for (size_t k = 0; is_ws && k < 9; ++k)
+        is_ws = std::tolower(static_cast<unsigned char>(up[k])) ==
+                "websocket"[k];
+      if (is_ws) {
+        auto it = ws_map->find(std::string(req.path()));
+        if (it != ws_map->end()) {
+          cancel_timers();
+          // Pin ctx (which owns ctx->rx, the backing store for req's
+          // header string_views, incl. Sec-WebSocket-Key/Version) with a
+          // local strong ref BEFORE unregister_event. On kqueue/epoll
+          // unregister_event destroys THIS read-callback closure
+          // synchronously, releasing its captured `ctx` shared_ptr; if
+          // that was the last reference, ctx->rx is freed and every
+          // string_view in `req` dangles before serve_connection reads
+          // them (observed as a spurious 400 on macOS). The local ref
+          // keeps ctx->rx alive through the handoff. The copy is
+          // load-bearing precisely BECAUSE it is otherwise "unused": its
+          // refcount is what pins ctx->rx — hence the NOLINT.
+          auto ctx_pin = ctx; // NOLINT(performance-unnecessary-copy-initialization) lifetime pin across unregister_event
+          // Cancel App's OWN read registration on this fd BEFORE handing
+          // off. The reactor must not keep dispatching this (HTTP) read
+          // callback on a fd the WsServer now owns: on io_uring the read
+          // poll is oneshot-with-auto-resubmit, so a stale App callback
+          // would fire again, read EAGAIN, and close(cfd) out from under
+          // the WsServer (EBADF on its first write). serve_connection
+          // re-registers its own read; on epoll/kqueue this is a clean
+          // unregister-then-register instead of relying on overwrite.
+          reactor->unregister_event(cfd, EventType::Read);
+          ctx->detached = true;
+          (void)it->second->serve_connection(cfd, req);
+          return false; // WsServer now owns this fd + its read callback.
+        }
+      }
+    }
+
+    // Hand the received bytes over to this request; anything past it is the
+    // start of the next pipelined request. (The WS handoff above reads headers
+    // from ctx->rx, so this must come after it.)
+    std::shared_ptr<RequestStorage> storage = ctx->rx;
+    ctx->rx = std::make_shared<RequestStorage>();
+    if (*parsed < storage->raw.size()) ctx->rx->raw.assign(storage->raw, *parsed);
+    if (parser.is_chunked()) {
+      storage->chunked_body = parser.take_chunked_body();
+      req.set_body(storage->chunked_body);
+    }
+
+    // Expose the remote peer IP via Request::remote_addr().
+    req.set_remote_addr(ctx->client_ip);
+
+    // ── Keep-alive decision ─────────────────────────────────────────────────
+    // HTTP/1.1 persists unless told to close; HTTP/1.0 closes unless asked to
+    // persist (RFC 9112 §9.3).
+    const std::string_view conn_hdr = req.header("Connection");
+    const bool wants_keep_alive =
+        !header_has_token(conn_hdr, "close") &&
+        (!parser.is_http_1_0() || header_has_token(conn_hdr, "keep-alive"));
+    const bool keep_alive =
+        wants_keep_alive && ctx->handled < ConnCtx::MAX_REQUESTS;
+
+                  // ── send_response: ETag / Range / Cork / write ───────────────
+                  // Used by both sync and async paths.  All args by value so it's
+                  // safe to capture into a coroutine frame.
+                  auto send_response = [this, cfd, keep_alive, handled = ctx->handled,
+                                        req_start](const Request &rq,
+                                                   Response &r) mutable {
+                    // Streaming handlers (Response::flush / SseStream::send_async) have
+                    // already written the full chunked response to the socket. Account
+                    // for the bytes and skip the normal header/body send entirely.
+                    if (r.is_streamed()) {
+                      cnt_bytes_sent_.fetch_add(r.streamed_bytes(), std::memory_order_relaxed);
+                      return;
+                    }
+                    auto if_none_match = rq.header("If-None-Match");
+                    auto resp_etag     = r.get_header("ETag");
+                    if (!if_none_match.empty() && !resp_etag.empty()) {
+                      if (if_none_match == "*" || if_none_match == resp_etag) {
+                        Response nm;
+                        nm.status(304)
+                          .header("ETag",       resp_etag)
+                          .header("Date",       cached_http_date())
+                          .header("Connection", keep_alive ? "keep-alive" : "close");
+    #ifdef __linux__
+                        { int qa = 1; setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa)); }
+    #endif
+                        write_all(cfd, nm.serialize());
+                        return;
+                      }
+                    }
+
+                    auto range_hdr = rq.header("Range");
+                    if (!range_hdr.empty() && r.status_code() == 200) {
+                      std::string_view body = r.get_body();
+                      size_t total = body.size();
+                      if (range_hdr.substr(0, 6) == "bytes=") {
+                        std::string_view spec = range_hdr.substr(6);
+                        size_t dash = spec.find('-');
+                        if (dash != std::string_view::npos) {
+                          size_t first = 0, last = total - 1;
+                          bool ok = true;
+                          std::string first_str(spec.substr(0, dash));
+                          std::string last_str(spec.substr(dash + 1));
+                          try {
+                            if (!first_str.empty()) first = std::stoul(first_str);
+                            if (!last_str.empty())  last  = std::stoul(last_str);
+                            else                    last  = total - 1;
+                            if (first > last || first >= total) ok = false;
+                            if (last >= total) last = total - 1;
+                          } catch (...) { ok = false; }
+                          if (ok) {
+                            r.status(206)
+                             .header("Content-Range",
+                                     "bytes " + std::to_string(first) + "-" +
+                                     std::to_string(last) + "/" +
+                                     std::to_string(total))
+                             .header("Accept-Ranges", "bytes")
+                             .body(std::string(body.substr(first, last - first + 1)));
+                          } else {
+                            r.status(416)
+                             .header("Content-Range", "bytes */" + std::to_string(total))
+                             .body("Range Not Satisfiable");
+                          }
+                        }
+                      }
+                    } else if (range_hdr.empty() && r.status_code() == 200) {
+                      r.header("Accept-Ranges", "bytes");
+                    }
+
+                    r.header("Date", cached_http_date());
+                    r.header("Connection", keep_alive ? "keep-alive" : "close");
+                    if (keep_alive) {
+                      r.header("Keep-Alive",
+                                "timeout=30, max=" +
+                                    std::to_string(ConnCtx::MAX_REQUESTS - handled));
+                    }
+    #ifdef __linux__
+                    { int cork = 1; setsockopt(cfd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)); }
+    #endif
+                    std::string hdr = r.serialize_header();
+                    size_t bytes    = hdr.size();
+                    std::string_view body_view = r.is_chunked() ? r.chunk_buf() : r.get_body();
+                    if (r.has_sendfile()) {
+                      bytes += r.sendfile_size();
+                      write_all(cfd, hdr);
+                      send_file_body(cfd, r.get_sendfile_path(), r.sendfile_size());
+                    } else {
+                      bytes += body_view.size();
+                      writev_response(cfd, hdr, body_view);
+                    }
+                    // Append HTTP Trailers after last chunk (chunked encoding only).
+                    if (r.is_chunked() && r.has_trailers()) {
+                      std::string tr = r.encode_trailers();
+                      bytes += tr.size();
+                      write_all(cfd, tr);
+                    }
+    #ifdef __linux__
+                    { int cork = 0; setsockopt(cfd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)); }
+                    { int qa   = 1; setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa)); }
+    #endif
+                    cnt_bytes_sent_.fetch_add(bytes, std::memory_order_relaxed);
+                    int sc = r.status_code();
+                    if (sc >= 400) cnt_errors_.fetch_add(1, std::memory_order_relaxed);
+                    if (structured_logger_ || logger_) {
+                      auto dur = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - req_start).count();
+                      const char *method_str =
+                          rq.method() == Method::Get    ? "GET"    :
+                          rq.method() == Method::Post   ? "POST"   :
+                          rq.method() == Method::Put    ? "PUT"    :
+                          rq.method() == Method::Delete ? "DELETE" :
+                          rq.method() == Method::Patch  ? "PATCH"  :
+                          rq.method() == Method::Head   ? "HEAD"   :
+                          rq.method() == Method::Options? "OPTIONS": "UNKNOWN";
+                      if (structured_logger_) {
+                        StructuredLogRecord rec;
+                        rec.method      = method_str;
+                        rec.path        = rq.path();
+                        rec.status      = sc;
+                        rec.duration_us = dur;
+                        rec.remote_addr = rq.remote_addr();
+                        rec.request_id  = rq.header("X-Request-Id");
+                        // Support both B3 tracing and W3C traceparent
+                        rec.trace_id    = rq.header("X-B3-TraceId");
+                        if (rec.trace_id.empty())
+                          rec.trace_id = rq.header("traceparent");
+                        structured_logger_(rec);
+                      } else if (logger_) {
+                        logger_(method_str, rq.path(), sc, dur);
+                      }
+                    }
+                  };
+
+    // ── Route dispatch ──────────────────────────────────────────────────────
+    auto &params = storage->params; // Request::param() views point in here
+    auto handler = router_.match(req.method(), req.path(), params);
+
+    bool head_fallback = false;
+    if (std::holds_alternative<std::monostate>(handler) &&
+        req.method() == Method::Head) {
+      handler = router_.match(Method::Get, req.path(), params);
+      head_fallback = !std::holds_alternative<std::monostate>(handler);
+    }
+    for (auto const &[key, val] : params) req.set_param(key, val);
+
+    const bool use_async_mw = router_.has_async_middlewares();
+    const bool no_route     = std::holds_alternative<std::monostate>(handler);
+
+    // Runs a synchronous handler, mapping exceptions to on_error() / 500.
+    auto run_sync_handler = [eh = error_handler_](const Handler &h, const Request &rq,
+                                                  Response &rs) {
+      try {
+        h(rq, rs);
+      } catch (...) {
+        auto ep = std::current_exception();
+        rs = Response{};
+        if (eh) {
+          try { eh(ep, rq, rs); } catch (...) {}
+        } else {
+          fail_response(rs, "handler");
+        }
+      }
+    };
+
+    // ── SYNC PATH: also covers 404 / 405 and sync-middleware rejections ─────
+    Response res;
+    bool done = no_route && use_async_mw; // short-circuit before the coroutine
+    if (!use_async_mw) {
+      try {
+        for (const auto &any_mw : router_.middlewares()) {
+          // Safe: has_async_middlewares() is false here.
+          if (!std::get<Middleware>(any_mw)(req, res)) {
+            done = true;
+            break;
+          }
+        }
+      } catch (...) { // must not unwind into the reactor
+        fail_response(res, "middleware");
+        done = true;
+      }
+    }
+    const bool rejected = done && !use_async_mw;
+    if (no_route && !rejected) {
+      const int status = router_.path_exists(req.path()) ? 405 : 404;
+      res.status(status).body(status == 405 ? "Method Not Allowed" : "Not Found");
+      done = true;
+    }
+    if (!done && !use_async_mw && std::holds_alternative<Handler>(handler)) {
+      run_sync_handler(std::get<Handler>(handler), req, res);
+      if (head_fallback) res.body("");
+      done = true;
+    }
+    if (done) {
+      send_response(req, res);
+      if (!keep_alive) close_conn();
+      return keep_alive;
+    }
+
+    // ── ASYNC PATH: async handler and/or async middlewares ──────────────────
+    // finish() ends the request: close, or — if the handler really suspended —
+    // take the fd back and serve whatever was pipelined meanwhile.
+    auto finish = [ctx, reactor, cfd, keep_alive, close_conn, self]() {
+      auto complete = [ctx, reactor, cfd, keep_alive, close_conn, self]() {
+        ctx->busy = false;
+        if (!keep_alive) { close_conn(); return; }
+        if (!ctx->parked) return; // completed inline: the read loop continues
+        ctx->parked = false;
+        reactor->register_event(cfd, EventType::Read,
+                                [self](int fd) { (*self)(fd, true); });
+        (*self)(cfd, false);
+      };
+      // A handler may be resumed on a foreign thread; connection state belongs
+      // to the owning reactor.
+      if (Reactor::current() == reactor) complete();
+      else reactor->post(std::move(complete));
+    };
+
+    // Runs the route handler; the innermost step of the middleware chain.
+    std::function<Task<void>(std::shared_ptr<Request>, std::shared_ptr<Response>)>
+        tail = [handler, head_fallback, cfd, run_sync_handler](
+                   std::shared_ptr<Request>  rqp,        // NOLINT(performance-unnecessary-value-param)
+                   std::shared_ptr<Response> rsp) -> Task<void> { // NOLINT(performance-unnecessary-value-param)
+      if (std::holds_alternative<Handler>(handler)) {
+        run_sync_handler(std::get<Handler>(handler), *rqp, *rsp);
+      } else {
+        rsp->set_stream_fd(cfd); // enable mid-handler streaming (SSE/chunk flush)
+        try {
+          auto task = std::get<AsyncHandler>(handler)(*rqp, *rsp);
+          task.capture_exceptions(); // foreign code: contain it here
+          co_await task;
+        } catch (...) {
+          fail_response(*rsp, "async handler");
+        }
+      }
+      if (head_fallback) rsp->body("");
+    };
+
+    // All state is passed by value so the coroutine frame owns it.
+    auto run_async = [](const std::vector<AnyMiddleware> *mws, // null = none
+                        std::shared_ptr<Request>  rqp,
+                        std::shared_ptr<Response> rsp,
+                        [[maybe_unused]] std::shared_ptr<RequestStorage> bytes,
+                        decltype(tail) run_tail, decltype(send_response) send,
+                        decltype(finish) fin) -> Task<void> {
+      // A middleware that stops the chain has filled in the response; it is sent
+      // below exactly like a handler's.
+      if (mws != nullptr) co_await run_mw_chain(mws, 0, rqp, rsp, run_tail);
+      else                co_await run_tail(rqp, rsp);
+      send(*rqp, *rsp);
+      fin();
+    };
+
+    ctx->busy = true;
+    auto task = run_async(use_async_mw ? &router_.middlewares() : nullptr,
+                          std::make_shared<Request>(std::move(req)),
+                          std::make_shared<Response>(std::move(res)),
+                          std::move(storage), std::move(tail),
+                          std::move(send_response), std::move(finish));
+    (void)task.resume();
+    task.detach();
+
+    if (ctx->busy) {
+      ctx->parked = true;
+      reactor->unregister_event(cfd, EventType::Read);
+      return false;
+    }
+    return keep_alive;
+  };
+
+  auto on_readable = std::make_shared<OnReadable>();
+  *on_readable = [ctx, cancel_idle, close_conn, serve_one,
+                  weak = std::weak_ptr<OnReadable>(on_readable)](int cfd,
+                                                                 bool readable) {
+    // Strong reference: closing the connection drops the reactor's copy.
+    const auto self = weak.lock();
+    if (!readable) {
+      while (serve_one(cfd, self)) {}
+      return;
+    }
+    // Drain the socket (edge-triggered reactors report readiness only once),
+    // serving between reads so the buffer never outgrows one request.
+    for (;;) {
+      char tmp[8192]; // NOLINT(modernize-avoid-c-arrays)
+      const ssize_t n = read(cfd, tmp, sizeof(tmp));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      if (n <= 0) [[unlikely]] {
+        close_conn();
+        return;
+      }
+      ctx->rx->raw.append(tmp, static_cast<size_t>(n));
+      cancel_idle(); // activity — serve_one re-arms it when it has to wait
+      while (serve_one(cfd, self)) {}
+      if (ctx->parked || ctx->detached) return;
+    }
+  };
+
+  arm_idle(); // start idle timer before the first byte arrives
+  reactor->register_event(client_fd, EventType::Read,
+                          [on_readable](int fd) { (*on_readable)(fd, true); });
+}
+
+// ─── App::listen ─────────────────────────────────────────────────────────────
 Result<void> App::listen(int port, bool ipv6) {
   start_time_ = std::chrono::steady_clock::now();
   draining_.store(false, std::memory_order_relaxed);
@@ -599,640 +1166,95 @@ Result<void> App::listen(int port, bool ipv6) {
         // This reactor's WebSocket route → server map (null if no ws() routes).
         auto *ws_map = ws_servers_.empty() ? nullptr : &ws_servers_[i];
 
-        struct sockaddr_storage client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        // Drain mode: stop accepting new connections.
-        if (draining_.load(std::memory_order_acquire)) return;
+        // Accept everything queued: edge-triggered reactors signal only once.
+        for (;;) {
+          // Drain mode: stop accepting new connections.
+          if (draining_.load(std::memory_order_acquire)) return;
+          struct sockaddr_storage client_addr{};
+          socklen_t client_len = sizeof(client_addr);
 
-        int client_fd =
-            accept(lfd, reinterpret_cast<struct sockaddr *>(&client_addr),
-                   &client_len);
-        if (client_fd == -1) {
-          if (errno != EAGAIN && errno != EWOULDBLOCK)
-            std::cerr << "[ERROR] accept: " << strerror(errno) << std::endl;
-          return;
-        }
-
-        // Extract remote peer IP address for use in Request::remote_addr().
-        char peer_ip[INET6_ADDRSTRLEN] = {}; // NOLINT(modernize-avoid-c-arrays)
-        if (client_addr.ss_family == AF_INET6) {
-          const auto *a6 = reinterpret_cast<const struct sockaddr_in6 *>(&client_addr);
-          inet_ntop(AF_INET6, &a6->sin6_addr, peer_ip, sizeof(peer_ip));
-        } else {
-          const auto *a4 = reinterpret_cast<const struct sockaddr_in *>(&client_addr);
-          inet_ntop(AF_INET, &a4->sin_addr, peer_ip, sizeof(peer_ip));
-        }
-
-        fcntl(client_fd, F_SETFL, O_NONBLOCK);
-
-        // ── Connection limit guard ────────────────────────────────────────
-        // If max_connections_ is set and active count has reached the limit,
-        // send 503 Service Unavailable and close immediately.
-        {
-          uint64_t mx = max_connections_.load(std::memory_order_relaxed);
-          if (mx > 0 && cnt_active_.load(std::memory_order_relaxed) >= mx) {
-            static constexpr std::string_view kOverload =
-                "HTTP/1.1 503 Service Unavailable\r\n"
-                "Content-Type: application/json\r\n"
-                "Retry-After: 1\r\n"
-                "Content-Length: 37\r\n"
-                "Connection: close\r\n\r\n"
-                "{\"error\":\"too many connections\"}    ";
-            // best-effort send (ignore partial write — connection closing anyway)
-            [[maybe_unused]] auto _ =
-                ::write(client_fd, kOverload.data(), kOverload.size() - 4);
-            ::close(client_fd);
+          int client_fd =
+              accept(lfd, reinterpret_cast<struct sockaddr *>(&client_addr),
+                     &client_len);
+          if (client_fd == -1) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+              std::cerr << "[ERROR] accept: " << strerror(errno) << std::endl;
             return;
           }
-        }
+
+          // Extract remote peer IP address for use in Request::remote_addr().
+          char peer_ip[INET6_ADDRSTRLEN] = {}; // NOLINT(modernize-avoid-c-arrays)
+          if (client_addr.ss_family == AF_INET6) {
+            const auto *a6 = reinterpret_cast<const struct sockaddr_in6 *>(&client_addr);
+            inet_ntop(AF_INET6, &a6->sin6_addr, peer_ip, sizeof(peer_ip));
+          } else {
+            const auto *a4 = reinterpret_cast<const struct sockaddr_in *>(&client_addr);
+            inet_ntop(AF_INET, &a4->sin_addr, peer_ip, sizeof(peer_ip));
+          }
+
+          fcntl(client_fd, F_SETFL, O_NONBLOCK);
+
+          // ── Connection limit guard ────────────────────────────────────────
+          // If max_connections_ is set and active count has reached the limit,
+          // send 503 Service Unavailable and close immediately.
+          {
+            uint64_t mx = max_connections_.load(std::memory_order_relaxed);
+            if (mx > 0 && cnt_active_.load(std::memory_order_relaxed) >= mx) {
+              static constexpr std::string_view kOverload =
+                  "HTTP/1.1 503 Service Unavailable\r\n"
+                  "Content-Type: application/json\r\n"
+                  "Retry-After: 1\r\n"
+                  "Content-Length: 37\r\n"
+                  "Connection: close\r\n\r\n"
+                  "{\"error\":\"too many connections\"}    ";
+              // best-effort send (ignore partial write — connection closing anyway)
+              [[maybe_unused]] auto _ =
+                  ::write(client_fd, kOverload.data(), kOverload.size() - 4);
+              ::close(client_fd);
+              continue;
+            }
+          }
 
 #ifdef SO_NOSIGPIPE
-        // macOS: prevent SIGPIPE on write to closed socket.
-        int nosig = 1;
-        setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+          // macOS: prevent SIGPIPE on write to closed socket.
+          int nosig = 1;
+          setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
 
-        // Disable Nagle algorithm — send data immediately without waiting to
-        // accumulate a full segment.  Critical for request-response latency.
-        int nodelay = 1;
-        setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
-                   &nodelay, sizeof(nodelay));
+          // Disable Nagle algorithm — send data immediately without waiting to
+          // accumulate a full segment.  Critical for request-response latency.
+          int nodelay = 1;
+          setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY,
+                     &nodelay, sizeof(nodelay));
 
 #ifdef __linux__
-        // TCP_QUICKACK: send ACKs immediately instead of waiting for delayed
-        // ACK timer (40 ms).  Re-applied each time we write (kernel resets it).
-        int quickack = 1;
-        setsockopt(client_fd, IPPROTO_TCP, TCP_QUICKACK,
-                   &quickack, sizeof(quickack));
+          // TCP_QUICKACK: send ACKs immediately instead of waiting for delayed
+          // ACK timer (40 ms).  Re-applied each time we write (kernel resets it).
+          int quickack = 1;
+          setsockopt(client_fd, IPPROTO_TCP, TCP_QUICKACK,
+                     &quickack, sizeof(quickack));
 
 #  ifdef SO_BUSY_POLL
-        // SO_BUSY_POLL: busy-poll for up to N microseconds before blocking.
-        // Reduces per-packet receive latency at the cost of slightly higher CPU
-        // usage.  50 µs is a good balance for low-latency HTTP services.
-        int busy_poll_us = 50;
-        setsockopt(client_fd, SOL_SOCKET, SO_BUSY_POLL,
-                   &busy_poll_us, sizeof(busy_poll_us));
+          // SO_BUSY_POLL: busy-poll for up to N microseconds before blocking.
+          // Reduces per-packet receive latency at the cost of slightly higher CPU
+          // usage.  50 µs is a good balance for low-latency HTTP services.
+          int busy_poll_us = 50;
+          setsockopt(client_fd, SOL_SOCKET, SO_BUSY_POLL,
+                     &busy_poll_us, sizeof(busy_poll_us));
 #  endif
 #endif
 
-        // SO_SNDTIMEO: kernel-enforced write timeout.
-        // Prevents slow clients from blocking a reactor thread indefinitely
-        // when the send buffer fills up.  5 s is generous for LAN peers.
-        {
-          struct timeval tv{5, 0}; // 5 seconds
-          setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+          // SO_SNDTIMEO: kernel-enforced write timeout.
+          // Prevents slow clients from blocking a reactor thread indefinitely
+          // when the send buffer fills up.  5 s is generous for LAN peers.
+          {
+            struct timeval tv{5, 0}; // 5 seconds
+            setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+          }
+
+          serve_connection(reactor, client_fd, peer_ip, ws_map);
         }
-
-        // Per-connection shared state (lives as long as any callback holds it).
-        // Custom deleter: decrement active-connection counter when the last
-        // reference is released (which happens after all callbacks for this
-        // fd are removed from the reactor).
-        cnt_active_.fetch_add(1, std::memory_order_relaxed);
-        auto ctx = std::shared_ptr<ConnCtx>(new ConnCtx{},
-            [this](ConnCtx *c) {
-              cnt_active_.fetch_sub(1, std::memory_order_relaxed);
-              delete c;
-            });
-        ctx->client_ip = peer_ip;
-
-        // arm_idle: cancel current idle timer and start a fresh one.
-        // All callbacks for a given fd run on the same reactor thread,
-        // so there are no data races on ctx.
-        auto arm_idle = [ctx, reactor, client_fd]() {
-          if (ctx->idle_timer_id != -1) {
-            reactor->unregister_timer(ctx->idle_timer_id);
-            ctx->idle_timer_id = -1;
-          }
-          auto tres = reactor->register_timer(
-              ConnCtx::IDLE_TIMEOUT_MS, [reactor, client_fd, ctx](int) {
-                ctx->idle_timer_id = -1;
-                reactor->unregister_event(client_fd, EventType::Read);
-                close(client_fd);
-              });
-          if (tres)
-            ctx->idle_timer_id = *tres;
-        };
-
-        // arm_read_timeout: start per-request read timer (not reset on partial
-        // reads).  Fires if a full request is not received within READ_TIMEOUT_MS.
-        // Call once when the first byte of a new request arrives.
-        auto arm_read_timeout = [ctx, reactor, client_fd]() {
-          if (ctx->read_timer_id != -1) return; // already armed
-          auto tres = reactor->register_timer(
-              ConnCtx::READ_TIMEOUT_MS, [reactor, client_fd, ctx](int) {
-                ctx->read_timer_id = -1;
-                // Send 408 and close
-                Response tout;
-                tout.status(408)
-                    .header("Connection", "close")
-                    .body("Request Timeout");
-                write_all(client_fd, tout.serialize());
-                reactor->unregister_event(client_fd, EventType::Read);
-                close(client_fd);
-              });
-          if (tres) ctx->read_timer_id = *tres;
-        };
-
-        auto cancel_read_timeout = [ctx, reactor]() {
-          if (ctx->read_timer_id != -1) {
-            reactor->unregister_timer(ctx->read_timer_id);
-            ctx->read_timer_id = -1;
-          }
-        };
-
-        arm_idle(); // start idle timer before the first byte arrives
-
-        // ── Per-connection read callback ──────────────────────────────────
-        reactor->register_event(
-            client_fd, EventType::Read,
-            [this, reactor, ctx, ws_map, arm_idle,
-             arm_read_timeout, cancel_read_timeout](int cfd) mutable {
-              // Activity received — disarm idle timer
-              if (ctx->idle_timer_id != -1) {
-                reactor->unregister_timer(ctx->idle_timer_id);
-                ctx->idle_timer_id = -1;
-              }
-
-              // Read available bytes into accumulation buffer.
-              // Prefetch ctx fields used immediately after read() into L1 cache.
-              __builtin_prefetch(&ctx->buf,        0, 3);
-              __builtin_prefetch(&ctx->handled,    0, 1);
-              __builtin_prefetch(&ctx->idle_timer_id, 0, 1);
-              char tmp[8192]; // NOLINT(modernize-avoid-c-arrays)
-              ssize_t n = read(cfd, tmp, sizeof(tmp));
-              if (n <= 0) [[unlikely]] {
-                cancel_read_timeout();
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-                return;
-              }
-
-              // Start per-request read timeout on first byte of a new request.
-              if (ctx->buf.empty()) [[likely]] arm_read_timeout();
-
-              ctx->buf.append(tmp, static_cast<size_t>(n));
-
-              // Re-parse accumulated buffer from the beginning each time.
-              // This is simple and correct for typical request sizes.
-              HttpParser parser;
-              Request req;
-              auto parsed = parser.parse(ctx->buf, req);
-
-              // ── Hard parse error (400 / 413) ──────────────────────────
-              if (!parsed) [[unlikely]] {
-                cancel_read_timeout();
-                int status = parser.error_status() != 0 ? parser.error_status() : 400;
-                Response err;
-                err.status(status)
-                   .header("Connection", "close")
-                   .header("Date", cached_http_date())
-                   .body(status == 413 ? "Payload Too Large" : "Bad Request");
-                write_all(cfd, err.serialize());
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-                return;
-              }
-
-              // ── Headers done, body still pending → Expect: 100-continue ─
-              if (parser.headers_complete() && !parser.is_complete()) {
-                if (!ctx->sent_100) {
-                  std::string_view expect = req.header("Expect");
-                  if (expect == "100-continue") {
-                    static constexpr char k100[] = // NOLINT(modernize-avoid-c-arrays)
-                        "HTTP/1.1 100 Continue\r\n\r\n";
-                    [[maybe_unused]] ssize_t r100 =
-                        write(cfd, k100, sizeof(k100) - 1);
-                    ctx->sent_100 = true;
-                  }
-                }
-                arm_idle();
-                return;
-              }
-
-              if (!parser.is_complete()) {
-                // Incomplete request — wait for more data
-                arm_idle();
-                return;
-              }
-
-              // Request is complete.  Cancel read timeout and reset state.
-              cancel_read_timeout();
-              ctx->sent_100 = false;
-
-              // Record request start time for access log duration.
-              auto req_start = std::chrono::steady_clock::now();
-
-              ctx->handled++;
-              cnt_requests_.fetch_add(1, std::memory_order_relaxed);
-
-              // ── Path traversal guard ────────────────────────────────────
-              {
-                std::string_view p = req.path();
-                // Check for ../ and common percent-encoded variants
-                bool bad = (p.find("/../") != std::string_view::npos ||
-                            p.find("/..") == p.size() - 3       ||
-                            p.find("%2e%2e") != std::string_view::npos ||
-                            p.find("%2E%2E") != std::string_view::npos ||
-                            p.find("%2e.") != std::string_view::npos  ||
-                            p.find(".%2e") != std::string_view::npos);
-                if (bad) {
-                  Response err;
-                  err.status(400).body("Bad Request");
-                  err.header("Date", cached_http_date());
-                  err.header("Connection", "close");
-#ifdef __linux__
-                  { int qa = 1; setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa)); }
-#endif
-                  write_all(cfd, err.serialize());
-                  reactor->unregister_event(cfd, EventType::Read);
-                  close(cfd);
-                  return;
-                }
-              }
-
-              // ── WebSocket upgrade (app.ws routes) ───────────────────────
-              // If this is an Upgrade: websocket request to a registered ws()
-              // path, hand the fd off to this reactor's WsServer for that route.
-              // The WsServer performs the 101 handshake and re-registers its own
-              // (non-blocking) read callback on this fd — overwriting this HTTP
-              // callback. We cancel our timers and return without closing; the
-              // ConnCtx deleter then decrements the active count as usual.
-              if (ws_map != nullptr && !ws_map->empty()) {
-                std::string_view up = req.header("Upgrade");
-                bool is_ws = up.size() == 9;
-                for (size_t k = 0; is_ws && k < 9; ++k)
-                  is_ws = std::tolower(static_cast<unsigned char>(up[k])) ==
-                          "websocket"[k];
-                if (is_ws) {
-                  auto it = ws_map->find(std::string(req.path()));
-                  if (it != ws_map->end()) {
-                    cancel_read_timeout();
-                    if (ctx->idle_timer_id != -1) {
-                      reactor->unregister_timer(ctx->idle_timer_id);
-                      ctx->idle_timer_id = -1;
-                    }
-                    // Pin ctx (which owns ctx->buf, the backing store for req's
-                    // header string_views, incl. Sec-WebSocket-Key/Version) with a
-                    // local strong ref BEFORE unregister_event. On kqueue/epoll
-                    // unregister_event destroys THIS read-callback closure
-                    // synchronously, releasing its captured `ctx` shared_ptr; if
-                    // that was the last reference, ctx->buf is freed and every
-                    // string_view in `req` dangles before serve_connection reads
-                    // them (observed as a spurious 400 on macOS). The local ref
-                    // keeps ctx->buf alive through the handoff. The copy is
-                    // load-bearing precisely BECAUSE it is otherwise "unused": its
-                    // refcount is what pins ctx->buf — hence the NOLINT.
-                    auto ctx_pin = ctx; // NOLINT(performance-unnecessary-copy-initialization) lifetime pin across unregister_event
-                    // Cancel App's OWN read registration on this fd BEFORE handing
-                    // off. The reactor must not keep dispatching this (HTTP) read
-                    // callback on a fd the WsServer now owns: on io_uring the read
-                    // poll is oneshot-with-auto-resubmit, so a stale App callback
-                    // would fire again, read EAGAIN, and close(cfd) out from under
-                    // the WsServer (EBADF on its first write). serve_connection
-                    // re-registers its own read; on epoll/kqueue this is a clean
-                    // unregister-then-register instead of relying on overwrite.
-                    reactor->unregister_event(cfd, EventType::Read);
-                    (void)it->second->serve_connection(cfd, req);
-                    return; // WsServer now owns this fd + its read callback.
-                  }
-                }
-              }
-
-              // Consume parsed bytes now that the WS-upgrade handoff has been
-              // ruled out. The handoff (serve_connection) reads req's headers,
-              // which are string_views into ctx->buf; erasing earlier would
-              // invalidate them before the WsServer copies out the
-              // Sec-WebSocket-Key/Version. libc++ moves the backing storage on
-              // erase-to-empty (libstdc++ happens not to) — so erasing before the
-              // handoff produced a spurious 400 on macOS only. Remainder of the
-              // buffer stays for request pipelining on the normal HTTP path.
-              ctx->buf.erase(0, *parsed);
-
-              // Expose the remote peer IP via Request::remote_addr().
-              req.set_remote_addr(ctx->client_ip);
-
-              // ── Keep-alive decision ─────────────────────────────────────
-              auto conn_hdr  = req.header("Connection");
-              bool keep_alive =
-                  (conn_hdr != "close" &&
-                   ctx->handled < ConnCtx::MAX_REQUESTS);
-
-              auto close_conn_fn = [reactor, cfd]() {
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-              };
-
-              // ── send_response: ETag / Range / Cork / write ───────────────
-              // Used by both sync and async paths.  All args by value so it's
-              // safe to capture into a coroutine frame.
-              auto send_response = [this, cfd, keep_alive, &ctx,
-                                    req_start](const Request &rq,
-                                               Response &r) mutable {
-                // Streaming handlers (Response::flush / SseStream::send_async) have
-                // already written the full chunked response to the socket. Account
-                // for the bytes and skip the normal header/body send entirely.
-                if (r.is_streamed()) {
-                  cnt_bytes_sent_.fetch_add(r.streamed_bytes(), std::memory_order_relaxed);
-                  return;
-                }
-                auto if_none_match = rq.header("If-None-Match");
-                auto resp_etag     = r.get_header("ETag");
-                if (!if_none_match.empty() && !resp_etag.empty()) {
-                  if (if_none_match == "*" || if_none_match == resp_etag) {
-                    Response nm;
-                    nm.status(304)
-                      .header("ETag",       resp_etag)
-                      .header("Date",       cached_http_date())
-                      .header("Connection", keep_alive ? "keep-alive" : "close");
-#ifdef __linux__
-                    { int qa = 1; setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa)); }
-#endif
-                    write_all(cfd, nm.serialize());
-                    return;
-                  }
-                }
-
-                auto range_hdr = rq.header("Range");
-                if (!range_hdr.empty() && r.status_code() == 200) {
-                  std::string_view body = r.get_body();
-                  size_t total = body.size();
-                  if (range_hdr.substr(0, 6) == "bytes=") {
-                    std::string_view spec = range_hdr.substr(6);
-                    size_t dash = spec.find('-');
-                    if (dash != std::string_view::npos) {
-                      size_t first = 0, last = total - 1;
-                      bool ok = true;
-                      std::string first_str(spec.substr(0, dash));
-                      std::string last_str(spec.substr(dash + 1));
-                      try {
-                        if (!first_str.empty()) first = std::stoul(first_str);
-                        if (!last_str.empty())  last  = std::stoul(last_str);
-                        else                    last  = total - 1;
-                        if (first > last || first >= total) ok = false;
-                        if (last >= total) last = total - 1;
-                      } catch (...) { ok = false; }
-                      if (ok) {
-                        r.status(206)
-                         .header("Content-Range",
-                                 "bytes " + std::to_string(first) + "-" +
-                                 std::to_string(last) + "/" +
-                                 std::to_string(total))
-                         .header("Accept-Ranges", "bytes")
-                         .body(std::string(body.substr(first, last - first + 1)));
-                      } else {
-                        r.status(416)
-                         .header("Content-Range", "bytes */" + std::to_string(total))
-                         .body("Range Not Satisfiable");
-                      }
-                    }
-                  }
-                } else if (range_hdr.empty() && r.status_code() == 200) {
-                  r.header("Accept-Ranges", "bytes");
-                }
-
-                r.header("Date", cached_http_date());
-                r.header("Connection", keep_alive ? "keep-alive" : "close");
-                if (keep_alive) {
-                  r.header("Keep-Alive",
-                            "timeout=30, max=" +
-                                std::to_string(ConnCtx::MAX_REQUESTS - ctx->handled));
-                }
-#ifdef __linux__
-                { int cork = 1; setsockopt(cfd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)); }
-#endif
-                std::string hdr = r.serialize_header();
-                size_t bytes    = hdr.size();
-                std::string_view body_view = r.is_chunked() ? r.chunk_buf() : r.get_body();
-                if (r.has_sendfile()) {
-                  bytes += r.sendfile_size();
-                  write_all(cfd, hdr);
-                  send_file_body(cfd, r.get_sendfile_path(), r.sendfile_size());
-                } else {
-                  bytes += body_view.size();
-                  writev_response(cfd, hdr, body_view);
-                }
-                // Append HTTP Trailers after last chunk (chunked encoding only).
-                if (r.is_chunked() && r.has_trailers()) {
-                  std::string tr = r.encode_trailers();
-                  bytes += tr.size();
-                  write_all(cfd, tr);
-                }
-#ifdef __linux__
-                { int cork = 0; setsockopt(cfd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)); }
-                { int qa   = 1; setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &qa, sizeof(qa)); }
-#endif
-                cnt_bytes_sent_.fetch_add(bytes, std::memory_order_relaxed);
-                int sc = r.status_code();
-                if (sc >= 400) cnt_errors_.fetch_add(1, std::memory_order_relaxed);
-                if (structured_logger_ || logger_) {
-                  auto dur = std::chrono::duration_cast<std::chrono::microseconds>(
-                      std::chrono::steady_clock::now() - req_start).count();
-                  const char *method_str =
-                      rq.method() == Method::Get    ? "GET"    :
-                      rq.method() == Method::Post   ? "POST"   :
-                      rq.method() == Method::Put    ? "PUT"    :
-                      rq.method() == Method::Delete ? "DELETE" :
-                      rq.method() == Method::Patch  ? "PATCH"  :
-                      rq.method() == Method::Head   ? "HEAD"   :
-                      rq.method() == Method::Options? "OPTIONS": "UNKNOWN";
-                  if (structured_logger_) {
-                    StructuredLogRecord rec;
-                    rec.method      = method_str;
-                    rec.path        = rq.path();
-                    rec.status      = sc;
-                    rec.duration_us = dur;
-                    rec.remote_addr = rq.remote_addr();
-                    rec.request_id  = rq.header("X-Request-Id");
-                    // Support both B3 tracing and W3C traceparent
-                    rec.trace_id    = rq.header("X-B3-TraceId");
-                    if (rec.trace_id.empty())
-                      rec.trace_id = rq.header("traceparent");
-                    structured_logger_(rec);
-                  } else if (logger_) {
-                    logger_(method_str, rq.path(), sc, dur);
-                  }
-                }
-              };
-
-              // ── sync finalize (wraps send_response) ─────────────────────
-              auto finalize = [&](Response &r) { send_response(req, r); };
-              auto close_conn = close_conn_fn;
-
-              // ── Route dispatch (shared by both sync and async paths) ─────
-              std::unordered_map<std::string, std::string> params;
-              auto handler = router_.match(req.method(), req.path(), params);
-
-              bool head_fallback = false;
-              if (std::holds_alternative<std::monostate>(handler) &&
-                  req.method() == Method::Head) {
-                handler = router_.match(Method::Get, req.path(), params);
-                head_fallback = !std::holds_alternative<std::monostate>(handler);
-              }
-
-              // ── ASYNC PATH: any AsyncMiddleware registered ───────────────
-              if (router_.has_async_middlewares()) {
-                // 404 / 405 short-circuit before spawning coroutine
-                if (std::holds_alternative<std::monostate>(handler)) {
-                  Response err;
-                  int st = router_.path_exists(req.path()) ? 405 : 404;
-                  err.status(st).body(st == 405 ? "Method Not Allowed" : "Not Found");
-                  send_response(req, err);
-                  if (!keep_alive) close_conn(); else arm_idle();
-                  return;
-                }
-                for (auto const &[k, v] : params) req.set_param(k, v);
-
-                // Build the tail coroutine: runs route handler + sends response.
-                // All state captured by value so the frame owns its data.
-                auto async_tail = [handler, head_fallback, ka = keep_alive,
-                                   fd = cfd, r = reactor, c = ctx,
-                                   arm = arm_idle, eh = error_handler_,
-                                   sr = send_response](
-                    std::shared_ptr<Request>  rqp,
-                    std::shared_ptr<Response> rsp) mutable -> Task<void> {
-                  if (std::holds_alternative<Handler>(handler)) {
-                    try {
-                      std::get<Handler>(handler)(*rqp, *rsp);
-                      if (head_fallback) rsp->body("");
-                    } catch (...) {
-                      auto ep = std::current_exception();
-                      *rsp = Response{};
-                      if (eh) { try { eh(ep, *rqp, *rsp); } catch (...) {} }
-                      else {
-                        try { std::rethrow_exception(ep); }
-                        catch (const std::exception &ex) {
-                          std::cerr << "[ERROR] handler: " << ex.what() << "\n";
-                        } catch (...) {}
-                        rsp->status(500).body("Internal Server Error");
-                      }
-                    }
-                  } else {
-                    auto &ah = std::get<AsyncHandler>(handler);
-                    rsp->set_stream_fd(fd);   // enable mid-handler streaming (SSE/chunk flush)
-                    try { co_await ah(*rqp, *rsp); }
-                    catch (const std::exception &ex) {
-                      std::cerr << "[ERROR] async handler: " << ex.what() << "\n";
-                      *rsp = Response{}; rsp->status(500).body("Internal Server Error");
-                    } catch (...) {
-                      std::cerr << "[ERROR] async handler unknown exception\n";
-                      *rsp = Response{}; rsp->status(500).body("Internal Server Error");
-                    }
-                    if (head_fallback) rsp->body("");
-                  }
-                  sr(*rqp, *rsp);
-                  if (!ka) {
-                    r->unregister_event(fd, EventType::Read);
-                    close(fd);
-                  } else {
-                    arm();
-                  }
-                };
-
-                auto rqp = std::make_shared<Request>(std::move(req));
-                auto rsp = std::make_shared<Response>();
-                auto chain_task = [](
-                    const std::vector<AnyMiddleware> *mws,
-                    std::shared_ptr<Request>  rqp,
-                    std::shared_ptr<Response> rsp,
-                    decltype(async_tail) tail) -> Task<void> {
-                  co_await run_mw_chain(mws, 0, rqp, rsp, std::move(tail));
-                }(&router_.middlewares(), rqp, rsp, std::move(async_tail));
-                (void)chain_task.resume();
-                chain_task.detach();
-                return; // sync callback done; coroutine owns everything
-              }
-
-              // ── SYNC FAST PATH ───────────────────────────────────────────
-              Response res;
-              bool cont = true;
-              for (const auto &any_mw : router_.middlewares()) {
-                // Safe: has_async_middlewares() is false here.
-                if (!std::get<Middleware>(any_mw)(req, res)) {
-                  cont = false;
-                  break;
-                }
-              }
-
-              if (!cont) {
-                keep_alive = false;
-                finalize(res);
-                close_conn();
-                return;
-              }
-
-              if (std::holds_alternative<std::monostate>(handler)) {
-                int status = router_.path_exists(req.path()) ? 405 : 404;
-                res.status(status).body(status == 405 ? "Method Not Allowed"
-                                                       : "Not Found");
-                finalize(res);
-                if (!keep_alive) close_conn(); else arm_idle();
-                return;
-              }
-
-              for (auto const &[key, val] : params)
-                req.set_param(key, val);
-
-              if (std::holds_alternative<Handler>(handler)) {
-                try {
-                  std::get<Handler>(handler)(req, res);
-                  if (head_fallback) res.body("");
-                } catch (...) {
-                  auto ep = std::current_exception();
-                  res = Response{};
-                  if (error_handler_) {
-                    try { error_handler_(ep, req, res); } catch (...) {}
-                  } else {
-                    try { std::rethrow_exception(ep); }
-                    catch (const std::exception &ex) {
-                      std::cerr << "[ERROR] handler exception: " << ex.what() << "\n";
-                    } catch (...) {
-                      std::cerr << "[ERROR] handler unknown exception\n";
-                    }
-                    res.status(500).body("Internal Server Error");
-                  }
-                }
-                finalize(res);
-                if (!keep_alive) close_conn(); else arm_idle();
-
-              } else {
-                // ── Async handler (no async MWs — lean coroutine) ────────
-                auto h   = std::get<AsyncHandler>(handler);
-                bool ka  = keep_alive;
-                bool hfb = head_fallback;
-                auto sr  = send_response;
-
-                auto run_async =
-                    [](AsyncHandler ah, Request areq, Response ares,       // NOLINT(performance-unnecessary-value-param)
-                       int fd, Reactor *r, [[maybe_unused]] std::shared_ptr<ConnCtx> c, // NOLINT(performance-unnecessary-value-param)
-                       bool ka_flag, bool head_fb,
-                       std::function<void()> arm, // NOLINT(performance-unnecessary-value-param)
-                       decltype(send_response) sr_fn) -> Task<void> { // NOLINT(performance-unnecessary-value-param)
-                  ares.set_stream_fd(fd);   // enable mid-handler streaming (SSE/chunk flush)
-                  try {
-                    co_await ah(areq, ares);
-                  } catch (const std::exception &ex) {
-                    std::cerr << "[ERROR] async handler exception: " << ex.what() << "\n";
-                    ares = Response{}; ares.status(500).body("Internal Server Error");
-                  } catch (...) {
-                    std::cerr << "[ERROR] async handler unknown exception\n";
-                    ares = Response{}; ares.status(500).body("Internal Server Error");
-                  }
-                  if (head_fb) ares.body("");
-                  sr_fn(areq, ares);
-                  if (!ka_flag) {
-                    r->unregister_event(fd, EventType::Read);
-                    close(fd);
-                  } else {
-                    arm();
-                  }
-                };
-
-                auto task = run_async(h, std::move(req), std::move(res),
-                                      cfd, reactor, ctx, ka, hfb, arm_idle, sr);
-                (void)task.resume();
-                task.detach();
-              }
-            });
       }); // register_listener_at
 
     if (!listen_res) {
@@ -1293,6 +1315,8 @@ Result<void> App::listen_unix(std::string_view path) {
     return std::unexpected(std::make_error_code(std::errc::address_in_use));
   }
 
+  fcntl(server_fd, F_SETFL, O_NONBLOCK); // the accept loop runs until EAGAIN
+
   std::cout << "Draco WAS listening on unix:" << path << "\n";
 
   std::string sock_path(path);
@@ -1302,162 +1326,25 @@ Result<void> App::listen_unix(std::string_view path) {
       server_fd, [this](int lfd) {
         Reactor *reactor = Reactor::current();
 
-        // accept() on AF_UNIX — no sockaddr needed for peer address.
-        int client_fd = ::accept(lfd, nullptr, nullptr);
-        if (client_fd == -1) [[unlikely]] {
-          if (errno != EAGAIN && errno != EWOULDBLOCK)
-            std::cerr << "[ERROR] accept(unix): " << strerror(errno) << "\n";
-          return;
-        }
+        // Accept everything queued: edge-triggered reactors signal only once.
+        for (;;) {
+          // accept() on AF_UNIX — no sockaddr needed for peer address.
+          int client_fd = ::accept(lfd, nullptr, nullptr);
+          if (client_fd == -1) [[unlikely]] {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+              std::cerr << "[ERROR] accept(unix): " << strerror(errno) << "\n";
+            return;
+          }
 
-        ::fcntl(client_fd, F_SETFL, O_NONBLOCK);
+          ::fcntl(client_fd, F_SETFL, O_NONBLOCK);
 #ifdef SO_NOSIGPIPE
-        int nosig = 1;
-        setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+          int nosig = 1;
+          setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
 
-        cnt_active_.fetch_add(1, std::memory_order_relaxed);
-        auto ctx = std::shared_ptr<ConnCtx>(new ConnCtx{},
-            [this](ConnCtx *c) {
-              cnt_active_.fetch_sub(1, std::memory_order_relaxed);
-              delete c;
-            });
-        ctx->client_ip = "unix";
-
-        auto arm_idle = [ctx, reactor, client_fd]() {
-          if (ctx->idle_timer_id != -1) {
-            reactor->unregister_timer(ctx->idle_timer_id);
-            ctx->idle_timer_id = -1;
-          }
-          auto tres = reactor->register_timer(
-              ConnCtx::IDLE_TIMEOUT_MS, [reactor, client_fd, ctx](int) {
-                ctx->idle_timer_id = -1;
-                reactor->unregister_event(client_fd, EventType::Read);
-                close(client_fd);
-              });
-          if (tres) ctx->idle_timer_id = *tres;
-        };
-
-        auto arm_read_timeout = [ctx, reactor, client_fd]() {
-          if (ctx->read_timer_id != -1) return;
-          auto tres = reactor->register_timer(
-              ConnCtx::READ_TIMEOUT_MS, [reactor, client_fd, ctx](int) {
-                ctx->read_timer_id = -1;
-                Response tout;
-                tout.status(408).header("Connection", "close").body("Request Timeout");
-                write_all(client_fd, tout.serialize());
-                reactor->unregister_event(client_fd, EventType::Read);
-                close(client_fd);
-              });
-          if (tres) ctx->read_timer_id = *tres;
-        };
-
-        auto cancel_read_timeout = [ctx, reactor]() {
-          if (ctx->read_timer_id != -1) {
-            reactor->unregister_timer(ctx->read_timer_id);
-            ctx->read_timer_id = -1;
-          }
-        };
-
-        arm_idle();
-
-        reactor->register_event(
-            client_fd, EventType::Read,
-            [this, reactor, ctx, arm_idle, arm_read_timeout,
-             cancel_read_timeout](int cfd) mutable {
-              if (ctx->idle_timer_id != -1) {
-                reactor->unregister_timer(ctx->idle_timer_id);
-                ctx->idle_timer_id = -1;
-              }
-              char tmp[8192]; // NOLINT(modernize-avoid-c-arrays)
-              ssize_t n = read(cfd, tmp, sizeof(tmp));
-              if (n <= 0) [[unlikely]] {
-                cancel_read_timeout();
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-                return;
-              }
-              if (ctx->buf.empty()) [[likely]] arm_read_timeout();
-              ctx->buf.append(tmp, static_cast<size_t>(n));
-
-              HttpParser parser;
-              Request req;
-              auto parsed = parser.parse(ctx->buf, req);
-              if (!parsed) [[unlikely]] {
-                cancel_read_timeout();
-                Response err;
-                err.status(400).header("Connection","close")
-                   .header("Date", cached_http_date()).body("Bad Request");
-                write_all(cfd, err.serialize());
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-                return;
-              }
-              if (!parser.is_complete()) return;
-
-              cancel_read_timeout();
-              ctx->buf.clear();
-              ctx->handled++;
-
-              req.set_remote_addr(ctx->client_ip);
-              cnt_requests_.fetch_add(1, std::memory_order_relaxed);
-
-              bool keep_alive = ctx->handled < ConnCtx::MAX_REQUESTS;
-              Response res;
-              bool cont = true;
-              for (const auto &mw : router_.middlewares()) {
-                if (std::holds_alternative<Middleware>(mw)) {
-                  if (!std::get<Middleware>(mw)(req, res)) {
-                    cont = false;
-                    break;
-                  }
-                }
-              }
-
-              if (!cont) {
-                res.header("Date", cached_http_date())
-                   .header("Connection", "close");
-                std::string hdr = res.serialize_header();
-                writev_response(cfd, hdr, res.get_body());
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-                return;
-              }
-
-              std::unordered_map<std::string, std::string> params;
-              auto handler = router_.match(req.method(), req.path(), params);
-              if (std::holds_alternative<std::monostate>(handler)) {
-                int sc = router_.path_exists(req.path()) ? 405 : 404;
-                res.status(sc).body(sc == 405 ? "Method Not Allowed" : "Not Found");
-              } else {
-                for (auto const &[key, val] : params)
-                  req.set_param(key, val);
-                try {
-                  if (std::holds_alternative<Handler>(handler))
-                    std::get<Handler>(handler)(req, res);
-                } catch (...) {
-                  res.status(500).body("Internal Server Error");
-                }
-              }
-
-              res.header("Date", cached_http_date())
-                 .header("Connection", keep_alive ? "keep-alive" : "close");
-              {
-                std::string hdr = res.serialize_header();
-                std::string_view bv = res.is_chunked() ? res.chunk_buf() : res.get_body();
-                writev_response(cfd, hdr, bv);
-              }
-              cnt_bytes_sent_.fetch_add(1, std::memory_order_relaxed);
-              int sc = res.status_code();
-              if (sc >= 400) cnt_errors_.fetch_add(1, std::memory_order_relaxed);
-
-              if (!keep_alive) {
-                reactor->unregister_event(cfd, EventType::Read);
-                close(cfd);
-              } else {
-                arm_idle();
-              }
-            });
+          serve_connection(reactor, client_fd, "unix", nullptr);
+        }
       });
   if (!listen_res)
     return std::unexpected(listen_res.error());

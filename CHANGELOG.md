@@ -10,6 +10,35 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Request smuggling:** header names are now matched case-insensitively
+  (RFC 9110). A lowercase `content-length` was ignored, so the body was executed
+  as the next request. Repeated `Content-Length` / `Transfer-Encoding`, whitespace
+  before `:`, bare LF and header lines without `:` are rejected (400), unsupported
+  transfer codings get 501, and more than 64 headers get 431 instead of being
+  silently dropped.
+- **Remote crash:** an exception escaping an async route handler or middleware
+  terminated the process. App now contains it and answers 500 (new opt-in
+  `Task::capture_exceptions()`; the default Task policy is unchanged).
+
+### Fixed
+- The receive buffer was consumed before the handler ran: a pipelined request
+  overwrote the one being handled. Requests now own their bytes, route params and
+  chunked body, also across suspension.
+- Requests on one connection are served strictly in order; a client leaving
+  mid-handler no longer closes the fd under it. Timers are cancelled on close.
+- macOS: the server stopped accepting under concurrency. kqueue changes are applied
+  independently, and accept / read / WebSocket reads drain edge-triggered fds.
+- A middleware rejecting in an async chain now gets its response sent.
+- HTTP/1.0 connections close unless keep-alive was requested; `/x`-style
+  two-character paths are no longer answered with 400; chunked trailers are
+  consumed completely.
+- `listen_unix()` shares the TCP connection loop (async handlers, pipelining).
+
+---
+
 ## [2.1.0] — Extensible Entity framework (additive)
 
 Backwards-compatible (additive). A thin, reusable **entity** layer that both

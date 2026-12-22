@@ -172,6 +172,11 @@ add_executable(qbuem_app_ws_tests app_ws_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_app_ws_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_app_ws_tests COMMAND qbuem_app_ws_tests)
 
+# ── HTTP/1.x request framing + connection loop (parser unit + end-to-end) ──────
+add_executable(qbuem_http_connection_tests http_connection_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http_connection_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http_connection_tests COMMAND qbuem_http_connection_tests)
+
 # ── HTTP/2 SETTINGS negotiation + flow control (RFC 7540 §6.5/§6.9) ────────────
 add_executable(qbuem_http2_flow_control_tests http2_flow_control_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_http2_flow_control_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)

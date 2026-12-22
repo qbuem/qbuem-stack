@@ -158,6 +158,12 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
     }
     // Reset header_bytes_; we'll count properly in the FSM below.
     header_bytes_ = 0;
+
+    // RFC 9112 §2.2: ignore one empty line received before the request line.
+    if (state_ == State::Method && data.starts_with("\r\n")) {
+      pos   = 2;
+      start = 2;
+    }
   }
 
   // ── Phase 1: request line + headers ──────────────────────────────────────
@@ -189,6 +195,10 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
 
     case State::Version:
       if (c == '\n') {
+        // A bare LF is not a line terminator here: a peer that disagrees about
+        // where a line ends would disagree about where the request ends.
+        if (pos == start || data[pos - 1] != '\r') return fail(400);
+        http_1_0_ = data.substr(start, pos - start - 1) == "HTTP/1.0";
         state_ = State::HeaderKey;
         start  = pos + 1;
       }
@@ -197,21 +207,25 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
     case State::HeaderKey:
       if (c == ':') {
         current_header_key_ = data.substr(start, pos - start);
+        // RFC 9112 §5.1: whitespace around a field name (including obs-fold
+        // continuation lines) MUST be rejected — a classic smuggling vector.
+        if (current_header_key_.empty() ||
+            current_header_key_.find_first_of(" \t\r") != std::string_view::npos)
+          return fail(400);
         state_ = State::HeaderValue;
         start  = pos + 1;
-        // Skip optional single space after ':'
-        if (pos + 1 < data.size() && data[pos + 1] == ' ') {
-          ++pos;
-          ++start;
-        }
       } else if (c == '\n') {
-        // Empty header line → end of headers
+        // Only an exactly empty line ends the header section. A line without a
+        // ':' must not, or the headers after it would be parsed as the body.
+        if (data.substr(start, pos - start) != "\r") return fail(400);
+
         headers_complete_ = true;
 
         // ── HTTP Request Smuggling guard ──────────────────────────────────
         // RFC 7230 §3.3.3 rule 3: if both TE and CL are present, reject.
         std::string_view te = req.header("Transfer-Encoding");
         std::string_view cl = req.header("Content-Length");
+        if (conflicting_length_) return fail(400);
 
         if (!te.empty() && !cl.empty()) {
           error_status_ = 400;
@@ -220,7 +234,9 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
         }
 
         // Determine body mode
-        if (te == "chunked") {
+        if (!te.empty()) {
+          // Anything but plain "chunked" is a body we cannot delimit.
+          if (!ascii_iequals(te, "chunked")) return fail(501);
           chunked_ = true;
           state_   = State::ChunkSize;
           start    = pos + 1;
@@ -262,7 +278,9 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
       if (c == '\r') {
         // ignore
       } else if (c == '\n') {
-        std::string_view value = data.substr(start, pos - start - 1); // strip \r
+        if (pos == start || data[pos - 1] != '\r') return fail(400); // bare LF
+        std::string_view value =
+            trim_ows(data.substr(start, pos - start - 1)); // strip \r and OWS
         // Header-injection guard: value must not contain bare \r or \n
         for (char ch : value) {
           if (ch == '\r' || ch == '\n') {
@@ -277,7 +295,14 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
           state_        = State::Error;
           return std::nullopt;
         }
-        req.add_header(current_header_key_, value);
+        // Repeated framing headers: we would honour the first, a proxy in front
+        // might honour the last. Refuse rather than guess.
+        if ((ascii_iequals(current_header_key_, "Content-Length") &&
+             !req.header("Content-Length").empty()) ||
+            (ascii_iequals(current_header_key_, "Transfer-Encoding") &&
+             !req.header("Transfer-Encoding").empty()))
+          conflicting_length_ = true;
+        if (!req.add_header(current_header_key_, value)) return fail(431);
         state_ = State::HeaderKey;
         start  = pos + 1;
       }
@@ -292,6 +317,12 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
 
   if (state_ == State::Error)    return std::nullopt;
   if (state_ == State::Complete) return pos;
+
+  // The header terminator was present, yet the request line / headers did not
+  // parse to completion: malformed, and more bytes will not repair it.
+  if (state_ != State::Body && state_ != State::ChunkSize &&
+      state_ != State::ChunkData && state_ != State::ChunkDataEnd)
+    return fail(400);
 
   // ── Phase 2a: fixed-length body ──────────────────────────────────────────
   if (state_ == State::Body) {
@@ -330,6 +361,10 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
         if (ext != std::string_view::npos)
           size_tok = size_tok.substr(0, ext);
 
+        size_tok = trim_ows(size_tok);
+        if (size_tok.empty()) return fail(400);
+
+        const size_t line_start = pos;
         chunk_remaining_ = 0;
         for (char hc : size_tok) {
           int d = hex_digit(hc);
@@ -349,14 +384,24 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
         pos = eol + 2; // advance past \r\n
 
         if (chunk_remaining_ == 0) {
-          // Last chunk (size 0).  Consume optional trailing headers and \r\n.
-          size_t trailer_end = data.find("\r\n", pos);
-          if (trailer_end == std::string_view::npos)
-            return pos; // need more data for trailing CRLF
+          // Last chunk (size 0). Skip every trailer field up to the empty line;
+          // leaving any behind would prefix the next pipelined request.
+          size_t line = pos;
+          for (;;) {
+            const size_t line_end = data.find("\r\n", line);
+            if (data.size() - line_start > MAX_HEADER_SIZE &&
+                (line_end == std::string_view::npos ||
+                 line_end - line_start > MAX_HEADER_SIZE))
+              return fail(400);
+            if (line_end == std::string_view::npos)
+              return line_start; // need more data; re-read from the "0" line
+            if (line_end == line) break;
+            line = line_end + 2;
+          }
 
           req.set_body(chunk_body_);
           state_ = State::Complete;
-          return trailer_end + 2;
+          return line + 2;
         }
 
         if (chunk_body_.size() + chunk_remaining_ > MAX_BODY_SIZE) {

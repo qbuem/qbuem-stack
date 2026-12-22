@@ -432,6 +432,13 @@ public:
   alignas(kCacheLine) std::atomic<uint64_t> cnt_bytes_sent_{0};
 
 private:
+  using WsRouteServers =
+      std::unordered_map<std::string, std::unique_ptr<WsServer<>>>;
+
+  /** Take ownership of an accepted, non-blocking fd and serve HTTP/1.x on it. */
+  void serve_connection(Reactor *reactor, int client_fd, std::string_view peer_ip,
+                        WsRouteServers *ws_map);
+
   Dispatcher dispatcher_;
   Router     router_;
 
@@ -440,8 +447,7 @@ private:
   // reactor per route (shared-nothing: each reactor touches only its own slot),
   // built in listen() and used by the per-reactor accept/read callbacks.
   std::unordered_map<std::string, WsHandlers<>> ws_routes_;
-  std::vector<std::unordered_map<std::string, std::unique_ptr<WsServer<>>>>
-      ws_servers_;
+  std::vector<WsRouteServers> ws_servers_;
 
   // Access logger callback (null = disabled).
   std::function<void(std::string_view, std::string_view, int, long)> logger_;

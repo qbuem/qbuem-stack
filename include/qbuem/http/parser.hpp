@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace qbuem {
 
@@ -64,13 +65,36 @@ public:
    * HTTP status code to send when the parser returns nullopt:
    *   400 — bad syntax / header injection
    *   413 — Payload Too Large
+   *   431 — too many header fields
+   *   501 — unsupported Transfer-Encoding
    */
   [[nodiscard]] int error_status() const { return error_status_; }
 
+  /** True when the request line declared HTTP/1.0 (no implicit keep-alive). */
+  [[nodiscard]] bool is_http_1_0() const { return http_1_0_; }
+
+  /** True when the body arrived with Transfer-Encoding: chunked. */
+  [[nodiscard]] bool is_chunked() const { return chunked_; }
+
+  /**
+   * Move the de-chunked body out of the parser. Request::body() points into the
+   * parser for chunked requests, so a caller whose Request outlives the parser
+   * must take the storage and re-point the request at it.
+   */
+  [[nodiscard]] std::string take_chunked_body() { return std::move(chunk_body_); }
+
 private:
+  std::optional<size_t> fail(int status) {
+    error_status_ = status;
+    state_        = State::Error;
+    return std::nullopt;
+  }
+
   State       state_              = State::Method;
   bool        headers_complete_   = false;
   bool        chunked_            = false;
+  bool        http_1_0_           = false;
+  bool        conflicting_length_ = false; // repeated CL / TE header
 
   std::string_view current_header_key_;
   size_t      body_length_        = 0;  // Content-Length value

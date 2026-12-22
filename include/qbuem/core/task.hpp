@@ -82,6 +82,8 @@ template <typename T = void> struct Task {
     std::optional<T> value; // optional allows non-default-constructible T
     std::coroutine_handle<> continuation;
     bool detached = false;
+    bool capture  = false;       // see Task::capture_exceptions()
+    std::exception_ptr captured; // set only when capture is true
 
     // Prevent GCC HALO (Heap Allocation Elision Optimization) from placing
     // coroutine frames on the C stack, which causes stack-use-after-return
@@ -113,7 +115,9 @@ template <typename T = void> struct Task {
     }
 
     void unhandled_exception() {
-      if (g_unhandled_exception_handler)
+      if (capture)
+        captured = std::current_exception();
+      else if (g_unhandled_exception_handler)
         g_unhandled_exception_handler(std::current_exception());
       else
         std::terminate();
@@ -163,6 +167,18 @@ template <typename T = void> struct Task {
     }
   }
 
+  /**
+   * @brief Opt this one coroutine out of the terminate-on-exception policy.
+   *
+   * For boundaries that run foreign code (e.g. App invoking a route handler): an
+   * exception leaving this coroutine is rethrown from `co_await` in the awaiting
+   * coroutine, which must catch it. Applies to this frame only — tasks it awaits
+   * keep the default policy. Call before the task is first resumed.
+   */
+  void capture_exceptions() {
+    if (handle) handle.promise().capture = true;
+  }
+
   // Awaiter interface
   [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
   std::coroutine_handle<>
@@ -171,6 +187,7 @@ template <typename T = void> struct Task {
     return handle;
   }
   T await_resume() {
+    if (handle.promise().captured) std::rethrow_exception(handle.promise().captured);
     // If the awaited coroutine completed without producing a value, it took the
     // exception path (an unhandled-exception handler is installed and returned).
     // There is no T to hand back — reading the empty optional would be UB, and
@@ -184,6 +201,8 @@ template <> struct Task<void> {
   struct promise_type {
     std::coroutine_handle<> continuation;
     bool detached = false;
+    bool capture  = false;       // see Task::capture_exceptions()
+    std::exception_ptr captured; // set only when capture is true
 
     // Prevent GCC HALO (Heap Allocation Elision Optimization) from placing
     // coroutine frames on the C stack, which causes stack-use-after-return
@@ -215,7 +234,9 @@ template <> struct Task<void> {
     }
 
     void unhandled_exception() {
-      if (g_unhandled_exception_handler)
+      if (capture)
+        captured = std::current_exception();
+      else if (g_unhandled_exception_handler)
         g_unhandled_exception_handler(std::current_exception());
       else
         std::terminate();
@@ -265,6 +286,18 @@ template <> struct Task<void> {
     }
   }
 
+  /**
+   * @brief Opt this one coroutine out of the terminate-on-exception policy.
+   *
+   * For boundaries that run foreign code (e.g. App invoking a route handler): an
+   * exception leaving this coroutine is rethrown from `co_await` in the awaiting
+   * coroutine, which must catch it. Applies to this frame only — tasks it awaits
+   * keep the default policy. Call before the task is first resumed.
+   */
+  void capture_exceptions() {
+    if (handle) handle.promise().capture = true;
+  }
+
   // Awaiter interface
   [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
   [[nodiscard]] std::coroutine_handle<>
@@ -272,7 +305,10 @@ template <> struct Task<void> {
     handle.promise().continuation = awaiting;
     return handle;
   }
-  void await_resume() noexcept {}
+  void await_resume() {
+    if (handle && handle.promise().captured)
+      std::rethrow_exception(handle.promise().captured);
+  }
 };
 
 } // namespace qbuem

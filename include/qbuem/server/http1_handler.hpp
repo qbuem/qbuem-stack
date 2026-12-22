@@ -166,7 +166,7 @@ public:
     // ── 2. Handle 100-continue ────────────────────────────────────────────
     {
       std::string_view expect_hdr = frame.header("Expect");
-      if (expect_hdr == "100-continue") {
+      if (ascii_iequals(expect_hdr, "100-continue")) {
         static constexpr std::string_view k100Continue =
             "HTTP/1.1 100 Continue\r\n\r\n";
         if (!write_all(fd_, k100Continue)) {

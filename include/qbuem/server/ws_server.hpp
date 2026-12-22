@@ -337,21 +337,24 @@ private:
   // self by value: keeps the connection alive for the whole callback even if
   // teardown unregisters (and destroys) the stored callback mid-execution.
   void on_readable(int fd, Self self) {
-    if (closing_ || finished_) return;
-
     static thread_local std::array<uint8_t, 65536> scratch;
-    ssize_t n = ::read(fd, scratch.data(), scratch.size());
-    if (n <= 0) {
-      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-      // EOF or hard error — abnormal teardown (no Close frame can be sent).
-      report_error(std::error_code(n == 0 ? 0 : errno, std::system_category()),
-                   self);
-      finish_close(kWsAbnormalClosure, self);
-      return;
-    }
+    // Read until EAGAIN: an edge-triggered reactor reports readiness once, so
+    // stopping early would strand the tail of a message larger than `scratch`.
+    while (!closing_ && !finished_) {
+      const ssize_t n = ::read(fd, scratch.data(), scratch.size());
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        // EOF or hard error — abnormal teardown (no Close frame can be sent).
+        report_error(std::error_code(n == 0 ? 0 : errno, std::system_category()),
+                     self);
+        finish_close(kWsAbnormalClosure, self);
+        return;
+      }
 
-    rbuf_.insert(rbuf_.end(), scratch.data(), scratch.data() + n);
-    drain_frames(self);
+      rbuf_.insert(rbuf_.end(), scratch.data(), scratch.data() + n);
+      drain_frames(self);
+    }
   }
 
   // Decode and dispatch every complete frame in rbuf_. Returns with the buffer

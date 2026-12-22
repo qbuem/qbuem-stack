@@ -44,6 +44,43 @@ struct StringViewEqual {
 using StringMap = std::unordered_map<std::string, std::string,
                                      StringViewHash, StringViewEqual>;
 
+// ---------------------------------------------------------------------------
+// Header-name / header-token helpers (RFC 9110: field names and most field
+// tokens are case-insensitive). ASCII only, locale-independent, no allocation.
+// ---------------------------------------------------------------------------
+[[nodiscard]] constexpr bool ascii_iequals(std::string_view a,
+                                           std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    char x = a[i];
+    char y = b[i];
+    if (x == y) continue;
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x + 32);
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y + 32);
+    if (x != y) return false;
+  }
+  return true;
+}
+
+/** Strip optional whitespace (SP / HTAB) from both ends of a field value. */
+[[nodiscard]] constexpr std::string_view trim_ows(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+/** True when the comma-separated list @p value contains @p token. */
+[[nodiscard]] constexpr bool header_has_token(std::string_view value,
+                                              std::string_view token) noexcept {
+  while (!value.empty()) {
+    const size_t comma = value.find(',');
+    if (ascii_iequals(trim_ows(value.substr(0, comma)), token)) return true;
+    if (comma == std::string_view::npos) break;
+    value.remove_prefix(comma + 1);
+  }
+  return false;
+}
+
 enum class Method { Get, Post, Put, Delete, Patch, Options, Head, Unknown };
 
 inline Method string_to_method(std::string_view m) {
@@ -90,10 +127,11 @@ public:
    */
   std::string_view remote_addr()   const { return remote_addr_; }
 
+  /** Return a header value. Field names are case-insensitive (RFC 9110 §5.1). */
   std::string_view header(std::string_view key) const noexcept {
     // Linear scan over flat inline array — O(n), cache-friendly, zero allocation.
     for (uint8_t i = 0; i < header_count_; ++i)
-      if (headers_flat_[i].first == key)
+      if (ascii_iequals(headers_flat_[i].first, key))
         return headers_flat_[i].second;
     return {};
   }
@@ -160,10 +198,14 @@ public:
    * Store a header key/value pair. Both views MUST remain valid for the
    * lifetime of this Request (they reference the connection receive buffer).
    * Up to kMaxInlineHeaders entries are stored inline (zero allocation).
+   *
+   * @return false when the table is full and the header was NOT stored. The
+   *         parser turns that into a 431 instead of silently losing a header.
    */
-  void add_header(std::string_view key, std::string_view value) noexcept {
-    if (header_count_ < kMaxInlineHeaders) [[likely]]
-      headers_flat_[header_count_++] = {key, value};
+  bool add_header(std::string_view key, std::string_view value) noexcept {
+    if (header_count_ >= kMaxInlineHeaders) [[unlikely]] return false;
+    headers_flat_[header_count_++] = {key, value};
+    return true;
   }
 
   void set_param(std::string_view key, std::string_view value) noexcept {
@@ -239,8 +281,9 @@ private:
   }
 
   // Maximum number of headers stored inline (zero allocation).
-  // Typical HTTP requests have 5-15 headers; 32 covers all real-world cases.
-  static constexpr uint8_t kMaxInlineHeaders = 32;
+  // Typical HTTP requests have 5-15 headers; browsers behind a CDN / proxy chain
+  // can exceed 32, so leave headroom. Beyond this the parser answers 431.
+  static constexpr uint8_t kMaxInlineHeaders = 64;
   // Maximum number of URL path parameters (:name segments).
   static constexpr uint8_t kMaxInlineParams  = 16;
 

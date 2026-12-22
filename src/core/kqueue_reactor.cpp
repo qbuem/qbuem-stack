@@ -46,11 +46,13 @@ Result<void> KqueueReactor::register_event(int fd, EventType type,
     if (!entry) return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
 
     short filter = (type == EventType::Read) ? EVFILT_READ : EVFILT_WRITE;
-    if (type == EventType::Read) entry->read_cb = std::move(callback);
-    else entry->write_cb = std::move(callback);
+    auto cb = std::make_shared<std::function<void(int)>>(std::move(callback));
+    if (type == EventType::Read) entry->read_cb = std::move(cb);
+    else entry->write_cb = std::move(cb);
 
     struct kevent ev;
-    // Use EV_CLEAR for Edge-Triggered behavior per optimization guide.
+    // Edge-triggered (EV_CLEAR) per the optimization guide: a persistent callback
+    // must drain the fd (accept / read until EAGAIN) or it strands what is left.
     EV_SET(&ev, fd, filter, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, entry);
     changelist_.push_back(ev);
     entry->active = true;
@@ -106,7 +108,7 @@ Result<void> KqueueReactor::register_signal(int sig, std::function<void(int)> ca
     auto* entry = get_or_create_entry(sig);
     if (!entry) return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
 
-    entry->signal_cb = std::move(callback);
+    entry->signal_cb = std::make_shared<std::function<void(int)>>(std::move(callback));
 
     struct kevent ev;
     EV_SET(&ev, sig, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, entry);
@@ -185,18 +187,12 @@ Result<int> KqueueReactor::poll(int timeout_ms) {
         }
 
         if (ev.filter == EVFILT_SIGNAL) {
-            if (entry->signal_cb) {
-                entry->signal_cb(static_cast<int>(ev.ident));
-            }
+            if (auto cb = entry->signal_cb) (*cb)(static_cast<int>(ev.ident));
         } else if (ev.filter == EVFILT_READ) {
-            if (entry->read_cb) entry->read_cb(entry->ident);
-            // Handle EOF (peer closed) - we might want to trigger read_cb 
-            // anyway to let it see 0 bytes read, but EV_EOF is a nice hint.
-            if (ev.flags & EV_EOF && entry->read_cb) {
-                // entry->read_cb(entry->ident); // already called or could be specialized
-            }
-        } else if (ev.filter == EVFILT_WRITE && entry->write_cb) {
-            entry->write_cb(entry->ident);
+            // On EV_EOF the callback observes the close as a 0-byte read.
+            if (auto cb = entry->read_cb) (*cb)(entry->ident);
+        } else if (ev.filter == EVFILT_WRITE) {
+            if (auto cb = entry->write_cb) (*cb)(entry->ident);
         }
     }
 
@@ -235,7 +231,14 @@ void KqueueReactor::post(std::function<void()> fn) {
 
 void KqueueReactor::flush_changes() {
     if (changelist_.empty()) return;
-    kevent(kq_fd_, changelist_.data(), changelist_.size(), nullptr, 0, nullptr);
+    // Without room to report errors, kevent() stops at the first failing change
+    // and drops the rest. Failures are routine here (EV_DELETE for an fd that was
+    // already closed), so ask for a receipt per change: every change is applied
+    // in one syscall and no pending event is consumed.
+    for (auto& change : changelist_) change.flags |= EV_RECEIPT;
+    receipts_.resize(changelist_.size());
+    kevent(kq_fd_, changelist_.data(), static_cast<int>(changelist_.size()),
+           receipts_.data(), static_cast<int>(receipts_.size()), nullptr);
     changelist_.clear();
 }
 

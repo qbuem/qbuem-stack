@@ -32,6 +32,7 @@ fi
 # target name -> extra source files (http parser needs its .cpp implementation).
 extra_src() {
   case "$1" in
+    http_framing) echo "src/http/parser.cpp" ;;
     http_parser) echo "src/http/parser.cpp src/http/request.cpp" ;;
     *) echo "" ;;
   esac

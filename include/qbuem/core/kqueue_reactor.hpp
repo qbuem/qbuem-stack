@@ -6,6 +6,7 @@
 #include <qbuem/core/timer_wheel.hpp>
 
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 #include <sys/event.h>
@@ -44,9 +45,12 @@ public:
 private:
   struct alignas(64) KqueueEntry {
     int ident;
-    std::function<void(int)> read_cb;
-    std::function<void(int)> write_cb;
-    std::function<void(int)> signal_cb;
+    // Shared so poll() can pin the callback it is running: a callback may
+    // unregister (and thereby release) itself.
+    using Callback = std::shared_ptr<std::function<void(int)>>;
+    Callback read_cb;
+    Callback write_cb;
+    Callback signal_cb;
     bool active = false;
   };
 
@@ -63,6 +67,7 @@ private:
 
   // Batching & Direct Dispatch
   std::vector<struct kevent> changelist_;
+  std::vector<struct kevent> receipts_; // per-change results of flush_changes()
   std::vector<struct kevent> events_;
 
   // Zero-allocation pool and fast lookup
