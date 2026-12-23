@@ -33,6 +33,8 @@
 #include <future>
 #include <random>
 #include <set>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <thread>
 
 using namespace qbuem;
@@ -379,6 +381,53 @@ TEST_F(OnADispatcher, AcceptorHandsOverEveryConnectionUntilItIsStopped) {
     ASSERT_EQ(end.wait_for(10s), std::future_status::ready);
     EXPECT_TRUE(end.get().has_value());
   }
+}
+
+// Without descriptors it cannot accept, and takes those who wait when there are some again.
+TEST_F(OnADispatcher, AcceptorWithoutDescriptors) {
+  Acceptor acceptor;
+  std::atomic<int> accepted{0};
+  std::promise<Result<void>> ended;
+  dispatcher.spawn([](Acceptor &a, std::atomic<int> &n, std::promise<Result<void>> &p) -> Task<void> {
+    p.set_value(co_await a.run(*SocketAddr::from_ipv4("127.0.0.1", 0), [&n](int fd, SocketAddr) {
+      ++n;
+      (void)::send(fd, "x", 1, 0);
+      ::close(fd);
+    }));
+  }(acceptor, accepted, ended));
+  while (acceptor.port() == 0) std::this_thread::sleep_for(1ms);
+  std::vector<int> clients;
+  for (int i = 0; i < 6; ++i) clients.push_back(::socket(AF_INET, SOCK_STREAM, 0));
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+  const int next = ::dup(0); // the lowest that is free
+  ::close(next);
+  const rlimit tight{static_cast<rlim_t>(next), before.rlim_max};
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &tight), 0);
+  sockaddr_storage to{};
+  socklen_t size = sizeof(to);
+  SocketAddr::from_ipv4("127.0.0.1", acceptor.port())->to_sockaddr(to, size);
+  for (const int fd : clients) EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&to), size), 0);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(accepted, 0);
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+  int served = 0;
+  for (const int fd : clients) {
+    char c = 0;
+    if (::recv(fd, &c, 1, 0) == 1) ++served;
+    ::close(fd);
+  }
+#ifndef __APPLE__ // which closes a connection that cannot be accepted
+  EXPECT_EQ(served, 6);
+#endif
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&to), size), 0);
+  char c = 0;
+  EXPECT_EQ(::recv(fd, &c, 1, 0), 1);
+  ::close(fd);
+  EXPECT_EQ(accepted, served + 1);
+  acceptor.stop();
+  EXPECT_TRUE(ended.get_future().get());
 }
 
 TEST_F(OnADispatcher, PausesBetweenTries) {

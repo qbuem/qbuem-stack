@@ -739,6 +739,35 @@ TEST_P(Http2Server, IdleConnectionsAreClosedAndStopLetsRequestsFinish) {
   EXPECT_EQ(busy.went_away, 0);
 }
 
+// Its windows are open, but the socket is full for a while.
+TEST_P(Http2Server, ASocketWithoutRoom) {
+  const std::string text(8'000'000, 'z');
+  app.get("/large", [&](const Request &, Response &res) { res.body(text); });
+  Client c(run(), 0x7FFFFFFF, 4096);
+  c.give_back = false;
+  c.put(frame(kWindow, 0, 0, u32(1U << 30U)));
+  const uint32_t one = c.send(get("/large"));
+  const uint32_t two = c.send(get("/large"));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_TRUE(c.wait(one).body == text);
+  EXPECT_TRUE(c.wait(two).body == text);
+}
+
+// So many of these at once end a connection. In the course of time they are no attack.
+TEST_P(Http2Server, NuisancesAreForgottenAfterASecond) {
+  Client c(run());
+  std::string many;
+  for (int i = 0; i < 700; ++i) many += frame(kPing, 0, 0, "12345678");
+  for (int i = 0; i < 3; ++i) {
+    c.put(many);
+    std::this_thread::sleep_for(2100ms); // it looks once a second
+  }
+  EXPECT_EQ(c.ask(get("/hello"))[":status"], "200");
+  c.put(many + many);
+  while (c.step()) {}
+  EXPECT_EQ(c.went_away, code(Http2Error::EnhanceYourCalm));
+}
+
 TEST_P(Http2Server, ClientsThatDoNotReadAreGivenUp) {
   app.set_timeouts({.idle = 5000, .read = 5000, .write = 300});
   const uint16_t port = run();
