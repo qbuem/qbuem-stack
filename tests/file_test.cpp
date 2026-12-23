@@ -108,6 +108,70 @@ TEST_P(File, ReadAndWrite) {
   }(path));
 }
 
+TEST_P(File, WhatIsInMemoryIsReadAtOnceWhateverHappensToTheFile) {
+  run([](std::string p) -> Task<void> {
+    auto f = co_await AsyncFile::open(p, O_RDWR | O_CREAT | O_TRUNC);
+    CO_ASSERT(f);
+    std::string back(300'000, '\0');
+    const auto read = [&](size_t size, off_t at) { return f->read_at(std::as_writable_bytes(std::span(back).first(size)), at); };
+    EXPECT_EQ(*co_await read(100, 0), 0U) << "empty";
+    const std::string data = noise(700'000);
+    (void)co_await f->write_at(bytes(data), 0); // it grows after it was asked about
+    int at_once = 0;
+    for (const size_t size : {1UL, 100UL, 4096UL, 16'385UL, 262'144UL, 262'145UL})
+      for (const off_t at : {0, 1, 4095, 4096, 16'383, 400'000, 699'999, 700'000, 9'000'000}) {
+        auto op = read(size, at);
+        const bool now = op.await_ready();
+        at_once += now ? 1 : 0;
+        if (size > 262'144) EXPECT_FALSE(now) << "too much to do it here";
+        auto n = now ? op.await_resume() : co_await read(size, at);
+        const auto right = std::string_view(data).substr(std::min<size_t>(static_cast<size_t>(at), data.size()), size);
+        CO_ASSERT(n);
+        EXPECT_EQ(*n, right.size()) << size << " at " << at;
+        EXPECT_TRUE(std::string_view(back).substr(0, *n) == right) << size << " at " << at;
+      }
+    EXPECT_GE(at_once, 40) << "it has just been written: it is in memory";
+    EXPECT_EQ(::ftruncate(f->fd(), 5000), 0); // under the mapping
+    EXPECT_EQ(*co_await read(4096, 4096), 904U);
+    EXPECT_EQ(*co_await read(4096, 100'000), 0U);
+    (void)co_await f->write_at(bytes(data), 5000);
+    EXPECT_EQ(*co_await read(4096, 5000), 4096U);
+    EXPECT_TRUE(back.starts_with(data.substr(0, 4096)));
+    AsyncFile other = std::move(*f);
+    EXPECT_EQ(*co_await other.read_at(std::as_writable_bytes(std::span(back).first(10)), 0), 10U);
+    other = AsyncFile();
+    EXPECT_FALSE(co_await other.read_at(std::as_writable_bytes(std::span(back).first(10)), 0));
+  }(path));
+}
+
+TEST_P(File, ReadByManyThreadsWhileItGrows) {
+  const std::string data = noise(1 << 20);
+  AsyncFile f(::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644));
+  std::atomic<size_t> written{0};
+  std::vector<std::thread> threads;
+  for (unsigned t = 0; t < 4; ++t)
+    threads.emplace_back([&, t] {
+      std::mt19937 rng(t);
+      std::string back(20'000, '\0');
+      while (written < data.size()) {
+        const size_t known = written;
+        const size_t at = rng() % (known + 1);
+        auto op = f.read_at(std::as_writable_bytes(std::span(back)), static_cast<off_t>(at)); // without a reactor
+        if (!op.await_ready()) EXPECT_FALSE(op.await_suspend(std::noop_coroutine()));
+        const auto n = op.await_resume();
+        ASSERT_TRUE(n);
+        EXPECT_GE(*n, std::min(known - at, back.size()));
+        EXPECT_TRUE(std::string_view(back).substr(0, *n) == std::string_view(data).substr(at, *n));
+      }
+    });
+  for (size_t at = 0; at < data.size(); at += 1000) {
+    const size_t n = std::min<size_t>(1000, data.size() - at);
+    ASSERT_EQ(::pwrite(f.fd(), data.data() + at, n, static_cast<off_t>(at)), static_cast<ssize_t>(n));
+    written = at + n;
+  }
+  for (auto &t : threads) t.join();
+}
+
 TEST_P(File, Direct) {
   run([](std::string p) -> Task<void> {
     auto f = co_await AsyncFile::open_direct(p, O_RDWR | O_CREAT);

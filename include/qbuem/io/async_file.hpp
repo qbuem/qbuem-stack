@@ -12,10 +12,14 @@
  * auto n = co_await file->read_at(buffer, 0);     // Result<size_t>; less than asked only at the end
  * @endcode
  *
- * Sockets can say "not yet", files cannot: `pread()` waits for the disk. On Linux a read is first
- * tried in a way that takes only what is in memory already (`RWF_NOWAIT`), which costs no more than
- * a plain `pread()`. Everything else is done by up to 16 threads, created when needed; going there
- * and back costs some 10 to 20 µs. On macOS that is every read.
+ * Sockets can say "not yet", files cannot: `pread()` waits for the disk. A read of up to 256 KB is
+ * done at once if the system has that part of the file in memory, for about a microsecond or less.
+ * Everything else is done by up to 16 threads, created when needed; going there and back costs
+ * some 5 to 25 µs.
+ *
+ * What is in memory Linux tells with `RWF_NOWAIT`. Where that is not possible, as on macOS, in the
+ * file system of a container (overlayfs) and on tmpfs, `mincore()` is asked. That needs a file
+ * that the user owns or may write; others are always read by a thread.
  *
  * Reads and writes at different offsets may be under way at the same time.
  */
@@ -25,6 +29,8 @@
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <coroutine>
@@ -32,9 +38,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -84,6 +92,79 @@ inline OffloadPool &file_threads() {
   return pool;
 }
 
+/// Larger reads go to a thread in any case: copying them would keep the reactor from its other work for too long.
+inline constexpr size_t kReadAtOnce = size_t{256} * 1024;
+
+/**
+ * Tells whether a part of a file is in the memory of the system, so that reading it does not wait
+ * for the disk. For file systems that cannot be asked to read without waiting: overlayfs (which
+ * containers have) and tmpfs, and for macOS. The file is mapped for that, but never read through
+ * the mapping. Nothing keeps the system from dropping the part a moment later; then one read waits.
+ */
+class InMemory {
+public:
+  explicit InMemory(int fd) noexcept : fd_(fd) {}
+  ~InMemory() { unmap(); }
+  InMemory(const InMemory &) = delete;
+  InMemory &operator=(const InMemory &) = delete;
+
+  /// Asked for on Linux first, where RWF_NOWAIT is better if the file system knows it.
+  std::atomic<bool> is_needed{false};
+
+  bool has(off_t offset, size_t size) noexcept {
+    if (offset < 0 || size == 0 || size > kReadAtOnce) return false;
+    const auto from = static_cast<size_t>(offset);
+    const std::scoped_lock lock(mutex_);
+    if (from + size > size_ && !map()) return false;
+    const size_t end = std::min(from + size, size_);
+    if (from >= end) return true; // the end of the file is known at once
+    const size_t first = from / page() * page();
+#ifdef __linux__
+    using Flag = unsigned char;
+#else
+    using Flag = char;
+#endif
+    std::array<Flag, kReadAtOnce / 4096 + 1> pages; // NOLINT(cppcoreguidelines-pro-type-member-init): written by mincore()
+    if (::mincore(static_cast<char *>(memory_) + first, end - first, pages.data()) != 0) return false;
+    return std::all_of(pages.begin(), pages.begin() + static_cast<std::ptrdiff_t>((end - first + page() - 1) / page()),
+                       [](Flag f) { return (f & 1) != 0; });
+  }
+
+private:
+  static size_t page() noexcept {
+    static const auto size = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    return size;
+  }
+  /// Map all of it, again if its size has changed. @returns false if nothing can be told about it.
+  bool map() noexcept {
+    struct stat st{};
+    if (refused_ || ::fstat(fd_, &st) != 0) return false;
+    const auto size = static_cast<size_t>(st.st_size);
+    if (size == size_) return true;
+    unmap();
+    if (size == 0) return true;
+    // To those who may neither write the file nor own it, mincore() says that everything is there.
+    const bool may_ask = st.st_uid == ::geteuid() || (::fcntl(fd_, F_GETFL) & O_ACCMODE) != O_RDONLY;
+    void *const m = may_ask && S_ISREG(st.st_mode) ? ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd_, 0) : MAP_FAILED;
+    refused_ = m == MAP_FAILED;
+    if (refused_) return false;
+    memory_ = m;
+    size_ = size;
+    return true;
+  }
+  void unmap() noexcept {
+    if (memory_ != nullptr) ::munmap(memory_, size_);
+    memory_ = nullptr;
+    size_ = 0;
+  }
+
+  int fd_;
+  std::mutex mutex_;
+  void *memory_ = nullptr;
+  size_t size_ = 0;
+  bool refused_ = false;
+};
+
 /**
  * Awaits one read or write of all bytes. May be destroyed meanwhile: it is not begun then, or if
  * a thread is at it already, the destructor waits for that, because it uses the buffer.
@@ -119,13 +200,13 @@ class [[nodiscard]] FileOp {
   };
 
 public:
-  /// @param fast Whether to try without a thread first.
-  FileOp(int fd, std::span<Bytes> buf, off_t offset, bool fast) noexcept
-      : now_{.fd = fd, .data = buf.data(), .size = buf.size(), .offset = offset, .stage = {}, .waiter = {}}, fast_(fast) {}
+  /// @param memory To try without a thread first, or null.
+  FileOp(int fd, std::span<Bytes> buf, off_t offset, InMemory *memory) noexcept
+      : now_{.fd = fd, .data = buf.data(), .size = buf.size(), .offset = offset, .stage = {}, .waiter = {}}, memory_(memory) {}
   FileOp(const FileOp &) = delete;
   FileOp &operator=(const FileOp &) = delete;
   FileOp(FileOp &&o) noexcept // before it is awaited
-      : FileOp(o.now_.fd, {o.now_.data, o.now_.size}, o.now_.offset, o.fast_) {}
+      : FileOp(o.now_.fd, {o.now_.data, o.now_.size}, o.now_.offset, o.memory_) {}
   FileOp &operator=(FileOp &&) = delete;
   ~FileOp() {
     if (!later_) return;
@@ -136,17 +217,24 @@ public:
   }
 
   bool await_ready() noexcept {
+    if (now_.size == 0) return true;
+    if constexpr (!Write) {
+      if (memory_ == nullptr || now_.size > kReadAtOnce) return false;
 #if defined(__linux__) && defined(RWF_NOWAIT)
-    while (fast_ && now_.done < now_.size) {
-      const iovec v{const_cast<std::byte *>(now_.data) + now_.done, now_.size - now_.done}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
-      const off_t at = now_.offset + static_cast<off_t>(now_.done);
-      const ssize_t n = Write ? ::pwritev2(now_.fd, &v, 1, at, RWF_NOWAIT) : ::preadv2(now_.fd, &v, 1, at, RWF_NOWAIT);
-      if (n == 0) return true; // the end
-      if (n < 0) break;        // not in memory, or this file system cannot do it, or an error: that will come again
-      now_.done += static_cast<size_t>(n);
-    }
+      while (!memory_->is_needed.load(std::memory_order_relaxed)) {
+        const iovec v{now_.data + now_.done, now_.size - now_.done};
+        const ssize_t n = ::preadv2(now_.fd, &v, 1, now_.offset + static_cast<off_t>(now_.done), RWF_NOWAIT);
+        if (n > 0) now_.done += static_cast<size_t>(n);
+        if (n == 0 || now_.done == now_.size) return true;
+        if (n < 0 && errno != EOPNOTSUPP) return false; // not in memory, or an error: that will come again
+        if (n < 0) memory_->is_needed.store(true, std::memory_order_relaxed);
+      }
 #endif
-    return now_.done == now_.size;
+      if (!memory_->has(now_.offset, now_.size)) return false;
+      now_.work();
+      return true;
+    }
+    return false;
   }
   bool await_suspend(std::coroutine_handle<> h) {
     Reactor *const reactor = Reactor::current();
@@ -183,7 +271,7 @@ public:
 
 private:
   State now_;
-  bool fast_;
+  InMemory *memory_;
   std::shared_ptr<State> later_;
 };
 
@@ -196,13 +284,15 @@ public:
   /// Takes over an open file.
   explicit AsyncFile(int fd) noexcept : fd_(fd) {}
   ~AsyncFile() {
+    memory_.reset(); // the mapping would keep a file that has been deleted
     if (fd_ >= 0) ::close(fd_);
   }
   AsyncFile(const AsyncFile &) = delete;
   AsyncFile &operator=(const AsyncFile &) = delete;
-  AsyncFile(AsyncFile &&o) noexcept : fd_(std::exchange(o.fd_, -1)), direct_(o.direct_) {}
+  AsyncFile(AsyncFile &&o) noexcept : fd_(std::exchange(o.fd_, -1)), direct_(o.direct_), memory_(std::move(o.memory_)) {}
   AsyncFile &operator=(AsyncFile &&o) noexcept {
     if (this != &o) {
+      memory_ = std::move(o.memory_);
       if (fd_ >= 0) ::close(fd_);
       fd_ = std::exchange(o.fd_, -1);
       direct_ = o.direct_;
@@ -227,11 +317,18 @@ public:
     return open(std::move(path), flags, mode, true);
   }
 
-  /** @brief Fill `buf` from there on. Gives how many bytes, less than asked only at the end of the file. */
-  detail::FileOp<false> read_at(std::span<std::byte> buf, off_t offset) const noexcept { return {fd_, buf, offset, !direct_}; }
+  /**
+   * @brief Fill `buf` from there on. Gives how many bytes, less than asked only at the end of the file.
+   *
+   * Up to 256 KB that the system has in memory are read at once. Everything else is read by
+   * another thread, so that this one can go on.
+   */
+  detail::FileOp<false> read_at(std::span<std::byte> buf, off_t offset) const noexcept {
+    return {fd_, buf, offset, direct_ ? nullptr : memory()};
+  }
   /** @brief Write all of `buf`. */
   detail::FileOp<true> write_at(std::span<const std::byte> buf, off_t offset) const noexcept {
-    return {fd_, buf, offset, false};
+    return {fd_, buf, offset, nullptr};
   }
 
   /** @brief Wait until everything that was written is on the disk. */
@@ -253,6 +350,7 @@ public:
 
   /** @brief Close it, and hear about errors of earlier writes that some file systems tell only now. */
   [[nodiscard]] Task<Result<void>> close() {
+    memory_.reset();
     const int fd = std::exchange(fd_, -1);
     return in_thread([fd] { return fd < 0 ? 0 : ::close(fd); });
   }
@@ -285,8 +383,42 @@ private:
     co_return {};
   }
 
+  /// Null if there is no memory for it.
+  detail::InMemory *memory() const noexcept {
+    detail::InMemory *m = memory_.get();
+    if (m != nullptr || fd_ < 0) return m;
+    auto *const made = new (std::nothrow) detail::InMemory(fd_); // NOLINT(cppcoreguidelines-owning-memory)
+    return memory_.set_first(made);
+  }
+
+  /// A unique_ptr that several threads can fill at the same time.
+  class Owned {
+  public:
+    Owned() noexcept = default;
+    ~Owned() { reset(); }
+    Owned(const Owned &) = delete;
+    Owned &operator=(const Owned &) = delete;
+    Owned(Owned &&o) noexcept : p_(o.p_.exchange(nullptr, std::memory_order_acq_rel)) {}
+    Owned &operator=(Owned &&o) noexcept {
+      if (this != &o) delete p_.exchange(o.p_.exchange(nullptr, std::memory_order_acq_rel), std::memory_order_acq_rel);
+      return *this;
+    }
+    [[nodiscard]] detail::InMemory *get() const noexcept { return p_.load(std::memory_order_acquire); }
+    void reset() noexcept { delete p_.exchange(nullptr, std::memory_order_acq_rel); }
+    detail::InMemory *set_first(detail::InMemory *mine) noexcept {
+      detail::InMemory *first = nullptr;
+      if (p_.compare_exchange_strong(first, mine, std::memory_order_acq_rel)) return mine;
+      delete mine;
+      return first;
+    }
+
+  private:
+    std::atomic<detail::InMemory *> p_{nullptr};
+  };
+
   int fd_ = -1;
   bool direct_ = false;
+  mutable Owned memory_;
 };
 
 } // namespace qbuem
