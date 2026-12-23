@@ -34,10 +34,9 @@ KqueueReactor::~KqueueReactor() {
   close(kq_);
 }
 
-std::error_code KqueueReactor::arm(int fd, Side side, uint8_t /*others*/, bool /*known*/,
-                                   uint32_t generation, uint8_t & /*changed*/) {
+std::error_code KqueueReactor::arm(const Request &r, uint8_t & /*changed*/) {
   struct kevent ev{};
-  EV_SET(&ev, fd, filter_of(side == kRead), EV_ADD | EV_CLEAR, 0, 0, tag(fd, generation));
+  EV_SET(&ev, r.fd, filter_of(r.side == kRead), EV_ADD | EV_CLEAR, 0, 0, tag(r.fd, r.generation));
   changes_.push_back(ev);
   return {};
 }

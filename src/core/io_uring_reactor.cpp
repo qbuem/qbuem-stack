@@ -33,6 +33,7 @@ struct IOUringReactor::Impl {
   struct Poll {
     uint64_t tag;
     bool add;
+    bool multishot = false;
   };
   struct Transfer { // read_fixed(), write_fixed(), recv_buffered()
     EventCallback done;
@@ -96,11 +97,13 @@ struct IOUringReactor::Impl {
     for (; done < polls.size(); ++done) {
       io_uring_sqe *e = sqe();
       if (e == nullptr) break;
-      const auto [tag, add] = polls[done];
+      const auto [tag, add, multishot] = polls[done];
       if (add) {
         const auto low = static_cast<uint32_t>(tag);
-        io_uring_prep_poll_multishot(e, static_cast<int>(low & ~kWriteBit),
-                                     (low & kWriteBit) != 0 ? POLLOUT : POLLIN | POLLRDHUP);
+        const int fd = static_cast<int>(low & ~kWriteBit);
+        const unsigned events = (low & kWriteBit) != 0 ? POLLOUT : POLLIN | POLLRDHUP;
+        if (multishot) io_uring_prep_poll_multishot(e, fd, events);
+        else io_uring_prep_poll_add(e, fd, events);
         io_uring_sqe_set_data64(e, tag);
       } else {
         io_uring_prep_poll_remove(e, tag);
@@ -159,9 +162,9 @@ IOUringReactor::IOUringReactor() : ReactorBase(/*keeps_interest=*/false) {
 
 IOUringReactor::~IOUringReactor() { shutdown(); }
 
-std::error_code IOUringReactor::arm(int fd, Side side, uint8_t /*others*/, bool /*known*/,
-                                    uint32_t generation, uint8_t & /*changed*/) {
-  impl_->polls.push_back({.tag = poll_tag(fd, side == kRead, generation), .add = true});
+std::error_code IOUringReactor::arm(const Request &r, uint8_t & /*changed*/) {
+  // Awaiters wait once. Ending a multishot poll for each of them would cost more than the wait.
+  impl_->polls.push_back({.tag = poll_tag(r.fd, r.side == kRead, r.generation), .add = true, .multishot = r.repeated});
   return {};
 }
 

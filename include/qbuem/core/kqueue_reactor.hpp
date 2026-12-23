@@ -27,8 +27,7 @@ public:
   [[nodiscard]] std::string_view name() const noexcept override { return "kqueue"; }
 
 private:
-  std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
-                      uint8_t &changed) override;
+  std::error_code arm(const Request &r, uint8_t &changed) override;
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
   int wait(int64_t timeout_ns) override;
   void wake() noexcept override;

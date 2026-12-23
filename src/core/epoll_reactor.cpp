@@ -43,22 +43,21 @@ EpollReactor::~EpollReactor() {
   close(epoll_);
 }
 
-std::error_code EpollReactor::arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
-                                  uint8_t &changed) {
+std::error_code EpollReactor::arm(const Request &r, uint8_t &changed) {
   struct epoll_event ev{};
-  ev.events = mask(side | others, kRead, kWrite);
-  ev.data.u64 = tag(fd, generation);
-  changed = side | others;
+  ev.events = mask(r.side | r.others, kRead, kWrite);
+  ev.data.u64 = tag(r.fd, r.generation);
+  changed = r.side | r.others;
   // Changing the registration also reports what is ready already, like adding it does.
-  if (epoll_ctl(epoll_, known ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev) == 0) return {};
+  if (epoll_ctl(epoll_, r.known ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, r.fd, &ev) == 0) return {};
   // ENOENT: the fd was closed, and its number belongs to another file now.
   // EEXIST: the fd was passed back to us while a duplicate kept the registration alive.
   if (errno == ENOENT || errno == EEXIST) {
-    if (known) {
-      changed = side | kReplaced;
-      ev.events = mask(side, kRead, kWrite);
+    if (r.known) {
+      changed = r.side | kReplaced;
+      ev.events = mask(r.side, kRead, kWrite);
     }
-    if (epoll_ctl(epoll_, known ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &ev) == 0) return {};
+    if (epoll_ctl(epoll_, r.known ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, r.fd, &ev) == 0) return {};
   }
   return {errno, std::system_category()};
 }

@@ -16,7 +16,7 @@
 namespace qbuem {
 
 /**
- * @brief io_uring, waiting for readiness with multishot polls.
+ * @brief io_uring, waiting for readiness.
  *
  * Everything asked of the kernel in one round goes along with the call that waits. The ring is
  * created with `IORING_SETUP_SINGLE_ISSUER` and `DEFER_TASKRUN` where the kernel has them: it
@@ -154,8 +154,7 @@ public:
   void return_buf_to_ring(uint16_t bgid, uint16_t buf_id) noexcept;
 
 private:
-  std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
-                      uint8_t &changed) override;
+  std::error_code arm(const Request &r, uint8_t &changed) override;
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
   int wait(int64_t timeout_ns) override;
   void wake() noexcept override;

@@ -63,12 +63,14 @@ uint32_t ReactorBase::next_generation() noexcept {
   return generation_;
 }
 
-std::error_code ReactorBase::start(int fd, Watch &w, size_t i) {
+std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   const auto side = static_cast<Side>(1U << i);
   const uint32_t generation = next_generation();
   const uint8_t others = w.callback[1 - i] ? static_cast<uint8_t>(w.armed & ~side) : uint8_t{0};
   uint8_t changed = side;
-  const std::error_code ec = arm(fd, side, others, w.armed != 0, generation, changed);
+  const std::error_code ec = arm(
+      {.fd = fd, .side = side, .others = others, .known = w.armed != 0, .repeated = repeated, .generation = generation},
+      changed);
   if (ec == std::errc::operation_not_permitted) {
     // epoll does not take regular files: they are always ready.
     w.generation[i] = generation;
@@ -158,7 +160,7 @@ int ReactorBase::deliver(const Event &e, size_t i) {
     detail::t_immediate_io = 0;
     run.fn(e.fd);
   }
-  if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i);
+  if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i, true);
   return 1;
 }
 

@@ -60,20 +60,28 @@ protected:
     bool rearm = false;  ///< The kernel has stopped watching: ask again if a callback remains.
   };
 
+  /// What `arm()` is to watch.
+  struct Request {
+    int fd;
+    Side side;
+    uint8_t others;    ///< Sides that are watched and must stay so.
+    bool known;        ///< The fd is being watched already, in any way.
+    bool repeated;     ///< The callback stayed after an event, so expect it to stay again.
+    uint32_t generation; ///< Events must carry it.
+  };
+
   static constexpr size_t kMaxEvents = 256;
 
   /// @param keeps_interest See `disarm()`.
   explicit ReactorBase(bool keeps_interest) noexcept;
 
   /**
-   * Report `side` of `fd` from now on, starting at once if it is ready already.
-   * Events must carry `generation`.
+   * Report a side of an fd from now on, starting at once if it is ready already.
    *
-   * @param others Sides that are watched and must stay so. If the backend cannot change one side
-   *               alone, their events carry the new generation too: return it in `changed`.
+   * @param[out] changed The sides whose events carry the new generation. More than the one asked
+   *                     for if the backend cannot change one alone.
    */
-  virtual std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
-                              uint8_t &changed) = 0;
+  virtual std::error_code arm(const Request &r, uint8_t &changed) = 0;
 
   /**
    * Stop reporting `side`.
@@ -125,7 +133,7 @@ private:
   [[nodiscard]] Watch *find(int fd) noexcept;
   Watch *find_or_create(int fd);
   uint32_t next_generation() noexcept;
-  std::error_code start(int fd, Watch &w, size_t i);
+  std::error_code start(int fd, Watch &w, size_t i, bool repeated = false);
   void stop_watching(int fd, Watch &w, size_t i);
   int dispatch_events();
   int deliver(const Event &e, size_t i);

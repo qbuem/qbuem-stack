@@ -101,6 +101,10 @@ public:
    * `callback` is called when the specified event occurs.
    * Registering the same fd/type combination again overwrites the existing callback.
    *
+   * An fd is reported when it becomes ready, not for as long as it is: a callback that stays
+   * registered must read or write until EAGAIN. It may also be called when there is nothing to
+   * do, for example when the peer has closed or data was read in the meantime.
+   *
    * @param fd       File descriptor to watch.
    * @param type     Event type to watch (`EventType::Read`, `Write`, or `Error`).
    * @param callback Callback invoked when the event fires. Receives the fd as argument.
