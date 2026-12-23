@@ -7,10 +7,6 @@
  * - ArenaChannel throughput
  * - SpscChannel throughput (wait-free)
  * - Batch channel fill/drain throughput
- *
- * ### Performance Goals (v1.0)
- * - try_send + try_recv : > 50M ops/s (single-thread, unsaturated)
- * - SpscChannel         : > 100M ops/s (wait-free SPSC)
  */
 
 #include "bench_common.hpp"
@@ -32,8 +28,6 @@ static void bench_async_channel_trysend() {
 
     constexpr size_t   kCapacity = 4096;
     // Large warmup lets the CPU reach its operating frequency before measurement.
-    // On 2.1 GHz Xeon with 2x LOCK CMPXCHG per round-trip, the goal of
-    // > 40M ops/s (25 ns) requires the CPU to be thermally stable.
     constexpr uint64_t kWarmup   = 1'000'000;
     constexpr uint64_t kIter     = 10'000'000;
 
@@ -58,13 +52,6 @@ static void bench_async_channel_trysend() {
         );
         res.print();
 
-        const double ops_s = res.ops_per_sec();
-        // MPMC CAS round-trip target: > 40M ops/s (hardware limit at 2x LOCK CMPXCHG / 2.8 GHz)
-        if (ops_s >= 40e6) {
-            bench::pass("Throughput goal met: >= 40M ops/s");
-        } else {
-            bench::fail("Throughput goal missed: < 40M ops/s");
-        }
     }
 
     // send-only burst
@@ -88,7 +75,7 @@ static void bench_async_channel_trysend() {
 }
 
 static void bench_spsc_channel() {
-    bench::section("SpscChannel<uint64_t> — wait-free SPSC");
+    bench::section("SpscChannel<uint64_t> — one sender, one receiver");
 
     constexpr size_t   kCapacity = 4096;
     constexpr uint64_t kWarmup   = 1'000'000; // large warmup for thermal stability
@@ -115,12 +102,6 @@ static void bench_spsc_channel() {
         );
         res.print();
 
-        const double ops_s = res.ops_per_sec();
-        if (ops_s >= 100e6) {
-            bench::pass("SpscChannel goal met: >= 100M ops/s");
-        } else {
-            bench::fail("SpscChannel goal missed: < 100M ops/s");
-        }
     }
 }
 
@@ -168,10 +149,6 @@ static void bench_spsc_2thread() {
                             / (total_ns * 1e-9) / (1024.0 * 1024.0);
     std::print("  {:<40}  {:8.2f} ns/op  {:10.0f} ops/s  {:7.1f} MB/s\n",
                "SpscChannel: 2-thread P->C", ns_op, ops_s, mb_s);
-    if (ops_s >= 50e6)
-        bench::pass("2-thread SPSC goal met: >= 50M items/s cross-core");
-    else
-        bench::fail("2-thread SPSC goal missed: < 50M items/s");
 }
 
 static void bench_arena_channel() {

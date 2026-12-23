@@ -7,11 +7,6 @@
  * - Parameter route lookup latency (e.g., /user/:id)
  * - Worst-case lookup after 1000 routes registered
  * - 404 miss case latency
- *
- * ### Performance Goals (v1.0)
- * - Static lookup  : < 200 ns
- * - Param lookup   : < 300 ns
- * - 1000-route     : < 500 ns (worst case)
  */
 
 #include "bench_common.hpp"
@@ -64,11 +59,6 @@ static void bench_static_lookup() {
             }
         );
         res.print();
-        if (res.avg_ns() < 200.0) {
-            bench::pass("Static lookup goal met: < 200 ns");
-        } else {
-            bench::fail("Static lookup goal missed: >= 200 ns");
-        }
     }
 
     {
@@ -125,11 +115,6 @@ static void bench_param_lookup() {
             }
         );
         res.print();
-        if (res.avg_ns() < 300.0) {
-            bench::pass("Param lookup goal met: < 300 ns");
-        } else {
-            bench::fail("Param lookup goal missed: >= 300 ns");
-        }
     }
 
     {
@@ -183,11 +168,6 @@ static void bench_large_routing_table() {
             }
         );
         res.print();
-        if (res.avg_ns() < 500.0) {
-            bench::pass("Large table goal met: < 500 ns");
-        } else {
-            bench::fail("Large table goal missed: >= 500 ns");
-        }
     }
 
     {

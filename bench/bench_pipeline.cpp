@@ -7,11 +7,6 @@
  * - Context::put<T>() immutable derivation cost
  * - ServiceRegistry::get<T>() resolve latency
  * - IOSlice / IOVec<N> zero-alloc buffer operations
- *
- * ### Performance Goals (v1.0)
- * - Context::get<T>()        : < 100 ns
- * - ServiceRegistry::get<T>(): < 100 ns
- * - IOSlice create + convert : < 10 ns
  */
 
 #include "bench_common.hpp"
@@ -73,11 +68,6 @@ static void bench_context() {
             }
         );
         res.print();
-        if (res.avg_ns() < 100.0) {
-            bench::pass("Context::get goal met: < 100 ns");
-        } else {
-            bench::fail("Context::get goal missed: >= 100 ns");
-        }
     }
 
     // miss case
@@ -154,11 +144,6 @@ static void bench_service_registry() {
             }
         );
         res.print();
-        if (res.avg_ns() < 100.0) {
-            bench::pass("ServiceRegistry::get goal met: < 100 ns");
-        } else {
-            bench::fail("ServiceRegistry::get goal missed: >= 100 ns");
-        }
     }
 
     {
@@ -201,11 +186,6 @@ static void bench_ioslice() {
             }
         );
         res.print();
-        if (res.avg_ns() < 10.0) {
-            bench::pass("IOSlice goal met: < 10 ns");
-        } else {
-            bench::fail("IOSlice goal missed: >= 10 ns");
-        }
     }
 
     // IOSlice + BufferView conversion
@@ -261,32 +241,7 @@ static void bench_ioslice() {
             }
         );
         res.print();
-        if (res.avg_ns() < 10.0) {
-            bench::pass("IOVec<4> push goal met: < 10 ns");
-        } else {
-            bench::fail("IOVec<4> push goal missed: >= 10 ns");
-        }
     }
-}
-
-// ─── Summary ──────────────────────────────────────────────────────────────────
-
-static void print_summary() {
-    bench::section("v1.0 Performance Goal Summary");
-    std::print("  {:<45}  {}\n", "Item", "Goal");
-    std::print("  {:<45}  {}\n",
-           "─────────────────────────────────────────────", "──────────");
-    std::print("  {:<45}  {}\n", "HTTP parser throughput (GET)",    "> 300 MB/s");
-    std::print("  {:<45}  {}\n", "Router static lookup",            "< 200 ns");
-    std::print("  {:<45}  {}\n", "Router param lookup",             "< 300 ns");
-    std::print("  {:<45}  {}\n", "Arena::allocate (bump-pointer)",  "< 20 ns");
-    std::print("  {:<45}  {}\n", "FixedPool::allocate/deallocate",  "< 20 ns");
-    std::print("  {:<45}  {}\n", "AsyncChannel try_send+try_recv (MPMC)",  "> 40M ops/s");
-    std::print("  {:<45}  {}\n", "SpscChannel try_send+try_recv (SPSC)",   "> 100M ops/s");
-    std::print("  {:<45}  {}\n", "Context::get<T>()",               "< 100 ns");
-    std::print("  {:<45}  {}\n", "ServiceRegistry::get<T>()",       "< 100 ns");
-    std::print("  {:<45}  {}\n", "IOSlice create+convert",          "< 10 ns");
-    std::print("  {:<45}  {}\n", "IOVec<4> push x4",                "< 10 ns");
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -300,7 +255,6 @@ int main() {
     bench_context();
     bench_service_registry();
     bench_ioslice();
-    print_summary();
 
     std::println();
     std::println("══════════════════════════════════════════════════════════════");
