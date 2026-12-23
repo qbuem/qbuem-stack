@@ -17,8 +17,10 @@
 //   for (auto& p : players) grid.insert(p.x, p.y, p.floor, &p);
 //   grid.for_each_in_radius(me.x, me.y, me.floor, 8, [&](Player* o){ /* exact test */ });
 // ============================================================================
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -56,13 +58,11 @@ public:
     void for_each_in_radius(std::uint32_t x, std::uint32_t y, std::uint32_t layer,
                             std::uint32_t r, Fn&& fn) const {
         assert(layer < Layers);
-        const int bx0 = clampi((int(x) - int(r)) / int(BucketSize), 0, int(kCols) - 1);
-        const int bx1 = clampi((int(x) + int(r)) / int(BucketSize), 0, int(kCols) - 1);
-        const int by0 = clampi((int(y) - int(r)) / int(BucketSize), 0, int(kRows) - 1);
-        const int by1 = clampi((int(y) + int(r)) / int(BucketSize), 0, int(kRows) - 1);
-        for (int by = by0; by <= by1; ++by)
-            for (int bx = bx0; bx <= bx1; ++bx)
-                for (T* obj : buckets_[bucket_of(std::uint32_t(bx), std::uint32_t(by), layer)])
+        const auto [bx0, bx1] = buckets(x, r, kCols);
+        const auto [by0, by1] = buckets(y, r, kRows);
+        for (std::uint32_t by = by0; by <= by1; ++by)
+            for (std::uint32_t bx = bx0; bx <= bx1; ++bx)
+                for (T* obj : buckets_[bucket_of(bx, by, layer)])
                     fn(obj);
     }
 
@@ -70,7 +70,12 @@ private:
     static constexpr std::uint32_t bucket_of(std::uint32_t bx, std::uint32_t by, std::uint32_t layer) noexcept {
         return layer * kBucketsPerLayer + by * kCols + bx;
     }
-    static constexpr int clampi(int v, int lo, int hi) noexcept { return v < lo ? lo : (v > hi ? hi : v); }
+    /// The first and the last that have to be looked at in one direction.
+    static constexpr std::pair<std::uint32_t, std::uint32_t> buckets(std::uint32_t at, std::uint32_t r, std::uint32_t count) noexcept {
+        const std::uint64_t last = (std::uint64_t{at} + r) / BucketSize;
+        return {std::min(r > at ? 0 : (at - r) / BucketSize, count - 1),
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(last, count - 1))};
+    }
 
     std::vector<std::vector<T*>> buckets_;
 };

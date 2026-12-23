@@ -14,7 +14,7 @@
 
 namespace qbuem {
 
-template <typename Signature, std::size_t Inline = 32>
+template <typename Signature, std::size_t Inline = 32, bool Heap = true>
 class UniqueFunction;
 
 /**
@@ -24,8 +24,8 @@ class UniqueFunction;
  * handle with a pointer or two, a `shared_ptr`, a `std::function`. A larger one goes to the
  * heap. `inplace_function` refuses to compile in that case; use it where that is what you want.
  */
-template <typename R, typename... Args, std::size_t Inline>
-class UniqueFunction<R(Args...), Inline> {
+template <typename R, typename... Args, std::size_t Inline, bool Heap>
+class UniqueFunction<R(Args...), Inline, Heap> {
   template <typename F>
   static constexpr bool kInline = sizeof(F) <= Inline && alignof(F) <= alignof(std::max_align_t) &&
                                   std::is_nothrow_move_constructible_v<F>;
@@ -37,7 +37,8 @@ public:
   /** @brief Wrap a callable. An empty `std::function` or null pointer gives an empty object. */
   template <typename F, typename D = std::decay_t<F>>
     requires(!std::is_same_v<D, UniqueFunction> && std::is_invocable_r_v<R, D &, Args...>)
-  UniqueFunction(F &&f) { // NOLINT(google-explicit-constructor)
+  UniqueFunction(F &&f) noexcept(kInline<D> && std::is_nothrow_constructible_v<D, F>) { // NOLINT(google-explicit-constructor)
+    static_assert(Heap || kInline<D>, "too large for this function object, or its move constructor may throw");
     if constexpr (requires(const D &d) { d == nullptr; }) {
       if (f == nullptr) return;
     }

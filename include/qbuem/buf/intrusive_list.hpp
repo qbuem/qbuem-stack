@@ -14,7 +14,7 @@
  * ### Benefits
  * - O(1) insertion, removal, and splice.
  * - O(1) removal when only the object pointer is known (not the list).
- * - Objects can participate in multiple lists via multiple base classes.
+ * - An object can be in one list at a time.
  * - Fully zero-allocation: the object's lifetime is managed externally.
  *
  * ### Usage
@@ -39,6 +39,8 @@
 #include <cassert>
 #include <cstddef>
 #include <iterator>
+#include <type_traits>
+#include <utility>
 
 namespace qbuem {
 
@@ -51,6 +53,12 @@ namespace qbuem {
 struct IntrusiveNode {
     IntrusiveNode* prev{nullptr};
     IntrusiveNode* next{nullptr};
+
+    IntrusiveNode() noexcept = default;
+    // A copy of an object is not in the list, and assigning to one does not take it out.
+    IntrusiveNode(const IntrusiveNode&) noexcept {} // NOLINT(modernize-use-equals-default)
+    IntrusiveNode& operator=(const IntrusiveNode&) noexcept { return *this; } // NOLINT
+    ~IntrusiveNode() = default;
 
     /** @brief Returns true if the node is currently linked in a list. */
     [[nodiscard]] bool linked() const noexcept { return prev != nullptr || next != nullptr; }
@@ -81,6 +89,7 @@ public:
     }
     IntrusiveList& operator=(IntrusiveList&& other) noexcept {
         if (this == &other) return *this;
+        clear();
         if (!other.empty()) {
             head_.next          = other.head_.next;
             head_.prev          = other.head_.prev;
@@ -155,6 +164,11 @@ public:
     void remove(T* node) noexcept {
         assert(node && node->linked());
         unlink(node);
+    }
+
+    /** @brief Take all nodes out. O(n). */
+    void clear() noexcept {
+        while (!empty()) unlink(head_.next);
     }
 
     /** @brief Remove and return the front node. O(1). */

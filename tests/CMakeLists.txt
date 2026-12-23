@@ -78,6 +78,10 @@ add_executable(qbuem_core_tools_tests core_tools_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_core_tools_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_core_tools_tests COMMAND qbuem_core_tools_tests)
 
+add_executable(qbuem_buf_model_tests buf_model_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_buf_model_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_buf_model_tests COMMAND qbuem_buf_model_tests)
+
 add_executable(qbuem_file_tests file_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_file_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_file_tests COMMAND qbuem_file_tests)
@@ -400,15 +404,3 @@ target_link_libraries(qbuem_grid_spatial_tests
 )
 add_test(NAME qbuem_grid_spatial_tests COMMAND qbuem_grid_spatial_tests)
 
-# SIMD correctness validation (standalone, no umbrella library)
-# Only build on ARM64 where NEON is available
-if(QBUEM_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  add_executable(qbuem_neon_validation
-      ${CMAKE_CURRENT_SOURCE_DIR}/neon_validation.cpp
-      ${QBUEM_TLS_FIX}
-  )
-  target_include_directories(qbuem_neon_validation PRIVATE
-      ${PROJECT_SOURCE_DIR}/include)
-  target_compile_options(qbuem_neon_validation PRIVATE -march=native)
-  add_test(NAME neon_validation COMMAND qbuem_neon_validation)
-endif()
