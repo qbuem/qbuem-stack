@@ -218,6 +218,13 @@ public:
     [[nodiscard]] virtual Step<bool> ping() = 0;
 
     /**
+     * @brief The pool calls this when the connection comes back, on the thread that used it.
+     *
+     * The next user may be on another one: a driver calls `Reactor::forget()` for its socket here.
+     */
+    virtual void rest() noexcept {}
+
+    /**
      * @brief What the database said about the last error of this connection, for a log.
      *
      * Valid until the next operation. It may contain values out of the query: do not send it to

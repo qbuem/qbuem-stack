@@ -184,6 +184,16 @@ Result<void> ReactorBase::unregister_event(int fd, EventType type) {
   return {};
 }
 
+void ReactorBase::forget(int fd) noexcept {
+  Watch *w = find(fd);
+  if (w == nullptr) return;
+  for (const size_t i : {size_t{0}, size_t{1}}) {
+    w->changed[i] = true;
+    const EventCallback old = std::exchange(w->callback[i], nullptr);
+    stop_watching(fd, *w, i);
+  }
+}
+
 int ReactorBase::deliver(const Event &e, size_t i) {
   const auto side = static_cast<uint8_t>(1U << i);
   Watch *w = find(e.fd);

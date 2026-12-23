@@ -50,9 +50,11 @@ struct Fake final : IConnection {
     ++server.pings;
     co_return server.alive.load();
   }
+  void rest() noexcept override { ++rested; }
   [[nodiscard]] std::string_view error_message() const noexcept override { return {reinterpret_cast<const char *>(this), sizeof(*this)}; }
   Server &server;
   ConnectionState st = ConnectionState::Idle;
+  int rested = 0;
   std::atomic<int> users{0};
 };
 
@@ -336,6 +338,7 @@ TEST(ConnectionPool, DroppedOnesComeBackToo) {
     EXPECT_EQ((co_await c->query("SELECT 1")).error(), std::errc::not_connected);
     EXPECT_FALSE(co_await c->ping());
     kept = std::move(*co_await pool->acquire());
+    EXPECT_EQ(fake_of(*kept).rested, 4); // each time that it came back
   });
   pool.reset(); // the user of a connection may outlive it
   EXPECT_EQ(s.open, 1);

@@ -40,6 +40,7 @@ public:
   Result<void> unregister_event(int fd, EventType type) final;
   Result<void> wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) final;
   [[nodiscard]] bool is_watching(int fd, EventType type, uint64_t ticket) noexcept final;
+  void forget(int fd) noexcept final;
   Result<int> register_timer(int timeout_ms, EventCallback callback) final;
   Result<int> register_timer(std::chrono::nanoseconds delay, EventCallback callback) final;
   Result<void> unregister_timer(int timer_id) final;

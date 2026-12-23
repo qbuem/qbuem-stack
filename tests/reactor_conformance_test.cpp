@@ -888,6 +888,32 @@ TEST_P(ReactorTest, StreamsMissNothing) {
   }
 }
 
+// An fd that goes to another thread: this reactor is not even woken by it any more.
+TEST_P(ReactorTest, ForgetsAnFd) {
+  Pair p;
+  uint64_t ticket = 0;
+  r->forget(p.a); // of which it knows nothing
+  r->forget(-1);
+  int woken = 0;
+  for (int round = 0; round < 8; ++round) {
+    int reads = 0;
+    ASSERT_TRUE(r->wait_event(p.a, EventType::Read, [&](int) { ++reads; }, ticket));
+    if (round % 2 == 1) (void)r->unregister_event(p.a, EventType::Read); // it may still be watched
+    r->forget(p.a);
+    EXPECT_FALSE(r->is_watching(p.a, EventType::Read, ticket));
+    put(p.b);
+    const auto start = std::chrono::steady_clock::now();
+    (void)r->poll(0); // whatever was on its way
+    EXPECT_EQ(r->poll(20).value_or(-1), 0);
+    if (std::chrono::steady_clock::now() - start < 15ms) ++woken;
+    EXPECT_EQ(reads, 0);
+    ASSERT_TRUE(r->wait_event(p.a, EventType::Read, [&](int) { ++reads; }, ticket)); // what is there is reported
+    ASSERT_TRUE(pump([&] { return reads == 1; })) << round;
+    EXPECT_EQ(drain(p.a), 1U);
+  }
+  EXPECT_LE(woken, 3); // a signal does it as well
+}
+
 // A reader that relies on its ticket must be told of data also after the other side was used.
 TEST_P(ReactorTest, WaitingToWriteDoesNotEndTheWatchForReading) {
   Pair p;

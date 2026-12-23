@@ -187,6 +187,18 @@ public:
   virtual Result<void> unregister_event(int fd, EventType type) = 0;
 
   /**
+   * @brief Have nothing to do with the fd any more. Its tickets are worth nothing after that.
+   *
+   * After `unregister_event()` the kernel may still watch an fd that `wait_event()` was used for.
+   * Call this, on the thread of the reactor, before an open fd is given to another thread.
+   * Otherwise this one is woken for what happens there, and touches an fd that is not its own.
+   */
+  virtual void forget(int fd) noexcept {
+    (void)unregister_event(fd, EventType::Read);
+    (void)unregister_event(fd, EventType::Write);
+  }
+
+  /**
    * @brief Cancel a registered timer.
    *
    * Used to cancel a timer that has not yet expired.

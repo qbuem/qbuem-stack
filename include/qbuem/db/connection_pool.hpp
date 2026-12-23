@@ -175,6 +175,7 @@ private:
         c.reset(); // before its place is free: the database may have a limit as well
         return leave();
       }
+      c->rest();
       const auto now = Clock::now();
       std::vector<Connection> old;
       {
