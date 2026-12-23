@@ -131,6 +131,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev libssl-dev
       - run: CXX=clang++-18 TIME=30 JOBS=4 bash fuzz/run_fuzz.sh
+      - uses: actions/upload-artifact@v4 # what a target has stumbled over
+        if: failure()
+        with:
+          name: fuzz-found
+          path: fuzz/found/
 
   analyze:
     name: clang-tidy

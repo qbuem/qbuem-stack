@@ -237,9 +237,13 @@ bool Http2Session::on_data_frame(Frame f) {
   }
   give_back(whole); // how much may be buffered is up to the window of the stream
   const auto padding = static_cast<uint32_t>(whole - f.payload.size());
+  if (end) { // known already when the data is given, so that nobody waits for more
+    s->complete = true;
+    --receiving_;
+  }
   if (!f.payload.empty()) events_.on_data(*s, f.payload);
   if (end) {
-    if (!s->closed) complete(*s);
+    if (!s->closed) events_.on_complete(*s);
   } else if (padding > 0 && !s->closed) {
     consumed(*s, padding);
   }

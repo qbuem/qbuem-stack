@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 
 using namespace qbuem;
@@ -14,6 +15,7 @@ struct Server : Http2Events {
   Http2Session *session = nullptr;
   uint8_t mood = 0;
   std::map<Http2Stream *, std::string> open; // and what is being sent
+  std::set<Http2Stream *> last; // that have got all of their data
   size_t held = 0;
 
   void require(bool ok) { if (!ok) std::abort(); }
@@ -27,12 +29,14 @@ struct Server : Http2Events {
     if (s.complete || mood % 5 == 0) answer(s);
   }
   void on_data(Http2Stream &s, std::span<const uint8_t> d) override {
-    require(open.contains(&s) && !s.closed && !s.complete && !d.empty());
+    require(open.contains(&s) && !s.closed && !last.contains(&s) && !d.empty());
+    if (s.complete) last.insert(&s);
     if (mood % 3 != 0) session->consumed(s, d.size());
     if (d[0] == 'R') session->reset(s, Http2Error::InternalError);
+    else if (d[0] == 'A' && !answered(s)) answer(s); // as soon as it has the last, or before
   }
   void on_complete(Http2Stream &s) override {
-    require(open.contains(&s) && !s.closed);
+    require(open.contains(&s) && !s.closed && s.complete);
     if (!answered(s)) answer(s);
   }
   void on_sent(Http2Stream &s) override {
@@ -43,6 +47,7 @@ struct Server : Http2Events {
   }
   void on_closed(Http2Stream &s) override {
     require(open.erase(&s) == 1 && s.closed);
+    last.erase(&s);
     session->release(s);
   }
   static bool answered(const Http2Stream &s) { return s.user != nullptr; }

@@ -105,7 +105,7 @@ Response &Response::body(std::string_view b) {
 void Response::clear() noexcept {
   // Buffers that one large response has blown up are not worth keeping.
   constexpr size_t kKeep = 64 * 1024;
-  for (std::string *s : {&fields_, &body_, &sendfile_path_, &chunk_buf_, &trailers_}) {
+  for (std::string *s : {&fields_, &body_, &sendfile_path_, &chunk_buf_, &trailers_, &part_}) {
     if (s->capacity() > kKeep) *s = std::string();
     else s->clear();
   }
@@ -113,7 +113,7 @@ void Response::clear() noexcept {
   sendfile_size_ = 0;
   chunked_ = ended_ = false;
   stream_ = nullptr;
-  streamed_ = stream_ended_ = false;
+  streamed_ = stream_ended_ = sending_ = flush_again_ = end_again_ = false;
   streamed_bytes_ = 0;
 }
 
@@ -126,9 +126,10 @@ Response &Response::chunk(std::string_view data) {
     return *this;
   }
   // Chunked framing: "<hex-size>\r\n<data>\r\n"
-  std::array<char, 16> sz{};
-  int  n = std::snprintf(sz.data(), sz.size(), "%zx\r\n", data.size());
-  chunk_buf_.append(sz.data(), static_cast<size_t>(n));
+  std::array<char, 16> size; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const char *const end = std::to_chars(size.data(), size.data() + size.size(), data.size(), 16).ptr;
+  chunk_buf_.append(size.data(), static_cast<size_t>(end - size.data()));
+  chunk_buf_ += "\r\n";
   chunk_buf_.append(data);
   chunk_buf_ += "\r\n";
   return *this;
@@ -145,34 +146,64 @@ Response &Response::end_chunks() {
 
 // ── Streaming ─────────────────────────────────────────────────────────────────
 
-Task<void> Response::flush() { return send_part(false); }
-Task<void> Response::flush_end() { return send_part(true); }
+Step<void> Response::flush() { return send_part(false); }
+Step<void> Response::flush_end() { return send_part(true); }
 
-Task<void> Response::send_part(bool end) {
-  if (stream_ == nullptr) co_return;
-  std::string out;
+Step<void> Response::send_part(bool end) {
+  if (stream_ == nullptr) return {};
+  if (sending_) {
+    flush_again_ = true;
+    end_again_ = end_again_ || end;
+    return {};
+  }
   const bool first = !std::exchange(streamed_, true);
+  part_.clear();
   if (framed_) {
+    if (end) end_chunks();
     if (first) {
       chunked_ = true;
-      out = serialize_header();
+      append_header(part_, -1);
+      part_ += chunk_buf_;
+      chunk_buf_.clear();
+    } else {
+      part_.swap(chunk_buf_);
     }
-    if (end) end_chunks();
-    out += chunk_buf_;
-    chunk_buf_.clear();
-    if (end) out += encode_trailers();
+    if (end) (part_ += trailers_) += "\r\n";
   } else {
     if (end) end_chunks();
-    out.swap(body_);
+    part_.swap(body_);
   }
-  if (out.empty() && !first && !end) co_return;
-  const ResponseStream::Part part{.response = *this, .bytes = out, .first = first, .last = end};
-  const bool ok = co_await stream_->send(part);
+  if (part_.empty() && !first && !end) return {};
+  sending_ = true;
+  Sending sending(this);
+  Step<bool> step = stream_->send({.response = *this, .bytes = part_, .first = first, .last = end});
+  if (!step.await_ready()) return wait_for_part(std::move(sending), std::move(step), end);
+  sending.response = nullptr;
+  part_sent(step.await_resume(), end);
+  return {};
+}
+
+Task<void> Response::wait_for_part(Sending sending, Step<bool> step, bool end) {
+  Response &r = *sending.response;
+  const bool ok = co_await step;
+  sending.response = nullptr;
+  r.part_sent(ok, end);
+  if (std::exchange(r.flush_again_, false)) co_await r.send_part(std::exchange(r.end_again_, false));
+}
+
+void Response::part_sent(bool ok, bool end) noexcept {
+  sending_ = false;
   if (ok) {
-    streamed_bytes_ += out.size();
+    streamed_bytes_ += part_.size();
     stream_ended_ = end;
   }
   if (!ok || end) stream_ = nullptr;
+}
+
+/// Nobody knows how much of the part has been sent.
+void Response::sending_given_up() noexcept {
+  sending_ = false;
+  stream_ = nullptr;
 }
 
 // ── HTTP Trailers (RFC 7230 §4.1.2) ──────────────────────────────────────────

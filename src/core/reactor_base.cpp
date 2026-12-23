@@ -45,7 +45,15 @@ size_t ReactorBase::run_leftovers() noexcept {
   return n;
 }
 
+/// What another thread has posted may already have run, and have led to the end of this reactor,
+/// while that thread is still on its way out of post().
+void ReactorBase::wait_for_posters() noexcept {
+  { const std::lock_guard lock(post_mutex_); }
+  while (waking_.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+}
+
 void ReactorBase::shutdown() noexcept {
+  wait_for_posters();
   unlink();
   for (int round = 0; round < 64 && run_leftovers() > 0; ++round) {}
   if (Reactor::current() == this) Reactor::set_current(nullptr);
@@ -268,11 +276,14 @@ void ReactorBase::post(PostCallback fn) {
   {
     const std::lock_guard lock(post_mutex_);
     posts_.push_back(std::move(fn));
+    // A loop that is awake looks at posted_ before it sleeps, so only one that sleeps needs the
+    // system call. It says that it sleeps and then looks; here it is the other way round, and all
+    // of that is sequentially consistent: one of the two sees the other.
+    if (posted_.exchange(true, std::memory_order_seq_cst) || !asleep_.load(std::memory_order_seq_cst)) return;
+    waking_.fetch_add(1, std::memory_order_relaxed); // see wait_for_posters()
   }
-  // A loop that is awake looks at posted_ before it sleeps, so only one that sleeps needs the
-  // system call. It says that it sleeps and then looks; here it is the other way round, and all
-  // of that is sequentially consistent: one of the two sees the other.
-  if (!posted_.exchange(true, std::memory_order_seq_cst) && asleep_.load(std::memory_order_seq_cst)) wake();
+  wake();
+  waking_.fetch_sub(1, std::memory_order_release); // the last that this touches
 }
 
 int ReactorBase::run_posted() {
@@ -295,9 +306,11 @@ int ReactorBase::run_posted() {
 }
 
 void ReactorBase::stop() {
+  waking_.fetch_add(1, std::memory_order_relaxed);
   running_.store(false, std::memory_order_release);
   interrupted_.store(true, std::memory_order_seq_cst);
   wake();
+  waking_.fetch_sub(1, std::memory_order_release);
 }
 
 bool ReactorBase::is_running() const { return running_.load(std::memory_order_acquire); }

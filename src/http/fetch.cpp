@@ -234,8 +234,7 @@ std::optional<FetchStream> FetchPool::take(const std::string &key) {
     list.pop_back();
     if (now - last.since < idle_timeout && last.stream.is_quiet()) found = std::move(last.stream);
   }
-  if (list.empty()) idle_.erase(it);
-  return found;
+  return found; // drop_old() removes the list if it stays empty
 }
 
 void FetchPool::put(const std::string &key, FetchStream s) {
@@ -278,15 +277,15 @@ std::string_view name_of(Method m) noexcept {
 }
 
 /// The request at the moment, which redirects may change.
-struct Step {
+struct Target {
   ParsedUrl url;
   Method method;
   bool with_body;
   bool same_origin = true;
 };
 
-std::string head_of(const Step &step, const FetchData &data, bool keep_alive) {
-  std::string out;
+void head_of(std::string &out, const Target &step, const FetchData &data, bool keep_alive) {
+  out.clear();
   out.reserve(256);
   out.append(name_of(step.method)).append(" ").append(step.url.path).append(" HTTP/1.1\r\n");
   bool has_host = false;
@@ -303,7 +302,6 @@ std::string head_of(const Step &step, const FetchData &data, bool keep_alive) {
     out.append("Content-Length: ").append(std::to_string(data.body.size())).append("\r\n");
   if (!keep_alive) out.append("Connection: close\r\n");
   out += "\r\n";
-  return out;
 }
 
 struct Exchange {
@@ -313,22 +311,25 @@ struct Exchange {
   bool reusable = false;
 };
 
-Task<std::error_code> send(TcpStream &stream, std::string_view head, std::string_view body) {
-  std::array<iovec, 2> parts{{{const_cast<char *>(head.data()), head.size()}, {const_cast<char *>(body.data()), body.size()}}}; // NOLINT
-  size_t i = 0;
-  while (i < parts.size()) {
-    if (parts[i].iov_len == 0) {
-      ++i;
-      continue;
+/// Sends both, header and body.
+struct SendOp {
+  std::array<std::string_view, 2> parts;
+  ssize_t operator()(int fd) noexcept {
+    while (!parts[0].empty() || !parts[1].empty()) {
+      std::array<iovec, 2> v{};
+      for (size_t i = 0; i < 2; ++i) v[i] = {const_cast<char *>(parts[i].data()), parts[i].size()}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
+      msghdr m{};
+      m.msg_iov = v.data();
+      m.msg_iovlen = 2;
+      const ssize_t n = ::sendmsg(fd, &m, MSG_DONTWAIT | kNoSignal);
+      if (n < 0) return -1;
+      const size_t of_head = std::min(static_cast<size_t>(n), parts[0].size());
+      parts[0].remove_prefix(of_head);
+      parts[1].remove_prefix(static_cast<size_t>(n) - of_head);
     }
-    const auto n = co_await stream.writev(std::span<const iovec>(parts).subspan(i));
-    if (!n) co_return n.error();
-    size_t done = *n;
-    for (; i < parts.size() && done >= parts[i].iov_len; ++i) done -= parts[i].iov_len;
-    if (i < parts.size()) parts[i] = {static_cast<char *>(parts[i].iov_base) + done, parts[i].iov_len - done};
+    return 0;
   }
-  co_return std::error_code{};
-}
+};
 
 Task<std::error_code> send(ITransport &stream, std::string_view head, std::string_view body) {
   std::string together; // in one record if it is small
@@ -348,41 +349,23 @@ Task<std::error_code> send(ITransport &stream, std::string_view head, std::strin
 }
 
 /// Read once, and pass it on.
-Task<std::error_code> receive(TcpStream &stream, ResponseParser &parser) {
-  std::error_code e;
-  const IoResult r = co_await async_try<EventType::Read>(stream.fd(), [&](int fd) -> ssize_t {
+struct ReceiveOp {
+  ResponseParser *parser;
+  std::error_code *error;
+  ssize_t operator()(int fd) const {
     // Emptied before anybody else can use it, so waiting requests need no memory for it.
     static thread_local std::array<char, 64 * 1024> buffer;
     const ssize_t n = ::recv(fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
-    if (n > 0) e = parser.feed({buffer.data(), static_cast<size_t>(n)});
+    if (n > 0) *error = parser->feed({buffer.data(), static_cast<size_t>(n)});
     return n;
-  });
-  if (r.error != 0) e = std::error_code(r.error, std::system_category());
-  else if (r.value == 0) e = parser.end();
-  co_return e;
-}
+  }
+};
 
 Task<std::error_code> receive(ITransport &stream, ResponseParser &parser) {
   std::array<char, 16 * 1024> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init): as much as a record has
   const auto n = co_await stream.read(std::as_writable_bytes(std::span(buffer)));
   if (!n) co_return n.error();
   co_return *n == 0 ? parser.end() : parser.feed({buffer.data(), *n});
-}
-
-/// Send the request and read the response.
-Task<void> exchange(FetchStream &stream, std::string head, std::string_view body, bool to_head, size_t max_body, Exchange &x) {
-  // A server may answer without reading everything, and close.
-  const std::error_code broken = stream.tls ? co_await send(*stream.tls, head, body) : co_await send(stream.tcp, head, body);
-  ResponseParser parser(x.response, to_head, max_body);
-  while (!parser.complete()) {
-    const std::error_code e = stream.tls ? co_await receive(*stream.tls, parser) : co_await receive(stream.tcp, parser);
-    if (e) {
-      x.error = broken && !parser.started() ? broken : e;
-      break;
-    }
-  }
-  x.answered = parser.started();
-  x.reusable = !broken && parser.reusable();
 }
 
 Task<Result<FetchStream>> connect(const ParsedUrl &url, FetchPool *pool) {
@@ -405,7 +388,7 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
   if (!url) co_return std::unexpected(url.error());
   if (data->error || name_of(data->method).empty())
     co_return std::unexpected(data->error ? data->error : std::make_error_code(std::errc::invalid_argument));
-  Step step{.url = std::move(*url), .method = data->method, .with_body = true};
+  Target step{.url = std::move(*url), .method = data->method, .with_body = true};
 
   for (int redirects = 0;; ++redirects) {
     if (step.url.scheme != "http" && (step.url.scheme != "https" || !pool || !pool->tls))
@@ -423,8 +406,33 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
         stream = std::move(*s);
       }
       x = Exchange{};
-      co_await exchange(*stream, head_of(step, *data, pool != nullptr), body, step.method == Method::Head,
-                        data->options.max_body, x);
+      head_of(stream->out, step, *data, pool != nullptr);
+      // Send the request. A server may answer without reading everything, and close.
+      std::error_code broken;
+      if (stream->tls) {
+        broken = co_await send(*stream->tls, stream->out, body);
+      } else {
+        const IoResult r = co_await async_try<EventType::Write>(stream->tcp.fd(), SendOp{{stream->out, body}});
+        if (r.error != 0) broken = std::error_code(r.error, std::system_category());
+      }
+      // Read the response.
+      ResponseParser parser(x.response, step.method == Method::Head, data->options.max_body);
+      while (!parser.complete()) {
+        std::error_code e;
+        if (stream->tls) {
+          e = co_await receive(*stream->tls, parser);
+        } else {
+          const IoResult r = co_await async_try<EventType::Read>(stream->tcp.fd(), ReceiveOp{&parser, &e});
+          if (r.error != 0) e = std::error_code(r.error, std::system_category());
+          else if (r.value == 0) e = parser.end();
+        }
+        if (e) {
+          x.error = broken && !parser.started() ? broken : e;
+          break;
+        }
+      }
+      x.answered = parser.started();
+      x.reusable = !broken && parser.reusable();
       again = again && x.error && !x.answered;
       if (x.reusable && pool) pool->put(key, std::move(*stream));
     }

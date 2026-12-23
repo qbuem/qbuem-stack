@@ -171,3 +171,84 @@ TEST(TaskStart, CanBeAwaitedWhileItIsUnderWay) {
   EXPECT_EQ(steps, 4);
   EXPECT_EQ(sum, 3);
 }
+
+TEST(TaskStart, FinishedOrNot) {
+  EXPECT_TRUE(nothing().start());
+  auto n = number(5);
+  EXPECT_TRUE(n.start());
+  EXPECT_TRUE(n.await_ready());
+  EXPECT_EQ(n.await_resume(), 5);
+
+  auto bad = []() -> Task<int> {
+    throw std::runtime_error("bad");
+    co_return 1;
+  }();
+  EXPECT_TRUE(bad.start());
+  EXPECT_THROW((void)bad.await_resume(), std::runtime_error);
+  EXPECT_TRUE(Task<void>(nullptr).start());
+}
+
+// Where the coroutine goes on in another thread, that may end it before, while or after it is awaited.
+TEST(TaskStart, EndsInAnotherThreadAtAnyTime) {
+  Dispatcher d(2);
+  std::thread loop([&] { d.run(); });
+  struct Hop {
+    Dispatcher *to;
+    size_t worker;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const { to->post_to(worker, [h] { h.resume(); }); }
+    void await_resume() const noexcept {}
+  };
+  std::atomic<int> sum{0};
+  std::atomic<int> caught{0};
+  std::atomic<int> ended{0};
+  constexpr int kRounds = 20'000;
+  for (int w = 0; w < 2; ++w)
+    d.spawn([](Dispatcher &d, size_t here, std::atomic<int> &sum, std::atomic<int> &caught, std::atomic<int> &ended) -> Task<void> {
+      for (int i = 0; i < kRounds; ++i) {
+        co_await Hop{&d, here};
+        auto t = [](Dispatcher &d, size_t there, int i) -> Task<int> {
+          if (i % 4 != 0) co_await Hop{&d, there};
+          if (i % 8 == 1) throw std::runtime_error("x");
+          co_return 1;
+        }(d, 1 - here, i);
+        const bool finished = t.start();
+        for (volatile int spin = 0; spin < i % 300; spin = spin + 1) {
+        }
+        try {
+          sum += finished ? t.await_resume() : co_await t;
+        } catch (const std::runtime_error &) {
+          ++caught;
+        }
+      }
+      ++ended;
+    }(d, static_cast<size_t>(w), sum, caught, ended));
+  while (ended < 2) std::this_thread::sleep_for(1ms);
+  d.stop();
+  loop.join();
+  EXPECT_EQ(caught, 2 * kRounds / 8);
+  EXPECT_EQ(sum, 2 * kRounds - 2 * kRounds / 8);
+}
+
+TEST(Step, ValueOrTask) {
+  const auto t = []() -> Task<void> {
+    Step<std::string> ready = "abc";
+    EXPECT_TRUE(ready.await_ready());
+    EXPECT_EQ(co_await ready, "abc");
+    Step<int> later = number(7);
+    EXPECT_FALSE(later.await_ready());
+    EXPECT_EQ(co_await later, 7);
+    Task<int> a = Step<int>(8);
+    Task<int> b = Step<int>(number(9));
+    EXPECT_EQ(co_await a + co_await b, 17);
+    co_await Step<void>();
+    co_await Step<void>(nothing());
+    Task<void> c = Step<void>();
+    co_await c;
+    Step<std::unique_ptr<int>> only_moved = std::make_unique<int>(3);
+    EXPECT_EQ(*co_await only_moved, 3);
+    Step<Result<int>> failed = std::unexpected(std::make_error_code(std::errc::timed_out));
+    EXPECT_FALSE(co_await failed);
+  }();
+  EXPECT_FALSE(t.resume());
+}

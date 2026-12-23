@@ -405,6 +405,60 @@ TEST_P(Http2Server, StreamsInBothDirections) {
   EXPECT_EQ(broken, 2);
 }
 
+namespace {
+// Handlers that never wait, wait here, or go on in another thread, and end or fail there.
+struct InAnotherThread {
+  bool await_ready() const noexcept { return false; }
+  void await_suspend(std::coroutine_handle<> h) const {
+    std::thread([h] { h.resume(); }).detach();
+  }
+  void await_resume() const noexcept {}
+};
+void add_wanderer(App &app) {
+  app.on_error([](std::exception_ptr e, const Request &, Response &res) {
+    try {
+      std::rethrow_exception(e);
+    } catch (const std::exception &x) {
+      res.status(503).body(x.what());
+    }
+  });
+  app.get("/wander", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    const std::string_view how = req.query("how");
+    for (const char step : how) {
+      if (step == 'h') co_await sleep(1);
+      if (step == 't') co_await InAnotherThread{};
+      if (step == 'f') co_await res.flush();
+      if (step == 'c') res.chunk("c");
+      if (step == 'x') throw std::runtime_error("thrown");
+      if (step == 'b') res.body("b");
+    }
+  }));
+}
+constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kWanderings{{
+    {"b", "b"}, {"x", "thrown"}, {"hb", "b"}, {"hx", "thrown"}, {"tb", "b"}, {"tx", "thrown"}, {"bt", "b"},
+    {"tbtbt", "b"}, {"cfc", "cc"}, {"tcfcft", "cc"}, {"cftcfhc", "ccc"}, {"cfcftcfcf", "cccc"}}};
+} // namespace
+
+TEST_P(Http2Server, HandlersMayEndInAnyThread) {
+  add_wanderer(app);
+  Client c(run());
+  for (int i = 0; i < 40; ++i) {
+    std::vector<std::pair<uint32_t, std::string_view>> asked; // all at once
+    for (const auto &[how, answer] : kWanderings) asked.emplace_back(c.send(get("/wander?how=" + std::string(how))), answer);
+    for (const auto &[id, answer] : asked) {
+      const Answer a = c.wait(id);
+      EXPECT_EQ(a.body, answer);
+      EXPECT_EQ(a[":status"], answer == "thrown" ? "503" : "200");
+    }
+  }
+  // Streams that are taken back while a handler is somewhere else.
+  for (int i = 0; i < 200; ++i) {
+    const uint32_t id = c.send(get("/wander?how=" + std::string(kWanderings[static_cast<size_t>(i) % 12].first)));
+    c.put(frame(kReset, 0, id, u32(8)));
+    if (i % 20 == 0) EXPECT_EQ(c.ask(get("/hello")).body, "hi");
+  }
+}
+
 TEST_P(Http2Server, HandlerIsSlowedDownToTheClient) {
   std::atomic<int> parts{0};
   std::atomic<bool> ended{false};

@@ -19,6 +19,7 @@
  * the handler returns; this is for handlers that are not coroutines.
  */
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -54,14 +55,16 @@ public:
    */
   SseStream &send(std::string_view data, std::string_view event = {}, std::string_view id = {},
                   int retry = -1) {
-    if (!closed_)
-      res_.chunk(frame(data, event, id, retry));
+    if (closed_) return *this;
+    frame_.clear();
+    frame(frame_, data, event, id, retry);
+    res_.chunk(frame_);
     return *this;
   }
 
   /** @brief Add an event and send it. Returns when the kernel has taken it. */
-  [[nodiscard]] Task<void> send_async(std::string_view data, std::string_view event = {},
-                                      std::string_view id = {}, int retry = -1) {
+  Step<void> send_async(std::string_view data, std::string_view event = {},
+                        std::string_view id = {}, int retry = -1) {
     send(data, event, id, retry);
     return res_.flush();
   }
@@ -74,7 +77,7 @@ public:
   }
 
   /** @brief Add such a line and send it. */
-  [[nodiscard]] Task<void> heartbeat_async() {
+  Step<void> heartbeat_async() {
     heartbeat();
     return res_.flush();
   }
@@ -90,7 +93,7 @@ public:
   }
 
   /** @brief End the response and send what is left. */
-  [[nodiscard]] Task<void> close_async() {
+  Step<void> close_async() {
     closed_ = true;
     return res_.flush_end();
   }
@@ -98,15 +101,15 @@ public:
 private:
   static void field(std::string &out, std::string_view name, std::string_view value) {
     out += name;
-    for (const char c : value)
-      if (c != '\r' && c != '\n' && c != '\0')
-        out += c;
+    while (!value.empty()) {
+      const size_t n = std::min(value.find_first_of(std::string_view("\r\n\0", 3)), value.size());
+      out += value.substr(0, n);
+      value.remove_prefix(std::min(n + 1, value.size()));
+    }
     out += '\n';
   }
 
-  [[nodiscard]] static std::string frame(std::string_view data, std::string_view event,
-                                         std::string_view id, int retry) {
-    std::string out;
+  static void frame(std::string &out, std::string_view data, std::string_view event, std::string_view id, int retry) {
     out.reserve(48 + event.size() + id.size() + data.size());
     if (!event.empty())
       field(out, "event: ", event);
@@ -124,10 +127,10 @@ private:
       }
     }
     out += '\n';
-    return out;
   }
 
   Response &res_;
+  std::string frame_; ///< Memory for the next one.
   bool closed_ = false;
 };
 

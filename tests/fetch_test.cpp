@@ -75,6 +75,9 @@ TEST(Url, Resolve) { // RFC 3986 §5.4, as far as it concerns http
   EXPECT_FALSE(base.resolve("mailto:x"));
   EXPECT_FALSE(base.resolve("javascript:x"));
   EXPECT_FALSE(base.resolve("/a\r\nb"));
+  using namespace std::string_view_literals;
+  EXPECT_FALSE(ParsedUrl::parse("http://[::1\0x]/"sv)); // not only up to the zero
+  EXPECT_FALSE(ParsedUrl::parse("http://h\0x/"sv));
   EXPECT_EQ(ParsedUrl::parse("http://[::1]:9/")->authority(), "[::1]:9");
   EXPECT_EQ(ParsedUrl::parse("https://h/")->authority(), "h");
   EXPECT_EQ(parts(ParsedUrl::parse("http://[::1]/a/b")->resolve("c")), "http|::1|80|/a/c");
@@ -427,6 +430,10 @@ TEST_P(Fetch, FromAnApp) {
   app.set_max_body_size(4'000'000);
   app.get("/large", [&](const Request &, Response &r) { r.body(large); });
   app.post("/echo", [](const Request &q, Response &r) { r.body(std::string(q.body())); });
+  app.post("/late", AsyncHandler([](const Request &q, Response &r) -> Task<void> {
+    co_await sleep(100); // so that all requests are under way at the same time
+    r.body(q.body());
+  }));
   std::jthread server([&] { EXPECT_TRUE(app.listen(0)); });
   while (app.port() == 0) std::this_thread::sleep_for(1ms);
   run([](std::string base, const std::string *big) -> Task<void> {
@@ -440,7 +447,7 @@ TEST_P(Fetch, FromAnApp) {
     EXPECT_TRUE(r->body() == *big);
     std::vector<Task<Result<FetchResponse>>> many;
     for (int i = 0; i < 50; ++i) {
-      many.push_back(client.request(base + "/echo").post().body("n" + std::to_string(i)).send());
+      many.push_back(client.request(base + "/late").post().body("n" + std::to_string(i)).send());
       many.back().resume();
     }
     for (int i = 0; i < 50; ++i) {

@@ -141,67 +141,54 @@ public:
   [[nodiscard]] bool is_cancelled() const noexcept { return !res_.is_stream_open(); }
 
   /// The next message as bytes, valid until the next call. Nothing at the end or after an error.
-  Task<std::optional<std::string_view>> read_bytes() {
+  Step<std::optional<std::string_view>> read_bytes() {
     partial_.clear();
     for (;;) {
-      // Usually a message is within one part, and is not copied.
-      std::string_view have = partial_.empty() ? part_ : std::string_view(partial_);
-      if (have.size() >= kPrefix) {
-        const auto at = [&have](size_t i) { return size_t{static_cast<uint8_t>(have[i])}; };
-        const size_t size = at(1) << 24U | at(2) << 16U | at(3) << 8U | at(4);
-        if (at(0) != 0) co_return fail(Code::Unimplemented, "compressed messages are not supported");
-        if (size > limits_.max_message) co_return fail(Code::ResourceExhausted, "message is too large");
-        if (partial_.empty() && part_.size() >= kPrefix + size) {
-          const std::string_view message = part_.substr(kPrefix, size);
-          part_.remove_prefix(kPrefix + size);
-          co_return message;
-        }
-        if (!partial_.empty()) {
-          const size_t more = std::min(part_.size(), kPrefix + size - partial_.size());
-          partial_ += part_.substr(0, more);
-          part_.remove_prefix(more);
-          if (partial_.size() == kPrefix + size) co_return std::string_view(partial_).substr(kPrefix);
-        }
-      } else if (!partial_.empty() && !part_.empty()) {
-        const size_t more = std::min(part_.size(), kPrefix - partial_.size());
-        partial_ += part_.substr(0, more);
-        part_.remove_prefix(more);
-        continue;
-      }
-      if (partial_.empty()) partial_ = part_; // the rest is in the parts to come
-      part_ = co_await req_.read();
-      if (!part_.empty()) continue;
-      if (!req_.is_complete()) co_return fail(Code::Cancelled, "the client has gone");
-      if (!partial_.empty()) co_return fail(Code::Internal, "the last message is incomplete");
-      co_return std::nullopt;
+      if (const auto done = take()) return *done;
+      auto more = req_.read();
+      if (!more.await_ready()) return read_later(std::move(more));
+      if (!add(more.await_resume())) return std::nullopt;
     }
   }
 
   /// Decoded. Nothing at the end or after an error.
   template <typename T>
-  Task<std::optional<T>> read() {
-    const auto bytes = co_await read_bytes();
-    if (!bytes) co_return std::nullopt;
-    std::optional<T> m(std::in_place);
-    if (!Codec<T>::decode(*bytes, *m)) {
-      (void)fail(Code::Internal, "message cannot be decoded");
-      m.reset();
-    }
-    co_return m;
+  Step<std::optional<T>> read() {
+    auto bytes = read_bytes();
+    if (bytes.await_ready()) return decode<T>(bytes.await_resume());
+    return [](Call *call, Step<std::optional<std::string_view>> later) -> Task<std::optional<T>> {
+      co_return call->decode<T>(co_await later);
+    }(this, std::move(bytes));
   }
 
   /// Send a message. Waits while the client does not take any more. False if it is no use to go on.
   template <typename T>
-  Task<bool> write(const T &message) {
-    if (is_cancelled() || !put(message)) co_return false;
-    co_await res_.flush();
-    co_return !is_cancelled();
+  Step<bool> write(const T &message) {
+    if (is_cancelled() || !put(message)) return false;
+    auto sent = res_.flush();
+    if (sent.await_ready()) return !is_cancelled();
+    return [](Call *call, Step<void> later) -> Task<bool> {
+      co_await later;
+      co_return !call->is_cancelled();
+    }(this, std::move(sent));
   }
 
   /// Why reading or writing has ended. It becomes the status of the call.
   [[nodiscard]] const Status &error() const noexcept { return error_; }
 
   // ── For Service ────────────────────────────────────────────────────────────
+
+  template <typename T>
+  std::optional<T> decode(std::optional<std::string_view> bytes) {
+    std::optional<T> m;
+    if (!bytes) return m;
+    m.emplace();
+    if (!Codec<T>::decode(*bytes, *m)) {
+      (void)fail(Code::Internal, "message cannot be decoded");
+      m.reset();
+    }
+    return m;
+  }
 
   /// Add a message to what is sent next.
   template <typename T>
@@ -259,6 +246,58 @@ public:
 private:
   static constexpr size_t kPrefix = 5; ///< A flag and the size.
 
+  /// The next message, or nothing because of an error. Nothing at all if more has to arrive first.
+  std::optional<std::optional<std::string_view>> take() {
+    using Known = std::optional<std::optional<std::string_view>>;
+    for (;;) {
+      // Usually a message is within one part, and is not copied.
+      const std::string_view have = partial_.empty() ? part_ : std::string_view(partial_);
+      if (have.size() >= kPrefix) {
+        const auto at = [&have](size_t i) { return size_t{static_cast<uint8_t>(have[i])}; };
+        const size_t size = at(1) << 24U | at(2) << 16U | at(3) << 8U | at(4);
+        if (at(0) != 0) return Known(std::in_place, fail(Code::Unimplemented, "compressed messages are not supported"));
+        if (size > limits_.max_message) return Known(std::in_place, fail(Code::ResourceExhausted, "message is too large"));
+        if (partial_.empty() && part_.size() >= kPrefix + size) {
+          const std::string_view message = part_.substr(kPrefix, size);
+          part_.remove_prefix(kPrefix + size);
+          return Known(std::in_place, message);
+        }
+        if (!partial_.empty()) {
+          const size_t more = std::min(part_.size(), kPrefix + size - partial_.size());
+          partial_ += part_.substr(0, more);
+          part_.remove_prefix(more);
+          if (partial_.size() == kPrefix + size)
+            return Known(std::in_place, std::string_view(partial_).substr(kPrefix));
+        }
+      } else if (!partial_.empty() && !part_.empty()) {
+        const size_t more = std::min(part_.size(), kPrefix - partial_.size());
+        partial_ += part_.substr(0, more);
+        part_.remove_prefix(more);
+        continue;
+      }
+      if (partial_.empty()) partial_ = part_; // the rest is in the parts to come
+      return std::nullopt;
+    }
+  }
+
+  /// What has arrived. False if there is nothing more to come.
+  bool add(std::string_view part) {
+    part_ = part;
+    if (!part_.empty()) return true;
+    if (!req_.is_complete()) (void)fail(Code::Cancelled, "the client has gone");
+    else if (!partial_.empty()) (void)fail(Code::Internal, "the last message is incomplete");
+    return false;
+  }
+
+  Task<std::optional<std::string_view>> read_later(Step<std::string_view> more) {
+    bool some = add(co_await more);
+    while (some) {
+      if (const auto done = take()) co_return *done;
+      some = add(co_await req_.read());
+    }
+    co_return std::nullopt;
+  }
+
   std::nullopt_t fail(Code code, const char *why) {
     if (error_.ok()) error_ = Status(code, why);
     part_ = {};
@@ -281,7 +320,7 @@ class Reader {
 public:
   explicit Reader(Call &call) noexcept : call_(&call) {}
   /// Nothing at the end. After an error too, which the client is told, whatever the method returns.
-  Task<std::optional<T>> read() { return call_->read<T>(); }
+  Step<std::optional<T>> read() { return call_->template read<T>(); }
   [[nodiscard]] Call &call() const noexcept { return *call_; }
 
 private:
@@ -294,7 +333,7 @@ class Writer {
 public:
   explicit Writer(Call &call) noexcept : call_(&call) {}
   /// Waits while the client does not take any more. False if it is no use to go on.
-  Task<bool> write(const T &message) { return call_->write(message); }
+  Step<bool> write(const T &message) { return call_->write(message); }
   [[nodiscard]] Call &call() const noexcept { return *call_; }
 
 private:
@@ -314,37 +353,38 @@ public:
   /// `Task<Outcome<Res>>(const Req &, Call &)`
   template <typename Req, typename Res, typename Fn>
   Service &unary(std::string_view method, Fn fn) {
-    return add(method, [fn = std::move(fn)](Call &call) { return run_unary<Req, Res>(fn, call); });
+    return add<Req, Res, false, false>(method, std::move(fn));
   }
   /// `Task<Status>(const Req &, Writer<Res> &)`
   template <typename Req, typename Res, typename Fn>
   Service &server_stream(std::string_view method, Fn fn) {
-    return add(method, [fn = std::move(fn)](Call &call) { return run_server_stream<Req, Res>(fn, call); });
+    return add<Req, Res, false, true>(method, std::move(fn));
   }
   /// `Task<Outcome<Res>>(Reader<Req> &)`
   template <typename Req, typename Res, typename Fn>
   Service &client_stream(std::string_view method, Fn fn) {
-    return add(method, [fn = std::move(fn)](Call &call) { return run_client_stream<Req, Res>(fn, call); });
+    return add<Req, Res, true, false>(method, std::move(fn));
   }
   /// `Task<Status>(Reader<Req> &, Writer<Res> &)`
   template <typename Req, typename Res, typename Fn>
   Service &bidi(std::string_view method, Fn fn) {
-    return add(method, [fn = std::move(fn)](Call &call) { return run_bidi<Req, Res>(fn, call); });
+    return add<Req, Res, true, true>(method, std::move(fn));
   }
 
 private:
   // The functions belong to the App from here on, so coroutines may refer to them.
-  template <typename Run>
-  Service &add(std::string_view method, Run run) {
+  template <typename Req, typename Res, bool kManyIn, bool kManyOut, typename Fn>
+  Service &add(std::string_view method, Fn fn) {
     app_.stream(Method::Post, prefix_ + std::string(method),
-                [run = std::move(run), limits = limits_](const Request &req, Response &res) {
-                  return serve(run, req, res, limits);
+                [fn = std::move(fn), limits = limits_](const Request &req, Response &res) {
+                  return serve<Req, Res, kManyIn, kManyOut>(fn, req, res, limits);
                 });
     return *this;
   }
 
-  template <typename Run>
-  static Task<void> serve(const Run &run, const Request &req, Response &res, const Limits &limits) {
+  /// All of a call in one coroutine, besides the method.
+  template <typename Req, typename Res, bool kManyIn, bool kManyOut, typename Fn>
+  static Task<void> serve(const Fn &fn, const Request &req, Response &res, const Limits &limits) {
     if (!req.header("Content-Type").starts_with("application/grpc") ||
         req.header("Content-Type").starts_with("application/grpc-web")) {
       res.status(415).body("Unsupported Media Type");
@@ -358,7 +398,30 @@ private:
     Call call(req, res, limits);
     Status status;
     try {
-      status = co_await run(call);
+      if constexpr (kManyIn) {
+        Reader<Req> reader(call);
+        if constexpr (kManyOut) {
+          Writer<Res> writer(call);
+          status = co_await fn(reader, writer);
+        } else {
+          Outcome<Res> result = co_await fn(reader);
+          status = give(call, result);
+        }
+      } else {
+        const std::optional<Req> message = call.decode<Req>(co_await call.read_bytes());
+        const bool too_many = message && call.error().ok() && (co_await call.read_bytes());
+        if (too_many) {
+          status = Status(Code::Internal, "more than one request message");
+        } else if (!message || !call.error().ok()) {
+          status = call.error().ok() ? Status(Code::Internal, "no request message") : call.error();
+        } else if constexpr (kManyOut) {
+          Writer<Res> writer(call);
+          status = co_await fn(*message, writer);
+        } else {
+          Outcome<Res> result = co_await fn(*message, call);
+          status = give(call, result);
+        }
+      }
     } catch (const std::exception &e) {
       std::cerr << "[ERROR] " << req.path() << ": " << e.what() << "\n";
       status = Status(Code::Unknown, "the method has failed"); // no more: it may be confidential
@@ -366,18 +429,6 @@ private:
       status = Status(Code::Unknown, "the method has failed");
     }
     call.finish(std::move(status));
-  }
-
-  template <typename Req>
-  static Task<std::optional<Req>> read_one(Call &call, Status &status) {
-    auto req = co_await call.read<Req>();
-    if (req && call.error().ok() && (co_await call.read_bytes())) {
-      status = Status(Code::Internal, "more than one request message");
-      co_return std::nullopt;
-    }
-    if (!req) status = call.error().ok() ? Status(Code::Internal, "no request message") : call.error();
-    if (!call.error().ok()) req.reset();
-    co_return req;
   }
 
   template <typename Res>
@@ -389,35 +440,6 @@ private:
     // An answer that comes too late is not sent, finish() says why.
     if (call.error().ok() && !call.is_expired()) (void)call.put(*result);
     return {};
-  }
-
-  template <typename Req, typename Res, typename Fn>
-  static Task<Status> run_unary(const Fn &fn, Call &call) {
-    Status status;
-    const auto req = co_await read_one<Req>(call, status);
-    if (!req) co_return status;
-    Outcome<Res> result = co_await fn(*req, call);
-    co_return give(call, result);
-  }
-  template <typename Req, typename Res, typename Fn>
-  static Task<Status> run_server_stream(const Fn &fn, Call &call) {
-    Status status;
-    const auto req = co_await read_one<Req>(call, status);
-    if (!req) co_return status;
-    Writer<Res> writer(call);
-    co_return co_await fn(*req, writer);
-  }
-  template <typename Req, typename Res, typename Fn>
-  static Task<Status> run_client_stream(const Fn &fn, Call &call) {
-    Reader<Req> reader(call);
-    Outcome<Res> result = co_await fn(reader);
-    co_return give(call, result);
-  }
-  template <typename Req, typename Res, typename Fn>
-  static Task<Status> run_bidi(const Fn &fn, Call &call) {
-    Reader<Req> reader(call);
-    Writer<Res> writer(call);
-    co_return co_await fn(reader, writer);
   }
 
   App &app_;

@@ -146,6 +146,7 @@ struct Message {
   Response res;
   WsServer<> *ws = nullptr; ///< The request wants to become a WebSocket of this server.
   bool accepted = false;    ///< The middlewares have let it.
+  std::optional<Task<void>> ahead; ///< The handler, if it was started and is waiting.
 };
 
 struct Exchange : Message {
@@ -371,6 +372,11 @@ struct App::Worker {
   bool run_now(const HandlerVariant *handler, Message &x);
   Task<void> run_all(const HandlerVariant *handler, Message &x);
   Task<void> run_handler(const HandlerVariant *handler, Message &x);
+  /// The same, but without another coroutine: true if there is an answer, false if run_all() is
+  /// needed for the rest.
+  bool run_ahead(const HandlerVariant *handler, Message &x);
+  static Task<void> start_handler(const HandlerVariant &handler, Message &x);
+  void handler_failed(Message &x) const;
   void no_handler(Message &x) const;
   void run_sync_handler(const Handler &handler, Message &x);
   Task<bool> run_chain(size_t index, const HandlerVariant *handler, Message &x);
@@ -619,18 +625,35 @@ private:
   }
 
   /// Response::flush(), called by the handler.
-  Task<bool> send(const Part &part) override {
+  Step<bool> send(Part part) override {
+    if (Reactor::current() != w.reactor) return send_later(part.bytes);
+    SendOp op{this, part.bytes, {}, 0};
+    ssize_t r = 0;
+    do r = op(fd);
+    while (r < 0 && errno == EINTR);
+    if (r < 0 && detail::would_block(errno)) return send_later(op.head);
+    return r == 0;
+  }
+  Task<bool> send_later(std::string_view bytes) {
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
     phase = Phase::Writing;
     sent_at_check = sent;
     set_deadline(w.app.timeouts_.write);
-    const IoResult r = co_await async_try<EventType::Write>(fd, SendOp{this, part.bytes, {}, 0});
+    const IoResult r = co_await async_try<EventType::Write>(fd, SendOp{this, bytes, {}, 0});
     phase = Phase::Handling;
     co_return r.value == 0;
   }
 
   /// Request::read(), called by a handler that has not waited for the body.
-  Task<std::string_view> read() override {
+  Step<std::string_view> read() override {
+    if (Reactor::current() == w.reactor && !upload->failed) {
+      std::string_view part;
+      if (upload->reader.next(upload->rest, part) != 0) upload->failed = true;
+      else if (!part.empty() || upload->reader.is_complete()) return part;
+    }
+    return read_later();
+  }
+  Task<std::string_view> read_later() {
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
     Upload &u = *upload;
     while (!u.failed) {
@@ -673,7 +696,8 @@ private:
   // ── Requests ───────────────────────────────────────────────────────────────
 
   Task<void> loop(const Peer &peer);
-  Task<bool> run_async(const HandlerVariant *handler, bool keep_alive);
+  void begin_async(bool keep_alive);
+  Task<bool> run_async(const HandlerVariant *handler, bool done);
   void respond(std::string_view &body, FileBody &file, bool &keep_alive, bool http_1_0);
   void refuse_request(int status);
   Task<bool> serve_http2(std::string_view peer_ip);
@@ -853,15 +877,18 @@ void App::Worker::Connection::upgrade(const Peer &peer, size_t size) {
                                 x->in.data().substr(size));
 }
 
-/// Middlewares and handler, if one of them may suspend. False if the connection is to be closed.
-Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, bool keep_alive) {
+void App::Worker::Connection::begin_async(bool keep_alive) {
   phase = Phase::Handling;
   if (x->req.method() != Method::Head && !x->parser.is_http_1_0()) {
     // The handler may send the header itself, with Response::flush().
     x->res.header("Date", w.date().substr(6, 29)).set_stream(this);
     if (!keep_alive) x->res.header("Connection", "close");
   }
-  co_await w.run_all(handler, *x);
+}
+
+/// Middlewares and handler, unless they are done, and the end of the response. False if the connection is to be closed.
+Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, bool done) {
+  if (!done) co_await w.run_all(handler, *x);
   if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
 
   Response &res = x->res;
@@ -964,7 +991,9 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
           if (!flush(ok)) ok = co_await send_rest(0);
           if (!ok) co_return;
         }
-        if (!co_await run_async(handler, keep_alive)) co_return;
+        begin_async(keep_alive);
+        const bool done = w.run_ahead(handler, *x);
+        if ((!done || x->res.is_streamed()) && !co_await run_async(handler, done)) co_return;
       }
       if (upload != nullptr) { // the handler may have stopped before the end, which may be here
         std::string_view part;
@@ -1054,6 +1083,7 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
   FileBody file;
   std::coroutine_handle<> reader;
   std::coroutine_handle<> writer;
+  std::atomic<bool> gone = false;   // the stream is closed
   bool streaming = false;           // the handler reads the body itself
   bool running = false;             // in a coroutine
   bool answered = false;            // the rest of the request is of no interest
@@ -1085,9 +1115,14 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
     std::coroutine_handle<> handle{};
   };
 
-  Task<std::string_view> read() override;
+  Step<std::string_view> read() override;
+  Task<std::string_view> read_later();
+  std::string_view take_part();
   [[nodiscard]] bool is_complete() const noexcept override { return stream->complete && body.empty(); }
-  Task<bool> send(const Part &p) override;
+  Step<bool> send(Part p) override;
+  [[nodiscard]] bool is_open() const noexcept override { return !gone.load(std::memory_order_acquire); }
+  Task<bool> send_elsewhere(Part p);
+  Task<bool> wait_sent(bool last);
 };
 
 // Requests of a connection run side by side, each with a Call. The coroutine of the connection
@@ -1358,7 +1393,7 @@ struct App::Worker::Http2 final : Http2Events {
   void on_closed(Http2Stream &s) override {
     Call &call = *static_cast<Call *>(s.user);
     if (!call.running) return release(call);
-    call.res.set_stream(nullptr); // the handler can see it with is_stream_open()
+    call.gone.store(true, std::memory_order_release); // the handler, in any thread, sees it with is_stream_open()
     // It is released when the handler has ended, which may be in one of these.
     const auto reader = std::exchange(call.reader, nullptr);
     const auto writer = std::exchange(call.writer, nullptr);
@@ -1375,22 +1410,29 @@ struct App::Worker::Http2 final : Http2Events {
 
   void run(Call &call) {
     if (w.run_now(call.handler, call)) return respond(call);
-    call.running = true;
+    if (call.req.method() != Method::Head) // the handler may send parts itself, with Response::flush()
+      call.res.header("Date", w.date().substr(6, 29)).set_stream(&call);
+    call.running = true; // the stream may be closed meanwhile
+    const bool done = w.run_ahead(call.handler, call);
+    if (done && !call.res.is_streamed() && !call.stream->closed) {
+      call.running = false;
+      return respond(call);
+    }
     ++running;
-    auto task = run_async(call);
+    auto task = run_async(call, done);
     const auto handle = task.handle;
     task.detach();
     handle.resume();
   }
 
-  Task<void> run_async(Call &call) {
+  Task<void> run_async(Call &call, bool done) {
     bool failed = false;
     try {
-      if (call.req.method() != Method::Head) // the handler may send parts itself, with Response::flush()
-        call.res.header("Date", w.date().substr(6, 29)).set_stream(&call);
-      auto task = w.run_all(call.handler, call);
-      task.capture_exceptions();
-      co_await task;
+      if (!done) {
+        auto task = w.run_all(call.handler, call);
+        task.capture_exceptions();
+        co_await task;
+      }
       if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
       if (call.res.is_streamed() && !call.res.is_stream_ended() && call.res.is_stream_open())
         co_await call.res.flush_end();
@@ -1487,9 +1529,18 @@ struct App::Worker::Http2 final : Http2Events {
   }
 };
 
-Task<std::string_view> App::Worker::Call::read() {
+Step<std::string_view> App::Worker::Call::read() {
+  if (Reactor::current() != link->w.reactor || !WaitToRead{this}.await_ready()) return read_later();
+  return take_part();
+}
+
+Task<std::string_view> App::Worker::Call::read_later() {
   if (Reactor::current() != link->w.reactor) co_await ContinueOn{link->w.reactor};
   co_await WaitToRead{this};
+  co_return take_part();
+}
+
+std::string_view App::Worker::Call::take_part() {
   part.clear();
   part.swap(body);
   if (!part.empty()) {
@@ -1497,17 +1548,27 @@ Task<std::string_view> App::Worker::Call::read() {
     link->session.consumed(*stream, part.size());
     link->pump();
   }
-  co_return part;
+  return part;
 }
 
-Task<bool> App::Worker::Call::send(const Part &p) {
-  if (Reactor::current() != link->w.reactor) co_await ContinueOn{link->w.reactor};
-  if (stream->closed) co_return false;
+Task<bool> App::Worker::Call::send_elsewhere(Part p) {
+  co_await ContinueOn{link->w.reactor};
+  co_return co_await send(p);
+}
+
+Task<bool> App::Worker::Call::wait_sent(bool last) {
+  co_await WaitToWrite{this};
+  co_return last ? stream->is_ended() : !stream->closed;
+}
+
+Step<bool> App::Worker::Call::send(Part p) {
+  if (Reactor::current() != link->w.reactor) return send_elsewhere(p);
+  if (stream->closed) return false;
   if (p.first) link->send_header(*this, -1, false);
   link->session.send(*stream, p.bytes, p.last, p.last ? link->trailers(res) : std::string{});
   link->pump();
-  co_await WaitToWrite{this};
-  co_return p.last ? stream->is_ended() : !stream->closed;
+  if (!WaitToWrite{this}.await_ready()) return wait_sent(p.last);
+  return p.last ? stream->is_ended() : !stream->closed;
 }
 
 App::Worker::Worker(App &a, Reactor *r) : app(a), reactor(r) {}
@@ -1531,6 +1592,7 @@ void App::Worker::give_back_call(std::unique_ptr<Call> call) {
   call->file = FileBody{};
   call->stream = nullptr;
   call->handler = nullptr;
+  call->gone.store(false, std::memory_order_relaxed);
   call->streaming = call->running = call->answered = false;
   call->sent = 0;
   spare_calls.push_back(std::move(call));
@@ -1545,7 +1607,8 @@ Task<bool> App::Worker::Connection::serve_http2(std::string_view peer_ip) {
   if (w.draining) link.session.go_away();
   bool gone = false;
   for (bool go_on = link.receive(); go_on && !link.dead; go_on = link.receive()) {
-    co_await link.until([&link] { return link.dead || link.backlog() < Http2::kBacklog; });
+    if (!link.dead && link.backlog() >= Http2::kBacklog)
+      co_await link.until([&link] { return link.dead || link.backlog() < Http2::kBacklog; });
     if (link.dead) break;
     if (x != nullptr && link.session.stream_count() == 0) w.give_back(std::move(x));
     if (x != nullptr) x->in.reserve();
@@ -1616,8 +1679,41 @@ void App::Worker::no_handler(Message &x) const {
 }
 
 Task<void> App::Worker::run_all(const HandlerVariant *handler, Message &x) {
-  if (app.router_.has_async_middlewares()) (void)co_await run_chain(0, handler, x);
-  else co_await run_handler(handler, x);
+  if (!app.router_.has_async_middlewares()) return run_handler(handler, x);
+  return [](Task<bool> chain) -> Task<void> { (void)co_await chain; }(run_chain(0, handler, x));
+}
+
+bool App::Worker::run_ahead(const HandlerVariant *handler, Message &x) {
+  if (app.router_.has_async_middlewares()) return false;
+  try {
+    x.ahead.emplace(start_handler(*handler, x)); // run_now() has seen to it that there is one
+    if (!x.ahead->start()) return false;
+    const Task<void> done = std::move(*x.ahead);
+    x.ahead.reset();
+    done.await_resume();
+  } catch (...) {
+    handler_failed(x);
+  }
+  return true;
+}
+
+Task<void> App::Worker::start_handler(const HandlerVariant &handler, Message &x) {
+  const auto *stream = std::get_if<StreamHandler>(&handler);
+  return (stream != nullptr ? stream->run : std::get<AsyncHandler>(handler))(x.req, x.res);
+}
+
+/// To be called where the exception is caught.
+void App::Worker::handler_failed(Message &x) const {
+  if (!app.error_handler_ || x.res.is_streamed()) {
+    fail_response(x.res, "async handler");
+    return;
+  }
+  x.res.clear();
+  try {
+    app.error_handler_(std::current_exception(), x.req, x.res);
+  } catch (...) {
+    fail_response(x.res, "error handler");
+  }
 }
 
 void App::Worker::run_sync_handler(const Handler &handler, Message &x) {
@@ -1646,23 +1742,18 @@ Task<void> App::Worker::run_handler(const HandlerVariant *handler, Message &x) {
     run_sync_handler(*sync, x);
     co_return;
   }
-  std::exception_ptr error;
   try {
-    const auto *stream = std::get_if<StreamHandler>(handler);
-    auto task = (stream != nullptr ? stream->run : std::get<AsyncHandler>(*handler))(x.req, x.res);
-    task.capture_exceptions(); // foreign code: contain it here
-    co_await task;
-  } catch (...) {
-    error = std::current_exception();
-    if (!app.error_handler_ || x.res.is_streamed()) fail_response(x.res, "async handler");
-  }
-  if (error && app.error_handler_ && !x.res.is_streamed()) {
-    x.res.clear();
-    try {
-      app.error_handler_(error, x.req, x.res);
-    } catch (...) {
-      fail_response(x.res, "error handler");
+    if (x.ahead) {
+      const Task<void> task = std::move(*x.ahead);
+      x.ahead.reset();
+      co_await task;
+    } else {
+      auto task = start_handler(*handler, x);
+      task.capture_exceptions(); // foreign code: contain it here
+      co_await task;
     }
+  } catch (...) {
+    handler_failed(x);
   }
 }
 

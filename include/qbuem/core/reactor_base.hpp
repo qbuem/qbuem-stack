@@ -116,6 +116,7 @@ protected:
   /// Backends call this first in their destructor: it runs what was posted and not yet run, so
   /// that spawned coroutines that never started are not leaked.
   void shutdown() noexcept;
+  void wait_for_posters() noexcept;
 
 private:
   struct Watch {
@@ -180,6 +181,7 @@ private:
   Poller *pollers_ = nullptr;
 
   std::mutex post_mutex_;
+  std::atomic<uint32_t> waking_{0}; // threads that are in wake()
   std::vector<PostCallback> posts_;
   std::vector<PostCallback> running_posts_;
   size_t post_next_ = 0;

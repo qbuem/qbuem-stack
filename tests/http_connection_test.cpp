@@ -8,6 +8,7 @@
 
 #include "reactor_kinds.hpp"
 
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/http/parser.hpp>
 #include <qbuem/middleware/sse.hpp>
 #include <qbuem/qbuem_stack.hpp>
@@ -128,6 +129,7 @@ public:
       sa.sin_port = htons(g_port);
       ok_ = ::connect(fd_, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0;
     }
+    if (!unix_path) EXPECT_TRUE(ok_) << "connect: " << std::strerror(errno); // the others try until it is there
   }
   ~Client() { ::close(fd_); }
   Client(const Client &) = delete;
@@ -576,6 +578,125 @@ TEST_P(Server, NextRequestAfterALargeResponse) {
     ASSERT_TRUE(read_until("\r\n\r\nx")) << i;
   }
   ::close(fd);
+}
+
+namespace {
+// Handlers that never wait, wait here, or go on in another thread, and end or fail there.
+struct InAnotherThread {
+  bool await_ready() const noexcept { return false; }
+  void await_suspend(std::coroutine_handle<> h) const {
+    std::thread([h] { h.resume(); }).detach();
+  }
+  void await_resume() const noexcept {}
+};
+void add_wanderer(App &app) {
+  app.on_error([](std::exception_ptr e, const Request &, Response &res) {
+    try {
+      std::rethrow_exception(e);
+    } catch (const std::exception &x) {
+      res.status(503).body(x.what());
+    }
+  });
+  app.get("/wander", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    const std::string_view how = req.query("how");
+    for (const char step : how) {
+      if (step == 'h') co_await sleep(1);
+      if (step == 't') co_await InAnotherThread{};
+      if (step == 'f') co_await res.flush();
+      if (step == 'c') res.chunk("c");
+      if (step == 'x') throw std::runtime_error("thrown");
+      if (step == 'b') res.body("b");
+    }
+  }));
+}
+constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kWanderings{{
+    {"b", "b"}, {"x", "thrown"}, {"hb", "b"}, {"hx", "thrown"}, {"tb", "b"}, {"tx", "thrown"}, {"bt", "b"},
+    {"tbtbt", "b"}, {"cfc", "cc"}, {"tcfcft", "cc"}, {"cftcfhc", "ccc"}, {"cfcftcfcf", "cccc"}}};
+} // namespace
+
+TEST_P(Server, HandlersMayEndInAnyThread) {
+  add_wanderer(app);
+  run();
+  std::vector<std::thread> clients;
+  for (int c = 0; c < 4; ++c)
+    clients.emplace_back([&] {
+      const int fd = connect();
+      std::string in;
+      std::vector<char> buf(65536);
+      for (int i = 0; i < 40; ++i)
+        for (const auto &[how, answer] : kWanderings) {
+          put(fd, "GET /wander?how=" + std::string(how) + " HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+          in.clear(); // both answers, in order
+          while (!in.ends_with("\r\n\r\nhi")) {
+            const ssize_t n = read_some(fd, buf.data(), buf.size());
+            ASSERT_GT(n, 0) << how << in;
+            in.append(buf.data(), static_cast<size_t>(n));
+          }
+          std::string body = body_of(in.substr(0, in.rfind("HTTP/1.1")));
+          if (how.contains('f')) {
+            EXPECT_TRUE(body.ends_with("0\r\n\r\n")) << how;
+            body = std::string(static_cast<size_t>(std::ranges::count(body, 'c')), 'c');
+          }
+          EXPECT_EQ(body, answer) << how;
+          EXPECT_EQ(has(in, "HTTP/1.1 503"), answer == "thrown") << how;
+        }
+      ::close(fd);
+    });
+  for (auto &t : clients) t.join();
+}
+
+// Several coroutines of a handler may flush, whether the client is slow or not. Nothing is lost.
+TEST_P(Server, FlushedByTwoAtOnceAndGivenUp) {
+  app.get("/two", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    const auto half = [](Response &r, char c) -> Task<void> {
+      for (int i = 0; i < 40; ++i) {
+        r.chunk(std::string(50'000, c));
+        co_await r.flush();
+        if (i % 8 == 0) co_await sleep(1);
+      }
+    };
+    auto other = half(res, 'b');
+    other.resume();
+    co_await half(res, 'a');
+    co_await other;
+  }));
+  app.get("/impatient", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    res.chunk(std::string(8'000'000, 'x'));
+    EXPECT_FALSE(co_await with_timeout(res.flush(), 20ms));
+    EXPECT_FALSE(res.is_stream_open()); // a part of a chunk is not something to go on from
+    res.chunk("more");
+    co_await res.flush();
+  }));
+  run();
+  for (const int buffer : {0, 4096}) {
+    const int fd = connect(buffer);
+    put(fd, "GET /two HTTP/1.1\r\nConnection: close\r\n\r\n");
+    const std::string all = read_to_end(fd);
+    ::close(fd);
+    size_t at = all.find("\r\n\r\n") + 4;
+    size_t a = 0;
+    size_t b = 0;
+    for (;;) { // every chunk is whole
+      const size_t size = std::stoul(all.substr(at, 16), nullptr, 16);
+      at = all.find("\r\n", at) + 2;
+      if (size == 0) break;
+      ASSERT_EQ(size, 50'000U);
+      const std::string chunk = all.substr(at, size);
+      EXPECT_EQ(chunk, std::string(size, chunk[0]));
+      (chunk[0] == 'a' ? a : b) += 1;
+      at += size + 2;
+    }
+    EXPECT_EQ(a, 40U);
+    EXPECT_EQ(b, 40U);
+    EXPECT_EQ(all.substr(at), "\r\n");
+  }
+  const int slow = connect(4096);
+  put(slow, "GET /impatient HTTP/1.1\r\n\r\n");
+  std::this_thread::sleep_for(100ms);
+  const std::string cut = read_to_end(slow);
+  ::close(slow);
+  EXPECT_LT(cut.size(), 8'000'000U);
+  EXPECT_FALSE(has(cut, "more"));
 }
 
 TEST_P(Server, Streaming) {

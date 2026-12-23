@@ -44,6 +44,19 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - `OffloadPool::set_busy_poll()`: there and back 0.7 µs instead of 3 if the dispatcher does the same (macOS).
 - Header fields of responses, `request_id()`, erasure coding and `TickScheduler` cost less.
 - `bench/bench_latency`, `bench_stages`, `bench_parts`, `bench_network` and `bench_request` measure all of this.
+- `Step<T>`: a value that is there already, or a `Task` (`StageStep<T>` is a `Step<Result<T>>`). `Response::flush()`,
+  `Request::read()`, `SseStream::send_async()` and the streams of gRPC return it. Own `ResponseStream` and
+  `RequestStream` classes have to as well.
+- Coroutine handlers that do not wait need no other coroutine around them. Allocations for a request, with the client's
+  where it is one of ours: HTTP/2 with a plain function 1 → 0, with a coroutine 5 → 1; gRPC, unary 18 → 9;
+  `FetchClient` 11 → 5; ten events of an `SseStream`, read with `FetchClient`, 66 → 13. Numbers from macOS.
+- `AsyncFile::read_at()` does not need another thread for what the system has in memory, on any file system: 4 KB in
+  0.54 µs instead of 19 in a container (overlayfs), 1.1 instead of 4 to 5 on macOS. Reads of more than 256 KB always go
+  to a thread.
+- `TcpListener::local_address()`: which port the system has chosen.
+- Fixed: a reactor could be destroyed while the thread whose `post()` had led to its end was still in `post()`.
+- Fixed: the server crashed if an HTTP/2 client took a request back while its handler called `flush()` in another
+  thread. `ParsedUrl` accepted an IPv6 address with a zero byte and anything after it.
 
 ### Upgrading from 2.x
 

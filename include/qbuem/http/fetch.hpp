@@ -69,6 +69,7 @@ namespace detail {
 struct FetchStream {
   TcpStream tcp;
   std::unique_ptr<ITransport> tls; ///< If this is set, `tcp` is not.
+  std::string out;                 ///< Memory for the header of the next request.
   [[nodiscard]] bool is_quiet() const noexcept;
 };
 

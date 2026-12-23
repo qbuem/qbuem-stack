@@ -121,6 +121,24 @@ INSTANTIATE_TEST_SUITE_P(All, ReactorTest,
 
 // ─── Timers ──────────────────────────────────────────────────────────────────
 
+// What a thread posts may lead to the end of the reactor before that thread has left post().
+TEST_P(ReactorTest, MayEndAsSoonAsAPostHasRun) {
+  std::atomic<Reactor *> next{nullptr};
+  std::atomic<bool> over{false};
+  std::thread poster([&] {
+    while (!over)
+      if (Reactor *to = next.exchange(nullptr)) to->post([to] { to->stop(); });
+  });
+  for (int i = 0; i < 2000; ++i) {
+    const auto one = make_reactor(kind());
+    one->set_busy_poll(GetParam().busy);
+    next = one.get();
+    while (one->is_running()) (void)one->poll(i % 2 == 0 ? 1000 : 0);
+  }
+  over = true;
+  poster.join();
+}
+
 TEST_P(ReactorTest, TimerOfZeroRunsInTheNextRound) {
   bool fired = false;
   ASSERT_TRUE(r->register_timer(0, [&](int) { fired = true; }));

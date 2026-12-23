@@ -60,7 +60,7 @@ Result<ParsedUrl> ParsedUrl::parse(std::string_view url) {
     if (!port.empty() && port.front() != ':') return invalid();
     host = host.substr(1, close - 1);
     in6_addr a{};
-    if (host.size() > INET6_ADDRSTRLEN || ::inet_pton(AF_INET6, std::string(host).c_str(), &a) != 1) return invalid();
+    if (host.size() > INET6_ADDRSTRLEN || host.contains('\0') || ::inet_pton(AF_INET6, std::string(host).c_str(), &a) != 1) return invalid();
   } else {
     const size_t at = std::min(host.find(':'), host.size());
     port = host.substr(at);

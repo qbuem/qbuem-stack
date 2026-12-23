@@ -156,6 +156,15 @@ public:
 
   // ─── Accessors ──────────────────────────────────────────────────────────────
 
+  /** @brief Where it listens. After `bind()` to port 0 this tells which one the system has chosen. */
+  [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
+    sockaddr_storage a{};
+    socklen_t size = sizeof(a);
+    if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&a), &size) != 0)
+      return std::unexpected(std::error_code(errno, std::system_category()));
+    return SocketAddr::from_sockaddr(a);
+  }
+
   /**
    * @brief Returns the underlying file descriptor.
    * @returns The listen socket fd. -1 if invalid.

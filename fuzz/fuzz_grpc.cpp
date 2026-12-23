@@ -13,10 +13,11 @@ struct Parts : RequestStream {
   std::string_view rest;
   size_t cut;
   std::string part;
-  Task<std::string_view> read() override {
+  Step<std::string_view> read() override {
     part = rest.substr(0, cut);
     rest.remove_prefix(part.size());
-    co_return part;
+    if (part.size() % 2 == 0) return part;
+    return [](std::string_view p) -> Task<std::string_view> { co_return p; }(part); // it comes later
   }
   [[nodiscard]] bool is_complete() const noexcept override { return rest.empty(); }
 };

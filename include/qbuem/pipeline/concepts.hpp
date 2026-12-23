@@ -42,33 +42,9 @@ namespace qbuem {
 // StageStep
 // ---------------------------------------------------------------------------
 
-/**
- * @brief A `Result<Out>` that is there already, or a `Task` that will give it. `co_await` it for the result.
- *
- * What functions return that seldom have to wait: only then is there a coroutine. The work begins
- * with the call and not with the `co_await`.
- */
+/** @brief A `Result<Out>` that is there already, or a `Task` that will give it. */
 template <typename Out>
-class [[nodiscard]] StageStep {
-public:
-  StageStep(Result<Out> r) : state_(std::in_place_index<0>, std::move(r)) {} // NOLINT(google-explicit-constructor)
-  StageStep(Task<Result<Out>> t) : state_(std::in_place_index<1>, std::move(t)) {} // NOLINT(google-explicit-constructor)
-
-  bool await_ready() { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
-  auto await_suspend(std::coroutine_handle<> h) { return std::get<1>(state_).await_suspend(h); }
-  Result<Out> await_resume() {
-    return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
-  }
-
-  /** @brief For code that wants a Task. This allocates if the result is there already. */
-  operator Task<Result<Out>>() && { // NOLINT(google-explicit-constructor)
-    if (state_.index() == 1) return std::move(std::get<1>(state_));
-    return [](Result<Out> r) -> Task<Result<Out>> { co_return r; }(std::move(std::get<0>(state_)));
-  }
-
-private:
-  std::variant<Result<Out>, Task<Result<Out>>> state_;
-};
+using StageStep = Step<Result<Out>>;
 
 // ---------------------------------------------------------------------------
 // Action function concepts
@@ -125,7 +101,7 @@ struct StageOut<Task<Result<T>>> {
   static constexpr bool is_task = true;
 };
 template <typename T>
-struct StageOut<StageStep<T>> {
+struct StageOut<Step<Result<T>>> {
   using type = T;
   static constexpr bool is_task = true;
 };

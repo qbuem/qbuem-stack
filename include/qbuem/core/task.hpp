@@ -18,6 +18,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace qbuem {
 
@@ -67,10 +68,11 @@ namespace detail {
 struct TaskPromise {
   std::coroutine_handle<> continuation;
   std::exception_ptr captured;    ///< For whoever awaits the task.
-  const void *starter = nullptr;  ///< The thread in Task::await_suspend(), if that calls resume().
+  const void *starter = nullptr;  ///< The thread in start() or await_suspend(), if that calls resume().
   enum class Meet : uint8_t { Nobody, First, Nested };
   std::atomic<Meet> meet{Meet::Nobody};
-  bool started = false; ///< By resume() or an await: must not happen twice.
+  bool started = false; ///< By resume(), start() or an await: must not happen twice.
+  bool ahead = false;   ///< By start(), and not awaited so far.
   bool detached = false;
   bool capture = false; ///< See Task::capture_exceptions().
 
@@ -85,11 +87,11 @@ struct TaskPromise {
     template <typename Promise>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> h) noexcept {
       TaskPromise &p = h.promise();
-      if (!p.continuation) {
+      if (p.starter == nullptr) {
+        if (p.continuation) return p.continuation;
         if (p.detached) h.destroy();
         return std::noop_coroutine();
       }
-      if (p.starter == nullptr) return p.continuation;
       if (p.starter == this_thread()) {
         // Either it has never been away from the thread, which is still in await_suspend() ...
         if (p.meet.load(std::memory_order_relaxed) == Meet::Nobody) {
@@ -171,6 +173,22 @@ struct [[nodiscard]] Task {
     return !handle.done();
   }
 
+  /**
+   * Run it up to the point where it has to wait. For callers that need no coroutine of their own if
+   * it does not. @returns True if it has finished; else `co_await` it next, before this thread does
+   * anything else. It may be running in another thread by then. An exception is kept until then.
+   */
+  bool start() const { // NOLINT(modernize-use-nodiscard)
+    using Meet = detail::TaskPromise::Meet;
+    if (!handle) return true;
+    auto &p = handle.promise();
+    if (std::exchange(p.started, true)) return handle.done();
+    p.capture = p.ahead = true;
+    p.starter = detail::this_thread();
+    handle.resume();
+    return p.meet.load(std::memory_order_acquire) != Meet::Nobody;
+  }
+
   /// Give up the ownership. The coroutine destroys itself when it ends.
   void detach() noexcept {
     if (!handle) return;
@@ -184,11 +202,16 @@ struct [[nodiscard]] Task {
     if (handle) handle.promise().capture = true;
   }
 
-  [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
+  [[nodiscard]] bool await_ready() const noexcept {
+    if (!handle) return true;
+    const auto &p = handle.promise(); // done() cannot be asked while another thread may be in it
+    return p.ahead ? p.meet.load(std::memory_order_acquire) != detail::TaskPromise::Meet::Nobody : handle.done();
+  }
 
 #if defined(__clang__)
   [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) const noexcept {
     handle.promise().continuation = awaiting;
+    if (handle.promise().ahead) return meet() ? std::noop_coroutine() : awaiting;
     if (std::exchange(handle.promise().started, true)) return std::noop_coroutine(); // it is under way
     return handle;
   }
@@ -200,6 +223,7 @@ struct [[nodiscard]] Task {
     using Meet = detail::TaskPromise::Meet;
     auto &p = handle.promise();
     p.continuation = awaiting;
+    if (p.ahead) return meet();
     if (std::exchange(p.started, true)) return true; // it is under way
     p.starter = detail::this_thread();
     handle.resume();
@@ -220,9 +244,71 @@ struct [[nodiscard]] Task {
   }
 
 private:
+  /// After start(): false if it has finished in the meantime.
+  bool meet() const noexcept {
+    using Meet = detail::TaskPromise::Meet;
+    auto &p = handle.promise();
+    p.ahead = false; // not read by the coroutine
+    return p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody;
+  }
   void reset() noexcept {
     if (handle && !handle.promise().detached) handle.destroy();
   }
+};
+
+/**
+ * @brief A `T` that is there already, or a `Task` that will give it. `co_await` it, once.
+ *
+ * What functions return that seldom have to wait: only then is there a coroutine, and memory for
+ * it. The work begins with the call and not with the `co_await`, but only that brings it to an end.
+ * Turns into a `Task<T>` for code that wants one.
+ */
+template <typename T = void>
+class [[nodiscard]] Step {
+public:
+  using value_type = T;
+
+  /// From a `T`, or what turns into one.
+  template <typename U = T>
+    requires(std::is_convertible_v<U, T> && !std::is_same_v<std::remove_cvref_t<U>, Step> &&
+             !std::is_same_v<std::remove_cvref_t<U>, Task<T>>)
+  Step(U &&value) : state_(std::in_place_index<0>, std::forward<U>(value)) {} // NOLINT(google-explicit-constructor)
+  Step(Task<T> task) : state_(std::in_place_index<1>, std::move(task)) {} // NOLINT(google-explicit-constructor)
+
+  [[nodiscard]] bool await_ready() const { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
+  auto await_suspend(std::coroutine_handle<> h) { return std::get<1>(state_).await_suspend(h); }
+  T await_resume() {
+    return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
+  }
+
+  operator Task<T>() && { // NOLINT(google-explicit-constructor)
+    if (state_.index() == 1) return std::move(std::get<1>(state_));
+    return [](T value) -> Task<T> { co_return value; }(std::move(std::get<0>(state_)));
+  }
+
+private:
+  std::variant<T, Task<T>> state_;
+};
+
+template <>
+class [[nodiscard]] Step<void> {
+public:
+  using value_type = void;
+
+  Step() noexcept : task_(nullptr) {}
+  Step(Task<void> task) noexcept : task_(std::move(task)) {} // NOLINT(google-explicit-constructor)
+
+  [[nodiscard]] bool await_ready() const noexcept { return task_.await_ready(); }
+  auto await_suspend(std::coroutine_handle<> h) noexcept { return task_.await_suspend(h); }
+  void await_resume() { task_.await_resume(); }
+
+  operator Task<void>() && { // NOLINT(google-explicit-constructor)
+    if (task_.handle) return std::move(task_);
+    return []() -> Task<void> { co_return; }();
+  }
+
+private:
+  Task<void> task_;
 };
 
 } // namespace qbuem

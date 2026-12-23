@@ -103,7 +103,8 @@ public:
 
   /// The header is there. `s.complete`: and there is no body.
   virtual void on_header(Http2Stream &s) = 0;
-  /// Part of the body. Call Http2Session::consumed() when there is room for more.
+  /// Part of the body, the last one if `s.complete`. Call Http2Session::consumed() when there is
+  /// room for more.
   virtual void on_data(Http2Stream &s, std::span<const uint8_t> data) = 0;
   /// The end of the body.
   virtual void on_complete(Http2Stream &s) = 0;

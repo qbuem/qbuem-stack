@@ -52,7 +52,9 @@ public:
   ResponseStream &operator=(const ResponseStream &) = delete;
   virtual ~ResponseStream() = default;
   /// @returns False if the client is gone. The bytes stay valid until then.
-  virtual Task<bool> send(const Part &part) = 0;
+  virtual Step<bool> send(Part part) = 0;
+  /// False if the client is known to be gone. From any thread.
+  [[nodiscard]] virtual bool is_open() const noexcept { return true; }
 };
 
 /**
@@ -262,16 +264,18 @@ public:
    *
    * Returns when the kernel has taken it all. If the client does not take anything for the
    * write timeout of the App, the connection is given up; is_stream_open() is false then.
+   *
+   * What another coroutine flushes meanwhile is sent after that, by this one.
    */
-  Task<void> flush();
+  Step<void> flush();
   /// flush(), and the end of the response. Happens by itself when the handler returns.
-  Task<void> flush_end();
+  Step<void> flush_end();
 
   /// Part of the response has been sent: status and header cannot be changed any more.
   [[nodiscard]] bool is_streamed() const noexcept { return streamed_; }
   [[nodiscard]] bool is_stream_ended() const noexcept { return stream_ended_; }
   /// flush() can send something. A loop that streams should end when this is false: the client is gone.
-  [[nodiscard]] bool is_stream_open() const noexcept { return stream_ != nullptr; }
+  [[nodiscard]] bool is_stream_open() const noexcept { return stream_ != nullptr && stream_->is_open(); }
   [[nodiscard]] std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
 
   /// For connections: false if the protocol has no chunks (HTTP/1.0) or its own framing. chunk()
@@ -312,11 +316,27 @@ private:
   std::string chunk_buf_;   // encoded chunked body (framing included)
 
   ResponseStream *stream_ = nullptr;
+  std::string part_;         // what is being sent
+  bool sending_ = false;     // and that is not finished
+  bool flush_again_ = false; // somebody wanted to send meanwhile
+  bool end_again_ = false;
   bool        streamed_      = false;
   bool        stream_ended_  = false;
   std::size_t streamed_bytes_ = 0;
 
-  Task<void> send_part(bool end);
+  struct Sending { // one part; given up if it ends before finish()
+    Response *response;
+    explicit Sending(Response *r) noexcept : response(r) {}
+    Sending(Sending &&o) noexcept : response(std::exchange(o.response, nullptr)) {}
+    Sending(const Sending &) = delete;
+    Sending &operator=(const Sending &) = delete;
+    Sending &operator=(Sending &&) = delete;
+    ~Sending() { if (response != nullptr) response->sending_given_up(); }
+  };
+  Step<void> send_part(bool end);
+  static Task<void> wait_for_part(Sending sending, Step<bool> step, bool end);
+  void part_sent(bool ok, bool end) noexcept;
+  void sending_given_up() noexcept;
 
   std::string trailers_; // fields sent after the last chunk (RFC 9110 §6.5), like fields_
 };

@@ -120,7 +120,7 @@ public:
   RequestStream &operator=(const RequestStream &) = delete;
   virtual ~RequestStream() = default;
 
-  virtual Task<std::string_view> read() = 0;
+  virtual Step<std::string_view> read() = 0;
   [[nodiscard]] virtual bool is_complete() const noexcept = 0;
 };
 
@@ -155,9 +155,9 @@ public:
    * is empty unless everything has come at once, and the client can send only as much as is read.
    * The size is not limited, count it yourself. Everywhere else this gives the whole body at once.
    */
-  Task<std::string_view> read() const {
-    if (stream_ != nullptr) co_return co_await stream_->read();
-    co_return std::exchange(body_read_, true) ? std::string_view{} : body_;
+  Step<std::string_view> read() const {
+    if (stream_ != nullptr) return stream_->read();
+    return std::exchange(body_read_, true) ? std::string_view{} : body_;
   }
 
   /** @brief After `read()` gave nothing: whether that was the end, and not a broken connection. */
