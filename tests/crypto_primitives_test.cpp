@@ -1092,6 +1092,7 @@ TEST(CryptoAcceleration, Base64OfEveryLengthAndEveryBadCharacter) {
     const std::string good = base64_encode(std::span<const uint8_t>(data.data(), 150));
     for (size_t at = 0; at < good.size(); ++at) {
         for (int c = 0; c < 256; ++c) {
+            if (c == '=' && at + 1 == good.size()) continue; // padding, right if the bits before it are 0
             std::string bad = good;
             bad[at] = static_cast<char>(c);
             ASSERT_EQ(base64_decode(bad).has_value(), kAlphabet.find(static_cast<char>(c)) != std::string_view::npos) << at << ' ' << c;

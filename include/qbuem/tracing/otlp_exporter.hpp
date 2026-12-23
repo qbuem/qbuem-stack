@@ -193,15 +193,16 @@ public:
 
 private:
   void run() {
+    bool failed = false; // then the full time, however much waits
     std::unique_lock lock(mutex_);
-    while (!stop_) {
+    for (;;) {
+      wake_.wait_for(lock, cfg_.flush_interval, [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
+      if (stop_) return;
       const uint64_t before = failures_.load(std::memory_order_relaxed);
       lock.unlock();
       flush();
       lock.lock();
-      // After a failure the full time, however much waits.
-      const bool failed = failures_.load(std::memory_order_relaxed) != before;
-      wake_.wait_for(lock, cfg_.flush_interval, [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
+      failed = failures_.load(std::memory_order_relaxed) != before;
     }
   }
 
