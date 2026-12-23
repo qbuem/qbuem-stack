@@ -237,6 +237,10 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - HTTP/1.1 with 64 connections 134,000 → 384,000 requests/s, one connection p50 7.8 → 3.2 µs, 17 → 0 allocations
 - Shared memory, waking a receiver: 3022 → 40 µs
 - AES-128-GCM on Apple silicon: 14 MB/s → 7.3 GB/s
+- One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
+- Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
+- `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- Bitmaps look at eight cells at a time: a box of 16×16 is counted in 23 instead of 57 ns
 - Slower than before: `try_send()` with `try_recv()` on one thread (3.7 → 6.6 ns), channels between two threads
   that never pause (11–13 → 23–27 ns), `SmartCache` with one thread (17–22 → 24 ns), numbers from `ConfigManager`
   (5.6 → 9.3 ns). The old versions were quicker because they lacked a check or had a race.

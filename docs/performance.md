@@ -68,9 +68,9 @@ the time, and of the allocations where it is one of ours (marked with *):
 | gRPC, unary | 4.0 / 4.6 µs | 28 / 43 µs | 11–32 / 60 µs | 4 |
 | gRPC, 10 messages from the server | 4.7 / 8.8 µs | | | 4 |
 | gRPC, 10 messages from the client | 4.5 / 11 µs | | | 12 |
-| `FetchClient`, HTTP/1.1 * | 5.0 / 10 µs | 31 / 41 µs | 4.5 / 9.4 µs | 8 |
-| `FetchClient`, 64 KiB to an `app.stream()` handler * | 13 / 19 µs | | | 13 |
-| `SseStream`, 10 events, read with `FetchClient` * | 17 / 24 µs | 42 / 59 µs | 15 / 23 µs | 16 |
+| `FetchClient`, HTTP/1.1 * | 4.8 / 5.3 µs | 31 / 41 µs | 4.5 / 9.4 µs | 4 |
+| `FetchClient`, 64 KiB to an `app.stream()` handler * | 12 / 16 µs | | | 9 |
+| `SseStream`, 10 events, read with `FetchClient` * | 17 / 23 µs | 42 / 59 µs | 15 / 23 µs | 9 |
 
 Where only the server is busy, the sleeping client is what takes the time in the third column.
 
@@ -82,14 +82,23 @@ Where only the server is busy, the sleeping client is what takes the time in the
 | :-- | --: | --: | --: |
 | `AcceptLoop`, a frame of 64 bytes there and back | 2.8 µs | 5.8 µs | 0 |
 | connect, accept, one byte, close, both sides ours | 9.6 µs | 19 µs | 2 |
-| `FetchClient`, a new connection for each request | 17 µs | 26 µs | 18 |
+| `FetchClient`, a new connection for each request | 15 µs | 24 µs | 13 |
 | 1 MiB into a socket: `zero_copy::sendfile()` | 74 µs | 178 µs | 1 |
 | `AsyncFile::read_at()` and `write_all()` | 106 µs | 317 µs | 1 |
 | `write_all()`, from memory | 38 µs | 198 µs | 1 |
 | `zero_copy::send_zerocopy()` | 97 µs | 113 µs | 1 |
+| `UdpSocket`, 32 datagrams there, one at a time | 25 µs | 40 µs | 1 |
+| the same with `send_batch()` and `recv_batch()` | 16 µs | 33 µs | 1 |
+| `UnixSocket`, hand over an open file | 0.7 µs | 0.9 µs | 2 |
+| 64 KB from a socket into another: `zero_copy::splice()` | 5.5 µs | 15 µs | 3 |
+| the same with `read()` and `write()` | 8.4 µs | 22 µs | 2 |
+| 1 KB: `zero_copy::splice()` | 1.0 µs | 1.2 µs | 3 |
+| the same with `read()` and `write()` | 0.9 µs | 1.0 µs | 2 |
 | an HTTP request | 3.1 µs | 5.8 µs | 0 |
 | the same with `make_trace_middleware()`, not recorded | 3.4 µs | 5.4 µs | 0 |
 | the same, recorded | 3.7 µs | 4.9 µs | 1 |
+
+The rows from `UdpSocket` to 1 KB are from `bench/bench_parts`, both ends in one thread.
 
 `send_zerocopy()` is slower here: on loopback the kernel copies after all. It is for large pieces over a network card.
 
@@ -120,7 +129,7 @@ same CPU, Linux with epoll. Medians of three runs. TLS 1.3, a P-256 certificate.
 | 64 bytes there and back | 5.7 µs | 10 µs | 6, of which 4 are OpenSSL's |
 | 4 KiB there and back | 9.3 µs | 13 µs | 6 |
 | 64 KiB there and back | 75 µs | 83 µs | 18 |
-| `FetchClient`, https, a kept connection | 7.8 µs | 14 µs | 16 |
+| `FetchClient`, https, a kept connection | 7.3 µs | 8.6 µs | 9 |
 | connect, continue a session, 64 bytes, close | 406 µs | 484 µs | 684 |
 | the same with a new session (`resume = false`) | 611 µs | 756 µs | 1600 |
 
@@ -208,6 +217,7 @@ If something has to wait, a coroutine is allocated, and waking up costs what the
 | HMAC-SHA-256 of 64 bytes, prepared key | 91 ns | 95 ns |
 | RS256 token, 2048 bits, `Rs256JwtVerifier::verify()` | 25 µs | 22 µs |
 | HS256 token, `verify_jwt_hs256()` | 0.17 µs | 0.19 µs |
+| `verify_password()`, 600,000 rounds, slow on purpose | 37 ms | 47 ms |
 
 OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 for ChaCha20-Poly1305,
 2.4 for SHA-256, 14 µs for RSA. The code here exists so that no library is needed, not because it is faster.
@@ -218,8 +228,10 @@ OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 fo
 | :-- | --: | --: |
 | Parse a request of 74 bytes | 101 ns | 116 ns |
 | Parse one with 13 headers | 337 ns | 298 ns |
-| Find a route, literal | 55 ns | 44 ns |
-| Find a route with one parameter | 117 ns | 72 ns |
+| Find a route, literal, reading the clock included | 55 ns | 44 ns |
+| Find a route with one parameter, the same | 117 ns | 72 ns |
+| `GridBitset`: count in a box of 8×8 | 6.9 ns | |
+| `GridBitset`: is a circle of radius 20 empty? | 271 ns | |
 | `Arena`, 64 bytes | 3.2 ns | 3.1 ns |
 | `malloc` and `free`, 64 bytes | 7.5 ns | 13.5 ns |
 | `SmartCache::get`, 1 thread / each of 4 threads | | 24 / 25 ns |
