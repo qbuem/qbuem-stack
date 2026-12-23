@@ -21,6 +21,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fstream>
+
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 #include <qbuem/http/router.hpp>

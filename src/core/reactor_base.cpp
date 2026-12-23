@@ -417,7 +417,12 @@ Result<int> ReactorBase::poll(int timeout_ms) {
       }
     }
     n += dispatch_events();
-    n += run_posted();
+    // What these post in turn comes next, without asking the kernel in between, but not for ever.
+    for (int round = 0; round < 16; ++round) {
+      const int ran = run_posted();
+      n += ran;
+      if (ran == 0) break;
+    }
     n += run_timers();
     const bool interrupted = interrupted_.exchange(false, std::memory_order_acq_rel);
     n += run_signals();

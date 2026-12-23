@@ -31,12 +31,12 @@ private:
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
   int wait(int64_t timeout_ns) override;
   void wake() noexcept override;
-  void add(const struct kevent &e) noexcept;
+  void add(const kevent64_s &e) noexcept;
 
   int kq_ = -1;
   bool timeout_now_ = false; // a change failed: do not wait
-  std::vector<struct kevent> changes_;
-  std::array<struct kevent, kMaxEvents> buffer_;
+  std::vector<kevent64_s> changes_;
+  std::array<kevent64_s, kMaxEvents> buffer_;
 };
 
 } // namespace qbuem

@@ -152,6 +152,11 @@ add_executable(qbuem_server_e2e_tests server_e2e_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_server_e2e_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_server_e2e_tests COMMAND qbuem_server_e2e_tests)
 
+# ── Channels, pools and the hash map, used by several threads ─────────────────
+add_executable(qbuem_concurrent_tests concurrent_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_concurrent_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_concurrent_tests COMMAND qbuem_concurrent_tests)
+
 # ── AcceptLoop and Task ───────────────────────────────────────────────────────
 add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_accept_loop_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
@@ -289,7 +294,7 @@ target_link_libraries(qbuem_pipeline_ipc_tests
 )
 
 # ── Expanded coverage (2026-06-14): net loopback, JWT verify+tamper, router,
-#    buf pools (GenerationPool/LockFreeHashMap/simd_erasure), io buffers,
+#    buf pools (GenerationPool/ConcurrentHashMap/simd_erasure), io buffers,
 #    content-type/body-encoder middleware. Authored + self-verified. ──────────
 add_executable(qbuem_coverage_tests
     net_loopback_test.cpp

@@ -7,7 +7,7 @@
  *   [MicroTicker @ 100 µs]
  *       │
  *       ├─ tick A: ingest incoming price updates from SimFeed
- *       │          └─ LockFreeHashMap<symbol_hash, OrderBook*>  O(1) lookup
+ *       │          └─ ConcurrentHashMap<symbol_hash, OrderBook*>  O(1) lookup
  *       │
  *       └─ tick B: match best bid/ask in each active book
  *                  └─ IntrusiveList<Order> per price level        O(1) ops
@@ -17,7 +17,7 @@
  *
  * ## Performance Properties
  *   - Order insertion / cancellation: O(1), zero heap allocation.
- *   - Symbol lookup:                  O(1) wait-free (LockFreeHashMap).
+ *   - Symbol lookup:                  O(1) (ConcurrentHashMap).
  *   - Matching loop:                  O(filled orders) per tick.
  *   - All hot-path code satisfies Pillar 1-3 (Zero Latency/Copy/Alloc).
  *
@@ -46,7 +46,7 @@
 
 #include <qbuem/buf/generation_pool.hpp>
 #include <qbuem/buf/intrusive_list.hpp>
-#include <qbuem/buf/lock_free_hash_map.hpp>
+#include <qbuem/buf/concurrent_hash_map.hpp>
 #include <qbuem/core/micro_ticker.hpp>
 
 #include <algorithm>
@@ -350,7 +350,7 @@ int main() {
     std::array<OrderBook, kNumSymbols> books;
 
     // Symbol hash map: symbol_hash → symbol index (wait-free O(1) lookup).
-    qbuem::LockFreeHashMap<uint64_t, uint32_t> symbol_map(64);
+    qbuem::ConcurrentHashMap<uint64_t, uint32_t> symbol_map(64);
     for (size_t i = 0; i < kNumSymbols; ++i)
         (void)symbol_map.put(symbol_hash(kSymbols[i]), static_cast<uint32_t>(i));
 
@@ -459,7 +459,7 @@ int main() {
     std::println("=== Zero-Allocation Properties ===");
     std::println("  Order pool (GenerationPool<Order>): {} slots, 0 malloc calls on hot path",
                  kPoolSize);
-    std::println("  LockFreeHashMap: O(1) wait-free symbol lookup");
+    std::println("  ConcurrentHashMap: O(1) symbol lookup");
     std::println("  IntrusiveList<Order>: O(1) insert/remove per price level");
     std::println("  MicroTicker @ 100 µs: <5 µs jitter vs. ±500 µs for poll()");
     return 0;

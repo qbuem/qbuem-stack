@@ -9,9 +9,8 @@
 namespace qbuem {
 
 namespace {
-void *tag(int fd, uint32_t generation) noexcept {
-  static_assert(sizeof(void *) == 8);
-  return reinterpret_cast<void *>(uint64_t{generation} << 32 | static_cast<uint32_t>(fd)); // NOLINT
+uint64_t tag(int fd, uint32_t generation) noexcept {
+  return uint64_t{generation} << 32 | static_cast<uint32_t>(fd);
 }
 short filter_of(bool read) noexcept { return read ? EVFILT_READ : EVFILT_WRITE; }
 } // namespace
@@ -19,9 +18,9 @@ short filter_of(bool read) noexcept { return read ? EVFILT_READ : EVFILT_WRITE; 
 KqueueReactor::KqueueReactor() : ReactorBase(/*keeps_interest=*/true), kq_(kqueue()) {
   if (kq_ == -1) throw std::system_error(errno, std::system_category(), "kqueue");
   (void)fcntl(kq_, F_SETFD, FD_CLOEXEC);
-  struct kevent ev{};
-  EV_SET(&ev, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-  if (kevent(kq_, &ev, 1, nullptr, 0, nullptr) == -1) {
+  kevent64_s ev{};
+  EV_SET64(&ev, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0, 0, 0);
+  if (kevent64(kq_, &ev, 1, nullptr, 0, 0, nullptr) == -1) {
     const int e = errno;
     close(kq_);
     throw std::system_error(e, std::system_category(), "kevent");
@@ -35,22 +34,22 @@ KqueueReactor::~KqueueReactor() {
 }
 
 std::error_code KqueueReactor::arm(const Request &r, uint8_t & /*changed*/) {
-  struct kevent ev{};
-  EV_SET(&ev, r.fd, filter_of(r.side == kRead), EV_ADD | EV_CLEAR, 0, 0, tag(r.fd, r.generation));
+  kevent64_s ev{};
+  EV_SET64(&ev, r.fd, filter_of(r.side == kRead), EV_ADD | EV_CLEAR, 0, 0, tag(r.fd, r.generation), 0, 0);
   changes_.push_back(ev);
   return {};
 }
 
 void KqueueReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t /*generation*/) {
-  struct kevent ev{};
-  EV_SET(&ev, fd, filter_of(side == kRead), EV_DELETE, 0, 0, nullptr);
+  kevent64_s ev{};
+  EV_SET64(&ev, fd, filter_of(side == kRead), EV_DELETE, 0, 0, 0, 0, 0);
   changes_.push_back(ev);
 }
 
-void KqueueReactor::add(const struct kevent &e) noexcept {
-  if (e.udata == nullptr) return; // a wake-up, or a deletion
+void KqueueReactor::add(const kevent64_s &e) noexcept {
+  if (e.udata == 0) return; // a wake-up, or a deletion
   if ((e.flags & EV_ERROR) != 0 && e.data == 0) return;
-  const auto t = reinterpret_cast<uint64_t>(e.udata); // NOLINT
+  const uint64_t t = e.udata;
   add_event({.fd = static_cast<int>(static_cast<uint32_t>(t)),
              .generation = static_cast<uint32_t>(t >> 32),
              .sides = e.filter == EVFILT_READ ? kRead : kWrite,
@@ -62,12 +61,12 @@ int KqueueReactor::wait(int64_t timeout_ns) {
   // Failed changes come back as events. Without room for them the kernel would skip the rest.
   const auto apply_first = [this](size_t n) {
     for (size_t i = 0; i < n; ++i) changes_[i].flags |= EV_RECEIPT;
-    const int got = kevent(kq_, changes_.data(), static_cast<int>(n), buffer_.data(), static_cast<int>(n), nullptr);
+    const int got = kevent64(kq_, changes_.data(), static_cast<int>(n), buffer_.data(), static_cast<int>(n), 0, nullptr);
     for (int i = 0; i < got; ++i) {
       if (buffer_[static_cast<size_t>(i)].data == 0) continue;
-      const struct kevent &e = buffer_[static_cast<size_t>(i)];
-      if (e.udata == nullptr) continue;
-      const auto t = reinterpret_cast<uint64_t>(e.udata); // NOLINT
+      const kevent64_s &e = buffer_[static_cast<size_t>(i)];
+      if (e.udata == 0) continue;
+      const uint64_t t = e.udata;
       inject_event({.fd = static_cast<int>(static_cast<uint32_t>(t)),
                     .generation = static_cast<uint32_t>(t >> 32),
                     .sides = e.filter == EVFILT_READ ? kRead : kWrite,
@@ -85,8 +84,10 @@ int KqueueReactor::wait(int64_t timeout_ns) {
     ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000);
     ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000);
   }
-  const int n = kevent(kq_, changes_.data(), static_cast<int>(changes_.size()), buffer_.data(),
-                       static_cast<int>(kMaxEvents), timeout_ns < 0 ? nullptr : &ts);
+  // Without the flag a call with a timeout of zero gives the processor away: 12 us instead of 0.2.
+  const int n = kevent64(kq_, changes_.data(), static_cast<int>(changes_.size()), buffer_.data(),
+                         static_cast<int>(kMaxEvents), timeout_ns == 0 ? KEVENT_FLAG_IMMEDIATE : 0,
+                         timeout_ns < 0 ? nullptr : &ts);
   const int e = errno;
   changes_.clear(); // applied even if the wait was interrupted
   if (n < 0) return e;
@@ -95,9 +96,9 @@ int KqueueReactor::wait(int64_t timeout_ns) {
 }
 
 void KqueueReactor::wake() noexcept {
-  struct kevent ev{};
-  EV_SET(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
-  kevent(kq_, &ev, 1, nullptr, 0, nullptr);
+  kevent64_s ev{};
+  EV_SET64(&ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0, 0, 0);
+  kevent64(kq_, &ev, 1, nullptr, 0, 0, nullptr);
 }
 
 } // namespace qbuem

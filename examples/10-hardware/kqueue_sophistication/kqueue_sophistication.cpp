@@ -1,5 +1,5 @@
 #include <qbuem/core/kqueue_reactor.hpp>
-#include <qbuem/buf/kqueue_buffer_pool.hpp>
+#include <qbuem/io/buffer_pool.hpp>
 #include <qbuem/compat/print.hpp>
 #include <chrono>
 #include <unistd.h>
@@ -14,7 +14,7 @@ int main() {
     std::println("--- qbuem-stack kqueue Sophistication Demo ---");
 
     qbuem::KqueueReactor reactor;
-    qbuem::KqueueBufferPool pool(4096, 64);
+    qbuem::BufferPool<4096, 16> pool;
 
     // 1. Demonstrate Multi-event Batching & Pointer-direct Dispatch
     std::array<int, 2> pipe_fds;
@@ -28,16 +28,15 @@ int main() {
         auto diff = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
         std::println("[Event] Received data on fd {} in {}us", fd, diff.count());
 
-        // Use User-space Buffer Ring
-        auto buf = pool.acquire();
-        if (buf.addr) {
-            ssize_t n = read(fd, buf.addr, buf.len);
+        // A buffer from the pool
+        if (auto *buf = pool.acquire()) {
+            ssize_t n = read(fd, buf->data, sizeof(buf->data));
             if (n > 0) {
-                std::println("[Buffer] Read {} bytes into buffer ID {}", n, buf.bid);
+                std::println("[Buffer] Read {} bytes, {} buffers left", n, pool.available());
                 std::println("[Buffer] Content: {}",
-                             std::string(static_cast<char*>(buf.addr), static_cast<size_t>(n)));
+                             std::string(reinterpret_cast<char*>(buf->data), static_cast<size_t>(n)));
             }
-            pool.release(buf.bid);
+            buf->release();
         }
 
         reactor.stop();

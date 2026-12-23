@@ -86,7 +86,7 @@ add_executable(numa_hugepages_example
     03-memory/numa_hugepages/numa_hugepages_example.cpp)
 target_link_libraries(numa_hugepages_example PRIVATE qbuem-stack::qbuem)
 
-# LockFree Bench: LockFreeHashMap vs mutex+map, IntrusiveList vs list, GenerationPool vs shared_ptr
+# LockFree Bench: ConcurrentHashMap vs mutex+map, IntrusiveList vs list, GenerationPool vs shared_ptr
 add_executable(lockfree_bench
     03-memory/lockfree_bench/lockfree_bench.cpp)
 target_link_libraries(lockfree_bench PRIVATE qbuem-stack::qbuem)
@@ -242,7 +242,7 @@ add_executable(io_metrics_dashboard
     11-advanced-apps/io_metrics_dashboard/io_metrics_dashboard.cpp)
 target_link_libraries(io_metrics_dashboard PRIVATE qbuem-stack::qbuem)
 
-# HFT Matching Engine: LockFreeHashMap + IntrusiveList + GenerationPool + MicroTicker
+# HFT Matching Engine: ConcurrentHashMap + IntrusiveList + GenerationPool + MicroTicker
 add_executable(hft_matching
     11-advanced-apps/hft_matching/hft_matching.cpp)
 target_link_libraries(hft_matching PRIVATE qbuem-stack::qbuem)

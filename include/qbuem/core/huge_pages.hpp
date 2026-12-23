@@ -94,9 +94,9 @@ public:
    * @throws std::bad_alloc if mmap or new allocation fails completely.
    */
   HugeBufferPool() {
-    base_ = map_memory();
     // Add all buffer slots to the free-list.
     free_list_.reserve(Count);
+    base_ = map_memory();
     for (std::size_t i = 0; i < Count; ++i) {
       free_list_.push_back(base_ + i * N);
     }
@@ -114,7 +114,7 @@ public:
   ~HugeBufferPool() noexcept {
     if (base_ == nullptr) return;
 #if defined(__linux__)
-    ::munmap(base_, N * Count);
+    ::munmap(base_, kMapped);
 #else
     delete[] base_;
 #endif
@@ -204,45 +204,27 @@ private:
    * @throws std::bad_alloc if all allocation attempts fail.
    */
   static std::byte *map_memory() {
-    static constexpr std::size_t kTotalBytes = N * Count;
-
 #if defined(__linux__)
-    // First attempt: MAP_HUGETLB (huge pages)
-    void *ptr = ::mmap(
-        nullptr,
-        kTotalBytes,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
-        -1,
-        0);
-
-    if (ptr != MAP_FAILED) {
-      return static_cast<std::byte *>(ptr);
+    // munmap of huge pages fails unless the length is a multiple of their size.
+    if constexpr (kMapped % kHugePage == 0) {
+      void *p = ::mmap(nullptr, kMapped, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT), -1, 0);
+      if (p != MAP_FAILED) return static_cast<std::byte *>(p);
     }
-
-    // MAP_HUGETLB is purely a TLB optimization: on ANY failure fall back to
-    // ordinary anonymous pages. Huge-page mmap can fail with ENOMEM/EPERM (no
-    // pages reserved / no privilege) but also EINVAL or EOPNOTSUPP (hugetlbfs
-    // unavailable, e.g. inside containers) — correctness must never depend on
-    // huge-page support, so fall back regardless of errno.
-    ptr = ::mmap(
-        nullptr,
-        kTotalBytes,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0);
-
-    if (ptr != MAP_FAILED) {
-      return static_cast<std::byte *>(ptr);
-    }
-
-    throw std::bad_alloc{};
+    // None reserved, not allowed or not supported: ordinary pages, which the kernel may join.
+    void *p = ::mmap(nullptr, kMapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) throw std::bad_alloc{};
+    (void)::madvise(p, kMapped, MADV_HUGEPAGE);
+    return static_cast<std::byte *>(p);
 #else
-    // Non-Linux: new[] fallback
-    return new std::byte[kTotalBytes];
+    return new std::byte[kMapped];
 #endif
   }
+
+  static constexpr std::size_t kHugePage = std::size_t{2} << 20;
+  /// Rounded up to whole huge pages if that wastes little.
+  static constexpr std::size_t kMapped =
+      N * Count >= 4 * kHugePage ? (N * Count + kHugePage - 1) / kHugePage * kHugePage : N * Count;
 
   /** @brief Start pointer of the memory allocated via mmap (or new[]). */
   std::byte *base_ = nullptr;
