@@ -69,6 +69,12 @@ seal_easy(const AeadKey& key, std::span<const uint8_t> plaintext,
   return out;
 }
 
+/** @brief The same for text. */
+[[nodiscard]] inline Result<std::vector<uint8_t>> seal_easy(const AeadKey& key, std::string_view plaintext,
+                                                            std::string_view aad = {}) {
+  return seal_easy(key, detail::bytes(plaintext), detail::bytes(aad));
+}
+
 /**
  * @brief Verify + decrypt a buffer produced by seal_easy().
  *

@@ -169,3 +169,14 @@ TEST(ThrottleAction, TryPushAndInput) {
     EXPECT_TRUE(action.try_push(1));
     EXPECT_EQ(action.input()->size_approx(), 1u);
 }
+
+// ─── Every kind of stage function is accepted ────────────────────────────────
+
+TEST(ScatterGatherAction, TakesAFunctionOfTheItemOnly) {
+    ScatterGatherAction<int, int, int, int> action(
+        [](int n) -> std::vector<int> { return {n}; },
+        [](int x) -> Task<Result<int>> { co_return x; },
+        [](int, std::vector<int> v) -> int { return v.empty() ? 0 : v[0]; }
+    );
+    EXPECT_NE(action.input(), nullptr);
+}

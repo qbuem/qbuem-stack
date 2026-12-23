@@ -77,6 +77,34 @@ MatchResult run_match(const Router& r, Method m, std::string_view path,
 
 } // namespace
 
+// ─── What can be a handler ────────────────────────────────────────────────────
+
+// Before, `std::function<void(...)>` also took a coroutine: which of the two was meant was ambiguous.
+TEST(RouterTest, FunctionsBecomeTheKindOfHandlerTheyAre) {
+    auto plain = [](const Request&, Response& res) { res.status(201); };
+    auto coroutine = [](const Request&, Response& res) -> Task<void> {
+        res.status(202);
+        co_return;
+    };
+    EXPECT_TRUE(std::holds_alternative<Handler>(make_handler(plain)));
+    EXPECT_TRUE(std::holds_alternative<AsyncHandler>(make_handler(coroutine)));
+
+    Router r;
+    r.add_route(Method::Get, "/plain", plain);
+    r.add_route(Method::Get, "/coroutine", coroutine);
+    r.add_route(Method::Post, "/stream", StreamHandler{coroutine});
+    std::unordered_map<std::string, std::string> params;
+    EXPECT_EQ(run_match(r, Method::Get, "/plain", params).status, 201);
+    HandlerVariant h = r.match(Method::Get, "/coroutine", params);
+    ASSERT_TRUE(std::holds_alternative<AsyncHandler>(h));
+    Request req;
+    Response res;
+    auto task = std::get<AsyncHandler>(h)(req, res);
+    task.resume();
+    EXPECT_EQ(res.status_code(), 202);
+    EXPECT_TRUE(r.has_stream_handlers());
+}
+
 // ─── Static route hit ─────────────────────────────────────────────────────────
 
 TEST(RouterTest, StaticRouteHitInvokesCorrectHandler) {

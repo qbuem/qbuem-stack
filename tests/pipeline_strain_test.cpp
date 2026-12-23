@@ -7,6 +7,7 @@
 #include <qbuem/pipeline/batch_action.hpp>
 #include <qbuem/pipeline/canary.hpp>
 #include <qbuem/pipeline/circuit_breaker.hpp>
+#include <qbuem/pipeline/dead_letter.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
 #include <qbuem/pipeline/dynamic_router.hpp>
 #include <qbuem/pipeline/event_actions.hpp>
@@ -716,6 +717,33 @@ TEST(PipelineStrain, RetryWaitsWithinLimits) {
   ASSERT_TRUE(t.run([&]() -> Task<void> { EXPECT_FALSE(co_await r(1, ActionEnv{})); }));
   EXPECT_EQ(tries, 100);
   EXPECT_GE(Clock::now() - began, 95ms);
+}
+
+// What can be a stage can also be retried, guarded and have a dead letter queue.
+TEST(PipelineStrain, WrappersTakeEveryKindOfStageFunction) {
+  Threads t(1);
+  auto item_only = [](int x) -> Task<Result<int>> { co_return x + 1; };
+  auto with_stop = [](int x, std::stop_token) -> Task<Result<int>> { co_return x + 2; };
+  auto with_env = [](int x, ActionEnv) -> Task<Result<int>> { co_return x + 3; };
+  auto sum_of = [&](auto make) -> Task<int> {
+    auto a = make(item_only);
+    auto b = make(with_stop);
+    auto c = make(with_env);
+    const auto ra = co_await a(0, ActionEnv{});
+    const auto rb = co_await b(0, ActionEnv{});
+    const auto rc = co_await c(0, ActionEnv{});
+    co_return ra.value_or(100) + rb.value_or(100) + rc.value_or(100);
+  };
+  ASSERT_TRUE(t.run([&]() -> Task<void> {
+    EXPECT_EQ(co_await sum_of([](auto fn) { return RetryAction<int, int>(fn); }), 6);
+    EXPECT_EQ(co_await sum_of([](auto fn) { return make_retry_action<int, int>(fn); }), 6);
+    EXPECT_EQ(co_await sum_of([](auto fn) {
+      return CircuitBreakerAction<int, int>(std::make_shared<CircuitBreaker>(), fn);
+    }), 6);
+    EXPECT_EQ(co_await sum_of([](auto fn) {
+      return DlqAction<int, int>(fn, std::make_shared<DeadLetterQueue<int>>());
+    }), 6);
+  }));
 }
 
 TEST(PipelineStrain, IdempotencyStoreForgetsTheOldest) {

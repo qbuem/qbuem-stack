@@ -10,6 +10,7 @@
  */
 
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/stream.hpp>
 
@@ -150,15 +151,16 @@ class ScatterGatherAction
 
 public:
   using ScatterFn = std::function<std::vector<SubIn>(In)>;
-  using ProcessFn = std::function<Task<Result<SubOut>>(SubIn, ActionEnv)>;
   using GatherFn = std::function<Out(In, std::vector<SubOut>)>; ///< The results have the order of the parts.
   using Config = ScatterGatherConfig;
 
-  ScatterGatherAction(ScatterFn scatter, ProcessFn process, GatherFn gather, Config cfg = {})
+  template <typename FnT>
+    requires ActionFn<FnT, SubIn, SubOut>
+  ScatterGatherAction(ScatterFn scatter, FnT process, GatherFn gather, Config cfg = {})
       : Handle(std::make_shared<State>()) {
     State &st = *this->state_;
     st.scatter = std::move(scatter);
-    st.process = std::move(process);
+    st.process = to_full_action_fn<FnT, SubIn, SubOut>(std::move(process));
     st.gather = std::move(gather);
     st.cfg = std::move(cfg);
     st.cfg.max_parallel = std::max<size_t>(st.cfg.max_parallel, 1);

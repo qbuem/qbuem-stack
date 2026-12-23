@@ -14,6 +14,8 @@
  * @ingroup qbuem_crypto
  */
 
+#include <qbuem/common.hpp>
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -54,8 +56,7 @@
 namespace qbuem::crypto {
 
 /** @brief A value, or the reason why there is none. */
-template <typename T>
-using Result = std::expected<T, std::error_code>;
+using qbuem::Result;
 
 namespace detail {
 

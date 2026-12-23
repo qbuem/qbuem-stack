@@ -7,11 +7,13 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -26,6 +28,21 @@ struct StreamHandler {
   AsyncHandler run;
 };
 using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler, StreamHandler>;
+
+/**
+ * @brief Any function as a handler: one that returns `void`, or a coroutine that returns `Task<void>`.
+ *
+ * `std::function<void(...)>` takes both, so the choice cannot be left to the variant.
+ */
+template <typename Fn>
+requires std::invocable<Fn &, const Request &, Response &>
+[[nodiscard]] HandlerVariant make_handler(Fn &&fn) {
+  using Returned = std::invoke_result_t<Fn &, const Request &, Response &>;
+  static_assert(std::is_void_v<Returned> || std::is_same_v<Returned, Task<void>>,
+                "a handler returns void or Task<void>: anything else would be lost");
+  if constexpr (std::is_void_v<Returned>) return Handler(std::forward<Fn>(fn));
+  else return AsyncHandler(std::forward<Fn>(fn));
+}
 
 /** @brief Synchronous middleware — returning false stops the chain. */
 using Middleware = std::function<bool(const Request &, Response &)>;
@@ -137,30 +154,15 @@ public:
   /** @brief Methods that have a handler for the path, as the value of `Allow`. Empty for none. */
   [[nodiscard]] std::string allowed_methods(std::string_view path) const;
 
-  /** @brief Callable overload — deduces Handler vs AsyncHandler from the callable's return type.
-   *
-   *  Resolves the libc++ variant conversion ambiguity when passing a capturing
-   *  lambda that returns Task<void>: the two std::function alternatives
-   *  (Handler and AsyncHandler) cannot be disambiguated by implicit conversion,
-   *  so this template selects the correct one explicitly.
-   *
-   *  The requires constraint excludes HandlerVariant itself to prevent infinite
-   *  recursion: without it, calling add_route(..., Handler{fn}) would match this
-   *  template (exact match) instead of the non-template overload (requires
-   *  implicit conversion), causing unbounded recursion.
-   */
-  template<typename Fn>
-  requires (!std::is_same_v<std::decay_t<Fn>, HandlerVariant>)
-  void add_route(Method method, std::string_view path, Fn&& fn) {
-    HandlerVariant hv;
-    if constexpr (std::is_same_v<std::decay_t<Fn>, StreamHandler>) {
-      hv = std::forward<Fn>(fn);
-    } else if constexpr (std::is_invocable_r_v<Task<void>, Fn, const Request&, Response&>) {
-      hv = AsyncHandler{std::forward<Fn>(fn)};
-    } else {
-      hv = Handler{std::forward<Fn>(fn)};
-    }
-    add_route(method, path, std::move(hv));
+  void add_route(Method method, std::string_view path, StreamHandler handler) {
+    add_route(method, path, HandlerVariant(std::move(handler)));
+  }
+
+  /** @brief The same with a function, see `make_handler()`. */
+  template <typename Fn>
+  requires std::invocable<Fn &, const Request &, Response &>
+  void add_route(Method method, std::string_view path, Fn &&fn) {
+    add_route(method, path, make_handler(std::forward<Fn>(fn)));
   }
 
   /** @brief Add a synchronous middleware to the chain. */

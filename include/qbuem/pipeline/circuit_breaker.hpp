@@ -18,6 +18,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -149,7 +150,10 @@ class CircuitBreakerAction {
 public:
   using InnerFn = std::function<Task<Result<Out>>(In, ActionEnv)>;
 
-  CircuitBreakerAction(std::shared_ptr<CircuitBreaker> cb, InnerFn fn) : cb_(std::move(cb)), fn_(std::move(fn)) {}
+  template <typename FnT>
+    requires ActionFn<FnT, In, Out>
+  CircuitBreakerAction(std::shared_ptr<CircuitBreaker> cb, FnT fn)
+      : cb_(std::move(cb)), fn_(to_full_action_fn<FnT, In, Out>(std::move(fn))) {}
 
   Task<Result<Out>> operator()(In item, ActionEnv env) {
     if (!cb_->allow_request()) co_return unexpected(std::make_error_code(std::errc::connection_refused));

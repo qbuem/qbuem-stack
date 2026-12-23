@@ -19,6 +19,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -242,10 +243,12 @@ public:
      * @param dlq          Dead letter queue (shared pointer).
      * @param max_attempts Maximum number of attempts before sending to DLQ (default 3).
      */
-    DlqAction(InnerFn fn,
+    template <typename FnT>
+      requires ActionFn<FnT, In, Out>
+    DlqAction(FnT fn,
               std::shared_ptr<DeadLetterQueue<In>> dlq,
               size_t max_attempts = 3)
-        : fn_(std::move(fn))
+        : fn_(to_full_action_fn<FnT, In, Out>(std::move(fn)))
         , dlq_(std::move(dlq))
         , max_attempts_(max_attempts) {}
 

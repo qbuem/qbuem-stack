@@ -22,6 +22,7 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -70,11 +71,13 @@ public:
 
     /**
      * @brief Constructs a RetryAction.
-     * @param fn  Action function to wrap.
+     * @param fn  Any function that can be a stage.
      * @param cfg Retry policy configuration.
      */
-    RetryAction(InnerFn fn, RetryConfig cfg = {})
-        : fn_(std::move(fn)), cfg_(std::move(cfg)) {}
+    template <typename FnT>
+      requires ActionFn<FnT, In, Out>
+    RetryAction(FnT fn, RetryConfig cfg = {})
+        : fn_(to_full_action_fn<FnT, In, Out>(std::move(fn))), cfg_(std::move(cfg)) {}
 
     /**
      * @brief Executes the action with retry logic.
@@ -155,11 +158,11 @@ private:
  * @returns RetryAction<In, Out>
  */
 template <typename In, typename Out, typename FnT>
+  requires ActionFn<FnT, In, Out>
 auto make_retry_action(FnT fn, RetryConfig cfg = {})
     -> RetryAction<In, Out>
 {
-    using InnerFn = typename RetryAction<In, Out>::InnerFn;
-    return RetryAction<In, Out>(InnerFn(std::move(fn)), std::move(cfg));
+    return RetryAction<In, Out>(std::move(fn), std::move(cfg));
 }
 
 } // namespace qbuem

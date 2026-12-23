@@ -74,6 +74,16 @@ TEST(Secretbox, SealOpenRoundTrip) {
   EXPECT_EQ(std::string(opened->begin(), opened->end()), msg);
 }
 
+TEST(SecretBox, TextIsTheSameAsItsBytes) {
+  const auto key = crypto::random_bytes<32>().value();
+  const std::string text = "for your eyes only";
+  auto sealed = crypto::seal_easy(key, text, "context").value();
+  auto opened = crypto::open_easy(key, sealed, bytes_of("context"));
+  ASSERT_TRUE(opened.has_value());
+  EXPECT_EQ(std::string(opened->begin(), opened->end()), text);
+  EXPECT_FALSE(crypto::open_easy(key, sealed).has_value());
+}
+
 TEST(Secretbox, DistinctNoncesPerSeal) {
   auto key = crypto::random_bytes<32>().value();
   auto a = crypto::seal_easy(key, bytes_of("x")).value();
