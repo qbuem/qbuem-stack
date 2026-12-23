@@ -89,7 +89,7 @@ Where only the server is busy, the sleeping client is what takes the time in the
 | `zero_copy::send_zerocopy()` | 97 µs | 113 µs | 1 |
 | an HTTP request | 3.1 µs | 5.8 µs | 0 |
 | the same with `make_trace_middleware()`, not recorded | 3.4 µs | 5.4 µs | 0 |
-| the same, recorded | 3.7 µs | 5.7 µs | 3 |
+| the same, recorded | 3.7 µs | 4.9 µs | 1 |
 
 `send_zerocopy()` is slower here: on loopback the kernel copies after all. It is for large pieces over a network card.
 
