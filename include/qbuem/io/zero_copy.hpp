@@ -21,6 +21,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -32,6 +33,7 @@
 #  include <fcntl.h>
 #  include <sys/sendfile.h>
 #  include <sys/socket.h>
+#  include <unistd.h>
 #  include <linux/errqueue.h>
 #  include <linux/in.h>    // IP_RECVERR
 #  include <linux/in6.h>   // IPV6_RECVERR
@@ -65,68 +67,22 @@ namespace qbuem::zero_copy {
  */
 inline Task<Result<size_t>> sendfile(int out_fd, int in_fd,
                                      off_t offset, size_t count) {
-  struct SendfileAwaiter {
-    int out_fd_;
-    int in_fd_;
-    off_t offset_;
-    size_t count_;
-    ssize_t result_ = -1;
-    int err_        = 0;
-
-    bool await_ready() const noexcept { return false; }
-
-    void await_suspend(std::coroutine_handle<> handle) {
-      auto *reactor = qbuem::Reactor::current();
-      if (!reactor) {
-        do_sendfile();
-        handle.resume();
-        return;
-      }
-      reactor->register_event(
-          out_fd_, qbuem::EventType::Write,
-          [handle, this](int f) {
-            (void)f;
-            do_sendfile();
-            qbuem::Reactor::current()->unregister_event(out_fd_,
-                                                        qbuem::EventType::Write);
-            handle.resume();
-          });
-    }
-
-    void do_sendfile() noexcept {
+  const IoResult r = co_await async_when_ready<EventType::Write>(out_fd, [=](int fd) -> ssize_t {
 #if defined(__linux__)
-      off_t off = offset_;
-      result_ = ::sendfile(out_fd_, in_fd_, &off,
-                           static_cast<size_t>(count_));
-      err_ = (result_ < 0) ? errno : 0;
+    off_t off = offset;
+    return ::sendfile(fd, in_fd, &off, count);
 #elif defined(__APPLE__)
-      off_t len = static_cast<off_t>(count_);
-      int rc = ::sendfile(in_fd_, out_fd_, offset_, &len, nullptr, 0);
-      if (rc == 0 || (rc == -1 && errno == EAGAIN)) {
-        result_ = static_cast<ssize_t>(len);
-        err_    = 0;
-      } else {
-        result_ = -1;
-        err_    = errno;
-      }
+    // Sent in part and would block: `len` says how much, and that is a success.
+    auto len = static_cast<off_t>(count);
+    const int rc = ::sendfile(in_fd, fd, offset, &len, nullptr, 0);
+    return rc == 0 || (errno == EAGAIN && len > 0) ? static_cast<ssize_t>(len) : -1;
 #else
-      // Unsupported platform
-      result_ = -1;
-      err_    = ENOSYS;
+    errno = ENOSYS;
+    return -1;
 #endif
-    }
-
-    void await_resume() const noexcept {}
-  };
-
-  SendfileAwaiter aw{out_fd, in_fd, offset, count};
-  co_await aw;
-
-  if (aw.result_ < 0) {
-    co_return unexpected(
-        std::error_code(aw.err_, std::system_category()));
-  }
-  co_return static_cast<size_t>(aw.result_);
+  });
+  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+  co_return static_cast<size_t>(r.value);
 }
 
 // ─── splice ──────────────────────────────────────────────────────────────────
@@ -151,74 +107,34 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
   (void)in_fd; (void)out_fd; (void)count;
   co_return unexpected(std::make_error_code(std::errc::function_not_supported));
 #else
-  struct SpliceAwaiter {
-    int in_fd_;
-    int out_fd_;
-    size_t count_;
-    ssize_t result_ = -1;
-    int err_        = 0;
-    int pipe_fds_[2] = {-1, -1};
-
-    bool await_ready() const noexcept { return false; }
-
-    void await_suspend(std::coroutine_handle<> handle) {
-      auto *reactor = qbuem::Reactor::current();
-      if (!reactor) {
-        do_splice();
-        handle.resume();
-        return;
-      }
-      reactor->register_event(
-          in_fd_, qbuem::EventType::Read,
-          [handle, this](int /*f*/) {
-            do_splice();
-            qbuem::Reactor::current()->unregister_event(in_fd_,
-                                                        qbuem::EventType::Read);
-            handle.resume();
-          });
+  struct Pipe {
+    int fds[2] = {-1, -1}; // NOLINT(modernize-avoid-c-arrays)
+    Pipe() = default;
+    Pipe(const Pipe &) = delete;
+    Pipe &operator=(const Pipe &) = delete;
+    ~Pipe() {
+      if (fds[0] >= 0) ::close(fds[0]);
+      if (fds[1] >= 0) ::close(fds[1]);
     }
+  } pipe;
+  if (::pipe2(pipe.fds, O_NONBLOCK | O_CLOEXEC) != 0)
+    co_return std::unexpected(std::error_code(errno, std::system_category()));
 
-    void do_splice() noexcept {
-      // Create a temporary pipe
-      if (::pipe2(pipe_fds_, O_NONBLOCK | O_CLOEXEC) != 0) {
-        result_ = -1;
-        err_    = errno;
-        return;
-      }
+  const IoResult r = co_await async_when_ready<EventType::Read>(in_fd, [&](int fd) -> ssize_t {
+    return ::splice(fd, nullptr, pipe.fds[1], nullptr, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+  });
+  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
 
-      // in_fd → pipe (splice)
-      ssize_t n1 = ::splice(in_fd_, nullptr, pipe_fds_[1], nullptr,
-                            count_, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-      if (n1 <= 0) {
-        result_ = n1;
-        err_    = (n1 < 0) ? errno : 0;
-        ::close(pipe_fds_[0]);
-        ::close(pipe_fds_[1]);
-        return;
-      }
-
-      // pipe → out_fd (splice)
-      ssize_t n2 = ::splice(pipe_fds_[0], nullptr, out_fd_, nullptr,
-                            static_cast<size_t>(n1),
-                            SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
-      ::close(pipe_fds_[0]);
-      ::close(pipe_fds_[1]);
-
-      result_ = n2;
-      err_    = (n2 < 0) ? errno : 0;
-    }
-
-    void await_resume() const noexcept {}
-  };
-
-  SpliceAwaiter aw{in_fd, out_fd, count};
-  co_await aw;
-
-  if (aw.result_ < 0) {
-    co_return unexpected(
-        std::error_code(aw.err_, std::system_category()));
+  // What is in the pipe has left in_fd for good, so all of it must reach out_fd.
+  size_t left = static_cast<size_t>(r.value);
+  while (left > 0) {
+    const IoResult w = co_await async_when_ready<EventType::Write>(out_fd, [&](int fd) -> ssize_t {
+      return ::splice(pipe.fds[0], nullptr, fd, nullptr, left, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    });
+    if (w.error != 0) co_return std::unexpected(std::error_code(w.error, std::system_category()));
+    left -= static_cast<size_t>(w.value);
   }
-  co_return static_cast<size_t>(aw.result_);
+  co_return static_cast<size_t>(r.value);
 #endif
 }
 
@@ -251,48 +167,11 @@ inline Task<Result<size_t>> send_zerocopy(int sockfd,
   (void)sockfd; (void)buf; (void)len;
   co_return unexpected(std::make_error_code(std::errc::function_not_supported));
 #else
-  struct SendZerocopyAwaiter {
-    int         sockfd_;
-    const void *buf_;
-    size_t      len_;
-    ssize_t     result_ = -1;
-    int         err_    = 0;
-
-    bool await_ready() const noexcept { return false; }
-
-    void await_suspend(std::coroutine_handle<> handle) {
-      auto *reactor = qbuem::Reactor::current();
-      if (!reactor) {
-        do_send();
-        handle.resume();
-        return;
-      }
-      reactor->register_event(
-          sockfd_, qbuem::EventType::Write,
-          [handle, this](int /*f*/) {
-            do_send();
-            qbuem::Reactor::current()->unregister_event(sockfd_,
-                                                        qbuem::EventType::Write);
-            handle.resume();
-          });
-    }
-
-    void do_send() noexcept {
-      result_ = ::send(sockfd_, buf_, len_, MSG_ZEROCOPY);
-      err_    = (result_ < 0) ? errno : 0;
-    }
-
-    void await_resume() const noexcept {}
-  };
-
-  SendZerocopyAwaiter aw{sockfd, buf, len};
-  co_await aw;
-
-  if (aw.result_ < 0) {
-    co_return unexpected(
-        std::error_code(aw.err_, std::system_category()));
-  }
-  co_return static_cast<size_t>(aw.result_);
+  const IoResult r = co_await async_try<EventType::Write>(sockfd, [=](int fd) {
+    return ::send(fd, buf, len, MSG_ZEROCOPY | MSG_DONTWAIT | MSG_NOSIGNAL);
+  });
+  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+  co_return static_cast<size_t>(r.value);
 #endif
 }
 
@@ -323,79 +202,27 @@ inline Task<Result<void>> wait_zerocopy(int sockfd) {
   (void)sockfd;
   co_return unexpected(std::make_error_code(std::errc::function_not_supported));
 #else
-  struct WaitZerocopyAwaiter {
-    int  sockfd_;
-    int  err_ = 0;
-
-    // Storage for recvmsg ancillary data
-    // sock_extended_err + sockaddr fit comfortably in 256 bytes.
-    char   cmsg_buf_[256];
-    bool   kernel_reported_error_ = false;
-
-    bool await_ready() const noexcept { return false; }
-
-    void await_suspend(std::coroutine_handle<> handle) {
-      auto *reactor = qbuem::Reactor::current();
-      if (!reactor) {
-        do_recvmsg();
-        handle.resume();
-        return;
+  // A notification makes the socket report an error, which wakes readers and writers. Wait as a
+  // writer: a reader would also be woken by data, again and again until somebody reads it.
+  const IoResult r = co_await async_try<EventType::Write>(sockfd, [](int fd) -> ssize_t {
+    alignas(cmsghdr) char control[256]; // NOLINT(modernize-avoid-c-arrays)
+    msghdr msg{};
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    if (::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) return -1;
+    for (cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+      if (cm->cmsg_type != IP_RECVERR && cm->cmsg_type != IPV6_RECVERR) continue;
+      sock_extended_err ee{};
+      __builtin_memcpy(&ee, CMSG_DATA(cm), sizeof(ee));
+      if (ee.ee_errno != 0 || ee.ee_origin != SO_EE_ORIGIN_ZEROCOPY) {
+        errno = ee.ee_errno != 0 ? static_cast<int>(ee.ee_errno) : EIO;
+        return -1;
       }
-      reactor->register_event(
-          sockfd_, qbuem::EventType::Read,
-          [handle, this](int /*f*/) {
-            do_recvmsg();
-            qbuem::Reactor::current()->unregister_event(sockfd_,
-                                                        qbuem::EventType::Read);
-            handle.resume();
-          });
+      break;
     }
-
-    void do_recvmsg() noexcept {
-      struct msghdr msg{};
-      msg.msg_control    = cmsg_buf_;
-      msg.msg_controllen = sizeof(cmsg_buf_);
-
-      // MSG_ERRQUEUE drains one completion notification from the errqueue.
-      int rc = ::recvmsg(sockfd_, &msg, MSG_ERRQUEUE);
-      if (rc < 0) {
-        err_ = errno;
-        return;
-      }
-
-      // Walk ancillary messages looking for SOL_IP / SOL_IPV6 extended err.
-      for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-           cm != nullptr;
-           cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_type == IP_RECVERR ||
-            cm->cmsg_type == IPV6_RECVERR) {
-          auto *ee = reinterpret_cast<struct sock_extended_err *>(
-              CMSG_DATA(cm));
-          // ee_origin == SO_EE_ORIGIN_ZEROCOPY on normal completion.
-          // Any other origin, or a non-zero ee_errno, signals an error.
-          if (ee->ee_origin != SO_EE_ORIGIN_ZEROCOPY) {
-            err_                  = (ee->ee_errno != 0) ? static_cast<int>(ee->ee_errno) : EIO;
-            kernel_reported_error_ = true;
-          } else if (ee->ee_errno != 0) {
-            err_                  = static_cast<int>(ee->ee_errno);
-            kernel_reported_error_ = true;
-          }
-          return;
-        }
-      }
-      // No recognised cmsg — treat as success (notification consumed).
-    }
-
-    void await_resume() const noexcept {}
-  };
-
-  WaitZerocopyAwaiter aw{sockfd};
-  co_await aw;
-
-  if (aw.err_ != 0) {
-    co_return unexpected(
-        std::error_code(aw.err_, std::system_category()));
-  }
+    return 0;
+  });
+  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
   co_return {};
 #endif
 }

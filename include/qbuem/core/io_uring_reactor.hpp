@@ -1,62 +1,44 @@
 #pragma once
 
-#include <qbuem/core/reactor.hpp>
+/**
+ * @file qbuem/core/io_uring_reactor.hpp
+ * @brief Reactor on io_uring. Optional: `EpollReactor` is the default on Linux.
+ * @ingroup qbuem_io
+ */
 
-#include <functional>
+#include <qbuem/core/reactor_base.hpp>
+
+#include <cstdint>
+#include <memory>
 #include <span>
 #include <sys/uio.h>
-#include <unordered_map>
-
-// Forward-declare the liburing type so consumers don't need liburing.h
-struct io_uring;
 
 namespace qbuem {
 
 /**
- * @brief Linux io_uring Reactor.
+ * @brief io_uring, waiting for readiness with multishot polls.
  *
- * Uses io_uring's POLL_ADD operation for I/O readiness notification and
- * IORING_OP_TIMEOUT for timer support. Both are naturally one-shot; the
- * reactor re-submits them automatically to maintain persistent-event semantics.
+ * Everything asked of the kernel in one round goes along with the call that waits. The ring is
+ * created with `IORING_SETUP_SINGLE_ISSUER` and `DEFER_TASKRUN` where the kernel has them: it
+ * belongs to the thread that calls `poll()` first.
  *
- * The complete io_uring ring is owned internally and the full liburing API is
- * only needed in the .cpp translation unit.
+ * Needs Linux 5.13 and liburing 2.2. The constructor throws `std::system_error` if io_uring is
+ * switched off, as it is in Docker's default sandbox.
+ *
+ * @warning An fd must be unregistered before it is closed. A pending poll keeps the file open,
+ *          so the peer would not see the close.
  */
-class IOUringReactor final : public Reactor {
+class IOUringReactor final : public ReactorBase {
 public:
+  /** @brief Entries of the submission queue. More requests in one round only take more calls. */
   static constexpr unsigned QUEUE_DEPTH = 256;
 
-  /**
-   * @brief Returns whether SQPOLL mode is active.
-   *
-   * true if the kernel accepted IORING_SETUP_SQPOLL.
-   * false if fallen back to normal mode (e.g., insufficient permissions).
-   */
-  [[nodiscard]] bool is_sqpoll() const noexcept;
+  /** @brief `callback(bytes or -errno, buffer id, buffer)`, see `recv_buffered()`. */
+  using BufferCallback = UniqueFunction<void(int, uint16_t, void *)>;
 
   IOUringReactor();
   ~IOUringReactor() override;
-
-  Result<void> register_event(int fd, EventType type,
-                              std::function<void(int)> callback) override;
-
-  Result<int> register_timer(int timeout_ms,
-                             std::function<void(int)> callback) override;
-
-  Result<void> unregister_event(int fd, EventType type) override;
-
-  Result<void> unregister_timer(int timer_id) override;
-
-  Result<int> poll(int timeout_ms) override;
-
-  void stop() override;
-  [[nodiscard]] bool is_running() const override;
-
-  void post(std::function<void()> fn) override;
-
-  Result<void> register_signal(int sig,
-                               std::function<void(int)> callback) override;
-  Result<void> unregister_signal(int sig) override;
+  [[nodiscard]] std::string_view name() const noexcept override { return "io_uring"; }
 
   // -------------------------------------------------------------------------
   // Fixed Buffer API  (io_uring_register_buffers — direct DMA writes)
@@ -101,7 +83,7 @@ public:
    */
   Result<void> read_fixed(int fd, int buf_idx, std::span<std::byte> buf,
                           int64_t file_offset,
-                          std::function<void(int)> callback);
+                          EventCallback callback);
 
   /**
    * @brief `IORING_OP_WRITE_FIXED` — asynchronous write from a fixed buffer.
@@ -114,7 +96,7 @@ public:
    */
   Result<void> write_fixed(int fd, int buf_idx, std::span<const std::byte> buf,
                            int64_t file_offset,
-                           std::function<void(int)> callback);
+                           EventCallback callback);
 
   // -------------------------------------------------------------------------
   // Buffer Ring API  (IORING_OP_PROVIDE_BUFFERS — kernel automatic buffer selection)
@@ -158,7 +140,7 @@ public:
    * @param callback Completion callback. bytes < 0 indicates error; buf_ptr == nullptr.
    */
   Result<void> recv_buffered(int fd, uint16_t bgid,
-                             std::function<void(int, uint16_t, void *)> callback);
+                             BufferCallback callback);
 
   /**
    * @brief Return a consumed buffer back to the Buffer Ring.
@@ -172,9 +154,14 @@ public:
   void return_buf_to_ring(uint16_t bgid, uint16_t buf_id) noexcept;
 
 private:
-  // Pimpl: avoids exposing <liburing.h> in the public header.
-  struct Impl;
-  Impl *impl_;
+  std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
+                      uint8_t &changed) override;
+  void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
+  int wait(int64_t timeout_ns) override;
+  void wake() noexcept override;
+
+  struct Impl; // keeps <liburing.h> out of this header
+  std::unique_ptr<Impl> impl_;
 };
 
 } // namespace qbuem

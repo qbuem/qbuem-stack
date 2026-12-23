@@ -59,6 +59,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_addr.hpp>
@@ -266,28 +267,6 @@ public:
         if (st.stop_requested())
             co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
 
-        // Wait for readability via reactor
-        struct ReadyAwaiter {
-            int fd_;
-            bool ready_{false};
-            [[nodiscard]] bool await_ready() const noexcept { return false; }
-            void await_suspend(std::coroutine_handle<> h) {
-                auto* r = Reactor::current();
-                if (r == nullptr) { ready_ = true; h.resume(); return; }
-                r->register_event(fd_, EventType::Read, [h, this](int f) {
-                    ready_ = true;
-                    Reactor::current()->unregister_event(f, EventType::Read);
-                    h.resume();
-                });
-            }
-            void await_resume() const noexcept {}
-        };
-        ReadyAwaiter aw{fd_};
-        co_await aw;
-
-        if (st.stop_requested())
-            co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-
         // Prepare per-datagram buffers on the stack
         using Batch = RecvBatch<kDefaultBatch, kDefaultBufSize>;
         Batch batch;
@@ -314,60 +293,37 @@ public:
             msgs[i].msg_hdr.msg_flags      = 0;
             msgs[i].msg_len                = 0;
         }
-        n = ::recvmmsg(fd_, msgs.data(),
-                       static_cast<unsigned>(Batch::kMaxBatch),
-                       MSG_WAITFORONE, nullptr);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                batch.count = 0;
-                co_return batch;
-            }
-            co_return std::unexpected(std::error_code(errno, std::system_category()));
-        }
+        const IoResult r = co_await async_try<EventType::Read>(fd_, [&](int fd) -> ssize_t {
+            return ::recvmmsg(fd, msgs.data(), static_cast<unsigned>(Batch::kMaxBatch),
+                              MSG_DONTWAIT, nullptr);
+        });
+        if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+        n = static_cast<int>(r.value);
         for (int i = 0; i < n; ++i)
             batch.lengths_[static_cast<size_t>(i)] = msgs[i].msg_len;
 #else
-        // macOS/BSD: no recvmmsg — emulate by draining with recvmsg. The reactor
-        // has already signalled readability, so the first recv returns promptly;
-        // subsequent recvs are non-blocking to collect the rest of the burst.
-        for (size_t i = 0; i < Batch::kMaxBatch; ++i) {
+        // macOS/BSD: no recvmmsg. Receive one by one until the queue is empty.
+        const auto receive = [&](int fd) -> ssize_t {
+            const auto i = static_cast<size_t>(n);
             msghdr mh{};
             mh.msg_iov     = &iovs[i];
             mh.msg_iovlen  = 1;
             mh.msg_name    = &sas[i];
             mh.msg_namelen = sizeof(sockaddr_storage);
-            ssize_t r = ::recvmsg(fd_, &mh, (n == 0) ? 0 : MSG_DONTWAIT);
-            if (r < 0) {
-                if (n == 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        batch.count = 0;
-                        co_return batch;
-                    }
-                    co_return std::unexpected(
-                        std::error_code(errno, std::system_category()));
-                }
-                break;  // burst drained
-            }
-            batch.lengths_[static_cast<size_t>(n)] = static_cast<uint32_t>(r);
-            ++n;
+            return ::recvmsg(fd, &mh, MSG_DONTWAIT);
+        };
+        const IoResult first = co_await async_try<EventType::Read>(fd_, receive);
+        if (first.error != 0)
+            co_return std::unexpected(std::error_code(first.error, std::system_category()));
+        for (ssize_t len = first.value; len >= 0;) {
+            batch.lengths_[static_cast<size_t>(n)] = static_cast<uint32_t>(len);
+            if (static_cast<size_t>(++n) == Batch::kMaxBatch) break;
+            len = receive(fd_);
         }
 #endif
 
         batch.count = static_cast<size_t>(n);
-        for (size_t i = 0; i < batch.count; ++i) {
-            // Decode sender address
-            if (sas[i].ss_family == AF_INET) {
-                const auto* sa = reinterpret_cast<const sockaddr_in*>(&sas[i]);
-                batch.addrs_[i].family_ = SocketAddr::Family::IPv4;
-                batch.addrs_[i].port_   = ntohs(sa->sin_port);
-                batch.addrs_[i].addr_.ipv4_ = sa->sin_addr;
-            } else if (sas[i].ss_family == AF_INET6) {
-                const auto* sa = reinterpret_cast<const sockaddr_in6*>(&sas[i]);
-                batch.addrs_[i].family_ = SocketAddr::Family::IPv6;
-                batch.addrs_[i].port_   = ntohs(sa->sin6_port);
-                batch.addrs_[i].addr_.ipv6_ = sa->sin6_addr;
-            }
-        }
+        for (size_t i = 0; i < batch.count; ++i) batch.addrs_[i] = SocketAddr::from_sockaddr(sas[i]);
 
         co_return batch;
     }
@@ -415,26 +371,26 @@ public:
             msgs[i].msg_hdr.msg_flags      = 0;
             msgs[i].msg_len                = 0;
         }
-        sent = ::sendmmsg(fd_, msgs.data(), static_cast<unsigned>(n), 0);
-        if (sent < 0)
-            co_return std::unexpected(std::error_code(errno, std::system_category()));
+        const IoResult r = co_await async_try<EventType::Write>(fd_, [&](int fd) -> ssize_t {
+            return ::sendmmsg(fd, msgs.data(), static_cast<unsigned>(n), MSG_DONTWAIT);
+        });
+        if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+        sent = static_cast<int>(r.value);
 #else
-        // macOS/BSD: no sendmmsg — emulate with a sendmsg loop.
-        for (size_t i = 0; i < n; ++i) {
+        // macOS/BSD: no sendmmsg. Send one by one; only the first may wait.
+        const auto send = [&](int fd) -> ssize_t {
+            const auto i = static_cast<size_t>(sent);
             msghdr mh{};
             mh.msg_iov     = &iovs[i];
             mh.msg_iovlen  = 1;
             mh.msg_name    = &sas[i];
             mh.msg_namelen = salens[i];
-            ssize_t r = ::sendmsg(fd_, &mh, 0);
-            if (r < 0) {
-                if (sent == 0)
-                    co_return std::unexpected(
-                        std::error_code(errno, std::system_category()));
-                break;  // partial batch sent
-            }
-            ++sent;
-        }
+            return ::sendmsg(fd, &mh, MSG_DONTWAIT);
+        };
+        const IoResult first = co_await async_try<EventType::Write>(fd_, send);
+        if (first.error != 0)
+            co_return std::unexpected(std::error_code(first.error, std::system_category()));
+        while (static_cast<size_t>(++sent) < n && send(fd_) >= 0) {}
 #endif
 
         co_return static_cast<size_t>(sent);

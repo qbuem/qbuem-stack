@@ -254,22 +254,24 @@ target_link_libraries(qbuem_task INTERFACE qbuem_result)
 # qbuem::reactor — Reactor interface + TimerWheel + Dispatcher (static lib)
 set(CORE_SOURCES
     src/core/reactor.cpp
+    src/core/reactor_base.cpp
     src/core/dispatcher.cpp
 )
 
-if(APPLE)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     list(APPEND CORE_SOURCES src/core/kqueue_reactor.cpp)
-    message(STATUS "[qbuem-stack] Platform: macOS → KqueueReactor")
 else()
+    # epoll is the default. io_uring is added if liburing is installed, for programs that ask
+    # for ReactorKind::IoUring.
+    list(APPEND CORE_SOURCES src/core/epoll_reactor.cpp)
     find_path(LIBURING_INCLUDE_DIR liburing.h)
     find_library(LIBURING_LIB NAMES uring)
     if(LIBURING_INCLUDE_DIR AND LIBURING_LIB)
-        message(STATUS "[qbuem-stack] io_uring found → IOUringReactor")
         set(QBUEM_HAS_IOURING TRUE)
         list(APPEND CORE_SOURCES src/core/io_uring_reactor.cpp)
+        message(STATUS "[qbuem-stack] Reactors: epoll, io_uring")
     else()
-        message(STATUS "[qbuem-stack] io_uring not found → EpollReactor fallback")
-        list(APPEND CORE_SOURCES src/core/epoll_reactor.cpp)
+        message(STATUS "[qbuem-stack] Reactors: epoll (no liburing)")
     endif()
 endif()
 

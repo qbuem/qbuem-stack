@@ -1,0 +1,715 @@
+// One set of expectations for every reactor of the platform: kqueue, or epoll and io_uring.
+// A program must not be able to tell which one it runs on.
+
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/dispatcher.hpp>
+#include <qbuem/core/platform_reactor.hpp>
+#include <qbuem/core/task.hpp>
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <fcntl.h>
+#include <functional>
+#include <memory>
+#include <random>
+#include <string>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace qbuem;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+double cpu_ms() {
+  rusage u{};
+  getrusage(RUSAGE_SELF, &u);
+  const auto ms = [](const timeval &t) { return static_cast<double>(t.tv_sec) * 1e3 + static_cast<double>(t.tv_usec) / 1e3; };
+  return ms(u.ru_utime) + ms(u.ru_stime);
+}
+
+struct Pair {
+  int a = -1;
+  int b = -1;
+  Pair() {
+    std::array<int, 2> s{};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, s.data()) != 0) return;
+    a = s[0];
+    b = s[1];
+    fcntl(a, F_SETFL, O_NONBLOCK);
+    fcntl(b, F_SETFL, O_NONBLOCK);
+  }
+  Pair(Pair &&o) noexcept : a(std::exchange(o.a, -1)), b(std::exchange(o.b, -1)) {}
+  Pair(const Pair &) = delete;
+  Pair &operator=(const Pair &) = delete;
+  Pair &operator=(Pair &&) = delete;
+  ~Pair() {
+    close_a();
+    close_b();
+  }
+  void close_a() { if (a >= 0) close(std::exchange(a, -1)); }
+  void close_b() { if (b >= 0) close(std::exchange(b, -1)); }
+};
+
+void put(int fd, std::string_view s = "x") { ASSERT_EQ(write(fd, s.data(), s.size()), static_cast<ssize_t>(s.size())); }
+
+size_t drain(int fd) {
+  std::array<char, 4096> buf{};
+  size_t total = 0;
+  for (ssize_t n = 0; (n = read(fd, buf.data(), buf.size())) > 0;) total += static_cast<size_t>(n);
+  return total;
+}
+
+void allow_many_files() {
+  rlimit l{};
+  getrlimit(RLIMIT_NOFILE, &l);
+  l.rlim_cur = std::min<rlim_t>(l.rlim_max, 20000);
+  setrlimit(RLIMIT_NOFILE, &l);
+}
+
+class ReactorTest : public testing::TestWithParam<ReactorKind> {
+protected:
+  void SetUp() override {
+    r = make_reactor(GetParam());
+    if (GetParam() == ReactorKind::IoUring && r->name() != "io_uring")
+      GTEST_SKIP() << "io_uring is not available here";
+    Reactor::set_current(r.get());
+  }
+  void TearDown() override { Reactor::set_current(nullptr); }
+
+  bool pump(const std::function<bool()> &done, int budget_ms = 2000) {
+    const auto start = Clock::now();
+    while (!done() && ms_since(start) < budget_ms) EXPECT_TRUE(r->poll(5));
+    return done();
+  }
+  void pump_for(int ms) { pump([] { return false; }, ms); }
+
+  std::unique_ptr<Reactor> r;
+};
+
+INSTANTIATE_TEST_SUITE_P(All, ReactorTest,
+#ifdef QBUEM_HAS_IOURING
+                         testing::Values(ReactorKind::Default, ReactorKind::IoUring),
+#else
+                         testing::Values(ReactorKind::Default),
+#endif
+                         [](const auto &i) { return i.param == ReactorKind::Default ? "Default" : "IoUring"; });
+
+// ─── Timers ──────────────────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, TimerOfZeroRunsInTheNextRound) {
+  bool fired = false;
+  ASSERT_TRUE(r->register_timer(0, [&](int) { fired = true; }));
+  EXPECT_FALSE(fired);
+  ASSERT_TRUE(r->poll(1000));
+  EXPECT_TRUE(fired);
+}
+
+TEST_P(ReactorTest, TimerIsNeverEarlyAlsoWhenSetAfterALongWait) {
+  double after = -1;
+  Clock::time_point start;
+  std::jthread t([&] {
+    std::this_thread::sleep_for(80ms);
+    r->post([&] {
+      start = Clock::now();
+      ASSERT_TRUE(r->register_timer(40, [&](int) { after = ms_since(start); }));
+    });
+  });
+  while (after < 0) ASSERT_TRUE(r->poll(-1));
+  EXPECT_GE(after, 40.0);
+}
+
+TEST_P(ReactorTest, TimersAroundASlotOfTheWheelFireInOrderAndOnTime) {
+  std::vector<int> order;
+  const auto start = Clock::now();
+  for (const int ms : {300, 257, 256, 255, 1, 128}) {
+    ASSERT_TRUE(r->register_timer(ms, [&, ms](int) {
+      EXPECT_GE(ms_since(start), ms);
+      order.push_back(ms);
+    }));
+  }
+  const double cpu = cpu_ms();
+  while (order.size() < 6) ASSERT_TRUE(r->poll(-1));
+  EXPECT_EQ(order, (std::vector{1, 128, 255, 256, 257, 300}));
+  EXPECT_LT(cpu_ms() - cpu, 100) << "the loop must sleep between timers";
+}
+
+TEST_P(ReactorTest, TimerCancelsAnotherOfTheSameMoment) {
+  int ran = 0;
+  int a = 0;
+  int b = 0;
+  a = *r->register_timer(20, [&](int) { ++ran; (void)r->unregister_timer(b); });
+  b = *r->register_timer(20, [&](int) { ++ran; (void)r->unregister_timer(a); });
+  pump_for(60);
+  EXPECT_EQ(ran, 1);
+}
+
+TEST_P(ReactorTest, IdOfAFiredTimerDoesNotCancelALaterOne) {
+  const int old = *r->register_timer(0, [](int) {});
+  ASSERT_TRUE(r->poll(0));
+  int fired = 0;
+  for (int i = 0; i < 300; ++i) ASSERT_TRUE(r->register_timer(5, [&](int) { ++fired; }));
+  ASSERT_TRUE(r->unregister_timer(old));
+  EXPECT_TRUE(pump([&] { return fired == 300; }));
+}
+
+TEST_P(ReactorTest, TimerCallbackReceivesItsId) {
+  int got = 0;
+  const int id = *r->register_timer(1, [&](int i) { got = i; });
+  EXPECT_GT(id, 0);
+  EXPECT_TRUE(pump([&] { return got != 0; }));
+  EXPECT_EQ(got, id);
+}
+
+TEST_P(ReactorTest, HundredThousandTimers) {
+  int fired = 0;
+  std::vector<int> ids;
+  for (int i = 0; i < 100'000; ++i) {
+    const auto id = r->register_timer(i % 50, [&](int) { ++fired; });
+    ASSERT_TRUE(id);
+    if (i % 2 == 0) ids.push_back(*id);
+  }
+  for (const int id : ids) ASSERT_TRUE(r->unregister_timer(id));
+  EXPECT_TRUE(pump([&] { return fired == 50'000; }, 5000));
+  pump_for(20);
+  EXPECT_EQ(fired, 50'000);
+}
+
+// ─── File descriptors ────────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, DataThatWasThereBeforeTheRegistrationIsReported) {
+  Pair p;
+  put(p.b);
+  int n = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { ++n; drain(fd); }));
+  EXPECT_TRUE(pump([&] { return n == 1; }));
+  ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+}
+
+TEST_P(ReactorTest, RegistrationStaysUntilItIsRemoved) {
+  Pair p;
+  size_t got = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { got += drain(fd); }));
+  for (size_t i = 1; i <= 100; ++i) {
+    put(p.b);
+    ASSERT_TRUE(pump([&] { return got == i; })) << i;
+  }
+  ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+  put(p.b);
+  pump_for(20);
+  EXPECT_EQ(got, 100U);
+}
+
+TEST_P(ReactorTest, DataLeftUnreadIsNotReportedAgainUntilMoreArrives) {
+  Pair p;
+  int n = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int) { ++n; }));
+  put(p.b);
+  ASSERT_TRUE(pump([&] { return n == 1; }));
+  pump_for(20);
+  EXPECT_EQ(n, 1);
+  put(p.b);
+  EXPECT_TRUE(pump([&] { return n == 2; }));
+  ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+}
+
+TEST_P(ReactorTest, UnreadDataIsReportedAgainAfterANewRegistration) {
+  Pair p;
+  put(p.b, "abc");
+  std::string got;
+  for (int i = 0; i < 3; ++i) { // one byte each time, as a reader with a small buffer does
+    bool ran = false;
+    ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) {
+      char c = 0;
+      ASSERT_EQ(read(fd, &c, 1), 1);
+      got += c;
+      ran = true;
+      (void)r->unregister_event(fd, EventType::Read);
+    }));
+    ASSERT_TRUE(pump([&] { return ran; })) << i;
+  }
+  EXPECT_EQ(got, "abc");
+}
+
+TEST_P(ReactorTest, SecondRegistrationReplacesTheFirst) {
+  Pair p;
+  int first = 0;
+  int second = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int) { ++first; }));
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { ++second; drain(fd); }));
+  put(p.b);
+  EXPECT_TRUE(pump([&] { return second > 0; }));
+  EXPECT_EQ(first, 0);
+  ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+}
+
+TEST_P(ReactorTest, ReaderAndWriterOfOneFdAreIndependent) {
+  Pair p;
+  int reads = 0;
+  int writes = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { ++reads; drain(fd); }));
+  for (int i = 1; i <= 20; ++i) {
+    ASSERT_TRUE(r->register_event(p.a, EventType::Write, [&](int fd) {
+      ++writes;
+      (void)r->unregister_event(fd, EventType::Write);
+    }));
+    ASSERT_TRUE(pump([&] { return writes == i; }));
+    const int before = reads;
+    put(p.b);
+    ASSERT_TRUE(pump([&] { return reads > before; }));
+  }
+  ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+}
+
+TEST_P(ReactorTest, RemovedCallbackDoesNotRunAnyMore) {
+  Pair p;
+  put(p.b);
+  bool removed = false;
+  bool late = false;
+  const auto both = [&](int fd) {
+    late |= removed;
+    removed = true;
+    (void)r->unregister_event(fd, EventType::Read);
+    (void)r->unregister_event(fd, EventType::Write);
+  };
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, both));
+  ASSERT_TRUE(r->register_event(p.a, EventType::Write, both));
+  pump_for(30);
+  EXPECT_TRUE(removed);
+  EXPECT_FALSE(late);
+}
+
+TEST_P(ReactorTest, CallbackMayDestroyWhatItOwns) {
+  Pair p;
+  put(p.b);
+  auto state = std::make_shared<std::string>("still here");
+  const std::weak_ptr<std::string> weak = state;
+  std::string seen;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&, state](int fd) {
+    (void)r->unregister_event(fd, EventType::Read);
+    seen = *state; // the callback lives until it returns
+  }));
+  state.reset();
+  ASSERT_TRUE(pump([&] { return !seen.empty(); }));
+  EXPECT_EQ(seen, "still here");
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST_P(ReactorTest, HangUpWakesTheReaderOfAPipe) {
+  std::array<int, 2> p{};
+  ASSERT_EQ(pipe(p.data()), 0);
+  ssize_t n = -1;
+  ASSERT_TRUE(r->register_event(p[0], EventType::Read, [&](int fd) {
+    char c = 0;
+    n = read(fd, &c, 1);
+    (void)r->unregister_event(fd, EventType::Read);
+  }));
+  ASSERT_TRUE(r->poll(1));
+  close(p[1]);
+  const double cpu = cpu_ms();
+  EXPECT_TRUE(pump([&] { return n == 0; }));
+  EXPECT_LT(cpu_ms() - cpu, 100);
+  close(p[0]);
+}
+
+TEST_P(ReactorTest, ClosedPeerWakesAWaitingWriter) {
+  Pair p;
+  std::array<char, 4096> junk{};
+  while (write(p.a, junk.data(), junk.size()) > 0) {}
+  bool woke = false;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Write, [&](int fd) {
+    woke = true;
+    (void)r->unregister_event(fd, EventType::Write);
+  }));
+  pump_for(10);
+  EXPECT_FALSE(woke);
+  p.close_b();
+  EXPECT_TRUE(pump([&] { return woke; }));
+}
+
+TEST_P(ReactorTest, BadFdIsAnErrorOrRunsTheCallback) {
+  Pair p;
+  const int fd = p.a;
+  p.close_a();
+  bool ran = false;
+  const auto ok = r->register_event(fd, EventType::Read, [&](int) { ran = true; });
+  EXPECT_TRUE(!ok || pump([&] { return ran; }));
+  EXPECT_FALSE(r->register_event(-1, EventType::Read, [](int) {}));
+}
+
+TEST_P(ReactorTest, RegularFileIsAlwaysReady) {
+  FILE *f = std::tmpfile();
+  ASSERT_NE(f, nullptr);
+  ASSERT_GT(std::fputs("data", f), 0);
+  std::fflush(f);
+  std::rewind(f);
+  bool ran = false;
+  ASSERT_TRUE(r->register_event(fileno(f), EventType::Read, [&](int fd) {
+    ran = true;
+    (void)r->unregister_event(fd, EventType::Read);
+  }));
+  EXPECT_TRUE(pump([&] { return ran; }));
+  std::fclose(f);
+}
+
+TEST_P(ReactorTest, ReusedNumberIsAnotherFile) {
+  for (int round = 0; round < 50; ++round) {
+    int old = -1;
+    {
+      Pair p;
+      old = p.a;
+      ASSERT_TRUE(r->register_event(p.a, EventType::Read, [](int) { ADD_FAILURE() << "event of a closed file"; }));
+      ASSERT_TRUE(r->poll(0));
+      if (GetParam() == ReactorKind::IoUring) ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+    }
+    Pair q;
+    ASSERT_EQ(q.a, old);
+    bool ran = false;
+    ASSERT_TRUE(r->register_event(q.a, EventType::Read, [&](int fd) {
+      ran = true;
+      drain(fd);
+      (void)r->unregister_event(fd, EventType::Read);
+    }));
+    put(q.b);
+    ASSERT_TRUE(pump([&] { return ran; })) << round;
+  }
+}
+
+TEST_P(ReactorTest, FdClosedAndReusedWithinOneRound) {
+  // Both are ready in the same round. The first callback replaces the second file.
+  Pair p;
+  auto q = std::make_unique<Pair>();
+  Pair fresh_source;
+  put(p.b);
+  put(q->b);
+  bool wrong = false;
+  bool replaced = false;
+  int second = q->a;
+  const auto swap_other = [&](int fd) {
+    drain(fd);
+    if (std::exchange(replaced, true)) return;
+    (void)r->unregister_event(p.a, EventType::Read);
+    (void)r->unregister_event(second, EventType::Read);
+    q.reset();
+    ASSERT_EQ(dup2(fresh_source.a, second), second);
+    (void)r->register_event(second, EventType::Write, [&](int f) { (void)r->unregister_event(f, EventType::Write); });
+    (void)r->register_event(second, EventType::Read, [&](int) { wrong = true; }); // nothing was sent
+  };
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, swap_other));
+  ASSERT_TRUE(r->register_event(second, EventType::Read, [&](int fd) {
+    if (!replaced) drain(fd);
+    else wrong = true;
+  }));
+  pump_for(30);
+  if (replaced) EXPECT_FALSE(wrong);
+  (void)r->unregister_event(second, EventType::Read);
+  pump_for(5);
+  close(second);
+}
+
+TEST_P(ReactorTest, FiveThousandSockets) {
+  allow_many_files();
+  std::vector<Pair> pairs(5000);
+  if (pairs.back().b < 0) GTEST_SKIP() << "not enough file descriptors";
+  size_t got = 0;
+  r->post([&] { // all in one round
+    for (auto &p : pairs)
+      ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { got += drain(fd); }));
+  });
+  for (auto &p : pairs) put(p.b);
+  EXPECT_TRUE(pump([&] { return got == 5000; }, 5000)) << got;
+  for (auto &p : pairs) ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+  ASSERT_TRUE(r->poll(0));
+}
+
+// ─── The loop ────────────────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, PostsOfManyThreadsAllRunInOrderOfEachThread) {
+  constexpr int kEach = 20'000;
+  std::array<int, 4> next{};
+  int ran = 0;
+  {
+    std::vector<std::jthread> threads;
+    for (size_t t = 0; t < next.size(); ++t)
+      threads.emplace_back([&, t] {
+        for (int i = 0; i < kEach; ++i)
+          r->post([&, t, i] {
+            EXPECT_EQ(next[t], i);
+            next[t] = i + 1;
+            ++ran;
+          });
+      });
+    EXPECT_TRUE(pump([&] { return ran == 4 * kEach; }, 20'000)) << ran;
+  }
+}
+
+TEST_P(ReactorTest, PostWakesALoopThatWaitsForever) {
+  for (int i = 0; i < 200; ++i) {
+    bool ran = false;
+    std::jthread t([&] { r->post([&] { ran = true; }); });
+    while (!ran) ASSERT_TRUE(r->poll(-1));
+  }
+}
+
+TEST_P(ReactorTest, PostFromACallbackRunsWithoutWaiting) {
+  int depth = 0;
+  std::function<void()> again = [&] {
+    if (++depth < 1000) r->post(again);
+  };
+  r->post(again);
+  const auto start = Clock::now();
+  while (depth < 1000) ASSERT_TRUE(r->poll(1000));
+  EXPECT_LT(ms_since(start), 900);
+}
+
+TEST_P(ReactorTest, StopEndsAWaitAndIsNotForgotten) {
+  EXPECT_TRUE(r->is_running());
+  auto start = Clock::now();
+  std::jthread t([&] {
+    std::this_thread::sleep_for(30ms);
+    r->stop();
+  });
+  ASSERT_TRUE(r->poll(-1));
+  EXPECT_FALSE(r->is_running());
+  t.join();
+  r->stop(); // before the wait
+  start = Clock::now();
+  ASSERT_TRUE(r->poll(2000));
+  EXPECT_LT(ms_since(start), 1000);
+}
+
+TEST_P(ReactorTest, ExceptionOfACallbackLosesNoOtherEvent) {
+  std::vector<Pair> pairs(20);
+  int got = 0;
+  for (auto &p : pairs) {
+    put(p.b);
+    ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) {
+      drain(fd);
+      if (++got % 5 == 0) throw std::runtime_error("callback");
+    }));
+  }
+  int thrown = 0;
+  for (int i = 0; i < 100 && got < 20; ++i) {
+    try {
+      ASSERT_TRUE(r->poll(5));
+    } catch (const std::runtime_error &) {
+      ++thrown;
+    }
+  }
+  EXPECT_EQ(got, 20);
+  EXPECT_EQ(thrown, 4);
+  for (auto &p : pairs) (void)r->unregister_event(p.a, EventType::Read);
+  (void)r->poll(0);
+}
+
+TEST_P(ReactorTest, PollInsideACallbackIsRefused) {
+  bool refused = false;
+  r->post([&] { refused = !r->poll(0); });
+  ASSERT_TRUE(r->poll(0));
+  EXPECT_TRUE(refused);
+}
+
+TEST_P(ReactorTest, SignalSentToTheProcess) {
+  int got = 0;
+  ASSERT_TRUE(r->register_signal(SIGUSR1, [&](int s) { got += s == SIGUSR1; }));
+  for (int i = 1; i <= 3; ++i) {
+    kill(getpid(), SIGUSR1);
+    ASSERT_TRUE(pump([&] { return got == i; }));
+  }
+  const auto other = make_reactor();
+  EXPECT_FALSE(other->register_signal(SIGUSR1, [](int) {})) << "one reactor per signal";
+  ASSERT_TRUE(r->unregister_signal(SIGUSR1));
+  EXPECT_TRUE(other->register_signal(SIGUSR1, [](int) {}));
+}
+
+TEST_P(ReactorTest, PostedWorkIsNotLostWhenTheReactorEnds) {
+  int ran = 0;
+  r->post([&] { ++ran; Reactor::current()->post([&] { ++ran; }); });
+  r.reset();
+  EXPECT_EQ(ran, 2);
+}
+
+// ─── Awaiters ────────────────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, EchoThroughAwaiters) {
+  Pair p;
+  constexpr size_t kBytes = 8U << 20; // far more than the socket buffer
+  size_t received = 0;
+  bool intact = true;
+  bool written = false;
+  auto reader = [](int fd, size_t &n, bool &ok) -> Task<void> {
+    std::vector<unsigned char> buf(70'000);
+    for (;;) {
+      const IoResult r = co_await async_recv(fd, buf.data(), buf.size());
+      if (r.value <= 0) break;
+      for (ssize_t i = 0; i < r.value; ++i) ok &= buf[static_cast<size_t>(i)] == (n + static_cast<size_t>(i)) % 251;
+      n += static_cast<size_t>(r.value);
+    }
+  }(p.a, received, intact);
+  auto writer = [](int fd, bool &done) -> Task<void> {
+    std::string all(kBytes, '\0');
+    for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<char>(i % 251);
+    done = co_await WriteAll{fd, all.data(), all.size()};
+    ::shutdown(fd, SHUT_WR);
+  }(p.b, written);
+  (void)reader.resume();
+  (void)writer.resume();
+  EXPECT_TRUE(pump([&] { return reader.handle.done() && writer.handle.done(); }, 20'000));
+  EXPECT_TRUE(written);
+  EXPECT_TRUE(intact);
+  EXPECT_EQ(received, kBytes);
+}
+
+TEST_P(ReactorTest, AwaiterReportsABadFd) {
+  Pair p;
+  const int fd = p.a;
+  p.close_a();
+  int error = 0;
+  auto t = [](int f, int &e) -> Task<void> {
+    char c = 0;
+    const ssize_t n = co_await AsyncRead{f, &c, 1};
+    e = n < 0 ? errno : 0;
+  }(fd, error);
+  (void)t.resume();
+  EXPECT_TRUE(pump([&] { return t.handle.done(); }));
+  EXPECT_EQ(error, EBADF);
+}
+
+TEST_P(ReactorTest, BusyConnectionDoesNotStarveATimer) {
+  Pair p;
+  bool stop = false;
+  long rounds = 0;
+  auto t = [](int a, int b, bool &end, long &n) -> Task<void> {
+    char c = 'x';
+    while (!end) { // never has to wait
+      (void)co_await async_send(b, &c, 1);
+      (void)co_await async_recv(a, &c, 1);
+      ++n;
+    }
+  }(p.a, p.b, stop, rounds);
+  ASSERT_TRUE(r->register_timer(20, [&](int) { stop = true; }));
+  r->post([&] { (void)t.resume(); });
+  EXPECT_TRUE(pump([&] { return t.handle.done(); }, 5000));
+  EXPECT_GT(rounds, 100);
+}
+
+// ─── Everything at once ──────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, RandomOperationsAgainstAModel) {
+  allow_many_files();
+  const auto seed = std::random_device{}();
+  SCOPED_TRACE(testing::Message() << "seed " << seed);
+  std::mt19937 g(seed);
+  struct Conn {
+    std::unique_ptr<Pair> p;
+    size_t sent = 0;
+    size_t got = 0;
+    bool reading = false;
+  };
+  std::vector<Conn> conns(200);
+  const auto listen = [&](Conn &c) {
+    c.reading = true;
+    ASSERT_TRUE(r->register_event(c.p->a, EventType::Read, [&](int fd) {
+      ASSERT_TRUE(c.reading);
+      ASSERT_EQ(fd, c.p->a);
+      c.got += drain(fd);
+      const auto k = g() % 4;
+      if (k == 0) { // one-shot, as an awaiter does
+        c.reading = false;
+        (void)r->unregister_event(fd, EventType::Read);
+      }
+    }));
+  };
+  int timers = 0;
+  int timers_due = 0;
+  for (int step = 0; step < 30'000; ++step) {
+    Conn &c = conns[g() % conns.size()];
+    switch (g() % 8) {
+    case 0: // close and open again
+      if (c.p) {
+        (void)r->unregister_event(c.p->a, EventType::Read);
+        if (g() % 2 != 0) (void)r->poll(0);
+      }
+      c = Conn{};
+      c.p = std::make_unique<Pair>();
+      ASSERT_GE(c.p->b, 0);
+      break;
+    case 1:
+    case 2:
+      if (c.p && !c.reading) listen(c);
+      break;
+    case 3:
+      if (c.p && c.reading) {
+        c.reading = false;
+        (void)r->unregister_event(c.p->a, EventType::Read);
+      }
+      break;
+    case 4:
+    case 5:
+    case 6:
+      if (c.p && write(c.p->b, "x", 1) == 1) ++c.sent;
+      break;
+    default:
+      ++timers_due;
+      ASSERT_TRUE(r->register_timer(static_cast<int>(g() % 20), [&](int) { ++timers; }));
+      ASSERT_TRUE(r->poll(0));
+    }
+  }
+  for (auto &c : conns)
+    if (c.p && !c.reading) listen(c);
+  const auto all = [&] {
+    for (auto &c : conns) {
+      if (!c.p) continue;
+      if (!c.reading) listen(c);
+      if (c.got != c.sent) return false;
+    }
+    return timers == timers_due;
+  };
+  EXPECT_TRUE(pump(all, 5000));
+  for (auto &c : conns)
+    if (c.p) (void)r->unregister_event(c.p->a, EventType::Read);
+  (void)r->poll(0);
+}
+
+// ─── Dispatcher ──────────────────────────────────────────────────────────────
+
+TEST_P(ReactorTest, DispatcherStoppedBeforeItRunsReturns) {
+  Dispatcher d(2, GetParam());
+  d.stop();
+  d.run(); // must not hang
+}
+
+TEST_P(ReactorTest, DispatcherRunsWorkOnAllThreadsAndEndsAtOnce) {
+  Dispatcher d(4, GetParam());
+  std::jthread t([&] { d.run(); });
+  std::atomic<int> ran{0};
+  for (int i = 0; i < 40'000; ++i) d.post([&] { ran.fetch_add(1, std::memory_order_relaxed); });
+  const auto start = Clock::now();
+  while (ran < 40'000 && ms_since(start) < 20'000) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(ran, 40'000);
+  d.stop();
+  t.join();
+}
+
+TEST_P(ReactorTest, IdleDispatcherSleeps) {
+  Dispatcher d(4, GetParam());
+  std::jthread t([&] { d.run(); });
+  std::this_thread::sleep_for(20ms);
+  const double cpu = cpu_ms();
+  std::this_thread::sleep_for(300ms);
+  EXPECT_LT(cpu_ms() - cpu, 60);
+  d.stop();
+}
+
+} // namespace

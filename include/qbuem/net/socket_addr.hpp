@@ -198,11 +198,28 @@ struct SocketAddr {
       __builtin_memcpy(sa->sun_path, addr_.unix_, copy_len);
       sa->sun_path[copy_len] = '\0';
       len = static_cast<socklen_t>(
-          offsetof(sockaddr_un, sun_path) + path_len + 1);
+          offsetof(sockaddr_un, sun_path) + copy_len + 1);
       return Result<void>{};
     }
     }
     return std::unexpected(std::make_error_code(std::errc::address_family_not_supported));
+  }
+
+  /** @brief Address of an IPv4 or IPv6 peer, as the system calls return it. Empty for other families. */
+  [[nodiscard]] static SocketAddr from_sockaddr(const sockaddr_storage &in) noexcept {
+    SocketAddr a;
+    if (in.ss_family == AF_INET) {
+      const auto *sa = reinterpret_cast<const sockaddr_in *>(&in);
+      a.family_ = Family::IPv4;
+      a.port_ = ntohs(sa->sin_port);
+      a.addr_.ipv4_ = sa->sin_addr;
+    } else if (in.ss_family == AF_INET6) {
+      const auto *sa = reinterpret_cast<const sockaddr_in6 *>(&in);
+      a.family_ = Family::IPv6;
+      a.port_ = ntohs(sa->sin6_port);
+      a.addr_.ipv6_ = sa->sin6_addr;
+    }
+    return a;
   }
 
   // ─── String Conversion (zero-alloc) ────────────────────────────────────────

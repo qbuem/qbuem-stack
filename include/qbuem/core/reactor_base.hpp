@@ -1,0 +1,164 @@
+#pragma once
+
+/**
+ * @file qbuem/core/reactor_base.hpp
+ * @brief Everything the reactors have in common, which is all but the system calls.
+ * @ingroup qbuem_io
+ *
+ * Timers, `post()`, signals, the table of callbacks and the order in which things run live
+ * here, so that a program behaves the same on kqueue, epoll and io_uring. A backend only tells
+ * the kernel what to watch and waits for it.
+ */
+
+#include <qbuem/core/reactor.hpp>
+#include <qbuem/core/timer_wheel.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <system_error>
+#include <vector>
+
+namespace qbuem {
+
+class ReactorBase : public Reactor {
+public:
+  /** @brief Timers that can wait at the same time in one reactor. */
+  static constexpr uint32_t kMaxTimers = (1U << 20) - 1;
+
+  ~ReactorBase() override;
+  ReactorBase(const ReactorBase &) = delete;
+  ReactorBase &operator=(const ReactorBase &) = delete;
+  ReactorBase(ReactorBase &&) = delete;
+  ReactorBase &operator=(ReactorBase &&) = delete;
+
+  Result<void> register_event(int fd, EventType type, EventCallback callback) final;
+  Result<void> unregister_event(int fd, EventType type) final;
+  Result<int> register_timer(int timeout_ms, EventCallback callback) final;
+  Result<void> unregister_timer(int timer_id) final;
+  Result<void> register_signal(int sig, EventCallback callback) final;
+  Result<void> unregister_signal(int sig) final;
+  Result<int> poll(int timeout_ms) final;
+  void post(PostCallback fn) final;
+  void stop() final;
+  [[nodiscard]] bool is_running() const final;
+
+protected:
+  /// What is watched: a bit mask.
+  enum Side : uint8_t { kRead = 1, kWrite = 2 };
+  /// For `arm()`: the fd is another file than the one that was watched.
+  static constexpr uint8_t kReplaced = 4;
+
+  struct Event {
+    int fd;
+    uint32_t generation;
+    uint8_t sides;
+    bool forced = false; ///< Deliver although the kernel does not watch the fd (it refused to).
+    bool rearm = false;  ///< The kernel has stopped watching: ask again if a callback remains.
+  };
+
+  static constexpr size_t kMaxEvents = 256;
+
+  /// @param keeps_interest See `disarm()`.
+  explicit ReactorBase(bool keeps_interest) noexcept;
+
+  /**
+   * Report `side` of `fd` from now on, starting at once if it is ready already.
+   * Events must carry `generation`.
+   *
+   * @param others Sides that are watched and must stay so. If the backend cannot change one side
+   *               alone, their events carry the new generation too: return it in `changed`.
+   */
+  virtual std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
+                              uint8_t &changed) = 0;
+
+  /**
+   * Stop reporting `side`.
+   *
+   * With `keeps_interest` this is not called when a callback is removed but at the first event
+   * that finds none. An fd that is read again and again then costs no call to stop and start,
+   * and one that was closed in the meantime none at all.
+   */
+  virtual void disarm(int fd, Side side, uint8_t others, uint32_t generation) = 0;
+
+  /// Wait up to `timeout_ns` (-1: forever) and pass what happened to `add_event()`, at most
+  /// `kMaxEvents` times. Returns 0 or an errno value.
+  virtual int wait(int64_t timeout_ns) = 0;
+
+  /// End a `wait()`, the current or the next. From any thread and from signal handlers.
+  virtual void wake() noexcept = 0;
+
+  void add_event(const Event &e) noexcept { events_[event_count_++] = e; }
+  /// Deliver an event in the next round without the kernel's help.
+  void inject_event(const Event &e) { injected_.push_back(e); }
+
+  /// Backends call this first in their destructor: it runs what was posted and not yet run, so
+  /// that spawned coroutines that never started are not leaked.
+  void shutdown() noexcept;
+
+private:
+  struct Watch {
+    std::array<EventCallback, 2> callback;
+    std::array<uint32_t, 2> generation{};
+    std::array<bool, 2> changed{}; // registered or removed while its callback ran
+    uint8_t armed = 0;
+  };
+  struct TimerCallback {
+    EventCallback fn;
+    void operator()(uint64_t id) { fn(public_timer_id(id)); }
+    explicit operator bool() const noexcept { return static_cast<bool>(fn); }
+  };
+  struct SignalSlot {
+    int sig;
+    EventCallback callback;
+  };
+
+  static constexpr size_t kChunk = 64;
+  using Chunk = std::array<Watch, kChunk>;
+
+  static int public_timer_id(uint64_t id) noexcept;
+  static void on_signal(int sig) noexcept;
+
+  [[nodiscard]] Watch *find(int fd) noexcept;
+  Watch *find_or_create(int fd);
+  uint32_t next_generation() noexcept;
+  std::error_code start(int fd, Watch &w, size_t i);
+  void stop_watching(int fd, Watch &w, size_t i);
+  int dispatch_events();
+  int deliver(const Event &e, size_t i);
+  int run_posted();
+  int run_signals();
+  int run_timers();
+  [[nodiscard]] uint64_t now_ns() const noexcept;
+  [[nodiscard]] int64_t wait_time(int timeout_ms) const noexcept;
+
+  const bool keeps_interest_;
+  bool polling_ = false;
+  std::atomic<bool> running_{true};
+  std::atomic<bool> posted_{false};      // something is in posts_, and the loop knows
+  std::atomic<bool> interrupted_{false}; // stop() or a signal: return from poll()
+  std::atomic<uint64_t> pending_signals_{0};
+
+  std::vector<std::unique_ptr<Chunk>> watches_; // by fd
+  uint32_t generation_ = 0;
+
+  std::array<Event, kMaxEvents> events_;
+  size_t event_count_ = 0;
+  size_t event_next_ = 0;
+  std::vector<Event> injected_;
+
+  std::mutex post_mutex_;
+  std::vector<PostCallback> posts_;
+  std::vector<PostCallback> running_posts_;
+  size_t post_next_ = 0;
+
+  std::vector<std::unique_ptr<SignalSlot>> signals_;
+
+  BasicTimerWheel<TimerCallback> timers_;
+  std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
+};
+
+} // namespace qbuem

@@ -1,15 +1,15 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/thread.hpp>
 
-#ifdef __APPLE__
-#include <qbuem/core/kqueue_reactor.hpp>
-#elif defined(QBUEM_HAS_IOURING)
+#include <qbuem/core/platform_reactor.hpp>
+#ifdef QBUEM_HAS_IOURING
 #include <qbuem/core/io_uring_reactor.hpp>
-#else
-#include <qbuem/core/epoll_reactor.hpp>
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <system_error>
 
 namespace qbuem {
 
@@ -24,44 +24,53 @@ Task<void> tracked_spawn(Task<void> task, std::atomic<size_t> *counter) {
 }
 } // namespace
 
-Dispatcher::Dispatcher(size_t thread_count) {
-  for (size_t i = 0; i < thread_count; ++i) {
-#ifdef __APPLE__
-    reactors_.push_back(std::make_unique<KqueueReactor>());
-#elif defined(QBUEM_HAS_IOURING)
-    reactors_.push_back(std::make_unique<IOUringReactor>());
-#else
-    reactors_.push_back(std::make_unique<EpollReactor>());
-#endif
+std::unique_ptr<Reactor> make_reactor([[maybe_unused]] ReactorKind kind) {
+#ifdef QBUEM_HAS_IOURING
+  if (kind == ReactorKind::IoUring) {
+    try {
+      return std::make_unique<IOUringReactor>();
+    } catch (const std::system_error &) { // NOLINT(bugprone-empty-catch): use the default
+    }
   }
+#endif
+  return std::make_unique<PlatformReactor>();
+}
+
+Dispatcher::Dispatcher(size_t thread_count, ReactorKind kind) {
+  thread_count = std::max<size_t>(thread_count, 1); // hardware_concurrency() may be 0
+  reactors_.reserve(thread_count);
+  for (size_t i = 0; i < thread_count; ++i) reactors_.push_back(make_reactor(kind));
 }
 
 void Dispatcher::run() {
-  running_ = true;
   std::vector<qbuem::Thread> threads;
-  for (size_t i = 0; i < reactors_.size(); ++i) {
-    threads.emplace_back([this, i]() {
-      qbuem::Thread::set_current_name("qbuem-reactor");   // visible in top -H / debuggers
-      auto &reactor = reactors_[i];
-      Reactor::set_current(reactor.get());
-      while (running_) {
-        // poll() blocks up to 100 ms internally (epoll_wait / io_uring_wait).
-        // No additional sleep needed — it would only add latency.
-        reactor->poll(100);
+  threads.reserve(reactors_.size());
+  for (auto &r : reactors_) {
+    threads.emplace_back([this, reactor = r.get()] {
+      qbuem::Thread::set_current_name("qbuem-reactor"); // visible in top -H and debuggers
+      Reactor::set_current(reactor);
+      while (!stopped_.load(std::memory_order_acquire)) {
+        if (const auto n = reactor->poll(-1); !n) {
+          // Nothing a retry could mend. Say so and end, instead of spinning in silence.
+          std::fprintf(stderr, "qbuem: the %s reactor failed: %s\n", reactor->name().data(),
+                       n.error().message().c_str());
+          stop();
+        }
       }
+      Reactor::set_current(nullptr);
     });
   }
-  // qbuem::Thread auto-joins on destruction when threads goes out of scope.
+  threads.clear(); // joins
+  stopped_.store(false, std::memory_order_release); // may run again
 }
 
 void Dispatcher::stop() {
-  running_ = false;
-  for (auto &r : reactors_)
-    r->stop();
+  stopped_.store(true, std::memory_order_release);
+  for (auto &r : reactors_) r->stop();
 }
 
 Result<void> Dispatcher::register_listener(int fd,
-                                           std::function<void(int)> callback) {
+                                           EventCallback callback) {
   if (reactors_.empty()) {
     return std::unexpected(std::make_error_code(std::errc::no_such_device));
   }
@@ -69,7 +78,7 @@ Result<void> Dispatcher::register_listener(int fd,
 }
 
 Result<void> Dispatcher::register_listener_at(int fd, size_t reactor_idx,
-                                               std::function<void(int)> callback) {
+                                               EventCallback callback) {
   if (reactor_idx >= reactors_.size()) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
@@ -81,7 +90,7 @@ Reactor *Dispatcher::get_worker_reactor(int fd) {
   return reactors_[fd % reactors_.size()].get();
 }
 
-void Dispatcher::post(std::function<void()> fn) {
+void Dispatcher::post(PostCallback fn) {
   if (reactors_.empty())
     return;
   size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
@@ -89,7 +98,7 @@ void Dispatcher::post(std::function<void()> fn) {
   reactors_[idx]->post(std::move(fn));
 }
 
-void Dispatcher::post_to(size_t reactor_idx, std::function<void()> fn) {
+void Dispatcher::post_to(size_t reactor_idx, PostCallback fn) {
   if (reactor_idx < reactors_.size())
     reactors_[reactor_idx]->post(std::move(fn));
 }

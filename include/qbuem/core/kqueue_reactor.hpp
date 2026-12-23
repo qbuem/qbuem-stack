@@ -1,84 +1,43 @@
-#ifndef QBUEM_CORE_KQUEUE_REACTOR_HPP
-#define QBUEM_CORE_KQUEUE_REACTOR_HPP
+#pragma once
 
-#include <qbuem/core/reactor.hpp>
-#include <qbuem/core/arena.hpp>
-#include <qbuem/core/timer_wheel.hpp>
+/**
+ * @file qbuem/core/kqueue_reactor.hpp
+ * @brief Reactor for macOS and the BSDs.
+ * @ingroup qbuem_io
+ */
 
-#include <functional>
-#include <memory>
-#include <mutex>
-#include <vector>
+#include <qbuem/core/reactor_base.hpp>
+
 #include <sys/event.h>
+#include <vector>
 
 namespace qbuem {
 
 /**
- * @brief macOS specific Reactor implementation using kqueue.
+ * @brief kqueue, edge-triggered (`EV_CLEAR`).
+ *
+ * Registrations are collected and handed over in the call that waits, so they cost no system
+ * call of their own. An fd the kernel does not accept is therefore reported by running the
+ * callback, whose read or write then fails.
  */
-class KqueueReactor : public Reactor {
+class KqueueReactor final : public ReactorBase {
 public:
   KqueueReactor();
   ~KqueueReactor() override;
-
-  Result<void> register_event(int fd, EventType type,
-                              std::function<void(int)> callback) override;
-
-  Result<int> register_timer(int timeout_ms,
-                             std::function<void(int)> callback) override;
-
-  Result<void> unregister_event(int fd, EventType type) override;
-
-  Result<void> register_signal(int sig, std::function<void(int)> callback) override;
-  Result<void> unregister_signal(int sig) override;
-
-  Result<void> unregister_timer(int timer_id) override;
-
-  Result<int> poll(int timeout_ms) override;
-
-  void stop() override;
-
-  bool is_running() const override;
-
-  void post(std::function<void()> fn) override;
+  [[nodiscard]] std::string_view name() const noexcept override { return "kqueue"; }
 
 private:
-  struct alignas(64) KqueueEntry {
-    int ident;
-    // Shared so poll() can pin the callback it is running: a callback may
-    // unregister (and thereby release) itself.
-    using Callback = std::shared_ptr<std::function<void(int)>>;
-    Callback read_cb;
-    Callback write_cb;
-    Callback signal_cb;
-    bool active = false;
-  };
+  std::error_code arm(int fd, Side side, uint8_t others, bool known, uint32_t generation,
+                      uint8_t &changed) override;
+  void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
+  int wait(int64_t timeout_ns) override;
+  void wake() noexcept override;
+  void add(const struct kevent &e) noexcept;
 
-  void flush_changes();
-  KqueueEntry* get_or_create_entry(int fd);
-
-  static constexpr uintptr_t WAKE_IDENT = 0;
-
-  int kq_fd_ = -1;
-  bool running_ = true;
-
-  std::mutex work_mutex_;
-  std::vector<std::function<void()>> work_queue_;
-
-  // Batching & Direct Dispatch
-  std::vector<struct kevent> changelist_;
-  std::vector<struct kevent> receipts_; // per-change results of flush_changes()
-  std::vector<struct kevent> events_;
-
-  // Zero-allocation pool and fast lookup
-  FixedPoolResource<sizeof(KqueueEntry), alignof(KqueueEntry)> entry_pool_;
-  std::vector<KqueueEntry*> entry_map_;
-
-  // High-performance timer management
-  TimerWheel timer_wheel_;
-  uint64_t last_tick_ms_ = 0;
+  int kq_ = -1;
+  bool timeout_now_ = false; // a change failed: do not wait
+  std::vector<struct kevent> changes_;
+  std::array<struct kevent, kMaxEvents> buffer_;
 };
 
 } // namespace qbuem
-
-#endif // QBUEM_CORE_KQUEUE_REACTOR_HPP

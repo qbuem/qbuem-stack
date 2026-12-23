@@ -128,32 +128,7 @@ public:
     }
 
     // EINPROGRESS: wait for a Reactor write event
-    struct ConnectAwaiter {
-      int fd_;
-      int err_ = 0;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) {
-          handle.resume();
-          return;
-        }
-        reactor->register_event(fd_, EventType::Write, [handle, this](int f) {
-          int so_err = 0;
-          socklen_t len = sizeof(so_err);
-          ::getsockopt(f, SOL_SOCKET, SO_ERROR, &so_err, &len);
-          err_ = so_err;
-          Reactor::current()->unregister_event(f, EventType::Write);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] int await_resume() const noexcept { return err_; }
-    };
-
-    int so_err = co_await ConnectAwaiter{fd};
+    const int so_err = (co_await async_connected(fd)).error;
     if (so_err != 0) {
       ::close(fd);
       co_return std::unexpected(std::error_code(so_err, std::system_category()));
@@ -172,11 +147,9 @@ public:
    * @returns Number of bytes read. 0 on EOF. error_code on failure.
    */
   Task<Result<size_t>> read(std::span<std::byte> buf) {
-    ssize_t n = co_await AsyncRead{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
@@ -188,11 +161,9 @@ public:
    * @returns Number of bytes sent. error_code on failure.
    */
   Task<Result<size_t>> write(std::span<const std::byte> buf) {
-    ssize_t n = co_await AsyncWrite{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
@@ -249,33 +220,14 @@ public:
    * @returns Total bytes read. 0 on EOF. error_code on failure.
    */
   Task<Result<size_t>> readv(std::span<iovec> bufs) {
-    struct ReadvAwaiter {
-      int fd_;
-      iovec *iov_;
-      int iovcnt_;
-      ssize_t result_ = -1;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) { handle.resume(); return; }
-        reactor->register_event(fd_, EventType::Read, [handle, this](int f) {
-          result_ = ::readv(f, iov_, iovcnt_);
-          Reactor::current()->unregister_event(f, EventType::Read);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] ssize_t await_resume() const noexcept { return result_; }
-    };
-
-    ssize_t n = co_await ReadvAwaiter{fd_, bufs.data(),
-                                      static_cast<int>(bufs.size())};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_try<EventType::Read>(fd_, [bufs](int fd) {
+      msghdr m{};
+      m.msg_iov = const_cast<iovec *>(bufs.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
+      m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(bufs.size());
+      return ::recvmsg(fd, &m, MSG_DONTWAIT);
+    });
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
@@ -287,33 +239,14 @@ public:
    * @returns Total bytes sent. error_code on failure.
    */
   Task<Result<size_t>> writev(std::span<const iovec> bufs) {
-    struct WritevAwaiter {
-      int fd_;
-      const iovec *iov_;
-      int iovcnt_;
-      ssize_t result_ = -1;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) { handle.resume(); return; }
-        reactor->register_event(fd_, EventType::Write, [handle, this](int f) {
-          result_ = ::writev(f, iov_, iovcnt_);
-          Reactor::current()->unregister_event(f, EventType::Write);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] ssize_t await_resume() const noexcept { return result_; }
-    };
-
-    ssize_t n = co_await WritevAwaiter{fd_, bufs.data(),
-                                       static_cast<int>(bufs.size())};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_try<EventType::Write>(fd_, [bufs](int fd) {
+      msghdr m{};
+      m.msg_iov = const_cast<iovec *>(bufs.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
+      m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(bufs.size());
+      return ::sendmsg(fd, &m, MSG_DONTWAIT | detail::kNoSignal);
+    });
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   // ─── Socket Options ──────────────────────────────────────────────────────

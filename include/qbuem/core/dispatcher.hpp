@@ -13,6 +13,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/platform_reactor.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -66,9 +67,10 @@ public:
    * @param thread_count Number of worker threads. Defaults to the hardware
    *                     concurrency count (`std::thread::hardware_concurrency()`).
    *                     Passing 0 creates at least 1 thread.
+   * @param kind         What to wait with, see `make_reactor()`.
    */
-  explicit Dispatcher(
-      size_t thread_count = std::thread::hardware_concurrency());
+  explicit Dispatcher(size_t thread_count = std::thread::hardware_concurrency(),
+                      ReactorKind kind = ReactorKind::Default);
 
   /**
    * @brief Start all worker threads and block until they complete.
@@ -109,7 +111,7 @@ public:
    * @note Register before calling `run()` to have the fd watched from the
    *       moment the event loop starts.
    */
-  Result<void> register_listener(int fd, std::function<void(int)> callback);
+  Result<void> register_listener(int fd, EventCallback callback);
 
   /**
    * @brief Return the worker Reactor assigned to the given fd.
@@ -142,7 +144,7 @@ public:
    * @returns `Result<void>{}` on success, or an error code on failure.
    */
   Result<void> register_listener_at(int fd, size_t reactor_idx,
-                                    std::function<void(int)> callback);
+                                    EventCallback callback);
 
   /**
    * @brief Select a worker Reactor in round-robin order and enqueue a callback.
@@ -152,7 +154,7 @@ public:
    *
    * @param fn Callback to run on the worker thread.
    */
-  void post(std::function<void()> fn);
+  void post(PostCallback fn);
 
   /**
    * @brief Enqueue a callback on a specific worker Reactor by index.
@@ -160,7 +162,7 @@ public:
    * @param reactor_idx Worker index in the range 0 ~ thread_count()-1.
    * @param fn          Callback to run on the worker thread.
    */
-  void post_to(size_t reactor_idx, std::function<void()> fn);
+  void post_to(size_t reactor_idx, PostCallback fn);
 
   /**
    * @brief Run a coroutine Task as fire-and-forget on a round-robin worker.
@@ -228,8 +230,8 @@ public:
   size_t drain(std::chrono::milliseconds timeout = std::chrono::seconds{5});
 
 private:
-  /** @brief Running state flag. Used for synchronization between `run()` and `stop()`. */
-  std::atomic<bool> running_{false};
+  /** @brief Set by `stop()`, also before `run()`, which then returns at once. */
+  std::atomic<bool> stopped_{false};
 
   /** @brief Round-robin counter for `post()`. */
   std::atomic<size_t> next_post_idx_{0};

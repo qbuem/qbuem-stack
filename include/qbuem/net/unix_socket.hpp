@@ -173,29 +173,7 @@ public:
     }
 
     // EINPROGRESS: wait for a Reactor write event
-    struct ConnectAwaiter {
-      int fd_;
-      int err_ = 0;
-
-      bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (!reactor) { handle.resume(); return; }
-        reactor->register_event(fd_, EventType::Write, [handle, this](int f) {
-          int so_err = 0;
-          socklen_t slen = sizeof(so_err);
-          ::getsockopt(f, SOL_SOCKET, SO_ERROR, &so_err, &slen);
-          err_ = so_err;
-          Reactor::current()->unregister_event(f, EventType::Write);
-          handle.resume();
-        });
-      }
-
-      int await_resume() const noexcept { return err_; }
-    };
-
-    int so_err = co_await ConnectAwaiter{fd};
+    const int so_err = (co_await async_connected(fd)).error;
     if (so_err != 0) {
       ::close(fd);
       co_return unexpected(std::error_code(so_err, std::system_category()));
@@ -214,51 +192,9 @@ public:
    * @returns Client UnixSocket on success, or an error code on failure.
    */
   Task<Result<UnixSocket>> accept() {
-    struct AcceptAwaiter {
-      int listen_fd_;
-      int client_fd_ = -1;
-      int err_        = 0;
-
-      bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (!reactor) { handle.resume(); return; }
-        reactor->register_event(
-            listen_fd_, EventType::Read, [handle, this](int lfd) {
-              sockaddr_un addr{};
-              socklen_t len = sizeof(addr);
-#ifdef __linux__
-              client_fd_ = ::accept4(lfd,
-                                     reinterpret_cast<sockaddr *>(&addr),
-                                     &len,
-                                     SOCK_NONBLOCK | SOCK_CLOEXEC);
-#else
-              client_fd_ = ::accept(lfd,
-                                    reinterpret_cast<sockaddr *>(&addr),
-                                    &len);
-              if (client_fd_ >= 0) {
-                ::fcntl(client_fd_, F_SETFL,
-                        ::fcntl(client_fd_, F_GETFL, 0) | O_NONBLOCK);
-                ::fcntl(client_fd_, F_SETFD, FD_CLOEXEC);
-              }
-#endif
-              err_ = (client_fd_ < 0) ? errno : 0;
-              Reactor::current()->unregister_event(lfd, EventType::Read);
-              handle.resume();
-            });
-      }
-
-      void await_resume() const noexcept {}
-    };
-
-    AcceptAwaiter aw{fd_};
-    co_await aw;
-
-    if (aw.client_fd_ < 0) {
-      co_return unexpected(std::error_code(aw.err_, std::system_category()));
-    }
-    co_return UnixSocket(aw.client_fd_);
+    const IoResult r = co_await async_accept(fd_);
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return UnixSocket(static_cast<int>(r.value));
   }
 
   // ─── Asynchronous I/O ───────────────────────────────────────────────────────
@@ -270,11 +206,9 @@ public:
    * @returns Number of bytes read. 0 on EOF. error_code on failure.
    */
   Task<Result<size_t>> read(std::span<std::byte> buf) {
-    ssize_t n = co_await AsyncRead{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
@@ -284,11 +218,9 @@ public:
    * @returns Number of bytes sent. error_code on failure.
    */
   Task<Result<size_t>> write(std::span<const std::byte> buf) {
-    ssize_t n = co_await AsyncWrite{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   // ─── Accessors ──────────────────────────────────────────────────────────────

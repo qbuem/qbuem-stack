@@ -37,7 +37,9 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/unique_function.hpp>
 #include <functional>
+#include <string_view>
 
 namespace qbuem {
 
@@ -51,6 +53,16 @@ namespace qbuem {
  * - `Error`: fd has an error condition (EPOLLERR / EVFILT_EXCEPT)
  */
 enum class EventType { Read, Write, Error };
+
+namespace detail {
+/// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
+inline thread_local int t_immediate_io = 0;
+} // namespace detail
+
+/** @brief Callback of an event, a timer or a signal. Up to 32 bytes of captures need no allocation. */
+using EventCallback = UniqueFunction<void(int)>;
+/** @brief Work for the loop's thread, see `Reactor::post()`. */
+using PostCallback = UniqueFunction<void()>;
 
 /**
  * @brief Platform-independent abstract event loop interface.
@@ -80,6 +92,9 @@ public:
   /** @brief Virtual destructor. Allows derived classes to release resources safely. */
   virtual ~Reactor() = default;
 
+  /** @brief "kqueue", "epoll" or "io_uring". */
+  [[nodiscard]] virtual std::string_view name() const noexcept { return "custom"; }
+
   /**
    * @brief Register a file descriptor with the Reactor and set an event callback.
    *
@@ -96,7 +111,7 @@ public:
    *          may cause the entire event loop to block.
    */
   virtual Result<void> register_event(int fd, EventType type,
-                                      std::function<void(int)> callback) = 0;
+                                      EventCallback callback) = 0;
 
   /**
    * @brief Register a one-shot timer to call a callback after the specified delay.
@@ -111,7 +126,7 @@ public:
    * @note If timeout_ms is 0, the callback is invoked immediately in the event loop.
    */
   virtual Result<int> register_timer(int timeout_ms,
-                                     std::function<void(int)> callback) = 0;
+                                     EventCallback callback) = 0;
 
   /**
    * @brief Stop watching a file descriptor for the specified event type.
@@ -136,7 +151,7 @@ public:
    */
   virtual Result<void> unregister_timer(int timer_id) = 0;
 
-  virtual Result<void> register_signal(int sig, std::function<void(int)> callback) = 0;
+  virtual Result<void> register_signal(int sig, EventCallback callback) = 0;
   virtual Result<void> unregister_signal(int sig) = 0;
 
   /**
@@ -187,7 +202,7 @@ public:
    * @param fn Callback to execute. Called safely inside the `poll()` loop.
    * @note Thread-safe. Can be called from any thread.
    */
-  virtual void post(std::function<void()> fn) = 0;
+  virtual void post(PostCallback fn) = 0;
 
   /**
    * @brief Set a write deadline for the given fd.
@@ -204,9 +219,9 @@ public:
    * @returns Timer ID on success (use for cancellation). Error code on failure.
    */
   Result<int> register_write_timeout(int fd, int timeout_ms,
-                                     std::function<void(int)> timeout_cb) {
+                                     EventCallback timeout_cb) {
     return register_timer(timeout_ms, [this, fd,
-                                       cb = std::move(timeout_cb)](int) {
+                                       cb = std::move(timeout_cb)](int) mutable {
       unregister_event(fd, EventType::Write);
       cb(fd);
     });

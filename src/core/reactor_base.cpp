@@ -1,0 +1,388 @@
+#include <qbuem/core/reactor_base.hpp>
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <limits>
+#include <utility>
+
+namespace qbuem {
+
+namespace {
+
+constexpr int kMaxSignal = 64;
+
+struct SignalOwner {
+  std::atomic<ReactorBase *> reactor{nullptr};
+  struct sigaction previous{};
+};
+std::array<SignalOwner, kMaxSignal> g_signals;
+std::atomic<int> g_in_handler{0};
+static_assert(std::atomic<ReactorBase *>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free,
+              "used in a signal handler");
+
+thread_local const ReactorBase *t_polling = nullptr;
+
+constexpr size_t index_of(EventType type) noexcept { return type == EventType::Read ? 0 : 1; }
+
+std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+
+} // namespace
+
+ReactorBase::ReactorBase(bool keeps_interest) noexcept : keeps_interest_(keeps_interest) {}
+
+ReactorBase::~ReactorBase() {
+  while (!signals_.empty()) (void)unregister_signal(signals_.back()->sig);
+}
+
+void ReactorBase::shutdown() noexcept {
+  Reactor *const previous = Reactor::current();
+  Reactor::set_current(this);
+  for (int round = 0; round < 64 && run_posted() > 0; ++round) {}
+  Reactor::set_current(previous == this ? nullptr : previous);
+}
+
+// ─── File descriptors ────────────────────────────────────────────────────────
+
+ReactorBase::Watch *ReactorBase::find(int fd) noexcept {
+  const auto chunk = static_cast<size_t>(fd) / kChunk;
+  if (fd < 0 || chunk >= watches_.size() || !watches_[chunk]) return nullptr;
+  return &(*watches_[chunk])[static_cast<size_t>(fd) % kChunk];
+}
+
+ReactorBase::Watch *ReactorBase::find_or_create(int fd) {
+  const auto chunk = static_cast<size_t>(fd) / kChunk;
+  if (chunk >= watches_.size()) watches_.resize(chunk + 1);
+  if (!watches_[chunk]) watches_[chunk] = std::make_unique<Chunk>();
+  return &(*watches_[chunk])[static_cast<size_t>(fd) % kChunk];
+}
+
+uint32_t ReactorBase::next_generation() noexcept {
+  // 0 and the largest value are left to the backends.
+  if (++generation_ == std::numeric_limits<uint32_t>::max()) generation_ = 1;
+  return generation_;
+}
+
+std::error_code ReactorBase::start(int fd, Watch &w, size_t i) {
+  const auto side = static_cast<Side>(1U << i);
+  const uint32_t generation = next_generation();
+  const uint8_t others = w.callback[1 - i] ? static_cast<uint8_t>(w.armed & ~side) : uint8_t{0};
+  uint8_t changed = side;
+  const std::error_code ec = arm(fd, side, others, w.armed != 0, generation, changed);
+  if (ec == std::errc::operation_not_permitted) {
+    // epoll does not take regular files: they are always ready.
+    w.generation[i] = generation;
+    inject_event({.fd = fd, .generation = generation, .sides = side, .forced = true});
+    return {};
+  }
+  if (ec) {
+    w.armed &= static_cast<uint8_t>(~side);
+    return ec;
+  }
+  if ((changed & 1U) != 0) w.generation[0] = generation;
+  if ((changed & 2U) != 0) w.generation[1] = generation;
+  // A backend that changes both sides at once has dropped the one nobody waits for.
+  if ((changed & kReplaced) != 0) {
+    w.armed = side;
+    w.changed[1 - i] = true;
+    w.callback[1 - i].reset(); // it belongs to the file that is gone
+  } else {
+    w.armed = static_cast<uint8_t>(changed == side ? (w.armed | side) : changed);
+  }
+  return {};
+}
+
+void ReactorBase::stop_watching(int fd, Watch &w, size_t i) {
+  const auto side = static_cast<Side>(1U << i);
+  if ((w.armed & side) == 0) return;
+  w.armed &= static_cast<uint8_t>(~side);
+  disarm(fd, side, w.armed, w.generation[i]);
+}
+
+Result<void> ReactorBase::register_event(int fd, EventType type, EventCallback callback) {
+  if (fd < 0) return error(std::errc::bad_file_descriptor);
+  if (type == EventType::Error) return error(std::errc::invalid_argument);
+  if (!callback) return unregister_event(fd, type);
+
+  Watch &w = *find_or_create(fd);
+  const size_t i = index_of(type);
+  w.changed[i] = true;
+  const EventCallback old = std::exchange(w.callback[i], std::move(callback));
+  if (const std::error_code ec = start(fd, w, i)) {
+    w.callback[i].reset();
+    return std::unexpected(ec);
+  }
+  return {};
+}
+
+Result<void> ReactorBase::unregister_event(int fd, EventType type) {
+  Watch *w = find(fd);
+  if (w == nullptr || type == EventType::Error) return {};
+  const size_t i = index_of(type);
+  w->changed[i] = true;
+  const EventCallback old = std::exchange(w->callback[i], nullptr);
+  if (!keeps_interest_) stop_watching(fd, *w, i);
+  return {};
+}
+
+int ReactorBase::deliver(const Event &e, size_t i) {
+  const auto side = static_cast<uint8_t>(1U << i);
+  Watch *w = find(e.fd);
+  // Another generation: the event is from before the last registration. If it is still true, the
+  // kernel has reported it again.
+  if (w == nullptr || (e.sides & side) == 0 || w->generation[i] != e.generation) return 0;
+  if (!e.forced && (w->armed & side) == 0) return 0;
+  if (!w->callback[i]) {
+    stop_watching(e.fd, *w, i);
+    return 0;
+  }
+  if (e.rearm || e.forced) w->armed &= static_cast<uint8_t>(~side);
+
+  // The callback runs from the stack, because it may remove or replace itself. If it did
+  // neither, it goes back, also when it throws.
+  struct Running {
+    Watch &w;
+    size_t i;
+    EventCallback fn;
+    Running(Watch &watch, size_t index) : w(watch), i(index), fn(std::move(watch.callback[index])) {
+      w.changed[i] = false;
+    }
+    Running(const Running &) = delete;
+    Running &operator=(const Running &) = delete;
+    ~Running() {
+      if (!w.changed[i]) w.callback[i] = std::move(fn);
+    }
+  };
+  {
+    Running run(*w, i);
+    detail::t_immediate_io = 0;
+    run.fn(e.fd);
+  }
+  if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i);
+  return 1;
+}
+
+int ReactorBase::dispatch_events() {
+  int n = 0;
+  while (event_next_ < event_count_) {
+    const Event e = events_[event_next_++];
+    n += deliver(e, 0);
+    n += deliver(e, 1);
+  }
+  return n;
+}
+
+// ─── Timers ──────────────────────────────────────────────────────────────────
+
+uint64_t ReactorBase::now_ns() const noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin_).count());
+}
+
+// 20 bits of index and 11 of generation. Never 0, never negative.
+int ReactorBase::public_timer_id(uint64_t id) noexcept {
+  return static_cast<int>(((id >> 32) & 0x7FFU) << 20 | (static_cast<uint32_t>(id) + 1));
+}
+
+Result<int> ReactorBase::register_timer(int timeout_ms, EventCallback callback) {
+  constexpr uint64_t kMs = 1'000'000;
+  const uint64_t now = now_ns();
+  // The wheel's clock stands still while the loop waits, so count from the real time. Without
+  // timers nothing keeps it up to date.
+  if (timers_.count() == 0) timers_.tick(now / kMs - timers_.now_ms());
+  uint64_t delay = 0;
+  if (timeout_ms > 0) {
+    const uint64_t due = now + static_cast<uint64_t>(timeout_ms) * kMs;
+    delay = (due + kMs - 1) / kMs - timers_.now_ms(); // rounded up: never early
+  }
+  const uint64_t id = timers_.schedule(delay, TimerCallback{std::move(callback)}, kMaxTimers);
+  if (id == decltype(timers_)::kInvalid) return error(std::errc::not_enough_memory);
+  return public_timer_id(id);
+}
+
+Result<void> ReactorBase::unregister_timer(int timer_id) {
+  if (timer_id <= 0) return {};
+  const uint64_t id = timers_.id_at((static_cast<uint32_t>(timer_id) & 0xFFFFFU) - 1);
+  if (id != decltype(timers_)::kInvalid && public_timer_id(id) == timer_id) timers_.cancel(id);
+  return {};
+}
+
+int ReactorBase::run_timers() {
+  if (timers_.count() == 0) return 0;
+  detail::t_immediate_io = 0;
+  return static_cast<int>(timers_.tick(now_ns() / 1'000'000 - timers_.now_ms()));
+}
+
+// ─── post() ──────────────────────────────────────────────────────────────────
+
+void ReactorBase::post(PostCallback fn) {
+  {
+    const std::lock_guard lock(post_mutex_);
+    posts_.push_back(std::move(fn));
+  }
+  // One wake-up for everything that is posted until the loop looks. On the loop's own thread
+  // none: it looks before it waits.
+  if (!posted_.exchange(true, std::memory_order_acq_rel) && t_polling != this) wake();
+}
+
+int ReactorBase::run_posted() {
+  if (post_next_ == running_posts_.size()) {
+    running_posts_.clear();
+    if (running_posts_.capacity() > 4096) running_posts_.shrink_to_fit();
+    post_next_ = 0;
+    if (!posted_.exchange(false, std::memory_order_acq_rel)) return 0;
+    const std::lock_guard lock(post_mutex_);
+    posts_.swap(running_posts_);
+  }
+  int n = 0;
+  while (post_next_ < running_posts_.size()) {
+    PostCallback fn = std::move(running_posts_[post_next_++]);
+    detail::t_immediate_io = 0;
+    if (fn) fn();
+    ++n;
+  }
+  return n;
+}
+
+void ReactorBase::stop() {
+  running_.store(false, std::memory_order_release);
+  interrupted_.store(true, std::memory_order_release);
+  wake();
+}
+
+bool ReactorBase::is_running() const { return running_.load(std::memory_order_acquire); }
+
+// ─── Signals ─────────────────────────────────────────────────────────────────
+
+// A handler works for the whole process, whichever thread the kernel picks. signalfd would need
+// the signal to be blocked in every thread, and a kqueue filter needs it to be ignored.
+void ReactorBase::on_signal(int sig) noexcept {
+  const int saved = errno;
+  g_in_handler.fetch_add(1);
+  if (ReactorBase *r = g_signals[static_cast<size_t>(sig)].reactor.load()) {
+    r->pending_signals_.fetch_or(uint64_t{1} << sig);
+    r->interrupted_.store(true);
+    r->wake();
+  }
+  g_in_handler.fetch_sub(1);
+  errno = saved;
+}
+
+Result<void> ReactorBase::register_signal(int sig, EventCallback callback) {
+  if (sig <= 0 || sig >= kMaxSignal || !callback) return error(std::errc::invalid_argument);
+  for (auto &slot : signals_) {
+    if (slot->sig == sig) {
+      slot->callback = std::move(callback);
+      return {};
+    }
+  }
+  SignalOwner &owner = g_signals[static_cast<size_t>(sig)];
+  ReactorBase *nobody = nullptr;
+  if (!owner.reactor.compare_exchange_strong(nobody, this)) return error(std::errc::device_or_resource_busy);
+  signals_.push_back(std::make_unique<SignalSlot>(sig, std::move(callback)));
+
+  struct sigaction action{};
+  action.sa_handler = &ReactorBase::on_signal;
+  action.sa_flags = SA_RESTART;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(sig, &action, &owner.previous) != 0) {
+    const int e = errno;
+    signals_.pop_back();
+    owner.reactor.store(nullptr);
+    return std::unexpected(std::error_code(e, std::system_category()));
+  }
+  return {};
+}
+
+Result<void> ReactorBase::unregister_signal(int sig) {
+  const auto it = std::ranges::find_if(signals_, [sig](const auto &s) { return s->sig == sig; });
+  if (it == signals_.end()) return {};
+  SignalOwner &owner = g_signals[static_cast<size_t>(sig)];
+  sigaction(sig, &owner.previous, nullptr);
+  while (g_in_handler.load() != 0) {} // another thread may be in the handler, for a moment
+  pending_signals_.fetch_and(~(uint64_t{1} << sig));
+  const std::unique_ptr<SignalSlot> released = std::move(*it);
+  signals_.erase(it);
+  owner.reactor.store(nullptr);
+  return {};
+}
+
+int ReactorBase::run_signals() {
+  if (pending_signals_.load(std::memory_order_relaxed) == 0) return 0;
+  const uint64_t pending = pending_signals_.exchange(0);
+  int n = 0;
+  for (int sig = 1; sig < kMaxSignal; ++sig) {
+    if ((pending >> sig & 1U) == 0) continue;
+    const auto it = std::ranges::find_if(signals_, [sig](const auto &s) { return s->sig == sig; });
+    if (it == signals_.end()) continue;
+    SignalSlot *slot = it->get();
+    EventCallback fn = std::move(slot->callback);
+    fn(sig);
+    ++n;
+    // Still registered, and not with another callback?
+    const auto again = std::ranges::find_if(signals_, [slot](const auto &s) { return s.get() == slot; });
+    if (again != signals_.end() && !slot->callback) slot->callback = std::move(fn);
+  }
+  return n;
+}
+
+// ─── The loop ────────────────────────────────────────────────────────────────
+
+int64_t ReactorBase::wait_time(int timeout_ms) const noexcept {
+  if (!injected_.empty() || post_next_ < running_posts_.size() || posted_.load(std::memory_order_acquire))
+    return 0;
+  int64_t ns = timeout_ms < 0 ? -1 : int64_t{timeout_ms} * 1'000'000;
+  if (timers_.count() != 0 && ns != 0) {
+    const uint64_t at = (timers_.now_ms() + timers_.next_wakeup_ms()) * 1'000'000;
+    const uint64_t now = now_ns();
+    const auto left = at > now ? static_cast<int64_t>(at - now) : int64_t{0};
+    if (ns < 0 || left < ns) ns = left;
+  }
+  return ns;
+}
+
+Result<int> ReactorBase::poll(int timeout_ms) {
+  if (polling_) return error(std::errc::resource_deadlock_would_occur);
+  struct Polling {
+    ReactorBase &r;
+    const ReactorBase *previous = std::exchange(t_polling, &r);
+    explicit Polling(ReactorBase &reactor) : r(reactor) { r.polling_ = true; }
+    Polling(const Polling &) = delete;
+    Polling &operator=(const Polling &) = delete;
+    ~Polling() {
+      r.polling_ = false;
+      t_polling = previous;
+    }
+  } const guard(*this);
+
+  for (;;) {
+    int n = 0;
+    int failed = 0;
+    // Events are left over if a callback threw: the kernel will not report them again.
+    if (event_next_ == event_count_) {
+      event_next_ = event_count_ = 0;
+      const bool now = interrupted_.load(std::memory_order_acquire);
+      const int64_t ns = now ? 0 : wait_time(timeout_ms);
+      if (!injected_.empty()) {
+        const size_t k = std::min(injected_.size(), kMaxEvents);
+        std::copy_n(injected_.begin(), k, events_.begin());
+        injected_.erase(injected_.begin(), injected_.begin() + static_cast<std::ptrdiff_t>(k));
+        event_count_ = k;
+      } else {
+        failed = wait(ns);
+        if (failed != 0 && failed != EINTR)
+          return std::unexpected(std::error_code(failed, std::system_category()));
+      }
+    }
+    n += dispatch_events();
+    n += run_posted();
+    n += run_timers();
+    const bool interrupted = interrupted_.exchange(false, std::memory_order_acq_rel);
+    n += run_signals();
+    // With a limit the caller comes back anyway. Without one only a reason to return counts, not
+    // the wheel moving a timer down a level or a foreign signal.
+    if (n > 0 || timeout_ms >= 0 || interrupted) return n;
+  }
+}
+
+} // namespace qbuem

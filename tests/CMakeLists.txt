@@ -283,18 +283,6 @@ target_link_libraries(qbuem_pipeline_ipc_tests
     GTest::gtest_main
 )
 
-# ── Kqueue Enhancement tests (macOS only) ────────────────────────────────────
-if(APPLE)
-add_executable(qbuem_kqueue_tests
-    kqueue_test.cpp
-)
-target_link_libraries(qbuem_kqueue_tests
-    PRIVATE
-    qbuem-stack::qbuem
-    GTest::gtest_main
-)
-endif()
-
 # ── Expanded coverage (2026-06-14): net loopback, JWT verify+tamper, router,
 #    buf pools (GenerationPool/LockFreeHashMap/simd_erasure), io buffers,
 #    content-type/body-encoder middleware. Authored + self-verified. ──────────
@@ -318,14 +306,10 @@ target_link_libraries(qbuem_coverage_tests
 target_compile_definitions(qbuem_coverage_tests PRIVATE QBUEM_ROUTER_TEST_LINK_LIB)
 add_test(NAME qbuem_coverage_tests COMMAND qbuem_coverage_tests)
 
-# reactor_loop_test inline-#includes src/core/kqueue_reactor.cpp (real macOS
-# kqueue event-loop behavior) → macOS-only; links only gtest (no reactor lib).
-if(APPLE)
-  add_executable(qbuem_reactor_loop_tests reactor_loop_test.cpp ${QBUEM_TLS_FIX})
-  target_include_directories(qbuem_reactor_loop_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(qbuem_reactor_loop_tests PRIVATE GTest::gtest_main)
-  add_test(NAME qbuem_reactor_loop_tests COMMAND qbuem_reactor_loop_tests)
-endif()
+# What every reactor of the platform must do, whichever it is.
+add_executable(qbuem_reactor_conformance_tests reactor_conformance_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_reactor_conformance_tests PRIVATE qbuem GTest::gtest_main)
+add_test(NAME qbuem_reactor_conformance_tests COMMAND qbuem_reactor_conformance_tests)
 
 # Use add_test (not gtest_discover_tests) to avoid running binaries at build
 # time.  On ARM64 Bionic (Termux) some executables have TLS alignment issues
@@ -357,9 +341,6 @@ target_link_libraries(qbuem_grid_spatial_tests
     GTest::gtest_main
 )
 add_test(NAME qbuem_grid_spatial_tests COMMAND qbuem_grid_spatial_tests)
-if(APPLE)
-add_test(NAME qbuem_kqueue_tests           COMMAND qbuem_kqueue_tests)
-endif()
 
 # SIMD correctness validation (standalone, no umbrella library)
 # Only build on ARM64 where NEON is available

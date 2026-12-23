@@ -69,6 +69,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_addr.hpp>
@@ -341,38 +342,15 @@ public:
     send(std::span<const std::byte> buf) {
         sockaddr_storage ss{};
         socklen_t sslen{};
-        auto r = group_.to_sockaddr(ss, sslen);
-        if (!r) co_return std::unexpected(r.error());
+        const auto encoded = group_.to_sockaddr(ss, sslen);
+        if (!encoded) co_return std::unexpected(encoded.error());
 
-        struct SendAwaiter {
-            int fd_;
-            const std::byte* data_;
-            size_t           size_;
-            const sockaddr_storage* ss_;
-            socklen_t        sslen_;
-            ssize_t result_{-1};
-            int     err_{0};
-
-            [[nodiscard]] bool await_ready() const noexcept { return false; }
-            void await_suspend(std::coroutine_handle<> h) {
-                auto* rx = Reactor::current();
-                if (rx == nullptr) { h.resume(); return; }
-                rx->register_event(fd_, EventType::Write, [h, this](int f) {
-                    result_ = ::sendto(f, data_, size_, 0,
-                                       reinterpret_cast<const sockaddr*>(ss_), sslen_);
-                    err_ = (result_ < 0) ? errno : 0;
-                    Reactor::current()->unregister_event(f, EventType::Write);
-                    h.resume();
-                });
-            }
-            void await_resume() const noexcept {}
-        };
-
-        SendAwaiter aw{fd_, buf.data(), buf.size(), &ss, sslen};
-        co_await aw;
-        if (aw.result_ < 0)
-            co_return std::unexpected(std::error_code(aw.err_, std::system_category()));
-        co_return static_cast<size_t>(aw.result_);
+        const IoResult r = co_await async_try<EventType::Write>(fd_, [&](int fd) {
+          return ::sendto(fd, buf.data(), buf.size(), MSG_DONTWAIT | detail::kNoSignal,
+                          reinterpret_cast<const sockaddr *>(&ss), sslen);
+        });
+        if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+        co_return static_cast<size_t>(r.value);
     }
 
     /**
@@ -387,49 +365,14 @@ public:
         if (st.stop_requested())
             co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
 
-        struct RecvAwaiter {
-            int fd_;
-            std::byte* data_;
-            size_t size_;
-            sockaddr_storage from_{};
-            socklen_t fromlen_{sizeof(sockaddr_storage)};
-            ssize_t result_{-1};
-            int err_{0};
-
-            [[nodiscard]] bool await_ready() const noexcept { return false; }
-            void await_suspend(std::coroutine_handle<> h) {
-                auto* rx = Reactor::current();
-                if (rx == nullptr) { h.resume(); return; }
-                rx->register_event(fd_, EventType::Read, [h, this](int f) {
-                    result_ = ::recvfrom(f, data_, size_, 0,
-                                         reinterpret_cast<sockaddr*>(&from_), &fromlen_);
-                    err_ = (result_ < 0) ? errno : 0;
-                    Reactor::current()->unregister_event(f, EventType::Read);
-                    h.resume();
-                });
-            }
-            void await_resume() const noexcept {}
-        };
-
-        RecvAwaiter aw{fd_, buf.data(), buf.size()};
-        co_await aw;
-
-        if (aw.result_ < 0)
-            co_return std::unexpected(std::error_code(aw.err_, std::system_category()));
-
-        SocketAddr from;
-        if (aw.from_.ss_family == AF_INET) {
-            const auto* sa = reinterpret_cast<const sockaddr_in*>(&aw.from_);
-            from.family_ = SocketAddr::Family::IPv4;
-            from.port_   = ntohs(sa->sin_port);
-            from.addr_.ipv4_ = sa->sin_addr;
-        } else if (aw.from_.ss_family == AF_INET6) {
-            const auto* sa = reinterpret_cast<const sockaddr_in6*>(&aw.from_);
-            from.family_ = SocketAddr::Family::IPv6;
-            from.port_   = ntohs(sa->sin6_port);
-            from.addr_.ipv6_ = sa->sin6_addr;
-        }
-        co_return std::make_pair(static_cast<size_t>(aw.result_), from);
+        sockaddr_storage from{};
+        const IoResult r = co_await async_try<EventType::Read>(fd_, [&](int fd) {
+          socklen_t from_len = sizeof(from);
+          return ::recvfrom(fd, buf.data(), buf.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&from),
+                            &from_len);
+        });
+        if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+        co_return std::make_pair(static_cast<size_t>(r.value), SocketAddr::from_sockaddr(from));
     }
 
     /** @brief Returns the underlying file descriptor. */

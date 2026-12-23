@@ -69,35 +69,31 @@ public:
   /**
    * @brief Asynchronously reads data from the socket.
    *
-   * Registers with the Reactor via the `AsyncRead` awaiter until the socket becomes readable.
+   * Waits only if there is no data yet.
    *
    * @param buf Buffer to store received data. Returns 0 immediately if empty.
    * @returns Number of bytes read. 0 on EOF/connection close. error_code on error.
    */
   Task<Result<size_t>> read(std::span<std::byte> buf) override {
     if (buf.empty()) co_return size_t{0};
-    ssize_t n = co_await AsyncRead{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
    * @brief Asynchronously writes data to the socket.
    *
-   * Registers with the Reactor via the `AsyncWrite` awaiter until the socket becomes writable.
+   * Waits only if the socket has no room.
    *
    * @param buf Data buffer to send. Returns 0 immediately if empty.
    * @returns Number of bytes sent. error_code on error.
    */
   Task<Result<size_t>> write(std::span<const std::byte> buf) override {
     if (buf.empty()) co_return size_t{0};
-    ssize_t n = co_await AsyncWrite{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    co_return static_cast<size_t>(r.value);
   }
 
   /**
