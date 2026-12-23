@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 
+file(STRINGS include/qbuem/version.hpp _version REGEX "define QBUEM_VERSION_STRING")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" _version "${_version}")
 project(qbuem-stack
-    VERSION 2.1.0
+    VERSION ${_version}
     LANGUAGES CXX
     DESCRIPTION "C++23 coroutine framework: reactors, HTTP/1.1, HTTP/2, WebSocket, gRPC, pipelines, shared memory"
     HOMEPAGE_URL "https://github.com/qbuem/qbuem-stack"
@@ -9,6 +11,13 @@ project(qbuem-stack
 
 if(WIN32)
     message(FATAL_ERROR "qbuem-stack needs a POSIX system: Linux, macOS or BSD.")
+endif()
+
+# Without a build type compilers do not optimize, and everything here is several times as slow.
+get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(PROJECT_IS_TOP_LEVEL AND NOT _multi_config AND NOT CMAKE_BUILD_TYPE)
+    message(STATUS "[qbuem-stack] No CMAKE_BUILD_TYPE given: Release")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Type of the build" FORCE)
 endif()
 
 set(CMAKE_CXX_STANDARD 23)
