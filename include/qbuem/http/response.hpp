@@ -277,6 +277,7 @@ public:
   /// For connections: false if the protocol has no chunks (HTTP/1.0) or its own framing. chunk()
   /// then adds to the body. Not changed by clear().
   void set_framed(bool framed) noexcept { framed_ = framed; }
+  [[nodiscard]] bool is_framed() const noexcept { return framed_; }
   /// For connections: where flush() sends to.
   void set_stream(ResponseStream *stream) noexcept { stream_ = stream; }
 

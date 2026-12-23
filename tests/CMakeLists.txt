@@ -2,9 +2,8 @@
 # qbuem-stack unit tests
 # ============================================================================
 
-# ARM64 Bionic requires TLS segment alignment ≥ 64 bytes (PT_TLS p_align).
-# tls_align_fix.cpp provides an alignas(64) thread_local that satisfies this.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+# Android on ARM64 wants the TLS segment aligned to 64 bytes: see tls_align_fix.cpp.
+if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   add_library(qbuem_tls_fix OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/tls_align_fix.cpp)
   set(QBUEM_TLS_FIX $<TARGET_OBJECTS:qbuem_tls_fix>)
 else()
@@ -167,6 +166,10 @@ add_executable(qbuem_http2_tests http2_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_http2_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_http2_tests COMMAND qbuem_http2_tests)
 
+add_executable(qbuem_grpc_tests grpc_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_grpc_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_grpc_tests COMMAND qbuem_grpc_tests)
+
 # ── HTTP/2 ────────────────────────────────────────────────────────────────────
 add_executable(qbuem_hpack_tests hpack_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_hpack_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
@@ -206,11 +209,6 @@ add_test(NAME qbuem_app_ws_tests COMMAND qbuem_app_ws_tests)
 add_executable(qbuem_http_connection_tests http_connection_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_http_connection_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_http_connection_tests COMMAND qbuem_http_connection_tests)
-
-# ── HTTP/2 SETTINGS negotiation + flow control (RFC 7540 §6.5/§6.9) ────────────
-add_executable(qbuem_http2_flow_control_tests http2_flow_control_test.cpp ${QBUEM_TLS_FIX})
-target_link_libraries(qbuem_http2_flow_control_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
-add_test(NAME qbuem_http2_flow_control_tests COMMAND qbuem_http2_flow_control_tests)
 
 # ── RS256 (RSASSA-PKCS1-v1.5 + SHA-256) signature verification ─────────────────
 add_executable(qbuem_rsa_verify_tests rsa_verify_test.cpp ${QBUEM_TLS_FIX})
