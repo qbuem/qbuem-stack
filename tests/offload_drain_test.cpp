@@ -192,20 +192,21 @@ TEST(DispatcherDrain, CleanDrainWaitsForCompletion) {
   if (t.joinable()) t.join();
 }
 
-// A coroutine that never completes makes drain() time out and report it.
-// (Forced timeout intentionally abandons the suspended frame.)
+// A coroutine that does not complete makes drain() time out and report it.
 TEST(DispatcherDrain, TimeoutReportsOutstanding) {
+  std::atomic<bool> quit{false};
   Dispatcher   d{1};
   std::jthread t([&] { d.run(); });
 
-  d.spawn([]() -> Task<void> {
-    for (;;)
-      co_await Yield{}; // never finishes
-  }());
+  d.spawn([](std::atomic<bool> *stop) -> Task<void> {
+    while (!stop->load())
+      co_await Yield{};
+  }(&quit));
 
   ASSERT_TRUE(wait_until([&] { return d.in_flight() == 1; }));
   size_t leftover = d.drain(200ms); // times out
   EXPECT_GE(leftover, 1u);
 
   if (t.joinable()) t.join();
+  quit = true; // ~Dispatcher runs what is still posted: it ends then, and is not leaked
 }

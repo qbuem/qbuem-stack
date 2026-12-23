@@ -478,3 +478,24 @@ TEST(WsServer, ListenAcceptUpgradeEcho) {
   EXPECT_EQ(client_log, "ok");
   EXPECT_TRUE(echoed.load());
 }
+
+TEST(WsServer, StopEndsListenAndItCanStartAgain) {
+  Dispatcher disp(1);
+  std::thread loop([&] { disp.run(); });
+  WsServer<> server({});
+  for (int i = 0; i < 20; ++i) {
+    std::atomic<bool> ended{false};
+    disp.spawn([](WsServer<>* s, std::atomic<bool>* done) -> Task<void> {
+      EXPECT_TRUE(co_await s->listen(0));
+      *done = true;
+    }(&server, &ended));
+    if (i % 2 == 0) std::this_thread::sleep_for(2ms); // else stop() may come first
+    server.stop();
+    server.stop();
+    for (int k = 0; k < 1000 && !ended; ++k) std::this_thread::sleep_for(1ms);
+    ASSERT_TRUE(ended) << i;
+    std::this_thread::sleep_for(1ms);
+  }
+  disp.stop();
+  loop.join();
+}

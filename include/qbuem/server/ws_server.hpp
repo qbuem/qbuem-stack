@@ -77,7 +77,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <coroutine>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -808,12 +810,13 @@ public:
    *          the reactor first leaves a dangling pointer.
    */
   ~WsServer() {
+    if (auto h = std::exchange(*waiting_, nullptr)) h.resume(); // the loop has ended before listen()
     std::vector<Conn> snapshot;
     snapshot.reserve(conns_.size());
     for (auto& [id, c] : conns_) snapshot.push_back(c);
     for (auto& c : snapshot)
       c->finish_close(std::to_underlying(WsCloseCode::GoingAway), c);
-    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+    stop_accepting();
   }
 
   /** @brief The active configuration. */
@@ -942,25 +945,40 @@ public:
       co_return unexpected(ec);
     }
     set_nonblocking(lfd);
-    listen_fd_ = lfd;
-    running_ = true;
+    sockaddr_in bound{};
+    socklen_t bound_size = sizeof(bound);
+    if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&bound), &bound_size) == 0)
+      port_.store(ntohs(bound.sin_port), std::memory_order_release);
 
-    while (running_) {
-      int cfd = co_await AsyncAccept{lfd};
-      if (cfd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-        break;
-      }
-      set_nonblocking(cfd);
-      begin_http_upgrade(cfd);
+    if (auto reg = r->register_event(lfd, EventType::Read, [this](int fd) { accept_all(fd); }); !reg) {
+      ::close(lfd);
+      co_return unexpected(reg.error());
     }
-
-    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+    listen_fd_ = lfd;
+    reactor_.store(r, std::memory_order_release);
+    if (!stop_requested_.load(std::memory_order_acquire)) co_await Stopped{this};
+    reactor_.store(nullptr, std::memory_order_release);
+    stop_requested_.store(false, std::memory_order_release);
+    stop_accepting();
     co_return Result<void>{};
   }
 
-  /** @brief Stop the `listen()` accept loop (does not close existing connections). */
-  void stop() { running_ = false; }
+  /**
+   * @brief End `listen()`. Existing connections stay open, see `close_all()`.
+   *
+   * From any thread. Called before `listen()`, it makes that return at once.
+   */
+  void stop() {
+    stop_requested_.store(true, std::memory_order_release);
+    // What is posted may run after this object has gone, so it does not refer to it.
+    if (Reactor* r = reactor_.exchange(nullptr, std::memory_order_acq_rel))
+      r->post([waiting = waiting_] {
+        if (auto h = std::exchange(*waiting, nullptr)) h.resume();
+      });
+  }
+
+  /** @brief The port `listen()` is bound to, 0 before. Of interest after `listen(0)`. */
+  [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
   // ── Broadcast / rooms ───────────────────────────────────────────────────────
 
@@ -1030,6 +1048,44 @@ public:
 
 private:
   friend class WsConnection<Ctx>;
+
+  struct Stopped {
+    WsServer* server;
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const noexcept { *server->waiting_ = h; }
+    void await_resume() const noexcept {}
+  };
+
+  void stop_accepting() {
+    if (listen_fd_ < 0) return;
+    if (Reactor* r = Reactor::current()) (void)r->unregister_event(listen_fd_, EventType::Read);
+    ::close(std::exchange(listen_fd_, -1));
+  }
+
+  void accept_all(int lfd) {
+    for (;;) {
+#ifdef __linux__
+      const int fd = ::accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+      const int fd = ::accept(lfd, nullptr, nullptr);
+#endif
+      if (fd >= 0) {
+#ifndef __linux__
+        set_nonblocking(fd);
+        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+        begin_http_upgrade(fd);
+        continue;
+      }
+      if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;
+      if (detail::would_block(errno)) return;
+      // Out of descriptors. Those in the queue are not reported again: look for ourselves.
+      (void)Reactor::current()->register_timer(100, [this, lfd](int) {
+        if (listen_fd_ == lfd) accept_all(lfd);
+      });
+      return;
+    }
+  }
 
   void dispatch_open(const Conn& c) {
     if (handlers_.on_open) handlers_.on_open(c);
@@ -1146,7 +1202,11 @@ private:
   WsServerConfig  cfg_;
   uint64_t        next_id_ = 1;
   int             listen_fd_ = -1;
-  bool            running_ = false;
+  std::shared_ptr<std::coroutine_handle<>> waiting_ = // listen(), until stop()
+      std::make_shared<std::coroutine_handle<>>();
+  std::atomic<Reactor*>   reactor_{nullptr};
+  std::atomic<bool>       stop_requested_{false};
+  std::atomic<uint16_t>   port_{0};
 
   std::unordered_map<uint64_t, Conn> conns_;
   std::unordered_map<std::string, std::unordered_set<uint64_t>> rooms_;
