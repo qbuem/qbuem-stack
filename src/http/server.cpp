@@ -1,4 +1,7 @@
-// The HTTP/1.x server behind qbuem::App: listening, connections, shutdown.
+// The HTTP server behind qbuem::App: listening, connections, shutdown.
+//
+// HTTP/2 connections begin like the others and go over to App::Worker::Http2 when their first
+// bytes are the preface.
 //
 // One coroutine per connection reads a request, runs its handler and writes the response, so
 // requests of a connection are answered in order and nothing ever blocks the thread. Buffers and
@@ -8,6 +11,7 @@
 #include <qbuem/qbuem_stack.hpp>
 
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/http/http2.hpp>
 #include <qbuem/http/parser.hpp>
 
 #include <algorithm>
@@ -131,12 +135,16 @@ struct FileBody {
   size_t left = 0;
 };
 
-struct Exchange {
+/// What middlewares and handlers get to see.
+struct Message {
+  Request req;
+  Response res;
+};
+
+struct Exchange : Message {
   InputBuffer in;
   std::string out;
   HttpParser parser;
-  Request req;
-  Response res;
 };
 
 // `Range: bytes=...` with one range (RFC 9110 §14). Several, or nonsense, mean the whole body.
@@ -223,7 +231,10 @@ void fail_response(Response &res, const char *where) {
   } catch (...) {
     std::cerr << "[ERROR] " << where << " unknown exception\n";
   }
-  if (res.is_streamed()) return; // the header is already on the wire
+  if (res.is_streamed()) { // the header is already on the wire
+    res.set_stream(nullptr); // so break off: a proper end would make it look complete
+    return;
+  }
   res.clear();
   res.status(500).body("Internal Server Error");
 }
@@ -277,8 +288,13 @@ struct Peer {
 
 struct App::Worker {
   struct Connection;
+  struct Http2;
+  struct Call;
 
-  Worker(App &a, Reactor *r) : app(a), reactor(r) {}
+  Worker(App &a, Reactor *r);
+  Worker(const Worker &) = delete;
+  Worker &operator=(const Worker &) = delete;
+  ~Worker();
 
   App &app;
   Reactor *reactor;
@@ -288,6 +304,7 @@ struct App::Worker {
   size_t next_thread = 0;
   Connection *connections = nullptr;
   std::vector<std::unique_ptr<Exchange>> spare;
+  std::vector<std::unique_ptr<Call>> spare_calls; // the same for HTTP/2
   std::unordered_map<std::string, std::unique_ptr<WsServer<>>> ws;
 
   alignas(64) Counter requests;
@@ -315,6 +332,9 @@ struct App::Worker {
     spare.push_back(std::move(x));
   }
 
+  std::unique_ptr<Call> borrow_call();
+  void give_back_call(std::unique_ptr<Call> call);
+
   /// "Date: ...\r\n", made once a second.
   std::string_view date() {
     timespec now{};
@@ -340,9 +360,26 @@ struct App::Worker {
   void close_connections();
   [[nodiscard]] bool only_handlers_left() const noexcept;
 
-  Task<void> run_handler(const HandlerVariant &handler, Exchange &x);
-  void run_sync_handler(const Handler &handler, Exchange &x);
-  Task<bool> run_chain(size_t index, const HandlerVariant &handler, Exchange &x);
+  const HandlerVariant *find_handler(Request &req) const;
+  /// Middlewares and handler, as far as they cannot suspend. True if there is an answer, false if
+  /// run_all() is needed.
+  bool run_now(const HandlerVariant *handler, Message &x);
+  Task<void> run_all(const HandlerVariant &handler, Message &x);
+  Task<void> run_handler(const HandlerVariant &handler, Message &x);
+  void run_sync_handler(const Handler &handler, Message &x);
+  Task<bool> run_chain(size_t index, const HandlerVariant &handler, Message &x);
+
+  struct Body {
+    std::string_view text; ///< Nothing if it is a file.
+    uint64_t size = 0;
+  };
+  /// Conditional and range requests, files. After this the header of the response is final.
+  static Body settle(Message &x, FileBody &file);
+  void log(const Message &x, std::chrono::steady_clock::time_point start) const;
+  [[nodiscard]] std::chrono::steady_clock::time_point log_start() const {
+    return app.logger_ || app.structured_logger_ ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+  }
 
 private:
   time_t date_second_ = -1;
@@ -395,7 +432,7 @@ struct App::Worker::Connection : ResponseStream {
   Worker &w;
   int fd;
   Phase phase = Phase::Idle;
-  bool read_timed_out = false;
+  bool refused = false; // the request took too long: whatever comes now is ignored
   int timer = -1;
   int64_t timer_at = 0;
   int64_t deadline = kNever;
@@ -405,8 +442,10 @@ struct App::Worker::Connection : ResponseStream {
   Connection *next;
   Connection *previous = nullptr;
   std::unique_ptr<Exchange> x;
+  Http2 *h2 = nullptr;
 
 private:
+  friend struct Http2;
   struct ReadOp {
     Connection *c;
     // Memory for the bytes is taken when there are some, not while waiting for them.
@@ -454,6 +493,10 @@ private:
 
   void on_timer() {
     timer = -1;
+    if (h2 != nullptr) {
+      h2_tick();
+      return;
+    }
     const int64_t now = coarse_ms();
     if (phase == Phase::Handling) return; // the next set_deadline() starts it again
     if (phase == Phase::Writing && sent != sent_at_check) {
@@ -464,9 +507,19 @@ private:
       start_timer(deadline - now + 1);
       return;
     }
-    // The coroutine is waiting for the socket. End that, and it sees the rest.
-    read_timed_out = phase == Phase::Reading;
-    ::shutdown(fd, read_timed_out ? SHUT_RD : SHUT_RDWR);
+    if (phase == Phase::Reading && !refused) {
+      // The coroutine goes on reading, for nothing: closing while the client still sends would
+      // make the kernel destroy the answer.
+      refused = true;
+      refuse_request(408);
+      bool ok = false;
+      if (!send_now({}, 0, ok)) x->out.clear();
+      ::shutdown(fd, SHUT_WR);
+      phase = Phase::Idle;
+      set_deadline(1000);
+      return;
+    }
+    ::shutdown(fd, SHUT_RDWR); // the coroutine is waiting for the socket, and sees that
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────
@@ -548,12 +601,12 @@ private:
   }
 
   /// Response::flush(), called by the handler.
-  Task<bool> send(std::string_view bytes) override {
+  Task<bool> send(const Part &part) override {
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
     phase = Phase::Writing;
     sent_at_check = sent;
     set_deadline(w.app.timeouts_.write);
-    const IoResult r = co_await async_try<EventType::Write>(fd, SendOp{this, bytes, {}, 0});
+    const IoResult r = co_await async_try<EventType::Write>(fd, SendOp{this, part.bytes, {}, 0});
     phase = Phase::Handling;
     co_return r.value == 0;
   }
@@ -572,7 +625,8 @@ private:
   Task<bool> run_async(const HandlerVariant *handler, bool keep_alive);
   void respond(std::string_view &body, FileBody &file, bool &keep_alive, bool http_1_0);
   void refuse_request(int status);
-  void log(std::chrono::steady_clock::time_point start) const;
+  Task<bool> serve_http2(std::string_view peer_ip);
+  void h2_tick();
   bool upgrade(const Peer &peer, size_t size);
 
   enum class Next : uint8_t { Respond, Run, Close };
@@ -583,13 +637,10 @@ private:
   std::string_view left_body_;
 };
 
-// Append the response in `x->res` to `x->out`. A body too large to copy is left in `body` or
-// `file`.
-void App::Worker::Connection::respond(std::string_view &body, FileBody &file, bool &keep_alive, bool http_1_0) {
-  const Request &req = x->req;
-  Response &res = x->res;
-  const bool head = req.method() == Method::Head;
-  const bool get = head || req.method() == Method::Get;
+App::Worker::Body App::Worker::settle(Message &x, FileBody &file) {
+  const Request &req = x.req;
+  Response &res = x.res;
+  const bool get = req.method() == Method::Head || req.method() == Method::Get;
 
   if (res.has_sendfile() && res.may_have_body()) {
     struct stat st{};
@@ -636,6 +687,15 @@ void App::Worker::Connection::respond(std::string_view &body, FileBody &file, bo
     }
   }
   if (file.fd.get() >= 0 && res.get_header("Accept-Ranges").empty()) res.header("Accept-Ranges", "bytes");
+  return {.text = file.fd.get() >= 0 ? std::string_view{} : part, .size = total};
+}
+
+// Append the response in `x->res` to `x->out`. A body too large to copy is left in `body` or
+// `file`.
+void App::Worker::Connection::respond(std::string_view &body, FileBody &file, bool &keep_alive, bool http_1_0) {
+  Response &res = x->res;
+  const bool head = x->req.method() == Method::Head;
+  const Body settled = settle(*x, file);
 
   std::array<char, 128> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init)
   size_t used = 0;
@@ -651,7 +711,7 @@ void App::Worker::Connection::respond(std::string_view &body, FileBody &file, bo
   } else if (http_1_0) {
     extra("Connection: keep-alive\r\n");
   }
-  res.append_header(x->out, static_cast<int64_t>(total), {buffer.data(), used});
+  res.append_header(x->out, static_cast<int64_t>(settled.size), {buffer.data(), used});
 
   if (head || !res.may_have_body()) {
     file = FileBody{};
@@ -659,8 +719,8 @@ void App::Worker::Connection::respond(std::string_view &body, FileBody &file, bo
     x->out += res.chunk_buf();
     x->out += res.encode_trailers();
   } else if (file.fd.get() < 0) {
-    if (part.size() <= kCopyBody) x->out += part;
-    else body = part;
+    if (settled.text.size() <= kCopyBody) x->out += settled.text;
+    else body = settled.text;
   }
 }
 
@@ -673,11 +733,12 @@ void App::Worker::Connection::refuse_request(int status) {
   w.errors.add(1);
 }
 
-void App::Worker::Connection::log(std::chrono::steady_clock::time_point start) const {
-  const Request &req = x->req;
+void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point start) const {
+  if (!app.logger_ && !app.structured_logger_) return;
+  const Request &req = x.req;
   const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
-  const int status = x->res.status_code();
-  if (w.app.structured_logger_) {
+  const int status = x.res.status_code();
+  if (app.structured_logger_) {
     StructuredLogRecord r;
     r.method = method_name(req.method());
     r.path = req.path();
@@ -687,9 +748,9 @@ void App::Worker::Connection::log(std::chrono::steady_clock::time_point start) c
     r.request_id = req.header("X-Request-Id");
     r.trace_id = req.header("X-B3-TraceId");
     if (r.trace_id.empty()) r.trace_id = req.header("traceparent");
-    w.app.structured_logger_(r);
+    app.structured_logger_(r);
   } else {
-    w.app.logger_(method_name(req.method()), req.path(), status, us.count());
+    app.logger_(method_name(req.method()), req.path(), status, us.count());
   }
 }
 
@@ -714,8 +775,7 @@ Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, boo
     x->res.header("Date", w.date().substr(6, 29)).set_stream(this);
     if (!keep_alive) x->res.header("Connection", "close");
   }
-  if (w.app.router_.has_async_middlewares()) (void)co_await w.run_chain(0, *handler, *x);
-  else co_await w.run_handler(*handler, *x);
+  co_await w.run_all(*handler, *x);
   if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
 
   Response &res = x->res;
@@ -730,9 +790,8 @@ App::Worker::Connection::Next
 App::Worker::Connection::start_request(const Peer &peer, std::string_view peer_ip, size_t size, bool &keep_alive,
                                        const HandlerVariant *&handler) {
   Request &req = x->req;
-  Response &res = x->res;
   req.set_remote_addr(peer_ip);
-  res.set_framed(!x->parser.is_http_1_0());
+  x->res.set_framed(!x->parser.is_http_1_0());
   w.requests.add(1);
   phase = Phase::Handling;
 
@@ -749,33 +808,8 @@ App::Worker::Connection::start_request(const Peer &peer, std::string_view peer_i
     return Next::Close;
   }
 
-  const Router &router = w.app.router_;
-  RouteParams params;
-  handler = router.find(req.method(), req.path(), params);
-  if (handler == nullptr && req.method() == Method::Head) handler = router.find(Method::Get, req.path(), params);
-  if (handler != nullptr)
-    for (const auto &[name, value] : params) req.set_param(name, value);
-
-  const bool async = router.has_async_middlewares();
-  if (!async) {
-    try {
-      for (const auto &mw : router.middlewares())
-        if (!std::get<Middleware>(mw)(req, res)) return Next::Respond; // its response, then
-    } catch (...) {
-      fail_response(res, "middleware");
-      return Next::Respond;
-    }
-  }
-  if (handler == nullptr) {
-    if (const std::string allowed = router.allowed_methods(req.path()); allowed.empty())
-      res.status(404).body("Not Found");
-    else
-      res.status(405).header("Allow", allowed).body("Method Not Allowed");
-    return Next::Respond;
-  }
-  if (async || !std::holds_alternative<Handler>(*handler)) return Next::Run;
-  w.run_sync_handler(std::get<Handler>(*handler), *x);
-  return Next::Respond;
+  handler = w.find_handler(req);
+  return w.run_now(handler, *x) ? Next::Respond : Next::Run;
 }
 
 Task<void> App::Worker::Connection::loop(const Peer &peer) {
@@ -783,6 +817,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
   const std::string_view peer_ip = peer.text(address);
   bool answered_expect = false;
   bool keep_alive = true;
+  bool fresh = true; // nothing is known about the protocol yet
   const auto flush = [this](bool &ok, std::string_view body = {}, int flags = 0) {
     return send_now(body, flags, ok);
   };
@@ -792,14 +827,27 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     // ── Read ─────────────────────────────────────────────────────────────────
     if (x != nullptr) x->in.reserve();
     const auto got = co_await StreamIo<EventType::Read, ReadOp>(fd, ReadOp{this}, read_size(), io);
-    if (!got || *got == 0) {
-      if (read_timed_out && x != nullptr) {
-        refuse_request(408);
-        bool ok = false;
-        (void)flush(ok);
-      }
-      co_return;
+    if (!got || *got == 0) co_return;
+    if (refused) {
+      x->in.consume(x->in.data().size());
+      continue;
     }
+
+    if (fresh && w.app.http2_) {
+      const std::string_view begin = x->in.data().substr(0, Http2Session::kPreface.size());
+      if (Http2Session::kPreface.starts_with(begin)) {
+        if (begin.size() == Http2Session::kPreface.size()) {
+          if (!co_await serve_http2(peer_ip)) co_return;
+          break;
+        }
+        if (phase != Phase::Reading) {
+          phase = Phase::Reading;
+          set_deadline(w.app.timeouts_.read);
+        }
+        continue;
+      }
+    }
+    fresh = false;
 
     // ── Answer all requests that are complete ────────────────────────────────
     while (keep_alive && !x->in.empty()) {
@@ -818,8 +866,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
         break;
       }
 
-      const auto start = w.app.logger_ || w.app.structured_logger_ ? std::chrono::steady_clock::now()
-                                                                   : std::chrono::steady_clock::time_point{};
+      const auto start = w.log_start();
       answered_expect = false;
       const HandlerVariant *handler = nullptr;
       const Next next_step = start_request(peer, peer_ip, *size, keep_alive, handler);
@@ -858,7 +905,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
         }
       }
       if (res.status_code() >= 400) w.errors.add(1);
-      if (w.app.logger_ || w.app.structured_logger_) log(start);
+      w.log(*x, start);
 
       x->in.consume(*size);
       x->parser.reset();
@@ -898,9 +945,567 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
   }
 }
 
+// ─── HTTP/2 ──────────────────────────────────────────────────────────────────
+
+/// A request and its response, with HTTP/2.
+struct App::Worker::Call final : Message, ResponseStream, RequestStream {
+  Http2 *link = nullptr;
+  Http2Stream *stream = nullptr;
+  const HandlerVariant *handler = nullptr;
+  std::string body;                 // what has arrived and was not read
+  std::string part;                 // what the handler reads, or a part of the file that is sent
+  FileBody file;
+  std::coroutine_handle<> reader;
+  std::coroutine_handle<> writer;
+  bool streaming = false;           // the handler reads the body itself
+  bool running = false;             // in a coroutine
+  bool answered = false;            // the rest of the request is of no interest
+  int64_t read_by = 0;
+  uint64_t sent = 0;                // at the last tick
+  int64_t stuck_since = 0;
+  std::chrono::steady_clock::time_point start;
+
+  struct WaitToRead {
+    Call *call;
+    [[nodiscard]] bool await_ready() const noexcept {
+      return !call->body.empty() || call->stream->complete || call->stream->closed;
+    }
+    void await_suspend(std::coroutine_handle<> h) const noexcept { call->reader = h; }
+    void await_resume() const noexcept {}
+  };
+  struct WaitToWrite {
+    Call *call;
+    [[nodiscard]] bool await_ready() const noexcept { return !call->stream->is_sending(); }
+    void await_suspend(std::coroutine_handle<> h) const noexcept { call->writer = h; }
+    void await_resume() const noexcept {}
+  };
+
+  Task<std::string_view> read() override;
+  [[nodiscard]] bool is_complete() const noexcept override { return stream->complete && body.empty(); }
+  Task<bool> send(const Part &p) override;
+};
+
+// Requests of a connection run side by side, each with a Call. The coroutine of the connection
+// only reads; whoever has something to send calls pump(), which never waits.
+struct App::Worker::Http2 final : Http2Events {
+  static constexpr size_t kBacklog = 256 * 1024; // that much unsent output, and no more is read
+  static constexpr size_t kFilePart = 64 * 1024;
+
+  Http2(Connection &connection, std::string_view peer)
+      : c(connection), w(connection.w), peer_ip(peer), session(*this),
+        period(std::clamp<int64_t>(std::min({w.app.timeouts_.idle, w.app.timeouts_.read, w.app.timeouts_.write}) / 4,
+                                   5, 1000)) {
+    idle_since = last_second = heard_at = coarse_ms();
+    c.start_timer(period);
+  }
+  Http2(const Http2 &) = delete;
+  Http2 &operator=(const Http2 &) = delete;
+  ~Http2() override {
+    if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
+  }
+
+  Connection &c;
+  Worker &w;
+  const std::string_view peer_ip;
+  Http2Session session;
+  const int64_t period;
+  std::string block;
+  size_t out_at = 0;             // what is before has been sent
+  size_t buffered = 0;           // bodies
+  size_t running = 0;
+  bool busy = false;             // inside the session: do not start again from within
+  bool dead = false;             // the socket is of no use any more
+  bool ending = false;
+  bool waiting_for_room = false; // in the socket
+  bool active = true;
+  bool heard = true;
+  bool asleep = false;           // the timer waits for the idle timeout only
+  int64_t idle_since = 0;
+  int64_t closing_since = 0;
+  int64_t heard_at = 0;          // the last time the client sent anything
+  int64_t asked_at = 0;          // with a ping, if that was not answered
+  int64_t last_second = 0;
+  int64_t stuck_since = 0;
+  uint64_t sent_at_tick = 0;
+  std::coroutine_handle<> waiter; // the coroutine of the connection, in WaitUntil
+
+  // ── The connection's coroutine ─────────────────────────────────────────────
+
+  [[nodiscard]] size_t backlog() { return session.output().size() - out_at; }
+  [[nodiscard]] bool is_finished() {
+    return session.is_going_away() && session.stream_count() == 0 && backlog() == 0;
+  }
+
+  /// `Condition` may become true when something was sent or a handler has ended.
+  template <typename Condition>
+  struct WaitUntil {
+    Http2 *link;
+    Condition condition;
+    [[nodiscard]] bool await_ready() const { return condition(); }
+    void await_suspend(std::coroutine_handle<> h) const { link->waiter = h; }
+    void await_resume() const noexcept {}
+  };
+  template <typename Condition>
+  Task<void> until(Condition condition) {
+    while (!condition()) co_await WaitUntil<Condition>{this, condition};
+  }
+  void wake() {
+    // Not from here: the coroutine may destroy this object.
+    if (waiter) w.reactor->post([h = std::exchange(waiter, nullptr)] { h.resume(); });
+  }
+
+  bool receive() {
+    InputBuffer &in = c.x->in;
+    const std::string_view input = in.data();
+    active = heard = true;
+    if (std::exchange(asleep, false)) c.start_timer(period);
+    const bool outer = std::exchange(busy, true);
+    const bool ok = session.receive({reinterpret_cast<const uint8_t *>(input.data()), input.size()});
+    busy = outer;
+    in.consume(input.size());
+    if (session.stream_count() == 0) idle_since = coarse_ms();
+    pump();
+    return ok;
+  }
+
+  void drain() {
+    session.go_away();
+    if (std::exchange(asleep, false)) c.start_timer(period);
+    pump();
+  }
+
+  // ── Sending ────────────────────────────────────────────────────────────────
+
+  /// Hand the socket as much as it takes, and have the reactor tell when it takes more.
+  void pump() {
+    if (busy || dead) return;
+    busy = true;
+    std::string &out = session.output();
+    while (!waiting_for_room) {
+      session.fill(kBacklog);
+      if (out_at == out.size()) break;
+      const ssize_t n = ::send(c.fd, out.data() + out_at, out.size() - out_at, MSG_DONTWAIT | detail::kNoSignal);
+      if (n >= 0) {
+        out_at += static_cast<size_t>(n);
+        c.sent += static_cast<uint64_t>(n);
+        w.bytes.add(static_cast<uint64_t>(n));
+        if (out_at == out.size()) {
+          out.clear();
+          out_at = 0;
+        }
+        continue;
+      }
+      if (errno == EINTR) continue;
+      if (detail::would_block(errno)) {
+        waiting_for_room = w.reactor
+                               ->wait_event(c.fd, EventType::Write,
+                                            [this](int) {
+                                              (void)w.reactor->unregister_event(c.fd, EventType::Write);
+                                              waiting_for_room = false;
+                                              pump();
+                                            },
+                                            c.io.write_ticket)
+                               .has_value();
+        if (waiting_for_room) break;
+      }
+      give_up();
+      break;
+    }
+    busy = false;
+    wake();
+    if (!ending && !dead && closing_since == 0 && is_finished()) {
+      closing_since = coarse_ms(); // the client is to close now
+      ::shutdown(c.fd, SHUT_WR);
+    }
+  }
+
+  void give_up() {
+    if (std::exchange(dead, true)) return;
+    session.output().clear();
+    out_at = 0;
+    ::shutdown(c.fd, SHUT_RDWR);
+    wake();
+  }
+
+  void tick() {
+    const int64_t now = coarse_ms();
+    const HttpTimeouts &limit = w.app.timeouts_;
+    if (now - last_second >= 1000) {
+      last_second = now;
+      session.new_second();
+    }
+    if (closing_since != 0 && now - closing_since >= 1000) return give_up();
+    // A stream may be silent for hours. Whether the client is still there has to be asked.
+    if (std::exchange(heard, false)) {
+      heard_at = now;
+      asked_at = 0;
+    } else if (asked_at != 0) {
+      if (now - asked_at >= limit.read) return give_up();
+    } else if (session.stream_count() != 0 && now - heard_at >= limit.idle) {
+      asked_at = now;
+      session.ping();
+    }
+    if (backlog() == 0 || c.sent != sent_at_tick) {
+      sent_at_tick = c.sent;
+      stuck_since = now;
+    } else if (now - stuck_since >= limit.write) {
+      give_up();
+    }
+    busy = true;
+    session.for_each([&](Http2Stream &s) {
+      if (s.closed || s.user == nullptr) return;
+      Call &call = *static_cast<Call *>(s.user);
+      if (!s.is_sending() || s.sent != call.sent) {
+        call.sent = s.sent;
+        call.stuck_since = now;
+      } else if (now - call.stuck_since >= limit.write) {
+        session.reset(s, Http2Error::Cancel);
+        return;
+      }
+      if (!s.complete && !call.answered && !call.streaming && now >= call.read_by) refuse(call, 408);
+    });
+    busy = false;
+    if (session.stream_count() != 0) idle_since = now;
+    else if (now - idle_since >= limit.idle) session.go_away();
+    pump();
+    if (dead) return;
+
+    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0) {
+      if (session.output().capacity() > kKeepBuffer) std::string().swap(session.output());
+      if (!std::exchange(active, false)) { // so an idle connection wakes up once, not every second
+        asleep = true;
+        c.start_timer(std::max<int64_t>(idle_since + limit.idle - now + 1, period));
+        return;
+      }
+    }
+    c.start_timer(period);
+  }
+
+  // ── Requests ───────────────────────────────────────────────────────────────
+
+  void on_header(Http2Stream &s) override {
+    auto fresh = w.borrow_call();
+    Call &call = *fresh;
+    s.user = fresh.release(); // until release()
+    call.link = this;
+    call.stream = &s;
+    call.start = w.log_start();
+    call.read_by = coarse_ms() + w.app.timeouts_.read;
+    call.stuck_since = coarse_ms();
+    call.res.set_framed(false);
+    w.requests.add(1);
+
+    Request &req = call.req;
+    req.set_remote_addr(peer_ip);
+    if (s.too_large) return refuse(call, 431);
+    req.set_method(string_to_method(s.value(s.method)));
+    req.set_path(s.value(s.path));
+    for (const auto &f : s.fields)
+      if (!req.add_header(s.name(f), s.value(f))) return refuse(call, 431);
+    if (climbs_out(req.path())) return refuse(call, 400);
+
+    call.handler = w.find_handler(req);
+    call.streaming = call.handler != nullptr && std::holds_alternative<StreamHandler>(*call.handler);
+    if (call.streaming) {
+      req.set_stream(&call);
+      if (!s.complete && ascii_iequals(req.header("Expect"), "100-continue")) session.send_continue(s);
+      return run(call);
+    }
+    if (s.complete) return run(call);
+    if (s.content_length > 0 && static_cast<uint64_t>(s.content_length) > w.app.max_body_size_) return refuse(call, 413);
+    if (ascii_iequals(req.header("Expect"), "100-continue")) session.send_continue(s);
+  }
+
+  void on_data(Http2Stream &s, std::span<const uint8_t> data) override {
+    Call &call = *static_cast<Call *>(s.user);
+    if (call.answered) return;
+    if (!call.streaming) {
+      if (call.body.size() + data.size() > w.app.max_body_size_) return refuse(call, 413);
+      // Many requests at once must not add up to any amount of memory. The client may repeat this one.
+      if (buffered + data.size() > 4 * std::max<size_t>(w.app.max_body_size_, 1U << 20U))
+        return session.reset(s, Http2Error::RefusedStream);
+    }
+    if (call.body.empty() && s.content_length > 0 && !call.streaming)
+      call.body.reserve(static_cast<size_t>(s.content_length));
+    call.body.append(reinterpret_cast<const char *>(data.data()), data.size());
+    buffered += data.size();
+    if (!call.streaming) session.consumed(s, data.size());
+    else if (call.reader) std::exchange(call.reader, nullptr).resume();
+  }
+
+  void on_complete(Http2Stream &s) override {
+    Call &call = *static_cast<Call *>(s.user);
+    if (call.answered) return;
+    if (!call.streaming) {
+      call.req.set_body(call.body);
+      run(call);
+    } else if (call.reader) {
+      std::exchange(call.reader, nullptr).resume();
+    }
+  }
+
+  void on_sent(Http2Stream &s) override {
+    Call &call = *static_cast<Call *>(s.user);
+    if (call.writer) std::exchange(call.writer, nullptr).resume();
+    else if (!call.running && call.file.left > 0) send_file_part(call);
+  }
+
+  void on_closed(Http2Stream &s) override {
+    Call &call = *static_cast<Call *>(s.user);
+    if (!call.running) return release(call);
+    call.res.set_stream(nullptr); // the handler can see it with is_stream_open()
+    // It is released when the handler has ended, which may be in one of these.
+    const auto reader = std::exchange(call.reader, nullptr);
+    const auto writer = std::exchange(call.writer, nullptr);
+    if (reader) reader.resume();
+    if (writer) writer.resume();
+  }
+
+  void release(Call &call) {
+    buffered -= call.body.size();
+    call.stream->user = nullptr;
+    session.release(*call.stream);
+    w.give_back_call(std::unique_ptr<Call>(&call));
+  }
+
+  void run(Call &call) {
+    if (w.run_now(call.handler, call)) return respond(call);
+    call.running = true;
+    ++running;
+    auto task = run_async(call);
+    const auto handle = task.handle;
+    task.detach();
+    handle.resume();
+  }
+
+  Task<void> run_async(Call &call) {
+    bool failed = false;
+    try {
+      if (call.req.method() != Method::Head) // the handler may send parts itself, with Response::flush()
+        call.res.header("Date", w.date().substr(6, 29)).set_stream(&call);
+      auto task = w.run_all(*call.handler, call);
+      task.capture_exceptions();
+      co_await task;
+      if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+      if (call.res.is_streamed() && !call.res.is_stream_ended() && call.res.is_stream_open())
+        co_await call.res.flush_end();
+    } catch (const std::exception &e) { // out of memory
+      std::cerr << "[ERROR] stream: " << e.what() << "\n";
+      failed = true;
+    }
+    if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+
+    call.running = false;
+    --running;
+    if (call.stream->closed) {
+      count(call);
+      release(call);
+    } else if (failed || (call.res.is_streamed() && !call.res.is_stream_ended())) {
+      count(call);
+      session.reset(*call.stream, Http2Error::InternalError);
+    } else if (!call.res.is_streamed()) {
+      respond(call);
+    } else {
+      call.answered = true;
+      count(call);
+    }
+    pump();
+    wake();
+  }
+
+  void count(const Call &call) const {
+    if (call.res.status_code() >= 400) w.errors.add(1);
+    w.log(call, call.start);
+  }
+
+  void refuse(Call &call, int status) {
+    call.res.clear();
+    call.res.status(status).body(reason_phrase(status));
+    respond(call);
+  }
+
+  void respond(Call &call) {
+    call.answered = true;
+    const Body body = settle(call, call.file);
+    count(call);
+    const bool nothing = call.req.method() == Method::Head || !call.res.may_have_body() ||
+                         (body.size == 0 && !call.res.has_trailers());
+    if (nothing) call.file = FileBody{};
+    // The stream ends with this, and `call` with it, if there is nothing to follow.
+    send_header(call, static_cast<int64_t>(body.size), nothing);
+    if (nothing) return;
+    if (call.file.left > 0) send_file_part(call);
+    else session.send(*call.stream, body.text, true, trailers(call.res));
+  }
+
+  void send_file_part(Call &call) {
+    FileBody &file = call.file;
+    call.part.resize_and_overwrite(std::min(file.left, kFilePart), [&](char *to, size_t size) -> size_t {
+      const ssize_t n = ::pread(file.fd.get(), to, size, file.at);
+      return n > 0 ? static_cast<size_t>(n) : 0;
+    });
+    if (call.part.empty()) { // the file has become shorter
+      session.reset(*call.stream, Http2Error::InternalError);
+      return;
+    }
+    file.at += static_cast<off_t>(call.part.size());
+    file.left -= call.part.size();
+    session.send(*call.stream, call.part, file.left == 0, file.left == 0 ? trailers(call.res) : std::string{});
+  }
+
+  static bool belongs_to_http1(std::string_view name) noexcept {
+    return ascii_iequals(name, "Connection") || ascii_iequals(name, "Keep-Alive") ||
+           ascii_iequals(name, "Proxy-Connection") || ascii_iequals(name, "Upgrade");
+  }
+
+  void send_header(Call &call, int64_t length, bool end) {
+    const Response &res = call.res;
+    block.clear();
+    HpackEncoder::status(block, std::clamp(res.status_code(), 200, 999));
+    bool has_date = false;
+    res.for_each_header([&](std::string_view name, std::string_view value) {
+      if (belongs_to_http1(name)) return;
+      has_date = has_date || ascii_iequals(name, "Date");
+      HpackEncoder::field(block, name, value, ascii_iequals(name, "Set-Cookie"));
+    });
+    if (!has_date) HpackEncoder::field(block, "date", w.date().substr(6, 29));
+    if (length >= 0 && res.may_have_body()) HpackEncoder::field(block, "content-length", std::to_string(length));
+    session.send_header(*call.stream, block, end);
+  }
+
+  static std::string trailers(const Response &res) {
+    std::string out;
+    res.for_each_trailer([&](std::string_view name, std::string_view value) {
+      if (!belongs_to_http1(name)) HpackEncoder::field(out, name, value);
+    });
+    return out;
+  }
+};
+
+Task<std::string_view> App::Worker::Call::read() {
+  if (Reactor::current() != link->w.reactor) co_await ContinueOn{link->w.reactor};
+  co_await WaitToRead{this};
+  part.clear();
+  part.swap(body);
+  if (!part.empty()) {
+    link->buffered -= part.size();
+    link->session.consumed(*stream, part.size());
+    link->pump();
+  }
+  co_return part;
+}
+
+Task<bool> App::Worker::Call::send(const Part &p) {
+  if (Reactor::current() != link->w.reactor) co_await ContinueOn{link->w.reactor};
+  if (stream->closed) co_return false;
+  if (p.first) link->send_header(*this, -1, false);
+  link->session.send(*stream, p.bytes, p.last, p.last ? link->trailers(res) : std::string{});
+  link->pump();
+  co_await WaitToWrite{this};
+  co_return p.last ? stream->is_ended() : !stream->closed;
+}
+
+App::Worker::Worker(App &a, Reactor *r) : app(a), reactor(r) {}
+App::Worker::~Worker() = default;
+
+std::unique_ptr<App::Worker::Call> App::Worker::borrow_call() {
+  if (spare_calls.empty()) return std::make_unique<Call>();
+  auto call = std::move(spare_calls.back());
+  spare_calls.pop_back();
+  return call;
+}
+
+void App::Worker::give_back_call(std::unique_ptr<Call> call) {
+  if (spare_calls.size() >= kKeepExchanges) return;
+  call->req.clear();
+  call->res.clear();
+  for (std::string *s : {&call->body, &call->part}) {
+    if (s->capacity() > kKeepBuffer) std::string().swap(*s);
+    else s->clear();
+  }
+  call->file = FileBody{};
+  call->stream = nullptr;
+  call->handler = nullptr;
+  call->streaming = call->running = call->answered = false;
+  call->sent = 0;
+  spare_calls.push_back(std::move(call));
+}
+
+void App::Worker::Connection::h2_tick() { h2->tick(); }
+
+/// To the end of the connection. True if the client should be given time to read what was sent.
+Task<bool> App::Worker::Connection::serve_http2(std::string_view peer_ip) {
+  Http2 link(*this, peer_ip);
+  h2 = &link;
+  if (w.draining) link.session.go_away();
+  bool gone = false;
+  for (bool go_on = link.receive(); go_on && !link.dead; go_on = link.receive()) {
+    co_await link.until([&link] { return link.dead || link.backlog() < Http2::kBacklog; });
+    if (link.dead) break;
+    if (x != nullptr && link.session.stream_count() == 0) w.give_back(std::move(x));
+    if (x != nullptr) x->in.reserve();
+    const auto got = co_await StreamIo<EventType::Read, ReadOp>(fd, ReadOp{this}, read_size(), io);
+    if (!got || *got == 0) {
+      gone = true;
+      break;
+    }
+  }
+
+  link.ending = true;
+  if (!gone) co_await link.until([&link] { return link.dead || link.backlog() == 0; });
+  link.busy = true;
+  link.session.abort();
+  link.busy = false;
+  phase = Phase::Handling;
+  co_await link.until([&link] { return link.running == 0; });
+  const bool linger = !gone && !link.dead;
+  if (timer >= 0) (void)w.reactor->unregister_timer(std::exchange(timer, -1));
+  h2 = nullptr;
+  co_return linger;
+}
+
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
-void App::Worker::run_sync_handler(const Handler &handler, Exchange &x) {
+const HandlerVariant *App::Worker::find_handler(Request &req) const {
+  RouteParams params;
+  const HandlerVariant *handler = app.router_.find(req.method(), req.path(), params);
+  if (handler == nullptr && req.method() == Method::Head)
+    handler = app.router_.find(Method::Get, req.path(), params);
+  if (handler != nullptr)
+    for (const auto &[name, value] : params) req.set_param(name, value);
+  return handler;
+}
+
+bool App::Worker::run_now(const HandlerVariant *handler, Message &x) {
+  const Router &router = app.router_;
+  const bool async = router.has_async_middlewares();
+  if (!async) {
+    try {
+      for (const auto &mw : router.middlewares())
+        if (!std::get<Middleware>(mw)(x.req, x.res)) return true; // its response, then
+    } catch (...) {
+      fail_response(x.res, "middleware");
+      return true;
+    }
+  }
+  if (handler == nullptr) {
+    if (const std::string allowed = router.allowed_methods(x.req.path()); allowed.empty())
+      x.res.status(404).body("Not Found");
+    else
+      x.res.status(405).header("Allow", allowed).body("Method Not Allowed");
+    return true;
+  }
+  if (async || !std::holds_alternative<Handler>(*handler)) return false;
+  run_sync_handler(std::get<Handler>(*handler), x);
+  return true;
+}
+
+Task<void> App::Worker::run_all(const HandlerVariant &handler, Message &x) {
+  if (app.router_.has_async_middlewares()) (void)co_await run_chain(0, handler, x);
+  else co_await run_handler(handler, x);
+}
+
+void App::Worker::run_sync_handler(const Handler &handler, Message &x) {
   try {
     handler(x.req, x.res);
   } catch (...) {
@@ -917,14 +1522,15 @@ void App::Worker::run_sync_handler(const Handler &handler, Exchange &x) {
   }
 }
 
-Task<void> App::Worker::run_handler(const HandlerVariant &handler, Exchange &x) {
+Task<void> App::Worker::run_handler(const HandlerVariant &handler, Message &x) {
   if (const auto *sync = std::get_if<Handler>(&handler)) {
     run_sync_handler(*sync, x);
     co_return;
   }
   std::exception_ptr error;
   try {
-    auto task = std::get<AsyncHandler>(handler)(x.req, x.res);
+    const auto *stream = std::get_if<StreamHandler>(&handler);
+    auto task = (stream != nullptr ? stream->run : std::get<AsyncHandler>(handler))(x.req, x.res);
     task.capture_exceptions(); // foreign code: contain it here
     co_await task;
   } catch (...) {
@@ -942,7 +1548,7 @@ Task<void> App::Worker::run_handler(const HandlerVariant &handler, Exchange &x) 
 }
 
 // Runs the middlewares from `index` on, then the handler. False if a middleware has stopped it.
-Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant &handler, Exchange &x) {
+Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant &handler, Message &x) {
   const auto &all = app.router_.middlewares();
   for (; index < all.size(); ++index) {
     if (const auto *sync = std::get_if<Middleware>(&all[index])) {
@@ -959,7 +1565,7 @@ Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant &handler, E
       Worker *worker;
       size_t index;
       const HandlerVariant *handler;
-      Exchange *x;
+      Message *x;
     } rest{this, index + 1, &handler, &x};
     try {
       auto task = std::get<AsyncMiddleware>(all[index])(x.req, x.res, [r = &rest]() -> Task<void> {
@@ -1066,8 +1672,10 @@ void App::Worker::wait_for_websockets() {
 
 // End those that wait for a request. The others end after their response.
 void App::Worker::close_connections() {
-  for (Connection *c = connections; c != nullptr; c = c->next)
-    if (c->phase == Connection::Phase::Idle) ::shutdown(c->fd, SHUT_RDWR);
+  for (Connection *c = connections; c != nullptr; c = c->next) {
+    if (c->h2 != nullptr) c->h2->drain();
+    else if (c->phase == Connection::Phase::Idle) ::shutdown(c->fd, SHUT_RDWR);
+  }
 }
 
 bool App::Worker::only_handlers_left() const noexcept {

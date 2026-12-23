@@ -163,6 +163,11 @@ target_link_libraries(qbuem_task_tests PRIVATE qbuem-stack::qbuem GTest::gtest_m
 add_test(NAME qbuem_task_tests COMMAND qbuem_task_tests)
 
 # ── HTTP/2 ────────────────────────────────────────────────────────────────────
+add_executable(qbuem_http2_tests http2_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http2_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http2_tests COMMAND qbuem_http2_tests)
+
+# ── HTTP/2 ────────────────────────────────────────────────────────────────────
 add_executable(qbuem_hpack_tests hpack_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_hpack_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_hpack_tests COMMAND qbuem_hpack_tests)

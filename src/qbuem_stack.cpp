@@ -40,6 +40,9 @@ void App::head(std::string_view path, HandlerVariant handler) { // NOLINT(perfor
 void App::options(std::string_view path, HandlerVariant handler) { // NOLINT(performance-unnecessary-value-param)
   router_.add_route(Method::Options, path, std::move(handler));
 }
+void App::stream(Method method, std::string_view path, AsyncHandler handler) {
+  router_.add_route(method, path, HandlerVariant(StreamHandler{std::move(handler)}));
+}
 void App::ws(std::string_view path, WsHandlers<> handlers) { // NOLINT(performance-unnecessary-value-param)
   ws_routes_[std::string(path)] = std::move(handlers);
 }

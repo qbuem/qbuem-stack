@@ -14,12 +14,14 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/task.hpp>
 
 #include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <unordered_map>
 
 namespace qbuem {
@@ -94,6 +96,18 @@ inline Method string_to_method(std::string_view m) {
   return Method::Unknown;
 }
 
+/** @brief Where a request gets its body from while it is still arriving. */
+class RequestStream {
+public:
+  RequestStream() = default;
+  RequestStream(const RequestStream &) = delete;
+  RequestStream &operator=(const RequestStream &) = delete;
+  virtual ~RequestStream() = default;
+
+  virtual Task<std::string_view> read() = 0;
+  [[nodiscard]] virtual bool is_complete() const noexcept = 0;
+};
+
 /**
  * @brief HTTP Request.
  *
@@ -117,6 +131,21 @@ public:
   std::string_view path()          const { return path_; }
   std::string_view body()          const { return body_; }
   std::string_view query_string()  const { return query_string_; }
+
+  /**
+   * @brief The next part of the body, valid until the next call. Empty at the end.
+   *
+   * For handlers registered with `App::stream()`: with HTTP/2 they start before the body has
+   * arrived, `body()` is empty, and the client may send only as much as is read. Everywhere else
+   * this gives the whole body at once.
+   */
+  Task<std::string_view> read() const {
+    if (stream_ != nullptr) co_return co_await stream_->read();
+    co_return std::exchange(body_read_, true) ? std::string_view{} : body_;
+  }
+
+  /** @brief After `read()` gave nothing: whether that was the end, and not a broken connection. */
+  [[nodiscard]] bool is_complete() const noexcept { return stream_ == nullptr || stream_->is_complete(); }
 
   /**
    * Return the client IP address as seen by the server's accept() call.
@@ -146,8 +175,7 @@ public:
   /**
    * Return the value of a URL query parameter (?key=val&...).
    *
-   * The query string is parsed lazily on the first call and cached.
-   * Subsequent calls are O(1) hash-map lookups with no allocation.
+   * Looks through the query string at each call. The last one of several wins.
    * Values are returned percent-encoded; decode if needed.
    */
   std::string_view query(std::string_view key) const {
@@ -188,6 +216,8 @@ public:
     path_ = query_string_ = body_ = {};
     remote_addr_.clear();
     header_count_ = param_count_ = 0;
+    stream_ = nullptr;
+    body_read_ = false;
   }
 
   // ── Setters used by the parser / router ────────────────────────────────────
@@ -207,6 +237,7 @@ public:
   }
 
   void set_body(std::string_view b) noexcept { body_ = b; }
+  void set_stream(RequestStream *stream) noexcept { stream_ = stream; }
 
   /**
    * Store a header key/value pair. Both views MUST remain valid for the
@@ -279,6 +310,8 @@ private:
   std::string_view path_;
   std::string_view query_string_;
   std::string_view body_;
+  RequestStream *stream_ = nullptr;
+  mutable bool body_read_ = false;
   // Owned string — set by the server from socket data (ephemeral address struct).
   std::string      remote_addr_;
 

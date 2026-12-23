@@ -152,17 +152,23 @@ Task<void> Response::flush_end() { return send_part(true); }
 Task<void> Response::send_part(bool end) {
   if (stream_ == nullptr) co_return;
   std::string out;
-  if (!streamed_) {
-    chunked_ = true;
-    out = serialize_header();
-    streamed_ = true;
+  const bool first = !std::exchange(streamed_, true);
+  if (framed_) {
+    if (first) {
+      chunked_ = true;
+      out = serialize_header();
+    }
+    if (end) end_chunks();
+    out += chunk_buf_;
+    chunk_buf_.clear();
+    if (end) out += encode_trailers();
+  } else {
+    if (end) end_chunks();
+    out.swap(body_);
   }
-  if (end) end_chunks();
-  out += chunk_buf_;
-  chunk_buf_.clear();
-  if (end) out += encode_trailers();
-  if (out.empty()) co_return;
-  const bool ok = co_await stream_->send(out);
+  if (out.empty() && !first && !end) co_return;
+  const ResponseStream::Part part{.response = *this, .bytes = out, .first = first, .last = end};
+  const bool ok = co_await stream_->send(part);
   if (ok) {
     streamed_bytes_ += out.size();
     stream_ended_ = end;

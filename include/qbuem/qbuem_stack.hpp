@@ -193,6 +193,13 @@ public:
   void options(std::string_view path, HandlerVariant handler);
 
   /**
+   * @brief Register a handler that reads the body with `co_await req.read()` while it arrives.
+   *
+   * For uploads and streams of messages. With HTTP/1 the body is still collected first.
+   */
+  void stream(Method method, std::string_view path, AsyncHandler handler);
+
+  /**
    * @brief Serve static files from a filesystem directory.
    *
    * Registers a GET handler that serves all files under @p url_prefix by
@@ -380,6 +387,14 @@ public:
   /** @brief Largest request body; beyond it the answer is 413. Default: 1 MiB. Set before `listen()`. */
   void set_max_body_size(size_t bytes) noexcept { max_body_size_ = bytes; }
 
+  /**
+   * @brief Whether connections that begin with the HTTP/2 preface are served. Default: yes.
+   *
+   * Without TLS a client has to know ("prior knowledge", `curl --http2-prior-knowledge`). With it
+   * the proxy in front chooses. Routes, middlewares and responses are the same as for HTTP/1.
+   */
+  void set_http2(bool on) noexcept { http2_ = on; }
+
   /** @brief Change the timeouts. Before `listen()`. */
   void set_timeouts(const HttpTimeouts &t) noexcept { timeouts_ = t; }
 
@@ -491,6 +506,7 @@ private:
   std::atomic<uint64_t> max_connections_{0};
 
   size_t max_body_size_ = HttpParser::MAX_BODY_SIZE;
+  bool http2_ = true;
   HttpTimeouts timeouts_;
   bool handle_signals_ = true;
   std::function<void()> on_signal_; // instead of stop(), for StackController

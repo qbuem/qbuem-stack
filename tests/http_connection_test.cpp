@@ -510,6 +510,29 @@ TEST_P(Server, SlowReaderDoesNotHoldUpOthers) {
 
 // Parts go out while the handler is running, and a client that stops taking them, or has gone,
 // ends the stream instead of holding the handler for ever.
+// Waiting until the client takes the response must not cost the connection its next request.
+TEST_P(Server, NextRequestAfterALargeResponse) {
+  const std::string big(8 << 20, 'b');
+  app.get("/big", [&](const Request &, Response &res) { res.body(big); });
+  run();
+  const int fd = connect(4096);
+  const auto read_until = [&](std::string_view last) {
+    std::string end;
+    std::vector<char> buf(1 << 18);
+    for (ssize_t n = 0; !end.ends_with(last) && (n = read_some(fd, buf.data(), buf.size())) > 0;)
+      end = (end + std::string(buf.data(), static_cast<size_t>(n))).substr(std::max<ssize_t>(n - 8, 0));
+    return end.ends_with(last);
+  };
+  for (int i = 0; i < 5; ++i) {
+    put(fd, "GET /big HTTP/1.1\r\n\r\n");
+    std::this_thread::sleep_for(5ms); // the server has to wait
+    ASSERT_TRUE(read_until("bbbb")) << i;
+    put(fd, "GET /x HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(read_until("\r\n\r\nx")) << i;
+  }
+  ::close(fd);
+}
+
 TEST_P(Server, Streaming) {
   std::atomic<int> ended{0};
   std::atomic<bool> go_on{false};

@@ -36,15 +36,23 @@ struct CookieOptions {
   bool        secure     = false;
 };
 
+class Response;
+
 /// Sends parts of a response while the handler is running.
 class ResponseStream {
 public:
+  struct Part {
+    const Response &response;
+    std::string_view bytes; ///< As they go to the client, unless the protocol has its own framing.
+    bool first;
+    bool last;
+  };
   ResponseStream() = default;
   ResponseStream(const ResponseStream &) = delete;
   ResponseStream &operator=(const ResponseStream &) = delete;
   virtual ~ResponseStream() = default;
-  /// @returns False if the client is gone. `bytes` stay valid until then.
-  virtual Task<bool> send(std::string_view bytes) = 0;
+  /// @returns False if the client is gone. The bytes stay valid until then.
+  virtual Task<bool> send(const Part &part) = 0;
 };
 
 /**
@@ -180,6 +188,12 @@ public:
    */
   [[nodiscard]] std::string_view get_header(std::string_view key) const noexcept;
 
+  /// Calls `f(name, value)` for every header field, in order.
+  template <typename F>
+  void for_each_header(F &&f) const { for_each_line(fields_, f); }
+  template <typename F>
+  void for_each_trailer(F &&f) const { for_each_line(trailers_, f); }
+
   /** @brief Return the response body. */
   std::string_view get_body() const { return body_; }
 
@@ -268,6 +282,19 @@ public:
 
 private:
   void append_field(std::string_view key, std::string_view value);
+
+  template <typename F>
+  static void for_each_line(std::string_view lines, F &f) {
+    while (!lines.empty()) {
+      const size_t end = lines.find("\r\n");
+      const size_t colon = lines.find(':');
+      std::string_view value = lines.substr(colon + 1, end - colon - 1);
+      while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+      f(lines.substr(0, colon), value);
+      lines.remove_prefix(end + 2);
+    }
+  }
 
   int         status_code_ = 200;
   std::string fields_; // header fields as they are sent: "Name: value\r\n" each

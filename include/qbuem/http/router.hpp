@@ -21,7 +21,11 @@ namespace qbuem {
 
 using Handler = std::function<void(const Request &, Response &)>;
 using AsyncHandler = std::function<Task<void>(const Request &, Response &)>;
-using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler>;
+/** @brief A handler that starts before the body of the request is there, see `Request::read()`. */
+struct StreamHandler {
+  AsyncHandler run;
+};
+using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler, StreamHandler>;
 
 /** @brief Synchronous middleware — returning false stops the chain. */
 using Middleware = std::function<bool(const Request &, Response &)>;
@@ -149,7 +153,9 @@ public:
   requires (!std::is_same_v<std::decay_t<Fn>, HandlerVariant>)
   void add_route(Method method, std::string_view path, Fn&& fn) {
     HandlerVariant hv;
-    if constexpr (std::is_invocable_r_v<Task<void>, Fn, const Request&, Response&>) {
+    if constexpr (std::is_same_v<std::decay_t<Fn>, StreamHandler>) {
+      hv = std::forward<Fn>(fn);
+    } else if constexpr (std::is_invocable_r_v<Task<void>, Fn, const Request&, Response&>) {
       hv = AsyncHandler{std::forward<Fn>(fn)};
     } else {
       hv = Handler{std::forward<Fn>(fn)};
