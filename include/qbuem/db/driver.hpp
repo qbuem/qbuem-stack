@@ -218,16 +218,7 @@ public:
 // ─── ConnectionPool ───────────────────────────────────────────────────────────
 
 /**
- * @brief DB connection pool interface.
- *
- * ## O(1) Connection Handover
- * Uses an internal lock-free ring buffer to guarantee O(1) connection acquisition.
- * If the pool is empty, co_awaits until a connection is returned.
- *
- * ## Pool Size Policy
- * - `min_size`: Number of connections pre-created during warmup.
- * - `max_size`: Maximum number of concurrent connections.
- * - Excess connections are automatically released when usage drops below `min_size`.
+ * @brief DB connection pool interface. `ConnectionPool` implements it for any kind of connection.
  */
 class IConnectionPool {
 public:
@@ -236,10 +227,9 @@ public:
     /**
      * @brief Acquires a connection.
      *
-     * Returns immediately if a connection is available (O(1) lock-free).
-     * Otherwise co_awaits until a connection is returned.
+     * Waits if all connections are in use.
      *
-     * @returns Connection handle (automatically returned to pool on destruction).
+     * @returns A connection to give back with `return_connection()`: `PooledConnection` does that.
      */
     virtual Task<Result<std::unique_ptr<IConnection>>> acquire() = 0;
 
@@ -255,7 +245,7 @@ public:
     /** @brief Drains the pool (closes all connections). */
     virtual Task<void> drain() = 0;
 
-    /** @brief Returns a connection to the pool. Called from the PooledConnection destructor. */
+    /** @brief Takes a connection back. Called from the PooledConnection destructor. */
     virtual void return_connection(std::unique_ptr<IConnection>) noexcept {}
 };
 
@@ -267,6 +257,8 @@ struct PoolConfig {
     size_t   max_size{16};         ///< Maximum number of connections
     uint32_t connect_timeout_ms{5000};  ///< Connection timeout (ms)
     uint32_t idle_timeout_ms{60000};    ///< Idle connection release time (ms)
+    uint32_t acquire_timeout_ms{5000};  ///< How long to wait for a connection if all are in use (ms)
+    uint32_t check_after_ms{1000};      ///< Ping a connection first if it has been idle for this long (ms)
     uint32_t query_timeout_ms{30000};   ///< Query timeout (ms)
     bool     tls{false};                ///< Whether TLS is enabled
 };
@@ -322,14 +314,11 @@ public:
 
     /** @brief Registers a driver. */
     static bool register_driver(IDBDriver* driver) noexcept {
-        auto& reg = instance();
-        size_t idx = reg.count_.fetch_add(1, std::memory_order_relaxed);
-        if (idx >= kMaxDrivers) {
-            reg.count_.fetch_sub(1, std::memory_order_relaxed);
-            return false;
+        for (auto& slot : instance().drivers_) {
+            IDBDriver* none = nullptr;
+            if (slot.compare_exchange_strong(none, driver, std::memory_order_release)) return true;
         }
-        reg.drivers_[idx].store(driver, std::memory_order_release);
-        return true;
+        return false;
     }
 
     /**
@@ -338,10 +327,8 @@ public:
      * @returns Driver pointer, or nullptr if not found.
      */
     static IDBDriver* find(std::string_view dsn) noexcept {
-        auto& reg = instance();
-        size_t n = reg.count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < n; ++i) {
-            auto* d = reg.drivers_[i].load(std::memory_order_acquire);
+        for (auto& slot : instance().drivers_) {
+            auto* d = slot.load(std::memory_order_acquire);
             if (d != nullptr && d->accepts(dsn))
                 return d;
         }
@@ -356,7 +343,6 @@ private:
     }
 
     std::array<std::atomic<IDBDriver*>, kMaxDrivers> drivers_{};
-    std::atomic<size_t>     count_{0};
 };
 
 } // namespace qbuem::db

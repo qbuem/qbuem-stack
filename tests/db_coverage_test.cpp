@@ -38,6 +38,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -560,7 +561,7 @@ static_assert(std::is_trivially_copyable_v<Quote>);
 }  // namespace
 
 TEST(SmartCacheTest, PutGetHit) {
-    SmartCache<Quote, 64> cache("unused-name");
+    SmartCache<Quote, 64> cache;
     Quote q{100.0, 100.5, 1000};
     cache.put("AAPL", q);
 
@@ -569,15 +570,15 @@ TEST(SmartCacheTest, PutGetHit) {
     EXPECT_EQ(*got, q);
     EXPECT_EQ(cache.size(), 1u);
 
-    EXPECT_EQ(cache.stats().hits.load(), 1u);
-    EXPECT_EQ(cache.stats().writes.load(), 1u);
+    EXPECT_EQ(cache.stats().hits, 1u);
+    EXPECT_EQ(cache.stats().writes, 1u);
 }
 
 TEST(SmartCacheTest, MissOnUnknownKey) {
     SmartCache<Quote, 64> cache;
     auto got = cache.get("NOPE");
     EXPECT_FALSE(got.has_value());
-    EXPECT_EQ(cache.stats().misses.load(), 1u);
+    EXPECT_EQ(cache.stats().misses, 1u);
     EXPECT_EQ(cache.size(), 0u);
 }
 
@@ -589,7 +590,7 @@ TEST(SmartCacheTest, OverwriteSameKeyUpdatesValue) {
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bid, 2.0);
     EXPECT_EQ(cache.size(), 1u);  // still one slot
-    EXPECT_EQ(cache.stats().writes.load(), 2u);
+    EXPECT_EQ(cache.stats().writes, 2u);
 }
 
 TEST(SmartCacheTest, InvalidateRemovesEntry) {
@@ -656,35 +657,78 @@ TEST(SmartCacheTest, EvictionWhenFull) {
     cache.put("k2", Quote{2, 2, 2});  // all probe slots full → eviction
     // Still at capacity (one of k0/k1 was evicted).
     EXPECT_LE(cache.size(), 2u);
-    EXPECT_GE(cache.stats().evictions.load(), 1u);
+    EXPECT_GE(cache.stats().evictions, 1u);
     // The freshly inserted key must be present.
     auto got = cache.get("k2");
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bid, 2.0);
 }
 
-TEST(SmartCacheTest, LongKeyTruncatedToKeyLen) {
-    // KeyLen 8 → put() stores strncpy(key, src, 7) + NUL, i.e. only the first
-    // 7 chars survive. Capacity 1 → exactly one slot, so probing always lands
-    // on it regardless of which hash the lookup key produces (this isolates the
-    // truncation behaviour from open-addressing early-exit on empty slots).
-    SmartCache<Quote, 1, 8> cache;
-    std::string long_key = "abcdefghIJKLMNOP";  // 16 chars, > KeyLen
-    cache.put(long_key, Quote{1, 2, 3});
-    // The 7-char truncated prefix matches the stored slot key "abcdefg\0".
-    auto got = cache.get("abcdefg");
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(got->volume, 3);
-    // The original full key does NOT match: key_matches strncmp over KeyLen=8
-    // compares the stored "abcdefg\0" against "abcdefgh..." and differs at
-    // index 7 (NUL vs 'h') — truncation is lossy, as documented.
-    EXPECT_FALSE(cache.get(long_key).has_value());
+TEST(SmartCacheTest, KeysAreNeverCutOff) {
+    SmartCache<int, 4, 8> cache;
+    EXPECT_TRUE(cache.put("abcdefgh", 1));
+    EXPECT_TRUE(cache.put("abcdefg", 2));
+    EXPECT_TRUE(cache.put("", 3));
+    EXPECT_FALSE(cache.put("abcdefghi", 4));
+    EXPECT_FALSE(cache.get("abcdefghi"));
+    EXPECT_FALSE(cache.invalidate("abcdefghi"));
+    const std::string text = "abcdefgh and more"; // a view need not end with a zero
+    EXPECT_EQ(cache.get(std::string_view(text).substr(0, 8)), 1);
+    EXPECT_EQ(cache.get(std::string_view(text).substr(0, 7)), 2);
+    EXPECT_EQ(cache.get(""), 3);
 }
 
-TEST(SmartCacheTest, EmptyNameConstructorWorks) {
-    SmartCache<Quote, 16> cache;  // default empty name → in-process only
-    cache.put("ok", Quote{4, 4, 4});
-    EXPECT_TRUE(cache.get("ok").has_value());
+TEST(SmartCacheTest, RemovingOneKeepsTheOthers) {
+    SmartCache<int, 1024> cache;
+    for (int i = 0; i < 300; ++i) cache.put(std::to_string(i), i);
+    ASSERT_EQ(cache.stats().evictions, 0U);
+    for (int i = 0; i < 300; i += 2) EXPECT_TRUE(cache.invalidate(std::to_string(i)));
+    for (int i = 1; i < 300; i += 2) EXPECT_EQ(cache.get(std::to_string(i)), i);
+    EXPECT_EQ(cache.size(), 150U);
+}
+
+TEST(SmartCacheTest, OldestMakesWay) {
+    SmartCache<int, 4> cache;
+    for (int i = 0; i < 20; ++i) cache.put(std::to_string(i), i);
+    for (int i = 0; i < 16; ++i) EXPECT_FALSE(cache.get(std::to_string(i)));
+    for (int i = 16; i < 20; ++i) EXPECT_EQ(cache.get(std::to_string(i)), i);
+}
+
+// Several writers and readers of few keys: no value may be torn or belong to another key.
+TEST(SmartCacheTest, ManyThreads) {
+    struct Wide { std::array<uint64_t, 9> x; };
+    SmartCache<Wide, 8> cache; // of 12 keys: entries change their key all the time
+    std::atomic<int> bad{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::jthread> threads;
+    for (uint64_t t = 0; t < 3; ++t)
+        threads.emplace_back([&, t] {
+            for (uint64_t i = 0; i < 30'000; ++i) {
+                const uint64_t k = (i * 7 + t) % 12;
+                Wide w;
+                w.x.fill((i << 8U) | k);
+                cache.put("key" + std::to_string(k), w);
+                if (i % 50 == 0) cache.invalidate("key" + std::to_string(t));
+            }
+        });
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 3; ++t)
+        readers.emplace_back([&] {
+            for (uint64_t i = 0; !stop; ++i) {
+                const uint64_t k = i % 12;
+                const auto v = cache.get("key" + std::to_string(k));
+                if (!v) continue;
+                ++hits;
+                for (const uint64_t x : v->x)
+                    if (x != v->x[0] || (x & 0xFFU) != k) ++bad;
+            }
+        });
+    threads.clear();
+    stop = true;
+    readers.clear();
+    EXPECT_EQ(bad, 0);
+    EXPECT_GT(hits, 0U);
 }
 
 TEST(SmartCacheTest, SupportsTrivialScalarValue) {

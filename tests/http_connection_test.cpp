@@ -6,6 +6,8 @@
  * packet boundaries, header spelling and pipelining are under the test's control.
  */
 
+#include "reactor_kinds.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/middleware/sse.hpp>
 #include <qbuem/qbuem_stack.hpp>
@@ -367,12 +369,6 @@ TEST(HttpConnectionMw, AsyncChainRejectionIsAnswered) {
 // ─── The server under strain, on every reactor ───────────────────────────────
 
 namespace {
-
-std::vector<std::pair<std::string, ReactorKind>> kinds() {
-  std::vector<std::pair<std::string, ReactorKind>> k{{"Default", ReactorKind::Default}};
-  if (make_reactor(ReactorKind::IoUring)->name() == "io_uring") k.emplace_back("IoUring", ReactorKind::IoUring);
-  return k;
-}
 
 class Server : public ::testing::TestWithParam<std::pair<std::string, ReactorKind>> {
 protected:

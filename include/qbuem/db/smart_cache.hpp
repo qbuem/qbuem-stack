@@ -2,373 +2,289 @@
 
 /**
  * @file qbuem/db/smart_cache.hpp
- * @brief SmartCache — in-process seqlock query-result cache (lock-free reads).
+ * @brief SmartCache — a bounded cache for the threads of one process; reading takes no lock.
  * @defgroup qbuem_smart_cache Smart DB Cache
  * @ingroup qbuem_db
  *
- * ## Overview
+ * For small values that are read much more often than written, such as rows of a database.
  *
- * `SmartCache` is an in-process, thread-safe seqlock cache: lock-free reads via
- * a generation counter, writers bump the generation. Fast and correct for
- * sharing cached data between THREADS in one process. This is the entire,
- * fully-working scope of the type — no hidden stubs.
- *
- * @note Scope: in-process only. The `name` constructor argument is accepted for
- *       API symmetry but is a no-op (no `shm_open`/`mmap`). Cross-process /
- *       shared-memory / RDMA invalidation are intentionally NOT provided — they
- *       would require exotic hardware or a third-party stack, out of scope for
- *       this zero-dependency library. For cross-process sharing, compose this
- *       with `qbuem/shm/shm_channel.hpp`.
- *
- * ## Seqlock invalidation (the actual mechanism)
- *
- * Each `CacheEntry` contains a `generation` counter (64-bit atomic on a
- * separate cache line). On write:
- * 1. `generation` is set to an odd value (write in progress — "dirty").
- * 2. Data is written.
- * 3. `generation` is incremented to even (committed).
- *
- * On read: verify `generation` is even (no concurrent write), read data,
- * re-verify `generation` hasn't changed — a seqlock pattern.
- * No mutex required on the hot path.
- *
- * ## Usage
  * @code
- * SmartCache<OrderBook, 1024> cache("market_data_cache");
+ * SmartCache<OrderBook, 1024> books;
  *
- * // Writer (database update path)
- * cache.put("SAMSUNG", order_book);
- *
- * // Reader (hot path — zero copy, no lock)
- * auto entry = cache.get("SAMSUNG");
- * if (entry) {
- *     process(*entry);  // direct pointer into SHM
- * } else {
- *     // Cache miss — query DB then populate
- *     auto book = co_await db.query_order_book("SAMSUNG", st);
- *     cache.put("SAMSUNG", book);
- * }
+ * if (auto book = books.get("SAMSUNG")) return *book;             // a copy
+ * OrderBook book = co_await load("SAMSUNG");
+ * books.put("SAMSUNG", book, 5'000'000'000);                      // for five seconds
  * @endcode
  *
+ * The entries are in sets of up to eight. A key can only be in one set; if that is full, the entry
+ * written longest ago makes way, even when there is room elsewhere. A reader copies an entry and
+ * then checks that it has not been written to meanwhile (a seqlock). Writers of the same set wait
+ * for each other.
+ *
+ * It is not shared between processes: see `qbuem/shm/shm_channel.hpp` to tell others of changes.
  * @{
  */
 
-#include <qbuem/common.hpp>
-#include <qbuem/shm/shm_channel.hpp>
-
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <optional>
-#include <span>
 #include <string_view>
+#include <thread>
+#include <type_traits>
+
+#include <qbuem/core/cpu_hints.hpp>
 
 namespace qbuem {
 
-// ─── CacheSlot ───────────────────────────────────────────────────────────────
-
-/**
- * @brief A single cache slot in the shared memory region.
- *
- * Uses seqlock pattern for wait-free reads with guaranteed consistency:
- * - `generation` even   → slot is clean / readable
- * - `generation` odd    → write in progress (reader must retry)
- * - `generation` == 0   → slot is empty
- *
- * Layout is cache-line padded to prevent false sharing between adjacent slots.
- *
- * @tparam V  Value type (must be trivially copyable — stored in SHM).
- * @tparam KeyLen  Maximum key string length (NUL-terminated).
- */
-template<typename V, size_t KeyLen = 64>
-    requires std::is_trivially_copyable_v<V>
-struct alignas(64) CacheSlot {
-    alignas(64) std::atomic<uint64_t> generation{0}; ///< Seqlock generation counter
-    alignas(64) std::array<char, KeyLen> key{};       ///< NUL-terminated key string
-    alignas(64) V                     value{};         ///< Cached value
-    uint64_t                          expire_ns{0};    ///< Expiry (nanoseconds since epoch; 0=no expiry)
-    std::array<uint8_t, 64 - sizeof(uint64_t)>  _pad{};
-
-    /** @brief True if this slot is occupied. */
-    [[nodiscard]] bool occupied() const noexcept {
-        return generation.load(std::memory_order_acquire) != 0 && key[0] != '\0';
-    }
-
-    /** @brief True if generation is even (no write in progress). */
-    [[nodiscard]] bool is_consistent() const noexcept {
-        return (generation.load(std::memory_order_acquire) & 1u) == 0;
-    }
-
-    /** @brief True if this slot's key matches the given key. */
-    [[nodiscard]] bool key_matches(std::string_view k) const noexcept {
-        return std::strncmp(key.data(), k.data(), KeyLen) == 0;
-    }
+/** @brief What has happened in a `SmartCache` so far. */
+struct SmartCacheStats {
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  uint64_t writes = 0;
+  uint64_t evictions = 0;     ///< Entries that had to make way for another.
+  uint64_t invalidations = 0; ///< Entries removed by `invalidate()` and `invalidate_all()`.
 };
 
-// ─── SmartCacheStats ─────────────────────────────────────────────────────────
-
 /**
- * @brief Per-cache statistics (cache-line aligned atomics).
+ * @tparam V Trivially copyable.
+ * @tparam Capacity Number of entries, at least: it is rounded up to whole sets.
+ * @tparam KeyLen Longest key in bytes.
  */
-struct alignas(64) SmartCacheStats {
-    std::atomic<uint64_t> hits{0};         ///< Successful cache lookups
-    std::atomic<uint64_t> misses{0};       ///< Cache misses
-    std::atomic<uint64_t> evictions{0};    ///< Slot evictions (LRU)
-    std::atomic<uint64_t> invalidations{0};///< Hardware-driven invalidations
-    std::atomic<uint64_t> writes{0};       ///< Total put() calls
-    std::atomic<uint64_t> seqlock_retries{0}; ///< Seqlock read retries due to concurrent write
-};
-
-// ─── SmartCache ──────────────────────────────────────────────────────────────
-
-/**
- * @brief SHM-backed query result cache with seqlock-based hardware invalidation.
- *
- * All cache slots are stored in a shared memory region accessible to other
- * processes on the same machine. Writers use a seqlock (generation counter)
- * for wait-free consistent reads. No mutex on the hot path.
- *
- * ### Eviction policy
- * Open-addressing hash table with linear probing. When a `put()` call finds all
- * candidate slots occupied, the oldest slot (lowest generation) is evicted.
- *
- * ### TTL (Time-To-Live)
- * Each slot records an optional expiry timestamp. `get()` checks the wall clock
- * and treats expired entries as cache misses.
- *
- * @tparam V        Value type (must be trivially copyable for SHM placement).
- * @tparam Capacity Number of cache slots (should be a prime for better distribution).
- * @tparam KeyLen   Maximum key string length.
- */
-template<typename V, size_t Capacity = 1024, size_t KeyLen = 64>
-    requires std::is_trivially_copyable_v<V>
+template <typename V, size_t Capacity = 1024, size_t KeyLen = 64>
+  requires std::is_trivially_copyable_v<V> && (Capacity > 0)
 class SmartCache {
+  static constexpr size_t kWays = Capacity < 8 ? Capacity : 8;
+  static constexpr size_t kSets = (Capacity + kWays - 1) / kWays;
+
 public:
-    using Slot = CacheSlot<V, KeyLen>;
-    static constexpr size_t kCapacity = Capacity;
+  static constexpr size_t kCapacity = kSets * kWays;
 
-    /**
-     * @brief Construct and initialise the cache.
-     *
-     * @param name  SHM region name (used by `shm_open` for cross-process sharing).
-     *              Empty = in-process only (no SHM).
-     */
-    explicit SmartCache(std::string_view name = "") : name_(name) {
-        // Zero-initialise all slots
-        for (auto& slot : slots_) {
-            slot.generation.store(0, std::memory_order_relaxed);
-            slot.key[0] = '\0';
+  SmartCache() : sets_(std::make_unique<Set[]>(kSets)) {} // NOLINT(modernize-avoid-c-arrays)
+  SmartCache(const SmartCache &) = delete;
+  SmartCache &operator=(const SmartCache &) = delete;
+
+  /**
+   * @brief Add an entry, or replace the one with this key.
+   * @param ttl_ns How long it is valid, in nanoseconds. 0: until it is replaced.
+   * @returns False if the key is longer than `KeyLen`: nothing is stored.
+   */
+  bool put(std::string_view key, const V &value, uint64_t ttl_ns = 0) noexcept {
+    if (key.size() > KeyLen) return false;
+    const uint64_t tag = tag_of(key);
+    Record r{};
+    r.expires = ttl_ns == 0 ? 0 : now_ns() + ttl_ns;
+    r.key_size = static_cast<uint32_t>(key.size());
+    std::ranges::copy(key, r.key.begin());
+    std::memcpy(&r.value, &value, sizeof(V));
+
+    Set &set = set_of(tag);
+    const Lock lock(set);
+    r.written = ++set.writes;
+    size_t way = find(set, tag, key);
+    if (way == kWays) {
+      uint64_t now = 0; // reading the clock takes longer than all the rest
+      uint64_t oldest = UINT64_MAX;
+      for (size_t w = 0; w < kWays && oldest != 0; ++w) {
+        const Slot &slot = set.slots[w];
+        uint64_t age = 0;
+        if (set.tags[w].load(std::memory_order_relaxed) != 0) {
+          if (now == 0 && slot.template field<&Record::expires>() != 0) now = now_ns();
+          if (!is_over(slot, now)) age = slot.template field<&Record::written>();
         }
-    }
-
-    // ── Write ─────────────────────────────────────────────────────────────────
-
-    /**
-     * @brief Insert or update a cache entry.
-     *
-     * Uses the seqlock write protocol:
-     * 1. Increment `generation` to odd (write in progress).
-     * 2. Write key + value.
-     * 3. Increment `generation` to even (commit).
-     *
-     * @param key   Cache key (NUL-terminated, max `KeyLen-1` characters).
-     * @param value Value to cache.
-     * @param ttl_ns Optional TTL in nanoseconds (0 = no expiry).
-     */
-    void put(std::string_view key, const V& value, uint64_t ttl_ns = 0) noexcept {
-        Slot& slot = find_or_alloc(key);
-
-        // Seqlock: mark write in progress (odd generation)
-        uint64_t gen = slot.generation.load(std::memory_order_relaxed);
-        slot.generation.store(gen | 1, std::memory_order_release);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-
-        // Write key + value
-        std::strncpy(slot.key.data(), key.data(), KeyLen - 1);
-        slot.key[KeyLen - 1] = '\0';
-        slot.value = value;
-        slot.expire_ns = (ttl_ns != 0u) ? (now_ns() + ttl_ns) : 0;
-
-        // Commit: increment to next even generation
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        slot.generation.store(gen + 2, std::memory_order_release);
-
-        stats_.writes.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    // ── Read ──────────────────────────────────────────────────────────────────
-
-    /**
-     * @brief Lookup a cache entry by key.
-     *
-     * Uses the seqlock read protocol for wait-free consistency:
-     * 1. Read `generation` (must be even).
-     * 2. Read key + value.
-     * 3. Verify `generation` hasn't changed.
-     * 4. Retry if inconsistent (concurrent write detected).
-     *
-     * @param key  Cache key to look up.
-     * @returns Copy of the cached value, or `std::nullopt` on miss/expiry.
-     */
-    [[nodiscard]] std::optional<V> get(std::string_view key) noexcept {
-        size_t idx = hash_key(key) % Capacity;
-
-        for (size_t probe = 0; probe < Capacity; ++probe) {
-            Slot& slot = slots_[(idx + probe) % Capacity];
-
-            if (!slot.occupied()) {
-                stats_.misses.fetch_add(1, std::memory_order_relaxed);
-                return std::nullopt;
-            }
-            if (!slot.key_matches(key)) continue;
-
-            // Seqlock read loop
-            for (int retry = 0; retry < 8; ++retry) {
-                uint64_t gen1 = slot.generation.load(std::memory_order_acquire);
-                if ((gen1 & 1u) != 0u) {
-                    // Write in progress — spin briefly
-                    stats_.seqlock_retries.fetch_add(1, std::memory_order_relaxed);
-                    for (int i = 0; i < 16; ++i) {
-#if defined(__x86_64__) || defined(__i386__)
-                        __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__ARM_ARCH)
-                        __asm__ volatile("yield" ::: "memory");
-#endif
-                    }
-                    continue;
-                }
-
-                V copy = slot.value;
-                uint64_t expire = slot.expire_ns;
-
-                std::atomic_thread_fence(std::memory_order_acquire);
-                uint64_t gen2 = slot.generation.load(std::memory_order_acquire);
-                if (gen1 != gen2) continue; // generation changed — retry
-
-                // Check TTL
-                if (expire != 0 && now_ns() > expire) {
-                    // Expired — invalidate and report miss
-                    invalidate(key);
-                    stats_.misses.fetch_add(1, std::memory_order_relaxed);
-                    return std::nullopt;
-                }
-
-                stats_.hits.fetch_add(1, std::memory_order_relaxed);
-                return copy;
-            }
-            break; // Could not get consistent read
+        if (age < oldest) {
+          oldest = age;
+          way = w;
         }
-
-        stats_.misses.fetch_add(1, std::memory_order_relaxed);
-        return std::nullopt;
+      }
+      if (oldest != 0) count(&Counters::evictions);
     }
+    set.slots[way].write(r);
+    set.tags[way].store(tag, std::memory_order_release);
+    count(&Counters::writes);
+    return true;
+  }
 
-    // ── Invalidation ─────────────────────────────────────────────────────────
-
-    /**
-     * @brief Invalidate (evict) a cache entry by key.
-     *
-     * Sets the key to empty and increments the generation to signal any
-     * in-flight readers to discard their cached value.
-     * Can be triggered remotely via RDMA WRITE to the generation field.
-     *
-     * @param key  Key to invalidate.
-     * @returns True if the entry was found and invalidated.
-     */
-    bool invalidate(std::string_view key) noexcept {
-        size_t idx = hash_key(key) % Capacity;
-        for (size_t probe = 0; probe < Capacity; ++probe) {
-            Slot& slot = slots_[(idx + probe) % Capacity];
-            if (!slot.occupied()) return false;
-            if (!slot.key_matches(key)) continue;
-
-            // Seqlock invalidation: mark dirty, clear key, commit
-            uint64_t gen = slot.generation.load(std::memory_order_relaxed);
-            slot.generation.store(gen | 1, std::memory_order_release);
-            slot.key[0] = '\0';
-            slot.generation.store(gen + 2, std::memory_order_release);
-
-            stats_.invalidations.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        return false;
+  /** @brief A copy of the value, unless there is none or its time is over. */
+  [[nodiscard]] std::optional<V> get(std::string_view key) const noexcept {
+    std::optional<V> value;
+    if (key.size() <= KeyLen) {
+      const uint64_t tag = tag_of(key);
+      const Set &set = set_of(tag);
+      for (size_t w = 0; w < kWays && !value; ++w) {
+        if (set.tags[w].load(std::memory_order_acquire) != tag) continue;
+        Record r;
+        set.slots[w].read(r);
+        if (r.is(key) && (r.expires == 0 || now_ns() < r.expires)) std::memcpy(static_cast<void *>(&value.emplace()), &r.value, sizeof(V));
+      }
     }
+    count(value ? &Counters::hits : &Counters::misses);
+    return value;
+  }
 
-    /**
-     * @brief Invalidate all entries (flush the cache).
-     */
-    void invalidate_all() noexcept {
-        for (auto& slot : slots_) {
-            if (!slot.occupied()) continue;
-            uint64_t gen = slot.generation.load(std::memory_order_relaxed);
-            slot.generation.store(gen | 1, std::memory_order_release);
-            slot.key[0] = '\0';
-            slot.generation.store(gen + 2, std::memory_order_release);
-        }
-        stats_.invalidations.fetch_add(1, std::memory_order_relaxed);
+  /** @brief Remove an entry. A `get()` that is under way may still return it. */
+  bool invalidate(std::string_view key) noexcept {
+    if (key.size() > KeyLen) return false;
+    const uint64_t tag = tag_of(key);
+    Set &set = set_of(tag);
+    const Lock lock(set);
+    const size_t way = find(set, tag, key);
+    if (way == kWays) return false;
+    set.tags[way].store(0, std::memory_order_release);
+    count(&Counters::invalidations);
+    return true;
+  }
+
+  void invalidate_all() noexcept {
+    for (size_t i = 0; i < kSets; ++i) {
+      const Lock lock(sets_[i]);
+      for (auto &tag : sets_[i].tags)
+        if (tag.exchange(0, std::memory_order_acq_rel) != 0) count(&Counters::invalidations);
     }
+  }
 
-    // ── Stats ─────────────────────────────────────────────────────────────────
+  /** @brief Number of valid entries. Looks at all of them. */
+  [[nodiscard]] size_t size() const noexcept {
+    const uint64_t now = now_ns();
+    size_t n = 0;
+    for (size_t i = 0; i < kSets; ++i)
+      for (size_t w = 0; w < kWays; ++w)
+        if (sets_[i].tags[w].load(std::memory_order_acquire) != 0 && !is_over(sets_[i].slots[w], now)) ++n;
+    return n;
+  }
 
-    /** @brief Snapshot of cache statistics. */
-    [[nodiscard]] const SmartCacheStats& stats() const noexcept { return stats_; }
-
-    /** @brief Cache hit rate (0.0 – 1.0). */
-    [[nodiscard]] double hit_rate() const noexcept {
-        uint64_t h = stats_.hits.load();
-        uint64_t m = stats_.misses.load();
-        return ((h + m) != 0u) ? static_cast<double>(h) / static_cast<double>(h + m) : 0.0;
+  [[nodiscard]] SmartCacheStats stats() const noexcept {
+    SmartCacheStats s;
+    for (const Counters &c : counters_) {
+      s.hits += c.hits.load(std::memory_order_relaxed);
+      s.misses += c.misses.load(std::memory_order_relaxed);
+      s.writes += c.writes.load(std::memory_order_relaxed);
+      s.evictions += c.evictions.load(std::memory_order_relaxed);
+      s.invalidations += c.invalidations.load(std::memory_order_relaxed);
     }
-
-    /** @brief Current number of occupied slots. */
-    [[nodiscard]] size_t size() const noexcept {
-        size_t n = 0;
-        for (auto& s : slots_) if (s.occupied()) ++n;
-        return n;
-    }
+    return s;
+  }
+  /** @brief Hits per lookup, 0 to 1. */
+  [[nodiscard]] double hit_rate() const noexcept {
+    const SmartCacheStats s = stats();
+    return s.hits + s.misses == 0 ? 0.0 : static_cast<double>(s.hits) / static_cast<double>(s.hits + s.misses);
+  }
 
 private:
-    // ── Internal helpers ──────────────────────────────────────────────────────
-
-    static uint64_t now_ns() noexcept {
-        timespec ts{};
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
-               static_cast<uint64_t>(ts.tv_nsec);
+  struct Record {
+    uint64_t expires;
+    uint64_t written;
+    uint32_t key_size;
+    std::array<char, KeyLen> key;
+    alignas(V) std::array<std::byte, sizeof(V)> value;
+    [[nodiscard]] bool is(std::string_view k) const noexcept {
+      return key_size == k.size() && std::memcmp(key.data(), k.data(), k.size()) == 0;
     }
+  };
+  static_assert(std::is_trivially_copyable_v<Record>);
 
-    static size_t hash_key(std::string_view key) noexcept {
-        // FNV-1a 64-bit hash
-        uint64_t h = 14695981039346656037ULL;
-        for (char c : key) h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
-        return static_cast<size_t>(h);
+  /// A record that can be read while it is written: `seq` is odd meanwhile.
+  class Slot {
+    static constexpr size_t kWords = (sizeof(Record) + 7) / 8;
+    std::atomic<uint64_t> seq_{0};
+    std::array<std::atomic<uint64_t>, kWords> words_{};
+
+  public:
+    void write(const Record &r) noexcept { // with the lock of the set
+      std::array<uint64_t, kWords> w{};
+      std::memcpy(w.data(), &r, sizeof(r));
+      const uint64_t seq = seq_.load(std::memory_order_relaxed);
+      seq_.store(seq + 1, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_release); // the words after seq
+      for (size_t i = 0; i < kWords; ++i) words_[i].store(w[i], std::memory_order_relaxed);
+      seq_.store(seq + 2, std::memory_order_release);
     }
-
-    Slot& find_or_alloc(std::string_view key) noexcept {
-        size_t idx = hash_key(key) % Capacity;
-        Slot* oldest = nullptr;
-        uint64_t oldest_gen = UINT64_MAX;
-
-        for (size_t probe = 0; probe < Capacity; ++probe) {
-            Slot& slot = slots_[(idx + probe) % Capacity];
-            if (!slot.occupied()) return slot;
-            if (slot.key_matches(key)) return slot;
-            // Track oldest for eviction
-            uint64_t g = slot.generation.load(std::memory_order_relaxed);
-            if (g < oldest_gen) { oldest_gen = g; oldest = &slot; }
+    void read(Record &r) const noexcept {
+      std::array<uint64_t, kWords> w;
+      for (int tries = 0;; ++tries) {
+        const uint64_t seq = seq_.load(std::memory_order_acquire);
+        if (seq % 2 == 0) {
+          for (size_t i = 0; i < kWords; ++i) w[i] = words_[i].load(std::memory_order_relaxed);
+          std::atomic_thread_fence(std::memory_order_acquire); // the words before seq
+          if (seq_.load(std::memory_order_relaxed) == seq) break;
         }
-
-        // All slots full — evict oldest
-        stats_.evictions.fetch_add(1, std::memory_order_relaxed);
-        return *oldest;
+        pause(tries);
+      }
+      std::memcpy(static_cast<void *>(&r), w.data(), sizeof(r));
     }
+    /// One of the numbers. May belong to another record already, unless the set is locked.
+    template <uint64_t Record::*Field>
+    [[nodiscard]] uint64_t field() const noexcept {
+      static_assert(offsetof(Record, expires) == 0 && offsetof(Record, written) == 8);
+      return words_[Field == &Record::expires ? 0 : 1].load(std::memory_order_relaxed);
+    }
+  };
 
-    alignas(64) std::array<Slot, Capacity> slots_{};
-    SmartCacheStats                        stats_;
-    std::string                            name_;
+  struct alignas(kCacheLineSize) Set {
+    std::array<std::atomic<uint64_t>, kWays> tags{}; ///< Hash of the key, 0 if there is no entry.
+    std::atomic<bool> locked{false};
+    uint64_t writes = 0; ///< With the lock.
+    std::array<Slot, kWays> slots;
+  };
+  struct Lock { // held for some nanoseconds
+    std::atomic<bool> &locked;
+    explicit Lock(Set &s) noexcept : locked(s.locked) {
+      for (int tries = 0; locked.exchange(true, std::memory_order_acquire); ++tries) pause(tries);
+    }
+    ~Lock() { locked.store(false, std::memory_order_release); }
+    Lock(const Lock &) = delete;
+    Lock &operator=(const Lock &) = delete;
+  };
+  struct alignas(kCacheLineSize) Counters {
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> writes{0};
+    std::atomic<uint64_t> evictions{0};
+    std::atomic<uint64_t> invalidations{0};
+  };
+
+  static void pause(int tries) noexcept {
+    if (tries < 64) cpu_pause();
+    else std::this_thread::yield();
+  }
+  static uint64_t now_ns() noexcept {
+    return static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
+  static bool is_over(const Slot &s, uint64_t now) noexcept {
+    const uint64_t e = s.template field<&Record::expires>();
+    return e != 0 && e <= now;
+  }
+  static uint64_t tag_of(std::string_view key) noexcept {
+    return (std::hash<std::string_view>{}(key) * 0x9E3779B97F4A7C15ULL) | 1U;
+  }
+  Set &set_of(uint64_t tag) const noexcept { return sets_[((tag >> 32U) * kSets) >> 32U]; }
+  static size_t find(const Set &set, uint64_t tag, std::string_view key) noexcept { // with the lock
+    for (size_t w = 0; w < kWays; ++w) {
+      if (set.tags[w].load(std::memory_order_relaxed) != tag) continue;
+      Record r;
+      set.slots[w].read(r);
+      if (r.is(key)) return w;
+    }
+    return kWays;
+  }
+  /// In a line that few threads share: counting must not cost more than the lookup.
+  void count(std::atomic<uint64_t> Counters::*what) const noexcept {
+    static std::atomic<size_t> threads{0};
+    thread_local const size_t mine = threads.fetch_add(1, std::memory_order_relaxed);
+    (counters_[mine % counters_.size()].*what).fetch_add(1, std::memory_order_relaxed);
+  }
+
+  std::unique_ptr<Set[]> sets_; // NOLINT(modernize-avoid-c-arrays)
+  mutable std::array<Counters, 16> counters_;
 };
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_smart_cache
+/** @} */

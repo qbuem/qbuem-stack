@@ -43,10 +43,9 @@ target_link_libraries(qbuem_ext_tests
     GTest::gtest_main
 )
 
-# ── v1.4.0: DB Abstraction + SHM Messaging tests ─────────────────────────────
+# ── v1.4.0: DB Abstraction tests ─────────────────────────────
 add_executable(qbuem_v14_tests
     db_value_test.cpp
-    shm_layout_test.cpp
     ${QBUEM_TLS_FIX}
 )
 target_link_libraries(qbuem_v14_tests
@@ -54,6 +53,10 @@ target_link_libraries(qbuem_v14_tests
     qbuem-stack::qbuem
     GTest::gtest_main
 )
+
+add_executable(qbuem_connection_pool_tests connection_pool_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_connection_pool_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_connection_pool_tests COMMAND qbuem_connection_pool_tests)
 
 # ── v1.5.0: Security & TLS tests ─────────────────────────────────────────────
 add_executable(qbuem_v15_tests

@@ -13,10 +13,9 @@
 #include <qbuem/db/connection_pool.hpp>
 #include <qbuem/db/smart_cache.hpp>
 
-// SHM messaging + inter-process sync (POSIX shm / futex)
+// Channels between processes
 #include <qbuem/shm/shm_channel.hpp>
 #include <qbuem/shm/shm_bus.hpp>
-#include <qbuem/shm/futex_sync.hpp>
 
 // Security — zero-dep JWT (parse + pipeline action) + RSA verify primitive
 #include <qbuem/security/simd_jwt.hpp>

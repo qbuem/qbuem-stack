@@ -1,456 +1,587 @@
 /**
  * @file shm_channel_test.cpp
- * @brief SHMChannel<T> + SHMBus functionality unit tests.
- *
- * Coverage:
- * - SHMChannel::create + is_open + capacity + size_approx
- * - try_send / try_recv (Vyukov MPMC correctness)
- * - close → is_open=false, try_send=false
- * - ring buffer full → try_send=false
- * - ring buffer empty → try_recv=nullopt
- * - multiple message order preservation (FIFO)
- * - SHMBus LOCAL_ONLY: declare / try_publish / subscribe / try_recv
- * - SHMBus: destructor releases resources (no memory leak)
- * - calc_segment_size return value validation
+ * @brief SHMChannel, SHMBus, SHMSource and SHMSink: within a process, between processes, and with
+ *        memory that somebody else has written to.
  */
 
+#include "reactor_kinds.hpp"
+
+#include <qbuem/core/dispatcher.hpp>
+#include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 #include <qbuem/shm/shm_channel.hpp>
+
 #include <gtest/gtest.h>
 
-#include <cstring>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <numeric>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <vector>
 
+using namespace qbuem;
 using namespace qbuem::shm;
-
-// ─── Test message type ────────────────────────────────────────────────────────
-
-struct Msg32 {
-    int64_t  seq{0};
-    uint32_t val{0};
-    uint32_t _pad{0};
-};
-static_assert(std::is_trivially_copyable_v<Msg32>);
-
-// Use a unique shm name per test to prevent naming collisions
-static int g_shm_counter = 0;
-static std::string next_shm_name() {
-    return "qbuem_test_" + std::to_string(++g_shm_counter);
-}
-
-// ─── SHMChannel creation ─────────────────────────────────────────────────────
-
-TEST(SHMChannel, CreateSucceeds) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 8);
-    ASSERT_TRUE(res.has_value()) << "SHMChannel::create failed";
-    EXPECT_TRUE((*res)->is_open());
-    EXPECT_GE((*res)->capacity(), 8u);
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, InitialSizeApproxIsZero) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 16);
-    ASSERT_TRUE(res.has_value());
-    EXPECT_EQ((*res)->size_approx(), 0u);
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, CapacityRoundedUpToPowerOfTwo) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 5);  // 5 → rounds up to 8
-    ASSERT_TRUE(res.has_value());
-    EXPECT_GE((*res)->capacity(), 5u);
-    // Must be power of 2
-    size_t cap = (*res)->capacity();
-    EXPECT_EQ(cap & (cap - 1), 0u);
-    ::shm_unlink(("/" + name).c_str());
-}
-
-// ─── try_send / try_recv ──────────────────────────────────────────────────────
-
-TEST(SHMChannel, TrySendRecvSingleMessage) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 8);
-    ASSERT_TRUE(res.has_value());
-    auto& ch = *res;
-
-    Msg32 m{42, 99, 0};
-    EXPECT_TRUE(ch->try_send(m));
-    EXPECT_EQ(ch->size_approx(), 1u);
-
-    auto r = ch->try_recv();
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ((*r)->seq, 42);
-    EXPECT_EQ((*r)->val, 99u);
-    EXPECT_EQ(ch->size_approx(), 0u);
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, TryRecvEmptyChannelReturnsNullopt) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 8);
-    ASSERT_TRUE(res.has_value());
-    auto r = (*res)->try_recv();
-    EXPECT_FALSE(r.has_value());
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, FifoOrderPreserved) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 16);
-    ASSERT_TRUE(res.has_value());
-    auto& ch = *res;
-
-    constexpr int N = 8;
-    for (int i = 0; i < N; ++i) {
-        Msg32 m{static_cast<int64_t>(i), static_cast<uint32_t>(i * 10), 0};
-        EXPECT_TRUE(ch->try_send(m));
-    }
-
-    for (int i = 0; i < N; ++i) {
-        auto r = ch->try_recv();
-        ASSERT_TRUE(r.has_value());
-        EXPECT_EQ((*r)->seq, static_cast<int64_t>(i));
-        EXPECT_EQ((*r)->val, static_cast<uint32_t>(i * 10));
-    }
-    EXPECT_FALSE(ch->try_recv().has_value());
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, FullChannelTrySendReturnsFalse) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 4);
-    ASSERT_TRUE(res.has_value());
-    auto& ch = *res;
-
-    Msg32 m{0, 0, 0};
-    // Fill the channel (cap=4)
-    for (size_t i = 0; i < ch->capacity(); ++i)
-        EXPECT_TRUE(ch->try_send(m));
-
-    // Full, so returns false
-    EXPECT_FALSE(ch->try_send(m));
-    ::shm_unlink(("/" + name).c_str());
-}
-
-// ─── close / is_open ─────────────────────────────────────────────────────────
-
-TEST(SHMChannel, CloseMarksNotOpen) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 8);
-    ASSERT_TRUE(res.has_value());
-    auto& ch = *res;
-
-    EXPECT_TRUE(ch->is_open());
-    ch->close();
-    EXPECT_FALSE(ch->is_open());
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, TrySendAfterCloseReturnsFalse) {
-    auto name = next_shm_name();
-    auto res = SHMChannel<Msg32>::create(name, 8);
-    ASSERT_TRUE(res.has_value());
-    auto& ch = *res;
-
-    ch->close();
-    EXPECT_FALSE(ch->try_send(Msg32{}));
-    ::shm_unlink(("/" + name).c_str());
-}
-
-TEST(SHMChannel, UnlinkRemovesSegment) {
-    auto name = next_shm_name();
-    // Verify unlink works correctly after create + close
-    {
-        auto res = SHMChannel<Msg32>::create(name, 8);
-        ASSERT_TRUE(res.has_value());
-        (*res)->close();
-    }
-    // unlink succeeds
-    auto r = SHMChannel<Msg32>::unlink(name);
-    EXPECT_TRUE(r.has_value()) << r.error().message();
-    // Double unlink is also ok (ENOENT → ok)
-    auto r2 = SHMChannel<Msg32>::unlink(name);
-    EXPECT_TRUE(r2.has_value());
-}
-
-TEST(SHMChannel, UnlinkNonexistentOk) {
-    // Nonexistent name is also ok (ENOENT silently ignored)
-    auto r = SHMChannel<Msg32>::unlink("qbuem_nonexistent_test_xyz");
-    EXPECT_TRUE(r.has_value());
-}
-
-// ─── SHMBus LOCAL_ONLY ───────────────────────────────────────────────────────
-
-struct BusMsg {
-    int    id;
-    double val;
-    char   tag[8];
-};
-static_assert(std::is_trivially_copyable_v<BusMsg>);
-
-TEST(SHMBus, DeclareAndTopicCount) {
-    SHMBus bus;
-    EXPECT_FALSE(bus.has_topic("a"));
-    EXPECT_TRUE(bus.declare<BusMsg>("a", TopicScope::LOCAL_ONLY, 32));
-    EXPECT_TRUE(bus.has_topic("a"));
-    EXPECT_EQ(bus.topic_count(), 1u);
-}
-
-TEST(SHMBus, DuplicateDeclareReturnsFalse) {
-    SHMBus bus;
-    EXPECT_TRUE(bus.declare<BusMsg>("t", TopicScope::LOCAL_ONLY, 32));
-    EXPECT_FALSE(bus.declare<BusMsg>("t", TopicScope::LOCAL_ONLY, 32));
-}
-
-TEST(SHMBus, SubscribeNonexistentTopicReturnsNull) {
-    SHMBus bus;
-    EXPECT_EQ(bus.subscribe<BusMsg>("ghost"), nullptr);
-}
-
-TEST(SHMBus, TryPublishAndSubscribeRecv) {
-    SHMBus bus;
-    bus.declare<BusMsg>("bus.test", TopicScope::LOCAL_ONLY, 16);
-    auto sub = bus.subscribe<BusMsg>("bus.test");
-    ASSERT_NE(sub, nullptr);
-    EXPECT_EQ(sub->topic(), "bus.test");
-    EXPECT_EQ(sub->scope(), TopicScope::LOCAL_ONLY);
-
-    BusMsg m1{10, 3.14, "hello\0\0"};
-    EXPECT_TRUE(bus.try_publish("bus.test", m1));
-
-    auto r = sub->try_recv();
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ((*r)->id, 10);
-    EXPECT_DOUBLE_EQ((*r)->val, 3.14);
-}
-
-TEST(SHMBus, MultipleSubscribers_LocalBroadcast) {
-    // AsyncChannel is MPMC — multiple subs share the same channel
-    // Each try_recv competes; one sub gets the message
-    SHMBus bus;
-    bus.declare<BusMsg>("bus.mc", TopicScope::LOCAL_ONLY, 32);
-    auto sub1 = bus.subscribe<BusMsg>("bus.mc");
-    auto sub2 = bus.subscribe<BusMsg>("bus.mc");
-    ASSERT_NE(sub1, nullptr);
-    ASSERT_NE(sub2, nullptr);
-
-    BusMsg m{99, 1.0, "test\0\0\0"};
-    bus.try_publish("bus.mc", m);
-
-    // One subscriber receives it (MPMC — competition)
-    auto r1 = sub1->try_recv();
-    auto r2 = sub2->try_recv();
-    // Exactly one of the two must receive the message
-    bool got = r1.has_value() || r2.has_value();
-    EXPECT_TRUE(got);
-}
-
-TEST(SHMBus, TryPublishTypeMismatchReturnsFalse) {
-    SHMBus bus;
-    bus.declare<BusMsg>("typed", TopicScope::LOCAL_ONLY, 16);
-    struct Other { int x; };
-    Other o{1};
-    EXPECT_FALSE(bus.try_publish("typed", o));
-}
-
-TEST(SHMBus, TryPublishUnknownTopicReturnsFalse) {
-    SHMBus bus;
-    BusMsg m{};
-    EXPECT_FALSE(bus.try_publish("noexist", m));
-}
-
-TEST(SHMBus, PerSubscriberBufferIsolation) {
-    // Verify LocalSub bug fix: two subscribers must have different buf_ instances
-    SHMBus bus;
-    bus.declare<BusMsg>("iso", TopicScope::LOCAL_ONLY, 32);
-    auto sub1 = bus.subscribe<BusMsg>("iso");
-    auto sub2 = bus.subscribe<BusMsg>("iso");
-    ASSERT_NE(sub1, nullptr);
-    ASSERT_NE(sub2, nullptr);
-
-    BusMsg a{1, 1.1, "AAA\0\0\0\0"};
-    BusMsg b{2, 2.2, "BBB\0\0\0\0"};
-    bus.try_publish("iso", a);
-    bus.try_publish("iso", b);
-
-    // Each subscriber uses an independent buffer (pointers must differ)
-    auto ra = sub1->try_recv();
-    auto rb = sub2->try_recv();
-
-    if (ra.has_value() && rb.has_value()) {
-        // The two pointers must differ
-        EXPECT_NE(*ra, *rb);
-    }
-}
-
-// ─── Security: open()/try_recv() validate an untrusted segment ───────────────
-//
-// SHMChannel::open() maps memory written by another process. A crashed or
-// hostile peer can forge the header (capacity) and slot metadata (off). These
-// tests forge such segments directly and assert the channel rejects them
-// instead of dereferencing out-of-bounds pointers (ASan would otherwise fire).
+using namespace std::chrono_literals;
 
 namespace {
 
-// A raw, caller-controlled shm segment. Destructor unmaps + unlinks.
-struct ForgedSegment {
-    void*       base{nullptr};
-    size_t      size{0};
-    int         fd{-1};
-    std::string path;  // includes leading '/'
+struct Msg {
+  uint64_t from;
+  uint64_t n;
+  uint64_t check;
+  static Msg make(uint64_t from, uint64_t n) { return {from, n, ~(from * 1'000'003 + n)}; }
+  [[nodiscard]] bool good() const { return check == ~(from * 1'000'003 + n); }
+};
+using Channel = SHMChannel<Msg>;
 
-    ForgedSegment() = default;
-    ForgedSegment(const ForgedSegment&) = delete;
-    ForgedSegment& operator=(const ForgedSegment&) = delete;
-    ~ForgedSegment() {
-        if (base != nullptr && base != MAP_FAILED) ::munmap(base, size);
-        if (fd >= 0) ::close(fd);
-        if (!path.empty()) ::shm_unlink(path.c_str());
-    }
+/// A name of its own for each test, gone afterwards.
+struct Name {
+  std::string s = "qt" + std::to_string(::getpid()) + "." + std::to_string(++count);
+  ~Name() { (void)Channel::unlink(s); }
+  operator std::string_view() const { return s; } // NOLINT
+  static inline int count = 0;
 };
 
-// Create a zero-filled shm segment of exactly `bytes` and map it read-write.
-// Returns nullptr on failure (skips the test cleanly).
-std::unique_ptr<ForgedSegment> forge(const std::string& name, size_t bytes) {
-    auto seg = std::make_unique<ForgedSegment>();
-    seg->path = "/" + name;
-    ::shm_unlink(seg->path.c_str());
-    seg->fd = ::shm_open(seg->path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (seg->fd < 0) return nullptr;
-    if (::ftruncate(seg->fd, static_cast<off_t>(bytes)) < 0) return nullptr;
-    seg->size = bytes;
-    seg->base = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, seg->fd, 0);
-    if (seg->base == MAP_FAILED) { seg->base = nullptr; return nullptr; }
-    std::memset(seg->base, 0, bytes);
-    return seg;
+Channel::Ptr made(const Name &n, size_t capacity) {
+  auto r = Channel::create(n, capacity);
+  EXPECT_TRUE(r) << r.error().message();
+  return r ? std::move(*r) : nullptr;
+}
+Channel::Ptr opened(const Name &n) {
+  auto r = Channel::open(n);
+  EXPECT_TRUE(r) << r.error().message();
+  return r ? std::move(*r) : nullptr;
+}
+
+template <typename Pred>
+bool eventually(Pred p, std::chrono::milliseconds limit = 20s) {
+  for (const auto end = std::chrono::steady_clock::now() + limit; std::chrono::steady_clock::now() < end;) {
+    if (p()) return true;
+    std::this_thread::sleep_for(1ms);
+  }
+  return p();
+}
+
+struct Loop {
+  Dispatcher d;
+  std::jthread t;
+  explicit Loop(size_t n = 1, ReactorKind kind = ReactorKind::Default) : d(n, kind), t([this] { d.run(); }) {}
+  ~Loop() { d.stop(); }
+};
+
+} // namespace
+
+// ── The ring ─────────────────────────────────────────────────────────────────
+
+TEST(SHMChannel, KeepsOrderUntilFull) {
+  const Name name;
+  auto c = made(name, 5);
+  ASSERT_TRUE(c);
+  EXPECT_EQ(c->capacity(), 8U);
+  EXPECT_FALSE(c->try_recv());
+  for (uint64_t round = 0; round < 5; ++round) {
+    for (uint64_t i = 0; i < 8; ++i) EXPECT_TRUE(c->try_send(Msg::make(round, i)));
+    EXPECT_FALSE(c->try_send(Msg::make(9, 9)));
+    EXPECT_EQ(c->size_approx(), 8U);
+    for (uint64_t i = 0; i < 8; ++i) {
+      auto v = c->try_recv();
+      ASSERT_TRUE(v);
+      EXPECT_EQ((*v)->from, round);
+      EXPECT_EQ((**v).n, i);
+    }
+    EXPECT_FALSE(c->try_recv());
+    EXPECT_EQ(c->size_approx(), 0U);
+  }
+}
+
+TEST(SHMChannel, AHeldMessageKeepsItsSlot) {
+  const Name name;
+  auto c = made(name, 2);
+  ASSERT_TRUE(c->try_send(Msg::make(0, 0)) && c->try_send(Msg::make(0, 1)));
+  {
+    auto v = c->try_recv();
+    ASSERT_TRUE(v);
+    EXPECT_FALSE(c->try_send(Msg::make(0, 2)));
+    auto moved = std::move(*v);
+    EXPECT_FALSE(c->try_send(Msg::make(0, 2)));
+    EXPECT_EQ(moved->n, 0U);
+    EXPECT_TRUE(*v == nullptr); // NOLINT(bugprone-use-after-move)
+  }
+  EXPECT_TRUE(c->try_send(Msg::make(0, 2)));
+}
+
+TEST(SHMChannel, WritesInPlace) {
+  const Name name;
+  auto c = made(name, 4);
+  EXPECT_TRUE(c->try_send_with([](Msg &m) { m = Msg::make(3, 4); }));
+  EXPECT_TRUE((*c->try_recv())->good());
+}
+
+TEST(SHMChannel, CapacityOfOne) {
+  const Name name;
+  auto c = made(name, 1);
+  for (uint64_t i = 0; i < 10; ++i) {
+    EXPECT_TRUE(c->try_send(Msg::make(0, i)));
+    EXPECT_FALSE(c->try_send(Msg::make(0, i)));
+    EXPECT_EQ((*c->try_recv())->n, i);
+    EXPECT_FALSE(c->try_recv());
+  }
+}
+
+TEST(SHMChannel, ClosedKeepsWhatWasSent) {
+  const Name name;
+  auto c = made(name, 4);
+  auto peer = opened(name);
+  EXPECT_TRUE(c->try_send(Msg::make(0, 7)));
+  c->close();
+  EXPECT_FALSE(peer->is_open());
+  EXPECT_FALSE(peer->try_send(Msg::make(0, 8)));
+  EXPECT_EQ((*peer->try_recv())->n, 7U);
+  EXPECT_FALSE(peer->try_recv());
+}
+
+struct alignas(256) Wide {
+  uint64_t x[40]; // NOLINT
+};
+TEST(SHMChannel, LargeAlignedMessages) {
+  const Name name;
+  auto c = SHMChannel<Wide>::create(name, 4);
+  ASSERT_TRUE(c);
+  Wide w{};
+  for (size_t i = 0; i < 40; ++i) w.x[i] = i;
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE((*c)->try_send(w));
+  for (int i = 0; i < 4; ++i) {
+    auto v = (*c)->try_recv();
+    ASSERT_TRUE(v);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(v->get()) % 256, 0U);
+    EXPECT_EQ((*v)->x[39], 39U);
+  }
+}
+
+// ── Names ────────────────────────────────────────────────────────────────────
+
+TEST(SHMChannel, OpenNeedsAChannel) {
+  const Name name;
+  auto r = Channel::open(name);
+  ASSERT_FALSE(r);
+  EXPECT_EQ(r.error(), std::errc::no_such_file_or_directory);
+  EXPECT_TRUE(Channel::unlink(name));
+  EXPECT_FALSE(Channel::create(name, 0));
+  EXPECT_FALSE(Channel::create(name, SIZE_MAX));
+}
+
+TEST(SHMChannel, CreateReplaces) {
+  const Name name;
+  auto a = made(name, 4);
+  EXPECT_TRUE(a->try_send(Msg::make(1, 1)));
+  auto b = made(name, 4);
+  EXPECT_FALSE(opened(name)->try_recv());
+  EXPECT_TRUE(a->try_recv()); // still usable for those who have it
+}
+
+TEST(SHMChannel, PeersInAnyOrder) {
+  const Name name;
+  std::vector<Channel::Ptr> all(8);
+  {
+    std::vector<std::jthread> ts;
+    for (auto &c : all) ts.emplace_back([&] {
+      if (auto r = Channel::open_or_create(name, 16)) c = std::move(*r);
+    });
+  }
+  for (auto &c : all) ASSERT_TRUE(c);
+  for (uint64_t i = 0; i < 8; ++i) EXPECT_TRUE(all[i]->try_send(Msg::make(0, i)));
+  for (uint64_t i = 0; i < 8; ++i) EXPECT_EQ((*all[7 - i]->try_recv())->n, i);
+  all[0]->close();
+  EXPECT_TRUE((*Channel::open_or_create(name, 16))->is_open());
+}
+
+// ── Waiting ──────────────────────────────────────────────────────────────────
+
+class SHMWaiting : public ::testing::TestWithParam<NamedReactor> {
+protected:
+  ReactorKind kind = GetParam().second;
+};
+INSTANTIATE_TEST_SUITE_P(Reactors, SHMWaiting, ::testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });
+
+namespace {
+
+Task<void> receive_all(Channel &c, std::atomic<uint64_t> &sum, std::atomic<int> &bad, std::atomic<int> &done) {
+  while (auto v = co_await c.recv()) {
+    if (!(*v)->good()) ++bad;
+    sum += (*v)->n;
+  }
+  ++done;
+}
+Task<void> send_some(Channel &c, uint64_t from, uint64_t n, std::atomic<int> &done) {
+  for (uint64_t i = 1; i <= n; ++i) (void)co_await c.send(Msg::make(from, i));
+  ++done;
 }
 
 } // namespace
 
-TEST(SHMSecurity, OpenRejectsBadMagic) {
-    auto name = next_shm_name();
-    auto seg = forge(name, calc_segment_size(8, sizeof(Msg32)));
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
-    auto* hdr = new (seg->base) SHMHeader();
-    hdr->magic    = 0xDEADBEEF;  // wrong magic
-    hdr->capacity = 8;
-
-    auto res = SHMChannel<Msg32>::open(name);
-    EXPECT_FALSE(res.has_value());
+TEST_P(SHMWaiting, WakesQuickly) {
+  const Name name;
+  auto c = made(name, 4);
+  auto peer = opened(name);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  Loop loop(1, kind);
+  loop.d.spawn(receive_all(*c, sum, bad, done));
+  std::vector<double> us;
+  for (uint64_t i = 1; i <= 50; ++i) {
+    std::this_thread::sleep_for(2ms); // so that it sleeps
+    const uint64_t before = sum;
+    const auto t = std::chrono::steady_clock::now();
+    ASSERT_TRUE(peer->try_send(Msg::make(0, i)));
+    while (sum == before) std::this_thread::yield();
+    us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count());
+  }
+  std::ranges::sort(us);
+  RecordProperty("median_us", std::to_string(us[25]));
+  EXPECT_LT(us[25], 900.0); // not found by looking every millisecond or second
+  peer->close();
+  EXPECT_TRUE(eventually([&] { return done == 1; }));
+  EXPECT_EQ(sum, 50U * 51 / 2);
+  EXPECT_EQ(bad, 0);
 }
 
-TEST(SHMSecurity, OpenRejectsNonPowerOfTwoCapacity) {
-    auto name = next_shm_name();
-    auto seg = forge(name, calc_segment_size(8, sizeof(Msg32)));
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
-    auto* hdr = new (seg->base) SHMHeader();  // magic = kSHMMagic
-    hdr->capacity = 7;                         // not a power of two
-
-    auto res = SHMChannel<Msg32>::open(name);
-    EXPECT_FALSE(res.has_value());
+TEST_P(SHMWaiting, ManySendersAndReceivers) {
+  const Name name;
+  auto a = made(name, 4); // small: both sides wait all the time
+  auto b = opened(name);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> received{0};
+  std::atomic<int> sent{0};
+  b->set_spin(10us); // and a does not
+  constexpr uint64_t kEach = 3000;
+  Loop loop(4, kind);
+  for (int i = 0; i < 6; ++i) loop.d.spawn(receive_all(i % 2 ? *a : *b, sum, bad, received));
+  for (uint64_t i = 0; i < 6; ++i) loop.d.spawn(send_some(i % 2 ? *a : *b, i, kEach, sent));
+  ASSERT_TRUE(eventually([&] { return sent == 6; }));
+  a->close();
+  ASSERT_TRUE(eventually([&] { return received == 6; }));
+  EXPECT_EQ(sum, 6 * (kEach * (kEach + 1) / 2));
+  EXPECT_EQ(bad, 0);
 }
 
-TEST(SHMSecurity, OpenRejectsZeroCapacity) {
-    auto name = next_shm_name();
-    auto seg = forge(name, calc_segment_size(8, sizeof(Msg32)));
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
-    auto* hdr = new (seg->base) SHMHeader();
-    hdr->capacity = 0;
-
-    auto res = SHMChannel<Msg32>::open(name);
-    EXPECT_FALSE(res.has_value());
+TEST_P(SHMWaiting, CloseEndsAllWaiting) {
+  const Name name;
+  auto c = made(name, 1);
+  const Name full_name;
+  auto full = made(full_name, 1);
+  ASSERT_TRUE(full->try_send(Msg::make(0, 0)));
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  Loop loop(2, kind);
+  for (int i = 0; i < 10; ++i) loop.d.spawn(receive_all(*c, sum, bad, done));
+  for (int i = 0; i < 10; ++i) loop.d.spawn(send_some(*full, 0, 1, done));
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(done, 0);
+  const auto t = std::chrono::steady_clock::now();
+  opened(name)->close();
+  opened(full_name)->close();
+  EXPECT_TRUE(eventually([&] { return done == 20; }));
+  EXPECT_LT(std::chrono::steady_clock::now() - t, 700ms);
 }
 
-TEST(SHMSecurity, OpenRejectsUndersizedSegment) {
-    auto name = next_shm_name();
-    // A small request fits the header but is far too small for cap=1024
-    // (required = header + 1024*32 + 1024*16 ≈ 49 KB). POSIX shm objects round
-    // up (Linux: to a page; macOS: to a 16 KB minimum), so the capacity must be
-    // large enough that its footprint clearly exceeds any such rounding.
-    auto seg = forge(name, 4096);
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
-    ASSERT_GE(seg->size, sizeof(SHMHeader));
-    auto* hdr = new (seg->base) SHMHeader();
-    hdr->capacity = 1024;  // power of two, but ring+arena won't fit (~49 KB)
-
-    auto res = SHMChannel<Msg32>::open(name);
-    EXPECT_FALSE(res.has_value());
+TEST_P(SHMWaiting, StopIsLocal) {
+  const Name name;
+  auto c = made(name, 4);
+  auto other = opened(name);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  std::atomic<int> other_done{0};
+  Loop loop(2, kind);
+  for (int i = 0; i < 5; ++i) loop.d.spawn(receive_all(*c, sum, bad, done));
+  loop.d.spawn(receive_all(*other, sum, bad, other_done));
+  std::this_thread::sleep_for(20ms);
+  const auto t = std::chrono::steady_clock::now();
+  c->stop();
+  EXPECT_TRUE(eventually([&] { return done == 5; }));
+  EXPECT_LT(std::chrono::steady_clock::now() - t, 700ms);
+  EXPECT_EQ(other_done, 0);
+  EXPECT_TRUE(c->try_send(Msg::make(0, 5)));
+  EXPECT_TRUE(eventually([&] { return sum == 5; }));
+  c->close();
+  EXPECT_TRUE(eventually([&] { return other_done == 1; }));
 }
 
-TEST(SHMSecurity, OpenAcceptsValidForgedSegment) {
-    auto name = next_shm_name();
-    constexpr uint32_t kCap = 8;
-    auto seg = forge(name, calc_segment_size(kCap, sizeof(Msg32)));
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
-    auto* hdr = new (seg->base) SHMHeader();
-    hdr->capacity = kCap;
-    auto* slots = reinterpret_cast<MetadataSlot*>(
-        static_cast<uint8_t*>(seg->base) + sizeof(SHMHeader));
-    for (uint32_t i = 0; i < kCap; ++i) {
-        new (&slots[i]) MetadataSlot();
-        slots[i].seq.store(i, std::memory_order_relaxed);
+TEST_P(SHMWaiting, StopAndCloseAtAnyMoment) {
+  for (int round = 0; round < 60; ++round) {
+    const Name name;
+    auto c = made(name, 2);
+    std::atomic<uint64_t> sum{0};
+    std::atomic<int> bad{0};
+    std::atomic<int> done{0};
+    Loop loop(2, kind);
+    for (int i = 0; i < 3; ++i) loop.d.spawn(receive_all(*c, sum, bad, done));
+    loop.d.spawn(send_some(*c, 0, 200, done));
+    std::this_thread::sleep_for(std::chrono::microseconds(round * 7));
+    if (round % 2 == 0) c->stop();
+    else c->close();
+    ASSERT_TRUE(eventually([&] { return done == 4; })) << round;
+    EXPECT_EQ(bad, 0);
+  }
+}
+
+TEST(SHMChannel, WithoutAReactorTheThreadWaits) {
+  const Name name;
+  auto c = made(name, 2);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  std::jthread receiver([&] { receive_all(*c, sum, bad, done).resume(); });
+  std::jthread sender([&] {
+    std::this_thread::sleep_for(5ms);
+    send_some(*c, 0, 1000, done).resume();
+    c->close();
+  });
+  sender.join();
+  receiver.join();
+  EXPECT_EQ(done, 2);
+  EXPECT_EQ(sum, 500'500U);
+}
+
+// ── Processes ────────────────────────────────────────────────────────────────
+
+namespace {
+
+// In the child: no gtest, no exit handlers.
+template <typename F>
+pid_t in_child(F f) {
+  const pid_t p = ::fork();
+  if (p == 0) {
+    f();
+    ::_exit(0);
+  }
+  return p;
+}
+int exit_code(pid_t p) {
+  int status = 0;
+  ::waitpid(p, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
+}
+
+} // namespace
+
+TEST(SHMProcesses, SendersInOthers) {
+  const Name name;
+  auto c = made(name, 8);
+  std::vector<pid_t> children;
+  constexpr uint64_t kEach = 20'000;
+  for (uint64_t i = 0; i < 3; ++i)
+    children.push_back(in_child([&, i] {
+      auto mine = Channel::open(name);
+      if (!mine) ::_exit(3);
+      std::atomic<int> done{0};
+      send_some(**mine, i, kEach, done).resume();
+      if (done != 1) ::_exit(4);
+    }));
+  std::vector<uint64_t> next(3, 1);
+  [](Channel &ch, std::vector<uint64_t> &seen) -> Task<void> {
+    for (uint64_t i = 0; i < 3 * kEach; ++i) {
+      auto v = co_await ch.recv();
+      EXPECT_TRUE((*v)->good());
+      EXPECT_EQ((*v)->n, seen[(*v)->from]++); // each sender's messages in order
     }
-
-    auto res = SHMChannel<Msg32>::open(name);
-    ASSERT_TRUE(res.has_value());
-    EXPECT_EQ((*res)->capacity(), kCap);
+  }(*c, next).resume();
+  for (const pid_t p : children) EXPECT_EQ(exit_code(p), 0);
+  for (const uint64_t n : next) EXPECT_EQ(n, kEach + 1);
+  EXPECT_FALSE(c->try_recv());
 }
 
-TEST(SHMSecurity, TryRecvRejectsCorruptSlotOffset) {
-    auto name = next_shm_name();
-    constexpr uint32_t kCap = 8;
-    auto seg = forge(name, calc_segment_size(kCap, sizeof(Msg32)));
-    if (!seg) GTEST_SKIP() << "shm_open unavailable in this environment";
+TEST(SHMProcesses, ASleeperThatIsKilledTakesNothingWithIt) {
+  const Name name;
+  auto c = made(name, 8);
+  for (int round = 0; round < 5; ++round) {
+    const pid_t p = in_child([&] {
+      auto mine = Channel::open(name);
+      if (!mine) ::_exit(3);
+      [](Channel &ch) -> Task<void> { (void)co_await ch.recv(); }(**mine).resume();
+    });
+    std::this_thread::sleep_for(30ms); // asleep
+    ::kill(p, SIGKILL);
+    EXPECT_EQ(exit_code(p), 1000 + SIGKILL);
+    std::atomic<uint64_t> sum{0};
+    std::atomic<int> bad{0};
+    std::atomic<int> done{0};
+    Loop loop;
+    auto mine = opened(name);
+    loop.d.spawn(receive_all(*mine, sum, bad, done));
+    std::this_thread::sleep_for(5ms);
+    for (uint64_t i = 1; i <= 100; ++i)
+      while (!c->try_send(Msg::make(0, i))) std::this_thread::yield();
+    EXPECT_TRUE(eventually([&] { return sum == 5050; }));
+    mine->stop();
+    EXPECT_TRUE(eventually([&] { return done == 1; }));
+  }
+}
 
-    auto* hdr = new (seg->base) SHMHeader();
-    hdr->capacity = kCap;
-    hdr->head.store(0, std::memory_order_relaxed);
-    hdr->tail.store(1, std::memory_order_relaxed);
+// ── Memory that others have written to ───────────────────────────────────────
 
-    auto* slots = reinterpret_cast<MetadataSlot*>(
-        static_cast<uint8_t*>(seg->base) + sizeof(SHMHeader));
-    for (uint32_t i = 0; i < kCap; ++i) {
-        new (&slots[i]) MetadataSlot();
-        slots[i].seq.store(i, std::memory_order_relaxed);
+namespace {
+
+struct Forged {
+  Name name;
+  Channel::Ptr channel = made(name, 8);
+  SHMSegment seg = std::move(*SHMSegment::open(name));
+  SHMHeader &header() { return *static_cast<SHMHeader *>(seg.base()); }
+  bool opens() { return Channel::open(name).has_value(); }
+};
+
+} // namespace
+
+TEST(SHMSecurity, OpenChecksTheHeader) {
+  Forged f;
+  SHMHeader &h = f.header();
+  EXPECT_TRUE(f.opens());
+  for (const uint64_t capacity : {0ULL, 7ULL, 1ULL << 20U, 1ULL << 63U, ~0ULL}) {
+    h.capacity = capacity;
+    EXPECT_FALSE(f.opens()) << capacity;
+  }
+  h.capacity = 8;
+  ++h.slot_size;
+  EXPECT_FALSE(f.opens());
+  --h.slot_size;
+  ++h.value_size;
+  EXPECT_FALSE(f.opens());
+  --h.value_size;
+  h.magic = 1;
+  EXPECT_FALSE(f.opens());
+  h.magic = 0;
+  EXPECT_EQ(Channel::open(f.name).error(), std::errc::resource_unavailable_try_again);
+  EXPECT_FALSE(Channel::open_or_create(f.name, 8)); // half made: gives up after a while
+}
+
+TEST(SHMSecurity, OpenChecksTheSize) {
+  const Name name;
+  auto seg = SHMSegment::create(name, 1);
+  ASSERT_TRUE(seg);
+  EXPECT_FALSE(Channel::open(name));
+  EXPECT_FALSE(SHMSegment::create(name, 1)); // exists
+}
+
+TEST(SHMSecurity, OtherTypeOfMessage) {
+  Forged f;
+  EXPECT_FALSE((SHMChannel<uint64_t>::open(f.name)));
+  EXPECT_FALSE((SHMChannel<uint64_t>::open_or_create(f.name, 8)));
+}
+
+TEST(SHMSecurity, AnyPositionStaysInTheRing) {
+  Forged f;
+  for (const uint64_t pos : {~0ULL, 1ULL << 63U, 12345678901ULL}) {
+    f.header().tail = pos;
+    f.header().head = pos;
+    (void)f.channel->try_send(Msg::make(0, 0)); // ASan would tell
+    (void)f.channel->try_recv();
+    EXPECT_LE(f.channel->size_approx(), 8U);
+  }
+}
+
+// ── SHMBus ───────────────────────────────────────────────────────────────────
+
+TEST(SHMBus, Topics) {
+  SHMBus bus;
+  EXPECT_TRUE(bus.declare<Msg>("a", TopicScope::LOCAL_ONLY, 32));
+  EXPECT_FALSE(bus.declare<Msg>("a", TopicScope::LOCAL_ONLY, 32));
+  EXPECT_TRUE(bus.has_topic("a"));
+  EXPECT_FALSE(bus.has_topic("b"));
+  EXPECT_EQ(bus.subscribe<Msg>("b"), nullptr);
+  EXPECT_FALSE(bus.try_publish("b", Msg{}));
+  struct SameSize { uint64_t x[3]; }; // NOLINT
+  EXPECT_FALSE(bus.try_publish("a", SameSize{}));
+  EXPECT_EQ(bus.subscribe<SameSize>("a"), nullptr);
+  const std::string base(100, 'x'); // names that differ only at the end
+  EXPECT_TRUE(bus.declare<Msg>(base + "1", TopicScope::LOCAL_ONLY));
+  EXPECT_TRUE(bus.declare<Msg>(base + "2", TopicScope::LOCAL_ONLY));
+  for (int i = 0; bus.topic_count() < SHMBus::kMaxTopics; ++i)
+    ASSERT_TRUE(bus.declare<Msg>("t" + std::to_string(i), TopicScope::LOCAL_ONLY));
+  EXPECT_FALSE(bus.declare<Msg>("one too many", TopicScope::LOCAL_ONLY));
+}
+
+TEST(SHMBus, LocalMessagesOfAnyType) {
+  SHMBus bus;
+  ASSERT_TRUE(bus.declare<std::string>("s", TopicScope::LOCAL_ONLY, 4));
+  EXPECT_FALSE(bus.declare<std::string>("shared", TopicScope::SYSTEM_WIDE, 4));
+  auto one = bus.subscribe<std::string>("s");
+  auto two = bus.subscribe<std::string>("s");
+  EXPECT_EQ(one->topic(), "s");
+  EXPECT_EQ(one->scope(), TopicScope::LOCAL_ONLY);
+  EXPECT_TRUE(bus.try_publish("s", std::string("first")));
+  EXPECT_TRUE(bus.try_publish("s", std::string("second")));
+  auto a = one->try_recv();
+  auto b = two->try_recv();
+  ASSERT_TRUE(a && b);
+  EXPECT_EQ(**a, "first"); // each message to one subscriber
+  EXPECT_EQ(**b, "second");
+  EXPECT_FALSE(one->try_recv());
+}
+
+TEST(SHMBus, ReachesOtherProcesses) {
+  const Name name;
+  SHMBus bus;
+  ASSERT_TRUE(bus.declare<Msg>(name, TopicScope::SYSTEM_WIDE, 4));
+  const pid_t p = in_child([&] {
+    SHMBus mine;
+    if (!mine.declare<Msg>(name, TopicScope::SYSTEM_WIDE, 4)) ::_exit(3);
+    bool ok = false;
+    [](SHMBus &b, const Name &n, bool &o) -> Task<void> {
+      for (uint64_t i = 1; i <= 100; ++i) o = (co_await b.publish(n.s, Msg::make(1, i))).has_value();
+    }(mine, name, ok).resume();
+    if (!ok) ::_exit(4);
+    mine.close<Msg>(name);
+  });
+  uint64_t sum = 0;
+  auto sub = bus.subscribe<Msg>(name);
+  EXPECT_EQ(sub->scope(), TopicScope::SYSTEM_WIDE);
+  [](ISubscription<Msg> &s, uint64_t &total) -> Task<void> {
+    while (auto m = co_await s.recv()) total += (*m)->n;
+  }(*sub, sum).resume();
+  EXPECT_EQ(exit_code(p), 0);
+  EXPECT_EQ(sum, 5050U);
+}
+
+// ── Pipelines ────────────────────────────────────────────────────────────────
+
+TEST(SHMPipeline, SourceAndSink) {
+  const Name in_name;
+  const Name out_name;
+  auto in = made(in_name, 8);
+  Loop loop(2);
+  auto pipeline = PipelineBuilder<Msg, Msg>{}
+                      .with_source(SHMSource<Msg>(in_name))
+                      .add<Msg>([](Msg m) -> Task<Result<Msg>> { co_return Msg::make(m.from + 1, m.n); })
+                      .with_sink(SHMSink<Msg>(out_name, 8))
+                      .build();
+  ASSERT_TRUE(pipeline.start(loop.d));
+  auto out = opened(out_name);
+  uint64_t sum = 0;
+  std::jthread producer([&] {
+    for (uint64_t i = 1; i <= 1000; ++i)
+      while (!in->try_send(Msg::make(0, i))) std::this_thread::yield();
+  });
+  [](Channel &c, uint64_t &total) -> Task<void> {
+    for (int i = 0; i < 1000; ++i) {
+      auto v = co_await c.recv();
+      EXPECT_TRUE((*v)->good());
+      EXPECT_EQ((*v)->from, 1U);
+      total += (*v)->n;
     }
-    // Simulate a committed message in slot 0 whose offset points past the arena
-    // (arena is kCap * sizeof(Msg32) = 128 bytes; 0xFFFFFFFF is far outside).
-    slots[0].off = 0xFFFFFFFFu;
-    slots[0].len = sizeof(Msg32);
-    slots[0].seq.store(1, std::memory_order_release);  // consumer pos 0 → diff 0
-
-    auto res = SHMChannel<Msg32>::open(name);
-    ASSERT_TRUE(res.has_value());
-    // Must reject the corrupt slot (no OOB read) and report empty.
-    auto r = (*res)->try_recv();
-    EXPECT_FALSE(r.has_value());
-}
-
-// ─── calc_segment_size ───────────────────────────────────────────────────────
-
-TEST(SHMCalc, PageAligned) {
-    EXPECT_EQ(calc_segment_size(4, 8, false) % 4096u, 0u);
-}
-
-TEST(SHMCalc, GrowsWithCapacity) {
-    EXPECT_GT(calc_segment_size(128, 8, false),
-              calc_segment_size(64,  8, false));
-}
-
-TEST(SHMCalc, GrowsWithMsgSize) {
-    // Use capacity=64 so that the arena size difference (64*(128-8)=7680)
-    // exceeds one page and produces a measurably different segment size.
-    EXPECT_GT(calc_segment_size(64, 128, false),
-              calc_segment_size(64,   8, false));
-}
-
-TEST(SHMCalc, EnvelopeAddsSize) {
-    // Use capacity=64 so the envelope overhead (64*128=8192) exceeds one page.
-    size_t wo = calc_segment_size(64, 64, false);
-    size_t wi = calc_segment_size(64, 64, true);
-    EXPECT_GE(wi, wo + 64 * sizeof(SHMEnvelope));
+  }(*out, sum).resume();
+  EXPECT_EQ(sum, 500'500U);
+  // The source sleeps now. Stopping must not need another message, nor close the channel.
+  std::atomic<bool> drained{false};
+  loop.d.spawn([](auto &p, std::atomic<bool> &d) -> Task<void> {
+    co_await p.drain();
+    d = true;
+  }(pipeline, drained));
+  EXPECT_TRUE(eventually([&] { return drained.load(); }));
+  EXPECT_TRUE(in->is_open());
 }

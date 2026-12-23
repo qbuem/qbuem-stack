@@ -2,6 +2,8 @@
 
 // A client for tests that speaks HTTP/2 in frames, and so can do everything wrong.
 
+#include "reactor_kinds.hpp"
+
 #include <qbuem/http/http2.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
@@ -212,11 +214,5 @@ private:
   std::string in_;
   HpackDecoder decoder_;
 };
-
-inline std::vector<std::pair<std::string, ReactorKind>> kinds() {
-  std::vector<std::pair<std::string, ReactorKind>> k{{"Default", ReactorKind::Default}};
-  if (make_reactor(ReactorKind::IoUring)->name() == "io_uring") k.emplace_back("IoUring", ReactorKind::IoUring);
-  return k;
-}
 
 } // namespace h2test
