@@ -157,6 +157,21 @@ add_executable(qbuem_concurrent_tests concurrent_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_concurrent_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_concurrent_tests COMMAND qbuem_concurrent_tests)
 
+# ── Task and Dispatcher ───────────────────────────────────────────────────────
+add_executable(qbuem_task_tests task_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_task_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_task_tests COMMAND qbuem_task_tests)
+
+# ── HTTP/2 ────────────────────────────────────────────────────────────────────
+add_executable(qbuem_hpack_tests hpack_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_hpack_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_hpack_tests COMMAND qbuem_hpack_tests)
+
+# ── Pipelines under load, while they change and when things go wrong ───────────
+add_executable(qbuem_pipeline_strain_tests pipeline_strain_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_pipeline_strain_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_pipeline_strain_tests COMMAND qbuem_pipeline_strain_tests)
+
 # ── AcceptLoop and Task ───────────────────────────────────────────────────────
 add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_accept_loop_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)

@@ -357,6 +357,7 @@ add_library(qbuem_http
     src/http/parser.cpp
     src/http/request.cpp
     src/http/response.cpp
+    src/http/hpack.cpp
     src/http/router.cpp
 )
 add_library(qbuem-stack::http ALIAS qbuem_http)
