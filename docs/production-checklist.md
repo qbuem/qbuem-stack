@@ -18,7 +18,7 @@
 
 ## List
 
-- [ ] A **proxy with TLS** is in front. The library has none.
+- [ ] A **proxy with TLS** is in front. The servers here have none.
 - [ ] `set_max_connections()` is set, and `ulimit -n` is well above it.
 - [ ] `trusted_proxies` of `rate_limit()` and `quota()` is the number of your proxies. Left at 0, all clients share
       one limit.

@@ -45,8 +45,8 @@ int main() {
 
 **Choose something else if you need**
 
-- **TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client speaks plain HTTP
-  only, so it cannot call public APIs
+- **a server with TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client can do
+  https if you link to `qbuem-stack::tls`, which needs OpenSSL
 - a framework that many others have run for years. This one is young, few people use it, and nobody outside the
   project has audited it
 - Windows

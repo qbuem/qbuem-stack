@@ -55,14 +55,14 @@ jobs:
           xcode-version: latest-stable
       - name: Install packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev ninja-build
       - name: Install packages
         if: runner.os == 'macOS'
-        run: command -v ninja || brew install ninja
+        run: brew install -q ninja openssl@3
       - name: Every header compiles on its own
         run: tool/check_headers.sh $CXXFLAGS
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON -DQBUEM_TLS=ON
       # The largest translation units take 3 GB: more than two of them at once and the runner is out of memory.
       - name: Build libraries, tests, examples and benchmarks
         run: cmake --build build --parallel 2
@@ -90,7 +90,7 @@ jobs:
       CXX: g++-14
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
       - name: TSan needs its shadow memory at a fixed place
         run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
@@ -110,7 +110,7 @@ jobs:
       CXX: g++-14
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev ninja-build nghttp2-client
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build nghttp2-client
       - run: |
           curl -sSfL -o h2spec.tar.gz https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
           echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  h2spec.tar.gz" | sha256sum -c
@@ -129,7 +129,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev libssl-dev
       - run: CXX=clang++-18 TIME=30 JOBS=4 bash fuzz/run_fuzz.sh
 
   analyze:
@@ -138,7 +138,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev
       - run: cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
       - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
 
@@ -153,7 +153,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF
       - run: cmake --build build --parallel 2
       - name: Run

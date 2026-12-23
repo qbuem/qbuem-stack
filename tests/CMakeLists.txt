@@ -70,6 +70,12 @@ add_executable(qbuem_fetch_tests fetch_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_fetch_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_fetch_tests COMMAND qbuem_fetch_tests)
 
+if(TARGET qbuem-stack::tls)
+    add_executable(qbuem_tls_tests tls_test.cpp ${QBUEM_TLS_FIX})
+    target_link_libraries(qbuem_tls_tests PRIVATE qbuem-stack::qbuem qbuem-stack::tls GTest::gtest_main)
+    add_test(NAME qbuem_tls_tests COMMAND qbuem_tls_tests)
+endif()
+
 add_executable(qbuem_logger_tests logger_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_logger_tests COMMAND qbuem_logger_tests)

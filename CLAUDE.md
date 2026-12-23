@@ -5,7 +5,8 @@ C++23, Linux and macOS. What the library does: [README.md](README.md), [docs/gui
 ## Rules
 
 - **English** in code, comments, documentation and messages.
-- **No dependencies** in `include/` and `src/`. `liburing` is optional. qbuem-json is for tests and examples; only
+- **No dependencies** in `include/` and `src/`. `liburing` is optional. TLS for clients needs OpenSSL, so it has a
+  directory and a target of its own: `tls/`, `qbuem-stack::tls`. qbuem-json is for tests and examples; only
   `entity/entity_router.hpp` includes it, if it is there.
 - **No claims without a measurement.** Say with what and on which machine it was measured, and when something is *not*
   good. Words like "zero latency" or "maximum performance" do not belong here.

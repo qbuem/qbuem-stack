@@ -6,9 +6,9 @@
  * @defgroup qbuem_transport Transport
  * @ingroup qbuem_core
  *
- * For protocols of your own that should run over plain TCP and over TLS. qbuem-stack has no
- * TLS: implement this with OpenSSL, BoringSSL or mbedTLS. The servers and `fetch()`
- * do not use it; put a proxy that ends TLS in front of servers.
+ * For protocols that should run over plain TCP and over TLS. There is TLS for clients in
+ * tls_transport.hpp, which needs OpenSSL; `fetch()` can use it. The servers have no TLS: put a
+ * proxy that ends it in front of them.
  * @{
  */
 
@@ -79,6 +79,13 @@ public:
    * Calling this on an already-closed transport is a no-op.
    */
   virtual Task<Result<void>> close() = 0;
+
+  /**
+   * @brief Whether an unused connection can be used once more: nothing has arrived, not even its end.
+   *
+   * One that cannot tell says yes.
+   */
+  [[nodiscard]] virtual bool is_quiet() noexcept { return true; }
 
   /**
    * @brief Return the protocol name negotiated via ALPN.

@@ -276,6 +276,17 @@ qbuem_module(qbuem
     SOURCES src/qbuem_stack.cpp src/http/server.cpp
     DEPS http server-base pipeline-graph resilience metrics)
 
+# ── TLS for clients: the only part that needs another library, so it is on its own ───────────────
+# OFF if OpenSSL is not there. Nothing else changes with it.
+find_package(OpenSSL 3.0 QUIET)
+option(QBUEM_TLS "Add qbuem-stack::tls, TLS for clients with OpenSSL" ${OPENSSL_FOUND})
+if(QBUEM_TLS)
+    find_package(OpenSSL 3.0 REQUIRED)
+    qbuem_module(tls DEPS net OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(qbuem_tls INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tls/include>)
+endif()
+message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
+
 # What needs an App. All of it is in the headers.
 qbuem_module(http-server DEPS qbuem)
 qbuem_module(ws          DEPS qbuem)
@@ -294,6 +305,9 @@ if(QBUEM_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    if(QBUEM_TLS)
+        install(DIRECTORY tls/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    endif()
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-stack)
     install(EXPORT qbuem-stack-targets NAMESPACE qbuem-stack:: DESTINATION ${_package})
     configure_package_config_file(cmake/qbuem-stack-config.cmake.in

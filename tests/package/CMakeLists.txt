@@ -45,3 +45,6 @@ use(grpc           "App a(1); grpc::Service s(a, \"p.S\"); return 0;" grpc/grpc.
 use(core           "Dispatcher d(1); return 0;" core/dispatcher.hpp)
 use(stack          "App a(1); return 0;" qbuem_stack.hpp)
 use(qbuem          "App a(1); return 0;" qbuem_stack.hpp)
+if(TARGET qbuem-stack::tls)
+    use(tls        "return TlsContext::client() ? 0 : 1;" transport/tls_transport.hpp)
+endif()

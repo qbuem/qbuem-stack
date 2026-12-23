@@ -18,7 +18,7 @@ template <> struct grpc::Codec<HelloReply> {
 
 `App` serves HTTP/1.1, HTTP/2 without TLS, WebSocket and gRPC on one port.
 
-**There is no TLS and no HTTP/3.** Put nginx, Envoy or a load balancer in front, which also protects from
+**The server has no TLS and no HTTP/3.** Put nginx, Envoy or a load balancer in front, which also protects from
 much of what the Internet sends.
 
 ## Routes
@@ -174,8 +174,21 @@ Task<void> order(FetchClient &client) {
 }
 ```
 
-HTTP/1.1 without TLS, for services in the same network. `FetchClient` keeps connections open; make one per
-thread. `fetch(url)` opens a connection each time.
+It speaks HTTP/1.1. `FetchClient` keeps connections open; make one per thread. `fetch(url)` opens a connection
+each time.
+
+For https, link to `qbuem-stack::tls` as well. That target exists if CMake found OpenSSL 3:
+
+<!-- cpp: skip, needs OpenSSL; tests/tls_test.cpp has it -->
+```cpp
+#include <qbuem/transport/tls_transport.hpp>
+
+auto tls = TlsContext::client();        // reads the CA certificates: one for the program is enough
+client.set_tls(tls_connector(*tls));
+auto r = co_await client.request("https://api.example.com/orders").send();
+```
+
+The certificate and the name of the server are checked; without a valid one there is no connection.
 
 ## Limits and the end
 

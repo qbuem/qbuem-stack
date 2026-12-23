@@ -30,6 +30,14 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - `fetch_client.hpp` is part of `http/fetch.hpp`. `FetchClient::request(url)...send()` returns a `Result`.
 - Templates report errors when they are compiled, and escape quotes too.
 
+- `fetch()` can do https with `qbuem-stack::tls`, a new, optional target that needs OpenSSL 3.
+
+**Databases**
+- `Value("text")` is a text. It was `true`. `get<T>()` of another type is 0 or empty; it was undefined.
+- `IResultSet::error()` tells why there are no more rows, `IConnection::error_message()` what the server said.
+- A connection of a pool goes back when it is destroyed, with or without `PooledConnection`.
+- `BoundParams::bind()` returns false if there is no room, instead of leaving the value out.
+
 **Tasks and threads**
 - A `Task` starts when it is awaited or spawned. `detach()` does not start it.
 - epoll is the default on Linux; io_uring is chosen with `ReactorKind::IoUring`. Both are in one build.

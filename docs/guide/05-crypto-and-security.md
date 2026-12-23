@@ -10,7 +10,7 @@ struct Job { std::string token; int amount; };
 > The code is checked against the test vectors of the standards, against OpenSSL with random inputs, and
 > with fuzzing. **Nobody outside this project has audited it.** Where a certified or audited
 > implementation is required, use one.
-> There is no TLS here, no key exchange and no signing with RSA or elliptic curves.
+> There is no key exchange here and no signing with RSA or elliptic curves.
 
 ## What to use
 
@@ -80,6 +80,6 @@ void with_provider(App &app) {
 }
 ```
 
-Fetching the keys is up to you: providers use https, and the client here has none.
+Fetching the keys is up to you: [with `fetch()`](04-http-and-server.md), which needs `qbuem-stack::tls` for https.
 
 In a pipeline: `require_token<Job>(verifier, &Job::token)`.

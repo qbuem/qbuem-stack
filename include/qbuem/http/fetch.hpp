@@ -22,8 +22,8 @@
  * @endcode
  *
  * What it does not do:
- * - **https**: gives `errc::protocol_not_supported`. This library has no TLS. Put a proxy between,
- *   or take another client.
+ * - **https** by itself: that is `errc::protocol_not_supported`, until `set_tls()` was called with
+ *   something that makes such connections. There is one in tls_transport.hpp, for OpenSSL.
  * - HTTP/2, compression, cookies, proxies.
  * - Bodies in parts: request and response are completely in memory, see `max_body()`.
  * @{
@@ -31,12 +31,14 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/transport.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response_parser.hpp>
 #include <qbuem/http/url.hpp>
 #include <qbuem/net/tcp_stream.hpp>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stop_token>
@@ -58,23 +60,34 @@ struct FetchOptions {
   size_t max_body = 8 * 1024 * 1024;
 };
 
+/** @brief Connects to a host with TLS. What it gives is ready to be used: the handshake is done. */
+using TlsConnector = std::function<Task<Result<std::unique_ptr<ITransport>>>(std::string host, uint16_t port)>;
+
 namespace detail {
+
+/// With TLS or without.
+struct FetchStream {
+  TcpStream tcp;
+  std::unique_ptr<ITransport> tls; ///< If this is set, `tcp` is not.
+  [[nodiscard]] bool is_quiet() const noexcept;
+};
 
 /// Connections that wait for the next request. One thread.
 class FetchPool {
 public:
-  std::optional<TcpStream> take(const std::string &key);
-  void put(const std::string &key, TcpStream s);
+  std::optional<FetchStream> take(const std::string &key);
+  void put(const std::string &key, FetchStream s);
   void clear() noexcept { idle_.clear(); }
   [[nodiscard]] size_t size() const noexcept;
 
   size_t max_per_host = 8;
   std::chrono::milliseconds idle_timeout = std::chrono::seconds(30);
+  TlsConnector tls;
 
 private:
   using Clock = std::chrono::steady_clock;
   struct Idle {
-    TcpStream stream;
+    FetchStream stream;
     Clock::time_point since;
   };
   void drop_old(Clock::time_point now);
@@ -173,6 +186,9 @@ public:
   /** @brief For the requests made from now on. */
   void set_timeout(std::chrono::milliseconds limit) noexcept { options_.timeout = limit; }
   void set_max_redirects(int n) noexcept { options_.max_redirects = n; }
+
+  /** @brief How to connect for https: `tls_connector()` of tls_transport.hpp, or one of your own. */
+  void set_tls(TlsConnector connect) { pool_->tls = std::move(connect); }
 
   /** @brief Connections to keep for a host and port. There can be more in use at the same time. */
   void set_max_idle_per_host(size_t n) noexcept { pool_->max_per_host = n; }
