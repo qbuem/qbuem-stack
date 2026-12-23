@@ -4,9 +4,8 @@
  *
  * ## What this example demonstrates
  *
- * The standard `Reactor::poll(ms)` relies on the OS scheduler (HZ = 1000)
- * which introduces ±500 µs jitter — unacceptable for HFT, real-time physics,
- * or sensor-fusion loops.
+ * The standard `Reactor::poll(ms)` counts whole milliseconds, and the system wakes a thread some time
+ * after that.
  *
  * `MicroTicker` combines:
  *   1. `nanosleep` for the coarse portion of the wait (avoids burning a core).
@@ -14,13 +13,8 @@
  *   3. Per-tick drift compensation: the next sleep is shortened if the
  *      current tick finished late, keeping the *mean* frequency stable.
  *
- * ## Comparison run (printed at end)
- *
- *   Standard poll(1ms):
- *     target: 1000 µs  mean actual: 1487 µs  jitter: ±497 µs
- *
- *   MicroTicker @ 100 µs:
- *     target:  100 µs  mean actual:  101 µs  jitter:  ±3 µs
+ * This takes part of a CPU: the shorter the interval, the more of it. And the system can still take the
+ * thread off its CPU: most ticks are exact to some microseconds, single ones are late by milliseconds.
  *
  * ## Build
  *   cmake --build build --target micro_ticker_example
@@ -31,7 +25,7 @@
 
 #include <qbuem/core/micro_ticker.hpp>
 // PlatformReactor resolves to the reactor this build actually compiled (Kqueue
-// on macOS, io_uring or epoll on Linux per QBUEM_HAS_IOURING). Naming a concrete
+// on macOS, epoll on Linux). Naming a concrete
 // reactor directly would fail to link in the other configuration.
 #include <qbuem/core/platform_reactor.hpp>
 using PlatformReactor = qbuem::PlatformReactor;
@@ -204,7 +198,7 @@ int main() {
     {
         TickStats stats;
         std::println("Phase 3: MicroTicker driving Reactor::poll(0) @ 100 µs");
-        std::println("  (canonical HFT / game-engine / sensor-fusion loop)");
+        std::println("  (a loop that also serves sockets)");
         run_reactor_driven(stats);
         stats.print("Reactor-driven 100µs", 100);
         std::println();
@@ -212,13 +206,8 @@ int main() {
 
     // Summary
     std::println("=== Summary ===");
-    std::println("  poll(N ms) jitter is bounded by the OS scheduler's HZ (often ±500 µs).");
-    std::println("  MicroTicker combines nanosleep + busy-spin + drift compensation to");
-    std::println("  achieve <5 µs jitter regardless of the target interval.");
-    std::println("  At 100 µs intervals, MicroTicker runs the reactor 10,000 times/sec");
-    std::println("  with near-zero overhead per iteration.");
-    std::println();
-    std::println("  Tip: pin the MicroTicker thread to an isolated CPU core for");
-    std::println("       maximum determinism (isolcpus kernel parameter).");
+    std::println("  Compare the medians and p99: MicroTicker hits its interval to some microseconds,");
+    std::println("  poll() is late by a part of a millisecond. The largest deviation (jitter) comes from");
+    std::println("  the system, which can suspend any thread. A CPU of its own helps (Linux: isolcpus).");
     return 0;
 }

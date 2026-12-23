@@ -1,6 +1,6 @@
 /**
  * @file examples/pipeline_sensor_fusion.cpp
- * @brief Pipeline Guide §6 Recipe A: Sensor Fusion (N:1 Sync) example.
+ * @brief Sensor Fusion (N:1 Sync) example.
  *
  * Scenario:
  *   IMU (accelerometer/gyro) data and GPS data arrive at different rates.

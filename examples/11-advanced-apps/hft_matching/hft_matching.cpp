@@ -1,6 +1,6 @@
 /**
  * @file examples/11-advanced-apps/hft_matching/hft_matching.cpp
- * @brief HFT matching engine: Lock-Free Order Book with MicroTicker-driven feed.
+ * @brief A small matching engine: order books that a MicroTicker feeds, on one thread.
  *
  * ## Architecture
  *
@@ -19,7 +19,6 @@
  *   - Order insertion / cancellation: O(1), zero heap allocation.
  *   - Symbol lookup:                  O(1) (ConcurrentHashMap).
  *   - Matching loop:                  O(filled orders) per tick.
- *   - All hot-path code satisfies Pillar 1-3 (Zero Latency/Copy/Alloc).
  *
  * ## Build
  *   cmake --build build --target hft_matching
@@ -349,7 +348,7 @@ int main() {
     // One order book per symbol.
     std::array<OrderBook, kNumSymbols> books;
 
-    // Symbol hash map: symbol_hash → symbol index (wait-free O(1) lookup).
+    // Symbol hash map: symbol_hash → symbol index (O(1) lookup).
     qbuem::ConcurrentHashMap<uint64_t, uint32_t> symbol_map(64);
     for (size_t i = 0; i < kNumSymbols; ++i)
         (void)symbol_map.put(symbol_hash(kSymbols[i]), static_cast<uint32_t>(i));
@@ -387,7 +386,7 @@ int main() {
 
             stats.orders_submitted.fetch_add(1, std::memory_order_relaxed);
 
-            // O(1) wait-free symbol → book lookup.
+            // O(1) symbol → book lookup.
             const uint64_t h = symbol_hash(kSymbols[sym]);
             auto idx_r = symbol_map.get(h);
             if (!idx_r) { pool.release(ar->handle); continue; }
@@ -456,11 +455,10 @@ int main() {
     }
     std::println();
 
-    std::println("=== Zero-Allocation Properties ===");
-    std::println("  Order pool (GenerationPool<Order>): {} slots, 0 malloc calls on hot path",
+    std::println("=== What it is made of ===");
+    std::println("  Order pool (GenerationPool<Order>): {} slots, allocated once",
                  kPoolSize);
     std::println("  ConcurrentHashMap: O(1) symbol lookup");
     std::println("  IntrusiveList<Order>: O(1) insert/remove per price level");
-    std::println("  MicroTicker @ 100 µs: <5 µs jitter vs. ±500 µs for poll()");
     return 0;
 }

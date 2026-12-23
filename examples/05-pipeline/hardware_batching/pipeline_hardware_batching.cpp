@@ -1,6 +1,6 @@
 /**
  * @file examples/pipeline_hardware_batching.cpp
- * @brief Pipeline Guide §6 Recipe B: Hardware Batching (NPU) example.
+ * @brief Hardware Batching (NPU) example.
  *
  * Scenario:
  *   Incoming camera frames are accumulated by BatchAction (up to 8 at a time)

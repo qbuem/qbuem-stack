@@ -1,6 +1,6 @@
 /**
  * @file backpressure_monitor_example.cpp
- * @brief v2.5.0 BackpressureMonitor — real-time pipeline stage pressure telemetry
+ * @brief BackpressureMonitor — pipeline stage pressure telemetry
  *
  * ## Demonstrated features
  * - `BackpressureMonitor`   : per-stage registration and lock-free hot-path recording

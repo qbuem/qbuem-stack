@@ -1,11 +1,10 @@
 /**
  * @file examples/03-memory/lockfree_bench/lockfree_bench.cpp
- * @brief Lock-free primitive benchmarks vs. standard library equivalents.
+ * @brief Containers of the library and of the standard library, side by side.
  *
  * ## What this example demonstrates
  *
- * Direct performance comparison of qbuem-stack's zero-allocation primitives
- * against their standard-library counterparts:
+ * The same work with a container of the library and with one of the standard library:
  *
  *   1. `ConcurrentHashMap<uint64_t, uint32_t>` vs. `std::mutex + std::unordered_map`
  *   2. `IntrusiveList<T>` vs. `std::list<T>` (heap-allocating)
@@ -20,22 +19,12 @@
  * ## Run
  *   ./build/examples/lockfree_bench
  *
- * ## Expected output (approximate, hardware-dependent)
+ * ## What to expect
  *
- *   [ConcurrentHashMap]
- *     ConcurrentHashMap:           ~120 ns/op  throughput: ~8.3M ops/s
- *     std::mutex + unordered_map: ~680 ns/op  throughput: ~1.5M ops/s
- *     Speedup: 5.6×
- *
- *   [IntrusiveList]
- *     IntrusiveList (zero-alloc): ~12 ns/op
- *     std::list (heap):          ~180 ns/op
- *     Speedup: 15×
- *
- *   [GenerationPool]
- *     GenerationPool acquire/release: ~18 ns/op
- *     make_shared / reset:            ~95 ns/op
- *     Speedup: 5.3×
+ * With one thread there is little to gain. On an Apple M1 Pro: hash map 26 and 26 ns, list 17 and
+ * 21 ns, pool 31 and 30 ns. The hash map pays off when several threads use it: 6.7 times the
+ * operations of a map with a mutex, with four threads. The other two are useful for what they
+ * can do (no allocation, handles that notice when their object is gone), not for speed.
  */
 
 #include <qbuem/buf/generation_pool.hpp>
@@ -351,7 +340,7 @@ static void bench_concurrent_hash_map() {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    std::println("=== qbuem-stack Lock-Free Primitive Benchmark ===");
+    std::println("=== qbuem-stack containers and the standard library ===");
     std::println("Each benchmark runs for 500 ms per variant.\n");
 
     bench_hash_map();
@@ -359,10 +348,5 @@ int main() {
     bench_generation_pool();
     bench_concurrent_hash_map();
 
-    std::println("\n=== Key Takeaways ===");
-    std::println("  ConcurrentHashMap:   eliminates mutex contention; O(1) wait-free reads.");
-    std::println("  IntrusiveList:     zero heap allocation; O(1) insert/remove.");
-    std::println("  GenerationPool:    ABA-safe handles; reuses fixed slots without malloc.");
-    std::println("  All three satisfy qbuem's Pillar 3 (Zero Allocation) on the hot path.");
     return 0;
 }

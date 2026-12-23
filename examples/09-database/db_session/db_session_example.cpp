@@ -5,9 +5,9 @@
  * ## Coverage — db/connection_pool.hpp
  * - IConnection                — connection interface (query, prepare, ping)
  * - IConnectionPool            — pool interface (acquire, active_count, idle_count)
- * - LockFreeConnectionPool     — lock-free O(1) connection pool
+ * - ConnectionPool             — connection pool of one thread
  * - PoolConfig                 — pool configuration (min_size/max_size/idle_timeout_ms)
- * - LockFreeConnectionPool::acquire()  — connection acquisition
+ * - ConnectionPool::acquire()  — connection acquisition
  * - PooledConnection           — RAII connection ownership
  *
  * ## Coverage — core/session_store.hpp
@@ -169,16 +169,16 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §2  LockFreeConnectionPool demo
+// §2  ConnectionPool demo
 // ─────────────────────────────────────────────────────────────────────────────
 
 static std::atomic<bool> g_pool_done{false};
 
 static Task<void> demo_connection_pool_task() {
-    std::println("── §2  LockFreeConnectionPool ──");
+    std::println("── §2  ConnectionPool ──");
 
     // Connection factory: creates MockConnection instances
-    LockFreeConnectionPool pool(
+    ConnectionPool pool(
         []() -> Task<Result<std::unique_ptr<IConnection>>> {
             int id = ++g_conn_id_counter;
             co_return std::unique_ptr<IConnection>(std::make_unique<MockConnection>(id));

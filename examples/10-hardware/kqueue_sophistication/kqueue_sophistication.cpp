@@ -1,3 +1,7 @@
+/**
+ * @file kqueue_sophistication.cpp
+ * @brief The kqueue reactor of macOS used directly: descriptors, timers, wake-ups.
+ */
 #include <qbuem/core/kqueue_reactor.hpp>
 #include <qbuem/io/buffer_pool.hpp>
 #include <qbuem/compat/print.hpp>

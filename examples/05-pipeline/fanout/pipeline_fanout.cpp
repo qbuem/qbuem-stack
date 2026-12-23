@@ -1,6 +1,6 @@
 /**
  * @file examples/pipeline_fanout.cpp
- * @brief Pipeline Guide §5-1: Fan-out (Broadcast) & Fan-in (Merge) pattern example.
+ * @brief Fan-out (Broadcast) & Fan-in (Merge) pattern example.
  *
  * Scenario:
  *   Incoming RawLog messages are fanned out to two branches.
@@ -8,7 +8,7 @@
  *   - "audit" branch: records a separate audit entry.
  *   Both results are fanned in at the PipelineGraph output channel.
  *
- * Guide excerpt (§5-1):
+ * Fan-out:
  *   Fan-out (Broadcast): Splitting one flow into multiple downstream paths.
  *   Fan-in  (Merge):     Collecting output from multiple sources into one sink.
  */

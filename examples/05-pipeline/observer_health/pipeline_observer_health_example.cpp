@@ -9,7 +9,7 @@
  * - PipelineMetrics::total_processed() / total_errors() / error_rate()
  * - PipelineObserver           — event hook interface
  * - LoggingObserver            — default stderr logging implementation
- * - NoopObserver               — zero-overhead inactive implementation
+ * - NoopObserver               — does nothing
  * - HistogramMetrics           — user-defined bucket latency histogram
  *
  * ## Coverage — pipeline/health.hpp
@@ -120,7 +120,7 @@ static void demo_observer() {
     logging_obs.on_circuit_open("payment");
     logging_obs.on_circuit_close("payment");
 
-    // NoopObserver — zero-overhead inactive implementation
+    // NoopObserver — does nothing
     NoopObserver noop;
     noop.on_item_start("validate", 1);
     noop.on_dlq_item("enrich", {});

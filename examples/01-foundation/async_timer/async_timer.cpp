@@ -1,27 +1,24 @@
+/**
+ * @file async_timer.cpp
+ * @brief A handler that waits without keeping its thread from serving others.
+ *
+ *   curl http://localhost:8080/sleep & curl http://localhost:8080/hello
+ */
+#include <qbuem/compat/print.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/qbuem_stack.hpp>
-#include <qbuem/compat/print.hpp>
 
 using namespace qbuem;
 
 int main() {
-  App app;
+  App app(1); // one thread is enough to see it
 
-  app.get("/hello", Handler([](const Request &req, Response &res) {
-            res.status(200).body("Hello from sync handler!");
-          }));
+  app.get("/hello", [](const Request &, Response &res) { res.body("Hello at once\n"); });
 
-  app.get("/sleep",
-          AsyncHandler([](const Request &req, Response &res) -> Task<void> {
-            std::println("[Server] Handling /sleep request...");
-            co_await sleep(1000); // 1-second non-blocking delay
-            std::println("[Server] Resuming after 1s sleep");
-            res.status(200).body("Hello after 1s sleep!");
-            co_return;
-          }));
-
-  std::println("Draco WAS Async Timer Example running on http://0.0.0.0:8080");
-  std::println("Try: curl http://localhost:8080/sleep");
+  app.get("/sleep", [](const Request &, Response &res) -> Task<void> {
+    co_await sleep(1000);
+    res.body("Hello after a second\n");
+  });
 
   if (auto result = app.listen(8080); !result) {
     std::println(stderr, "Failed to listen: {}", result.error().message());

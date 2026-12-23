@@ -1,30 +1,33 @@
-#include <qbuem/qbuem_stack.hpp>
+/**
+ * @file hello_world.cpp
+ * @brief An HTTP server with two routes and a middleware.
+ *
+ *   curl http://localhost:8080/user/42
+ */
 #include <qbuem/compat/print.hpp>
+#include <qbuem/qbuem_stack.hpp>
+
+#include <string>
+
+using namespace qbuem;
 
 int main() {
-  qbuem::App app;
+  App app;
 
-  // Logging middleware
-  app.use([](const qbuem::Request &req, qbuem::Response &) {
-    std::println("[LOG] {} {}", (int)req.method(), req.path());
-    return true;
+  app.use([](const Request &req, Response &res) {
+    if (req.path().size() <= 100) return true;
+    res.status(414);
+    return false; // no handler runs
   });
 
-  app.get("/", [](const qbuem::Request &, qbuem::Response &res) {
-    res.status(200).body("Hello from qbuem-stack!");
+  app.get("/", [](const Request &, Response &res) { res.body("Hello from qbuem-stack!\n"); });
+
+  app.get("/user/:id", [](const Request &req, Response &res) {
+    res.header("Content-Type", "text/plain").body("User " + std::string(req.param("id")) + "\n");
   });
 
-  app.get("/user/:id", [](const qbuem::Request &req, qbuem::Response &res) {
-    (void)req;
-    // In a real app, we'd extract params. For now, just a proof of concept.
-    res.status(200).body("User profile requested");
-  });
-
-  auto res = app.listen(8080);
-  if (!res) {
-    std::println(stderr, "Failed to start server: {}", res.error().message());
+  if (auto result = app.listen(8080); !result) {
+    std::println(stderr, "Failed to listen: {}", result.error().message());
     return 1;
   }
-
-  return 0;
 }

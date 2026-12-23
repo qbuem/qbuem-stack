@@ -1,13 +1,13 @@
 /**
  * @file examples/pipeline_dynamic_hotswap.cpp
- * @brief Pipeline Guide §3-2 + Recipe C: DynamicPipeline + Hot-swap + DLQ example.
+ * @brief DynamicPipeline + Hot-swap + DLQ example.
  *
  * Scenario:
  *   A pipeline processes an integer stream.
  *   - The "transform" stage is replaced at runtime (hot-swap).
  *   - Items that fail processing are collected in a DeadLetterQueue.
  *
- * Guide excerpt (§3-2 DynamicPipeline):
+ * DynamicPipeline:
  *   Best For: ETL workflows, config-driven logic, or systems requiring Hot-swapping.
  *   Pros: Stage addition/removal at runtime, Hot-swapping without stopping the world.
  *
