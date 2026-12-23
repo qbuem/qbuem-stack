@@ -25,6 +25,7 @@
 #include <qbuem/pipeline/stream.hpp>
 
 #include <any>
+#include <coroutine>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -41,9 +42,14 @@ class TaskGroup {
 public:
   TaskGroup() : state_(std::make_shared<State>()) {}
 
-  /// `T` is `void`, or the type that join_all() collects.
+  /// `T` is `void`, or the type that join_all() collects. The task begins at once, in this thread,
+  /// and costs no memory beyond its own if it ends without having to wait.
   template <typename T>
   void spawn(Task<Result<T>> task) {
+    spawn(Step<Result<T>>(std::move(task)));
+  }
+  template <typename T>
+  void spawn(Step<Result<T>> task) {
     size_t place = 0;
     if constexpr (!std::is_void_v<T>) {
       const std::lock_guard lock(state_->mu);
@@ -53,11 +59,19 @@ public:
       else if (!state_->is_mixed) static_cast<ValuesOf<T> &>(*state_->values).all.resize(place + 1);
     }
     state_->running.enter();
-    detail::start_here(run(std::move(task), state_, place));
+    if (task.start()) {
+      ended(task, *state_, place);
+      state_->running.leave();
+    } else {
+      detail::start_here(run(std::move(task), state_, place));
+    }
   }
 
   /// Wait until all have ended. The first error, if there was one.
-  Task<Result<void>> join() { return join(state_); }
+  Step<Result<void>> join() {
+    if (state_->running.size() == 0) return state_->result();
+    return join(state_);
+  }
 
   /// join(), and the values in the order of spawn(). All tasks that have one must have type `T`.
   template <typename T>
@@ -91,6 +105,11 @@ private:
     size_t places = 0;
     bool is_mixed = false; ///< There were other types as well: only join() is possible.
 
+    Result<void> result() {
+      const std::lock_guard lock(mu);
+      if (error) return unexpected(error);
+      return {};
+    }
     void failed(std::error_code e) {
       {
         const std::lock_guard lock(mu);
@@ -100,32 +119,45 @@ private:
     }
   };
 
+  /// Keep what a task has given.
   template <typename T>
-  static Task<void> run(Task<Result<T>> task, std::shared_ptr<State> st, size_t place) {
+  static void ended(Step<Result<T>> &task, State &st, [[maybe_unused]] size_t place) {
     try {
-      Result<T> r = co_await task;
+      Result<T> r = task.await_resume();
       if (!r) {
-        st->failed(r.error());
+        st.failed(r.error());
       } else if constexpr (!std::is_void_v<T>) {
-        const std::lock_guard lock(st->mu);
-        if (!st->is_mixed) static_cast<ValuesOf<T> &>(*st->values).all[place].emplace(std::move(*r));
+        const std::lock_guard lock(st.mu);
+        if (!st.is_mixed) static_cast<ValuesOf<T> &>(*st.values).all[place].emplace(std::move(*r));
       }
     } catch (...) {
-      st->failed(detail::error_of(std::current_exception()));
+      st.failed(detail::error_of(std::current_exception()));
     }
+  }
+  /// Waits for a task, and leaves the result in it.
+  template <typename T>
+  struct Ended {
+    Step<Result<T>> &task;
+    [[nodiscard]] bool await_ready() const noexcept { return task.await_ready(); }
+    auto await_suspend(std::coroutine_handle<> h) const noexcept { return task.await_suspend(h); }
+    void await_resume() const noexcept {}
+  };
+  template <typename T>
+  static Task<void> run(Step<Result<T>> task, std::shared_ptr<State> st, size_t place) {
+    co_await Ended<T>{task};
+    ended(task, *st, place);
     st->running.leave();
   }
 
   static Task<Result<void>> join(std::shared_ptr<State> st) {
     co_await st->running.idle();
-    const std::lock_guard lock(st->mu);
-    if (st->error) co_return unexpected(st->error);
-    co_return Result<void>{};
+    co_return st->result();
   }
 
   template <typename T>
   static Task<Result<std::vector<T>>> collect(std::shared_ptr<State> st) {
-    if (auto r = co_await join(st); !r) co_return unexpected(r.error());
+    co_await st->running.idle();
+    if (auto r = st->result(); !r) co_return unexpected(r.error());
     std::vector<T> values;
     const std::lock_guard lock(st->mu);
     if (!st->values) co_return values;

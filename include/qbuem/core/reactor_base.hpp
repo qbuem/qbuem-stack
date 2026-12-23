@@ -41,6 +41,7 @@ public:
   Result<void> wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) final;
   [[nodiscard]] bool is_watching(int fd, EventType type, uint64_t ticket) noexcept final;
   Result<int> register_timer(int timeout_ms, EventCallback callback) final;
+  Result<int> register_timer(std::chrono::nanoseconds delay, EventCallback callback) final;
   Result<void> unregister_timer(int timer_id) final;
   Result<void> register_signal(int sig, EventCallback callback) final;
   Result<void> unregister_signal(int sig) final;
@@ -188,6 +189,8 @@ private:
 
   std::vector<std::unique_ptr<SignalSlot>> signals_;
 
+  /// The wheel counts in 1.024 µs, which a shift makes of nanoseconds.
+  static constexpr unsigned kUnitShift = 10;
   BasicTimerWheel<TimerCallback> timers_;
   std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
 };

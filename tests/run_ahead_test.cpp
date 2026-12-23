@@ -279,6 +279,66 @@ TEST_F(RunAhead, NothingIsAllocatedUnlessItWaits) {
   });
 }
 
+// ─── Coroutines that return a Step ────────────────────────────────────────────
+
+struct Answers {
+  virtual ~Answers() = default;
+  virtual Step<Result<int>> ask(int x) = 0;
+  virtual Step<void> tell(int x) = 0;
+};
+struct AsCoroutine final : Answers {
+  int told = 0;
+  Step<Result<int>> ask(int x) override {
+    if (x == 0) co_return unexpected(io_error());
+    if (x == 1) throw std::system_error(io_error());
+    if (x == 2) co_await sleep(1);
+    if (x == 3) co_await InAnotherThread{};
+    co_return x;
+  }
+  Step<void> tell(int x) override {
+    if (x == 2) co_await sleep(1);
+    if (x == 1) throw std::system_error(io_error());
+    told += x;
+  }
+};
+struct AsFunction final : Answers {
+  AsCoroutine other;
+  Step<Result<int>> ask(int x) override {
+    if (x > 3) return Result<int>(x);
+    return other.ask(x);
+  }
+  Step<void> tell(int x) override {
+    if (x > 2) return {};
+    return other.tell(x);
+  }
+};
+
+TEST_F(RunAhead, ACoroutineCanReturnAStep) {
+  run([]() -> Task<void> {
+    AsCoroutine a;
+    AsFunction b;
+    for (Answers *const who : std::initializer_list<Answers *>{&a, &b}) {
+      EXPECT_EQ((co_await who->ask(0)).error(), io_error());
+      EXPECT_THROW(co_await who->ask(1), std::system_error);
+      for (const int x : {2, 3, 4}) EXPECT_EQ(*co_await who->ask(x), x);
+      EXPECT_THROW(co_await who->tell(1), std::system_error);
+      for (const int x : {2, 3}) co_await who->tell(x);
+      auto begun = who->ask(4);
+      EXPECT_TRUE(begun.start());
+      EXPECT_EQ(*co_await begun, 4);
+      { const auto dropped = who->ask(2); }
+      Task<Result<int>> as_task = who->ask(3);
+      EXPECT_EQ(*co_await as_task, 3);
+    }
+    EXPECT_EQ(a.told, 5);
+    EXPECT_EQ(b.other.told, 2);
+    ActionEnv env;
+    const auto stage = [](int x) -> StageStep<int> { co_return x + 1; };
+    auto chained = chain(stage, stage);
+    EXPECT_EQ(*co_await chained(1, env), 3);
+  });
+}
+
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 TEST_F(RunAhead, RoutesThatAreFullOrClosed) {
@@ -494,11 +554,11 @@ TEST_F(RunAhead, GraphWithSeveralSmallSources) {
 struct Fake final : db::IConnection {
   explicit Fake(bool &p) : pinging(p) {}
   [[nodiscard]] db::ConnectionState state() const noexcept override { return db::ConnectionState::Idle; }
-  Task<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
-  Task<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
-  Task<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
-  Task<Result<void>> close() override { co_return Result<void>{}; }
-  Task<bool> ping() override {
+  Step<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
+  Step<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
+  Step<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
+  Step<Result<void>> close() override { co_return Result<void>{}; }
+  Step<bool> ping() override {
     pinging = true;
     co_await sleep(5);
     co_return false; // so another has to be made

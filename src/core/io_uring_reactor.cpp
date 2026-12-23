@@ -18,7 +18,7 @@ namespace {
 // user_data of a poll: generation, side and fd. The generations 0 and kOther are never used for one.
 constexpr uint32_t kOther = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t kWriteBit = 1U << 31;
-constexpr uint64_t kIgnore = 0;
+constexpr uint32_t kRemoveBit = 1U << 30; // the removal of that poll. No system has so many fds
 constexpr uint64_t kWake = 1;
 
 constexpr uint64_t poll_tag(int fd, bool read, uint32_t generation) noexcept {
@@ -117,7 +117,7 @@ struct IOUringReactor::Impl {
         io_uring_sqe_set_data64(e, tag);
       } else {
         io_uring_prep_poll_remove(e, tag);
-        io_uring_sqe_set_data64(e, kIgnore);
+        io_uring_sqe_set_data64(e, tag | kRemoveBit);
       }
     }
     polls.erase(polls.begin(), polls.begin() + static_cast<std::ptrdiff_t>(done));
@@ -261,11 +261,14 @@ int IOUringReactor::wait(int64_t timeout_ns) {
     const bool more = (cqe->flags & IORING_CQE_F_MORE) != 0;
     const auto low = static_cast<uint32_t>(tag);
     const auto generation = static_cast<uint32_t>(tag >> 32);
-    if (tag == kIgnore) continue;
     if (tag == kWake) {
       impl_->wake_armed = more;
     } else if (generation == kOther) {
       finished[finished_count++] = {.index = low, .result = cqe->res, .flags = cqe->flags};
+    } else if ((low & kRemoveBit) != 0) {
+      // Something happened to the fd at that moment, and the poll has stayed. It would for ever,
+      // and with it the file, also after close().
+      if (cqe->res == -EALREADY) impl_->polls.push_back({.tag = tag & ~uint64_t{kRemoveBit}, .add = false});
     } else if (cqe->res != -ECANCELED) {
       add_event({.fd = static_cast<int>(low & ~kWriteBit),
                  .generation = generation,

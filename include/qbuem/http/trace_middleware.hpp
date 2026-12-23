@@ -27,6 +27,8 @@
 #include <qbuem/tracing/sampler.hpp>
 #include <qbuem/tracing/trace_context.hpp>
 
+#include <array>
+#include <charconv>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -67,42 +69,63 @@ namespace detail {
   ctx.flags = req.header("X-B3-Sampled") == "1" || req.header("X-B3-Flags") == "1" ? 1 : 0;
   return ctx;
 }
+
+inline tracing::Span begin_span(const TraceMiddlewareConfig &cfg, const Request &req, Response &res) {
+  const std::string_view method = method_to_string(req.method());
+  tracing::TraceContext parent;
+  if (cfg.trust_caller) parent = incoming_context(req, cfg.parse_b3_fallback);
+  const bool child = parent.trace_id.is_valid();
+  if (!child) parent.trace_id = tracing::TraceId::generate();
+  if (cfg.sampler != nullptr) {
+    const bool record = cfg.sampler->should_sample({"http", "request", method, child ? &parent : nullptr, parent.trace_id}) ==
+                        tracing::SamplingDecision::RECORD_AND_SAMPLE;
+    parent.flags = record ? 1 : 0;
+  }
+
+  tracing::Tracer &tracer = cfg.tracer != nullptr ? *cfg.tracer : tracing::PipelineTracer::global();
+  tracing::Span span = tracer.start_span(method, "http", "request", parent);
+  span.set_kind(tracing::SpanKind::Server);
+  span.set_attribute("http.request.method", method);
+  span.set_attribute("url.path", req.path());
+  std::array<char, tracing::TraceContext::kTraceparentSize> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const std::string_view mine = span.context().to_traceparent(buffer);
+  req.set_attribute("traceparent", mine);
+  if (cfg.add_traceresponse) res.header("traceresponse", mine);
+  return span;
+}
+inline void end_span(tracing::Span &span, const Response &res) {
+  if (!span.recording()) return;
+  std::array<char, 12> text; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const auto end = std::to_chars(text.data(), text.data() + text.size(), res.status_code()).ptr;
+  span.set_attribute("http.response.status_code", {text.data(), end});
+  if (res.status_code() >= 500) span.set_status(tracing::SpanStatus::Error);
+}
+inline Task<bool> end_later(tracing::Span span, Step<void> rest, const Response &res) {
+  try {
+    co_await rest;
+  } catch (...) {
+    span.set_status(tracing::SpanStatus::Error, "exception");
+    throw;
+  }
+  end_span(span, res);
+  co_return true;
+}
 } // namespace detail
 
 /** @brief The middleware, for `use_async()`. Put it first, so that the span covers the others. */
 [[nodiscard]] inline AsyncMiddleware make_trace_middleware(TraceMiddlewareConfig config = {}) {
-  return [cfg = std::move(config)](const Request &req, Response &res, NextFn next) -> Task<bool> {
-    const std::string_view method = method_to_string(req.method());
-    tracing::TraceContext parent;
-    if (cfg.trust_caller) parent = detail::incoming_context(req, cfg.parse_b3_fallback);
-    const bool child = parent.trace_id.is_valid();
-    if (!child) parent.trace_id = tracing::TraceId::generate();
-    if (cfg.sampler != nullptr) {
-      const bool record = cfg.sampler->should_sample({"http", "request", method, child ? &parent : nullptr, parent.trace_id}) ==
-                          tracing::SamplingDecision::RECORD_AND_SAMPLE;
-      parent.flags = record ? 1 : 0;
-    }
-
-    tracing::Tracer &tracer = cfg.tracer != nullptr ? *cfg.tracer : tracing::PipelineTracer::global();
-    tracing::Span span = tracer.start_span(method, "http", "request", parent);
-    span.set_kind(tracing::SpanKind::Server);
-    span.set_attribute("http.request.method", method);
-    span.set_attribute("url.path", req.path());
-    const std::string mine = span.context().to_traceparent();
-    req.set_attribute("traceparent", mine);
-    if (cfg.add_traceresponse) res.header("traceresponse", mine);
-
+  return [cfg = std::move(config)](const Request &req, Response &res, NextFn next) -> Step<bool> {
+    tracing::Span span = detail::begin_span(cfg, req, res);
     try {
-      co_await next();
+      auto rest = next();
+      if (!rest.start()) return detail::end_later(std::move(span), std::move(rest), res);
+      rest.await_resume();
     } catch (...) {
       span.set_status(tracing::SpanStatus::Error, "exception");
       throw;
     }
-    if (span.recording()) {
-      span.set_attribute("http.response.status_code", std::to_string(res.status_code()));
-      if (res.status_code() >= 500) span.set_status(tracing::SpanStatus::Error);
-    }
-    co_return true;
+    detail::end_span(span, res);
+    return true;
   };
 }
 

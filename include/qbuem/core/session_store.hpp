@@ -54,7 +54,7 @@ public:
    * @returns Session data string. Returns `std::nullopt` if the session does
    *          not exist or has expired.
    */
-  virtual Task<Result<std::optional<std::string>>>
+  virtual Step<Result<std::optional<std::string>>>
   get(std::string_view session_id) = 0;
 
   /**
@@ -66,7 +66,7 @@ public:
    * @param value      Serialized session data.
    * @param ttl        Session lifetime. Default: 1 hour.
    */
-  virtual Task<Result<void>>
+  virtual Step<Result<void>>
   set(std::string_view session_id, std::string value,
       std::chrono::seconds ttl = std::chrono::seconds{3600}) = 0;
 
@@ -77,7 +77,7 @@ public:
    *
    * @param session_id Identifier of the session to delete.
    */
-  virtual Task<Result<void>> del(std::string_view session_id) = 0;
+  virtual Step<Result<void>> del(std::string_view session_id) = 0;
 
   /**
    * @brief Extend the session TTL (sliding expiry).
@@ -88,7 +88,7 @@ public:
    * @param session_id Identifier of the session to refresh.
    * @param ttl        New lifetime. Default: 1 hour.
    */
-  virtual Task<Result<void>>
+  virtual Step<Result<void>>
   touch(std::string_view session_id,
         std::chrono::seconds ttl = std::chrono::seconds{3600}) = 0;
 
@@ -98,7 +98,7 @@ public:
    * Use this when you only need existence without fetching data via `get()`.
    * The default implementation delegates to `get() != nullopt`.
    */
-  virtual Task<Result<bool>> exists(std::string_view session_id) {
+  virtual Step<Result<bool>> exists(std::string_view session_id) {
     auto r = co_await get(session_id);
     if (!r.has_value())
       co_return unexpected(r.error());

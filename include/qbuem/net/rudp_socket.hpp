@@ -179,16 +179,16 @@ public:
       if (timer >= 0) (void)endpoint->reactor_->unregister_timer(std::exchange(timer, -1));
     }
     void knock() {
-      const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+      const std::chrono::nanoseconds left = until - Clock::now();
       if (left.count() > 0) {
         Header h;
         h.flags = Syn;
         h.from = id;
         endpoint->say(h, nullptr, 0);
       }
-      const auto wait = std::clamp<std::chrono::milliseconds>(left, std::chrono::milliseconds(0), interval);
+      const auto wait = std::clamp<std::chrono::nanoseconds>(left, std::chrono::nanoseconds(0), interval);
       interval *= 2;
-      auto t = endpoint->reactor_->register_timer(static_cast<int>(wait.count()), [this](int) {
+      auto t = endpoint->reactor_->register_timer(wait, [this](int) {
         timer = -1;
         if (Clock::now() < until) knock();
         else finish(std::unexpected(std::make_error_code(std::errc::timed_out)));
@@ -442,8 +442,8 @@ private:
     const auto at = c.link.deadline();
     if (c.timer >= 0 && c.timer_at <= at) return; // it looks again when it fires
     stop_timer(c);
-    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(std::max(at - now, Clock::duration{}));
-    auto t = reactor_->register_timer(static_cast<int>(wait.count()), [weak = weak_from_this(), id = c.link.local_id()](int) {
+    const std::chrono::nanoseconds wait = std::max(at - now, Clock::duration{});
+    auto t = reactor_->register_timer(wait, [weak = weak_from_this(), id = c.link.local_id()](int) {
       const auto self = weak.lock();
       if (!self) return;
       const auto it = self->connections_.find(id);

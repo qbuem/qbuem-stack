@@ -68,17 +68,7 @@ public:
      * @param ttl Key validity period. The same key may be processed again after expiry.
      * @returns `true` = new key (first processing), `false` = duplicate key.
      */
-    virtual Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) = 0;
-
-    /**
-     * @brief The same, for stores that can answer at once. Others need not have it.
-     * @returns Nothing if the answer takes time: then set_if_absent() is called.
-     */
-    virtual std::optional<bool> try_set_if_absent(std::string_view key, std::chrono::seconds ttl) {
-        (void)key;
-        (void)ttl;
-        return std::nullopt;
-    }
+    virtual Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) = 0;
 
     /**
      * @brief Checks whether a key exists.
@@ -88,7 +78,7 @@ public:
      * @param key Idempotency key to look up.
      * @returns `true` = key exists and is valid, `false` = absent or expired.
      */
-    virtual Task<bool> get(std::string_view key) = 0;
+    virtual Step<bool> get(std::string_view key) = 0;
 };
 
 /**
@@ -102,11 +92,7 @@ public:
     explicit InMemoryIdempotencyStore(size_t max_entries = size_t{1} << 20)
         : max_entries_(std::max<size_t>(max_entries, 1)) {}
 
-    Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
-        co_return *try_set_if_absent(key, ttl);
-    }
-
-    std::optional<bool> try_set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
+    Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
         const std::lock_guard lock(mutex_);
         const auto now = Clock::now();
         // Two at most, so that no call has to clear up after many others.
@@ -123,10 +109,10 @@ public:
         return true;
     }
 
-    Task<bool> get(std::string_view key) override {
+    Step<bool> get(std::string_view key) override {
         const std::lock_guard lock(mutex_);
         const auto it = map_.find(key);
-        co_return it != map_.end() && it->second.until > Clock::now();
+        return it != map_.end() && it->second.until > Clock::now();
     }
 
     [[nodiscard]] size_t size() const {
@@ -193,7 +179,7 @@ public:
      * - If the key already exists (duplicate), returns `std::nullopt`.
      *
      * @param item Item to process.
-     * @param env  Execution environment (`IdempotencyKey` is read from `env.ctx`).
+     * @param env  Execution environment (`IdempotencyKey` is read from `env.ctx`). Must stay until this has ended.
      * @returns `Result<optional<T>>` containing the item if not a duplicate,
      *          or `Result<optional<T>>` containing `nullopt` if it is a duplicate.
      */
@@ -204,17 +190,16 @@ public:
         if (!key_slot || key_slot->value.empty()) {
             return Result<std::optional<T>>(std::move(item));
         }
-        if (const auto is_new = store_->try_set_if_absent(key_slot->value, ttl_)) {
-            return Result<std::optional<T>>(*is_new ? std::optional<T>(std::move(item)) : std::nullopt);
-        }
-        return ask(store_, ttl_, std::move(item), key_slot->value);
+        Step<bool> is_new = store_->set_if_absent(key_slot->value, ttl_);
+        if (!is_new.await_ready()) return wait(store_, std::move(is_new), std::move(item));
+        return Result<std::optional<T>>(is_new.await_resume() ? std::optional<T>(std::move(item)) : std::nullopt);
     }
 
 private:
-    static Task<Result<std::optional<T>>> ask(std::shared_ptr<IIdempotencyStore> store, std::chrono::seconds ttl, T item,
-                                              std::string key) {
-        const bool is_new = co_await store->set_if_absent(key, ttl);
-        co_return is_new ? std::optional<T>(std::move(item)) : std::nullopt;
+    /// The store has to live until it has answered.
+    static Task<Result<std::optional<T>>> wait(std::shared_ptr<IIdempotencyStore> /*store*/, Step<bool> is_new, T item) {
+        const bool first = co_await is_new;
+        co_return first ? std::optional<T>(std::move(item)) : std::nullopt;
     }
 
     /** @brief Idempotency key store. */

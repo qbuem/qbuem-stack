@@ -1,3 +1,4 @@
+#include <qbuem/core/exact_sleep.hpp>
 #include <qbuem/core/kqueue_reactor.hpp>
 
 #include <algorithm>
@@ -47,7 +48,8 @@ void KqueueReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t /*gen
 }
 
 void KqueueReactor::add(const kevent64_s &e) noexcept {
-  if (e.udata == 0) return; // a wake-up, or a deletion
+  if (e.filter == EVFILT_TIMER) alarm_ = 0;
+  if (e.udata == 0) return; // a wake-up, a timer or a deletion
   if ((e.flags & EV_ERROR) != 0 && e.data == 0) return;
   const uint64_t t = e.udata;
   add_event({.fd = static_cast<int>(static_cast<uint32_t>(t)),
@@ -76,18 +78,24 @@ int KqueueReactor::wait(int64_t timeout_ns) {
     changes_.erase(changes_.begin(), changes_.begin() + static_cast<std::ptrdiff_t>(n));
   };
   timeout_now_ = false;
-  while (changes_.size() > kMaxEvents) apply_first(kMaxEvents);
+  while (changes_.size() >= kMaxEvents) apply_first(kMaxEvents);
   if (timeout_now_) timeout_ns = 0;
 
-  struct timespec ts{};
+  // The timeout of the call may be late by a quarter of its length, a timer of this kind is not.
+  // It stays in the kernel, so it need not be set again as long as the first to expire is the same.
   if (timeout_ns > 0) {
-    ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000);
-    ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000);
+    const uint64_t at = detail::mach_time_in(timeout_ns);
+    static const uint64_t near = detail::mach_time_in(1'000) - detail::mach_time_in(0);
+    if (alarm_ == 0 || at + near < alarm_ || alarm_ + near < at) {
+      changes_.push_back(detail::critical_timer(at));
+      alarm_ = at;
+    }
   }
+  const struct timespec none{};
   // Without the flag a call with a timeout of zero gives the processor away: 12 us instead of 0.2.
   const int n = kevent64(kq_, changes_.data(), static_cast<int>(changes_.size()), buffer_.data(),
                          static_cast<int>(kMaxEvents), timeout_ns == 0 ? KEVENT_FLAG_IMMEDIATE : 0,
-                         timeout_ns < 0 ? nullptr : &ts);
+                         timeout_ns == 0 ? &none : nullptr);
   const int e = errno;
   changes_.clear(); // applied even if the wait was interrupted
   if (n < 0) return e;

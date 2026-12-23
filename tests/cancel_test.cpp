@@ -263,11 +263,11 @@ TEST_P(Cancel, OffloadPoolPassesOnExceptionsAndTheEnd) {
 
 struct FakeConnection final : db::IConnection {
   db::ConnectionState state() const noexcept override { return db::ConnectionState::Idle; }
-  Task<bool> ping() override { co_return true; }
-  Task<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
-  Task<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
-  Task<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
-  Task<Result<void>> close() override { co_return {}; }
+  Step<bool> ping() override { co_return true; }
+  Step<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
+  Step<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
+  Step<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
+  Step<Result<void>> close() override { co_return {}; }
 };
 
 TEST_P(Cancel, ConnectionPool) {

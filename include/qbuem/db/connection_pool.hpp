@@ -262,30 +262,30 @@ private:
     ~Lease() override { give_back(); }
 
     [[nodiscard]] ConnectionState state() const noexcept override { return connection_ ? connection_->state() : ConnectionState::Closed; }
-    Task<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
+    Step<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
       return connection_ ? connection_->prepare(sql) : gone<std::unique_ptr<IStatement>>();
     }
-    Task<Result<std::unique_ptr<IResultSet>>> query(std::string_view sql, std::span<const Value> params) override {
+    Step<Result<std::unique_ptr<IResultSet>>> query(std::string_view sql, std::span<const Value> params) override {
       return connection_ ? connection_->query(sql, params) : gone<std::unique_ptr<IResultSet>>();
     }
-    Task<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel level) override {
+    Step<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel level) override {
       return connection_ ? connection_->begin(level) : gone<std::unique_ptr<ITransaction>>();
     }
-    Task<Result<void>> close() override {
+    Step<Result<void>> close() override {
       give_back();
-      co_return Result<void>{};
+      return Result<void>{};
     }
-    [[nodiscard]] Task<bool> ping() override { return connection_ ? connection_->ping() : no(); }
+    [[nodiscard]] Step<bool> ping() override { return connection_ ? connection_->ping() : no(); }
     [[nodiscard]] std::string_view error_message() const noexcept override {
       return connection_ ? connection_->error_message() : std::string_view{};
     }
 
   private:
     template <typename T>
-    static Task<Result<T>> gone() {
-      co_return std::unexpected(std::make_error_code(std::errc::not_connected));
+    static Step<Result<T>> gone() {
+      return Result<T>(std::unexpected(std::make_error_code(std::errc::not_connected)));
     }
-    static Task<bool> no() { co_return false; }
+    static Step<bool> no() { return false; }
     void give_back() noexcept {
       if (connection_) state_->give_back(std::move(connection_));
     }

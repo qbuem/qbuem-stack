@@ -36,7 +36,7 @@
  * // inside a Task<void> spawned on the dispatcher:
  * for (;;) {
  *   loop.advance([&](qbuem::TickInfo t) { world.step(t.index); broadcast(); });
- *   co_await qbuem::sleep(loop.next_sleep_ms());   // drift-compensated wait
+ *   co_await qbuem::sleep(loop.next_sleep());   // drift-compensated wait
  * }
  * @endcode
  *
@@ -270,8 +270,15 @@ public:
     return advance(Clock::now(), std::forward<F>(fn));
   }
 
+  /** @brief Time until the next deadline, for `co_await sleep()`. 0 if a tick is due. */
+  [[nodiscard]] std::chrono::nanoseconds next_sleep(Clock::time_point now) const noexcept {
+    if (!started_) return interval_;
+    return std::max<std::chrono::nanoseconds>(next_deadline_ - now, std::chrono::nanoseconds::zero());
+  }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return next_sleep(Clock::now()); }
+
   /**
-   * @brief Milliseconds until the next deadline, for a reactor `sleep()` wait.
+   * @brief The same in milliseconds, for others that wait.
    * @returns 0 if a tick is already due (wake immediately to catch up), else the
    *          rounded-up ms to the next deadline (minimum 1).
    */
@@ -309,7 +316,7 @@ public:
     const detail::LoopSwitch::Run running(switch_);
     next_deadline_ = Clock::now() + interval_;
     started_ = true;
-    while (switch_.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
+    while (running.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
   }
 
   /** @brief End `run_pinned()`, from any thread or signal handler. If it has not begun yet, it will
@@ -322,7 +329,7 @@ public:
    *
    * Safe to call from ANY thread concurrently with the driving thread: it reads
    * only atomics (counters, the EWMA load, and the histogram buckets). It does
-   * NOT read live scheduling state — use `behind()` / `next_sleep_ms()` for that
+   * NOT read live scheduling state — use `behind()` / `next_sleep()` for that
    * (those read the non-atomic deadline/clock and must be called on the driving
    * thread). `backlog_events` is the monitor-side "falling behind" signal.
    */

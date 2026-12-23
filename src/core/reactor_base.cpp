@@ -86,6 +86,9 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   // Also if it has no callback at the moment: whoever holds its ticket relies on it.
   const auto others = static_cast<uint8_t>(w.armed & ~side);
   uint8_t changed = side;
+  // Registered again without having been removed. io_uring would go on with the old poll as well,
+  // which keeps the file open after close().
+  if (!keeps_interest_ && (w.armed & side) != 0) disarm(fd, side, others, w.generation[i]);
   const std::error_code ec = arm(
       {.fd = fd, .side = side, .others = others, .known = w.armed != 0, .repeated = repeated, .generation = generation},
       changed);
@@ -242,17 +245,22 @@ int ReactorBase::public_timer_id(uint64_t id) noexcept {
 }
 
 Result<int> ReactorBase::register_timer(int timeout_ms, EventCallback callback) {
-  constexpr uint64_t kMs = 1'000'000;
+  return register_timer(std::chrono::nanoseconds(int64_t{timeout_ms} * 1'000'000), std::move(callback));
+}
+
+Result<int> ReactorBase::register_timer(std::chrono::nanoseconds delay, EventCallback callback) {
+  constexpr uint64_t kUnit = uint64_t{1} << kUnitShift;
+  constexpr int64_t kLongest = std::numeric_limits<int64_t>::max() / 2;
   const uint64_t now = now_ns();
   // The wheel's clock stands still while the loop waits, so count from the real time. Without
   // timers nothing keeps it up to date.
-  if (timers_.count() == 0) timers_.tick(now / kMs - timers_.now_ms());
-  uint64_t delay = 0;
-  if (timeout_ms > 0) {
-    const uint64_t due = now + static_cast<uint64_t>(timeout_ms) * kMs;
-    delay = (due + kMs - 1) / kMs - timers_.now_ms(); // rounded up: never early
+  if (timers_.count() == 0) timers_.tick((now >> kUnitShift) - timers_.now_ms());
+  uint64_t units = 0;
+  if (delay.count() > 0) {
+    const uint64_t due = now + static_cast<uint64_t>(std::min(delay.count(), kLongest));
+    units = ((due + kUnit - 1) >> kUnitShift) - timers_.now_ms(); // rounded up: never early
   }
-  const uint64_t id = timers_.schedule(delay, TimerCallback{std::move(callback)}, kMaxTimers);
+  const uint64_t id = timers_.schedule(units, TimerCallback{std::move(callback)}, kMaxTimers);
   if (id == decltype(timers_)::kInvalid) return error(std::errc::not_enough_memory);
   return public_timer_id(id);
 }
@@ -267,7 +275,7 @@ Result<void> ReactorBase::unregister_timer(int timer_id) {
 int ReactorBase::run_timers() {
   if (timers_.count() == 0) return 0;
   detail::t_immediate_io = 0;
-  return static_cast<int>(timers_.tick(now_ns() / 1'000'000 - timers_.now_ms()));
+  return static_cast<int>(timers_.tick((now_ns() >> kUnitShift) - timers_.now_ms()));
 }
 
 // ─── post() ──────────────────────────────────────────────────────────────────
@@ -396,7 +404,7 @@ int64_t ReactorBase::wait_time(int timeout_ms) const noexcept {
     return 0;
   int64_t ns = timeout_ms < 0 ? -1 : int64_t{timeout_ms} * 1'000'000;
   if (timers_.count() != 0 && ns != 0) {
-    const uint64_t at = (timers_.now_ms() + timers_.next_wakeup_ms()) * 1'000'000;
+    const uint64_t at = (timers_.now_ms() + timers_.next_wakeup_ms()) << kUnitShift;
     const uint64_t now = now_ns();
     const auto left = at > now ? static_cast<int64_t>(at - now) : int64_t{0};
     if (ns < 0 || left < ns) ns = left;

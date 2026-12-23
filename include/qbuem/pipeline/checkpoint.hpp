@@ -81,7 +81,7 @@ public:
    * @param metadata_json  User-defined metadata JSON string.
    * @returns `Result<void>{}` on success, or an error.
    */
-  virtual Task<Result<void>> save(std::string_view pipeline_name,
+  virtual Step<Result<void>> save(std::string_view pipeline_name,
                                    uint64_t offset,
                                    std::string_view metadata_json) = 0;
 
@@ -91,7 +91,7 @@ public:
    * @param pipeline_name Pipeline identifier.
    * @returns `CheckpointData` on success, or an error if no data exists or loading fails.
    */
-  virtual Task<Result<CheckpointData>> load(std::string_view pipeline_name) = 0;
+  virtual Step<Result<CheckpointData>> load(std::string_view pipeline_name) = 0;
 };
 
 // ─── InMemoryCheckpointStore ──────────────────────────────────────────────────
@@ -114,7 +114,7 @@ public:
    * @param metadata_json  User-defined metadata JSON string.
    * @returns Always `Result<void>{}`.
    */
-  Task<Result<void>> save(std::string_view pipeline_name,
+  Step<Result<void>> save(std::string_view pipeline_name,
                            uint64_t offset,
                            std::string_view metadata_json) override {
     const std::lock_guard lock(mutex_);
@@ -123,7 +123,7 @@ public:
     it->second.offset = offset;
     it->second.metadata_json.assign(metadata_json); // the memory of the last one will do
     it->second.saved_at = system_clock::now();
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**
@@ -132,14 +132,14 @@ public:
    * @param pipeline_name Pipeline identifier.
    * @returns The stored `CheckpointData`, or `errc::no_such_file_or_directory` if not found.
    */
-  Task<Result<CheckpointData>> load(std::string_view pipeline_name) override {
+  Step<Result<CheckpointData>> load(std::string_view pipeline_name) override {
     std::lock_guard lock(mutex_);
     const auto it = store_.find(pipeline_name);
     if (it == store_.end()) {
-      co_return unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
+      return Result<CheckpointData>(unexpected(
+          std::make_error_code(std::errc::no_such_file_or_directory)));
     }
-    co_return it->second;
+    return Result<CheckpointData>(it->second);
   }
 
   /**
@@ -288,9 +288,8 @@ public:
    * @param metadata_json User metadata JSON string to save (default: empty string).
    * @returns `Result<void>{}` on success, or an error.
    */
-  Task<Result<void>> save_checkpoint(std::string_view metadata_json = "") {
-    uint64_t offset = items_processed_.load(std::memory_order_acquire);
-    co_return co_await store_->save(name_, offset, metadata_json);
+  StageStep<void> save_checkpoint(std::string_view metadata_json = "") {
+    return store_->save(name_, items_processed_.load(std::memory_order_acquire), metadata_json);
   }
 
   /**

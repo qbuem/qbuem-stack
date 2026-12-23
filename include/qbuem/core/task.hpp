@@ -265,6 +265,9 @@ private:
  * What functions return that seldom have to wait: only then is there a coroutine, and memory for
  * it. The work begins with the call and not with the `co_await`, but only that brings it to an end.
  * Turns into a `Task<T>` for code that wants one.
+ *
+ * A function with this result can be a coroutine, or a plain one that returns the value, an error,
+ * or what another gave it. A coroutine begins with the `co_await`, like a `Task`.
  */
 template <typename T = void>
 class [[nodiscard]] Step {
@@ -332,5 +335,11 @@ auto step_of(A awaiter) -> Step<std::remove_cvref_t<decltype(awaiter.await_resum
 } // namespace detail
 
 } // namespace qbuem
+
+/// A coroutine can return a `Step`, too. It is a `Task` then, that has not begun.
+template <typename T, typename... Args>
+struct std::coroutine_traits<qbuem::Step<T>, Args...> {
+  using promise_type = typename qbuem::Task<T>::promise_type;
+};
 
 /** @} */

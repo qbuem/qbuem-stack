@@ -211,7 +211,7 @@ TEST(Compress, RunsAfterTheHandler) {
         co_return;
       }(handler, a->res);
     });
-    t.handle.resume();
+    EXPECT_TRUE(t.start());
     return a;
   };
   const std::string text(1000, 'a');

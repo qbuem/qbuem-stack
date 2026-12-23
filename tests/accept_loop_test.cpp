@@ -34,14 +34,14 @@ struct Log {
 class Echo : public IConnectionHandler<Line> {
 public:
   explicit Echo(Log *log) : log_(log) {}
-  Task<void> on_connect(int fd, SocketAddr remote) override {
+  Step<void> on_connect(int fd, SocketAddr remote) override {
     fd_ = fd;
     ++log_->connected;
     EXPECT_NE(remote.port(), 0);
     const std::string_view hi = "hello\r\n";
     (void)co_await SendAll{fd, hi.data(), hi.size()}; // the client may be gone already
   }
-  Task<Result<void>> on_frame(Line line) override {
+  Step<Result<void>> on_frame(Line line) override {
     if (line.data == "throw") throw std::runtime_error("x");
     if (line.data == "error") co_return std::unexpected(std::make_error_code(std::errc::io_error));
     if (line.data == "slow") co_await sleep(100);
@@ -50,7 +50,7 @@ public:
       co_return std::unexpected(std::make_error_code(std::errc::broken_pipe));
     co_return Result<void>{};
   }
-  Task<void> on_disconnect(std::error_code ec) override {
+  Step<void> on_disconnect(std::error_code ec) override {
     log_->last_error = ec.value();
     ++log_->disconnected;
     co_return;

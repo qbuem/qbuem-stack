@@ -20,6 +20,7 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
+#include <chrono>
 #include <cerrno>
 #include <coroutine>
 #include <cstdint>
@@ -549,17 +550,22 @@ using SendAll = detail::Everything<detail::CallSend>;
  * @brief Awaiter for asynchronous sleep.
  */
 struct AsyncSleep {
-  int timeout_ms;
+  std::chrono::nanoseconds time;
   Reactor *reactor = nullptr;
   int timer = -1;
 
-  [[nodiscard]] bool await_ready() const noexcept { return timeout_ms <= 0; }
+  explicit AsyncSleep(int ms) noexcept : time(int64_t{ms} * 1'000'000) {}
+  explicit AsyncSleep(std::chrono::nanoseconds t) noexcept : time(t) {}
+  AsyncSleep(const AsyncSleep &) = default; // before it is awaited
+  AsyncSleep &operator=(const AsyncSleep &) = delete;
+
+  [[nodiscard]] bool await_ready() const noexcept { return time.count() <= 0; }
 
   /// Goes on at once if there is no reactor or it cannot take another timer.
   [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
     reactor = Reactor::current();
     if (reactor == nullptr) return false;
-    const auto id = reactor->register_timer(timeout_ms, [this, handle](int) {
+    const auto id = reactor->register_timer(time, [this, handle](int) {
       timer = -1;
       handle.resume();
     });
@@ -611,6 +617,8 @@ struct AsyncAccept {
 };
 
 inline AsyncSleep sleep(int ms) { return AsyncSleep{ms}; }
+/** @brief The same with a duration: `co_await sleep(250us)`. Never too short; see `Reactor::register_timer()`. */
+inline AsyncSleep sleep(std::chrono::nanoseconds time) { return AsyncSleep{time}; }
 
 } // namespace qbuem
 

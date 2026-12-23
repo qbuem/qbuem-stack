@@ -1,6 +1,8 @@
 // One set of expectations for every reactor of the platform: kqueue, or epoll and io_uring.
 // A program must not be able to tell which one it runs on.
 
+#include <limits>
+#include <qbuem/core/exact_sleep.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/platform_reactor.hpp>
@@ -176,6 +178,80 @@ TEST_P(ReactorTest, TimersAroundASlotOfTheWheelFireInOrderAndOnTime) {
   EXPECT_LT(cpu_ms() - cpu, 100) << "the loop must sleep between timers";
 }
 
+TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
+  // Some virtual machines cannot do it: then a plain sleep is late as well.
+  const ExactSleep sleep_exactly;
+  std::vector<std::chrono::nanoseconds> system;
+  for (int i = 0; i < 41; ++i) {
+    const auto start = Clock::now();
+    sleep_exactly(1ms);
+    system.push_back(Clock::now() - start - 1ms);
+  }
+  std::ranges::sort(system);
+  const bool exact = system[system.size() / 2] < 300us;
+
+  for (const auto delay : {50us, 250us, 1000us, 1300us, 7100us}) {
+    auto least = std::chrono::nanoseconds::max(); // others may be late because of whatever else runs here
+    for (int i = 0; i < 40; ++i) {
+      const auto start = Clock::now();
+      std::chrono::nanoseconds took{};
+      ASSERT_TRUE(r->register_timer(delay, [&](int) { took = Clock::now() - start; }));
+      while (took.count() == 0) ASSERT_TRUE(r->poll(-1));
+      EXPECT_GE(took, delay) << "never early";
+      least = std::min(least, took - delay);
+    }
+    if (exact) { EXPECT_LT(least, 400us) << "after " << delay.count() << " us"; }
+  }
+}
+
+// What the kernel was told about the first timer has to follow.
+TEST_P(ReactorTest, FirstTimerChanges) {
+  std::mt19937 g(3);
+  for (int round = 0; round < 60; ++round) {
+    std::vector<std::pair<int, Clock::time_point>> waiting; // id, due
+    size_t fired = 0;
+    for (int i = 0; i < 6; ++i) {
+      const auto delay = std::chrono::microseconds(g() % 3000);
+      const auto due = Clock::now() + delay;
+      const auto id = r->register_timer(delay, [&, due](int) {
+        EXPECT_GE(Clock::now(), due);
+        ++fired;
+      });
+      ASSERT_TRUE(id);
+      waiting.emplace_back(*id, due);
+      const size_t before = fired;
+      if (g() % 2 == 0) ASSERT_TRUE(r->poll(0)); // it is told now
+      if (g() % 3 == 0 && fired == before) {
+        const size_t k = g() % waiting.size();
+        const auto [gone, at] = waiting[k];
+        if (at > Clock::now() + 1ms) { // certainly still there
+          ASSERT_TRUE(r->unregister_timer(gone));
+          waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+      }
+    }
+    const auto start = Clock::now();
+    while (fired < waiting.size()) {
+      ASSERT_TRUE(r->poll(500));
+      ASSERT_LT(Clock::now() - start, 400ms) << "a timer was overslept";
+    }
+    EXPECT_EQ(fired, waiting.size());
+  }
+}
+
+TEST_P(ReactorTest, TimersOfAnyLength) {
+  using std::chrono::nanoseconds;
+  int fired = 0;
+  std::vector<int> ids;
+  for (const auto d : {nanoseconds::max(), nanoseconds(std::chrono::hours(24 * 365)), nanoseconds(std::chrono::minutes(74))})
+    ids.push_back(*r->register_timer(d, [&](int) { ADD_FAILURE(); }));
+  ids.push_back(*r->register_timer(std::numeric_limits<int>::max(), [&](int) { ADD_FAILURE(); }));
+  for (const auto d : {nanoseconds::min(), nanoseconds(-1), nanoseconds(0), nanoseconds(1)}) ASSERT_TRUE(r->register_timer(d, [&](int) { ++fired; }));
+  ASSERT_TRUE(r->register_timer(-5, [&](int) { ++fired; }));
+  EXPECT_TRUE(pump([&] { return fired == 5; }));
+  for (const int id : ids) ASSERT_TRUE(r->unregister_timer(id));
+}
+
 TEST_P(ReactorTest, TimerCancelsAnotherOfTheSameMoment) {
   int ran = 0;
   int a = 0;
@@ -226,6 +302,34 @@ TEST_P(ReactorTest, DataThatWasThereBeforeTheRegistrationIsReported) {
   ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { ++n; drain(fd); }));
   EXPECT_TRUE(pump([&] { return n == 1; }));
   ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+}
+
+// Whoever watches a socket, and however often: once it is closed the other side has to learn of it.
+TEST_P(ReactorTest, ClosingEndsTheConnectionHoweverItWasWatched) {
+  for (const EventType type : {EventType::Read, EventType::Write})
+    for (const int how : {0, 1, 2, 3}) {
+      Pair p;
+      int n = 0;
+      std::function<void(int)> on = [&](int fd) {
+        if (type == EventType::Read) drain(fd);
+        ++n;
+        if (how == 1 || (how == 2 && n % 3 == 0)) ASSERT_TRUE(r->register_event(fd, type, on)); // from within
+      };
+      ASSERT_TRUE(r->register_event(p.a, type, on));
+      for (int i = 1; i <= 7; ++i) {
+        const int before = n;
+        if (type == EventType::Read) put(p.b);
+        ASSERT_TRUE(r->poll(type == EventType::Read ? 1000 : 1));
+        if (type == EventType::Read) { EXPECT_GT(n, before); }
+        if (how == 3) ASSERT_TRUE(r->register_event(p.a, type, on)); // from outside
+      }
+      ASSERT_TRUE(r->unregister_event(p.a, type));
+      ::close(std::exchange(p.a, -1));
+      pump_for(5);
+      std::array<char, 16> rest{};
+      EXPECT_EQ(::recv(p.b, rest.data(), rest.size(), MSG_DONTWAIT), 0)
+          << "how " << how << (type == EventType::Read ? ", read" : ", write") << ": somebody still holds it";
+    }
 }
 
 TEST_P(ReactorTest, RegistrationStaysUntilItIsRemoved) {

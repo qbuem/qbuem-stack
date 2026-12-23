@@ -190,7 +190,7 @@ struct MockResultSet final : IResultSet {
     uint64_t             affected_{0};
     uint64_t             last_id_{0};
 
-    Task<const IRow*> next() override {
+    Step<const IRow*> next() override {
         if (cursor_ < rows_.size()) {
             const IRow* r = &rows_[cursor_++];
             co_return r;
@@ -203,7 +203,7 @@ struct MockResultSet final : IResultSet {
 
 struct MockStatement final : IStatement {
     bool fail_{false};
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     execute(std::span<const Value> /*params*/ = {}) override {
         if (fail_)
             co_return std::unexpected(std::make_error_code(std::errc::io_error));
@@ -211,7 +211,7 @@ struct MockStatement final : IStatement {
         rs->affected_ = 0;
         co_return std::unique_ptr<IResultSet>(std::move(rs));
     }
-    Task<Result<uint64_t>>
+    Step<Result<uint64_t>>
     execute_dml(std::span<const Value> params = {}) override {
         if (fail_)
             co_return std::unexpected(std::make_error_code(std::errc::io_error));
@@ -227,14 +227,14 @@ struct MockConnection final : IConnection {
 
     [[nodiscard]] ConnectionState state() const noexcept override { return state_; }
 
-    Task<Result<std::unique_ptr<IStatement>>>
+    Step<Result<std::unique_ptr<IStatement>>>
     prepare(std::string_view /*sql*/) override {
         if (fail_prepare_)
             co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
         co_return std::unique_ptr<IStatement>(std::make_unique<MockStatement>());
     }
 
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     query(std::string_view /*sql*/, std::span<const Value> /*params*/ = {}) override {
         if (fail_query_)
             co_return std::unexpected(std::make_error_code(std::errc::connection_refused));
@@ -250,25 +250,25 @@ struct MockConnection final : IConnection {
         co_return std::unique_ptr<IResultSet>(std::move(rs));
     }
 
-    Task<Result<std::unique_ptr<ITransaction>>>
+    Step<Result<std::unique_ptr<ITransaction>>>
     begin(IsolationLevel /*level*/ = IsolationLevel::ReadCommitted) override {
         // Transactions are out of scope for this mock — report unsupported cleanly.
         co_return std::unexpected(std::make_error_code(std::errc::not_supported));
     }
 
-    Task<Result<void>> close() override {
+    Step<Result<void>> close() override {
         state_ = ConnectionState::Closed;
         co_return Result<void>{};
     }
 
-    Task<bool> ping() override { co_return state_ != ConnectionState::Closed; }
+    Step<bool> ping() override { co_return state_ != ConnectionState::Closed; }
 };
 
 // Minimal driver implementing IDBDriver for DriverRegistry tests.
 struct MockDriver final : IDBDriver {
     std::string_view name_{"mockdb"};
     [[nodiscard]] std::string_view driver_name() const noexcept override { return name_; }
-    Task<Result<std::unique_ptr<IConnectionPool>>>
+    Step<Result<std::unique_ptr<IConnectionPool>>>
     pool(std::string_view /*dsn*/, PoolConfig /*config*/ = {}) override {
         co_return std::unexpected(std::make_error_code(std::errc::not_supported));
     }

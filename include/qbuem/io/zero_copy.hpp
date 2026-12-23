@@ -168,18 +168,16 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
  *
  * @note Linux 4.14+ only.  Returns `ENOSYS` on non-Linux platforms.
  */
-inline Task<Result<size_t>> send_zerocopy(int sockfd,
-                                           const void *buf, size_t len) {
-#if !defined(__linux__)
-  (void)sockfd; (void)buf; (void)len;
-  co_return unexpected(std::make_error_code(std::errc::function_not_supported));
-#else
-  const IoResult r = co_await async_try<EventType::Write>(sockfd, [=](int fd) {
+inline auto send_zerocopy(int sockfd, const void *buf, size_t len) {
+  return detail::MappedIo(async_try<EventType::Write>(sockfd, [=](int fd) -> ssize_t {
+#if defined(__linux__)
     return ::send(fd, buf, len, MSG_ZEROCOPY | MSG_DONTWAIT | MSG_NOSIGNAL);
-  });
-  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-  co_return static_cast<size_t>(r.value);
+#else
+    (void)fd; (void)buf; (void)len;
+    errno = ENOSYS;
+    return -1;
 #endif
+  }), detail::bytes_of);
 }
 
 // ─── wait_zerocopy ───────────────────────────────────────────────────────────
@@ -204,14 +202,11 @@ inline Task<Result<size_t>> send_zerocopy(int sockfd,
  *
  * @note Linux only.  Returns `ENOSYS` on non-Linux platforms.
  */
-inline Task<Result<void>> wait_zerocopy(int sockfd) {
-#if !defined(__linux__)
-  (void)sockfd;
-  co_return unexpected(std::make_error_code(std::errc::function_not_supported));
-#else
+inline auto wait_zerocopy(int sockfd) {
   // A notification makes the socket report an error, which wakes readers and writers. Wait as a
   // writer: a reader would also be woken by data, again and again until somebody reads it.
-  const IoResult r = co_await async_try<EventType::Write>(sockfd, [](int fd) -> ssize_t {
+  return detail::MappedIo(async_try<EventType::Write>(sockfd, [](int fd) -> ssize_t {
+#if defined(__linux__)
     alignas(cmsghdr) char control[256]; // NOLINT(modernize-avoid-c-arrays)
     msghdr msg{};
     msg.msg_control = control;
@@ -228,10 +223,16 @@ inline Task<Result<void>> wait_zerocopy(int sockfd) {
       break;
     }
     return 0;
-  });
-  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-  co_return {};
+#else
+    (void)fd;
+    errno = ENOSYS;
+    return -1;
 #endif
+  }), [](const auto &io) -> Result<void> {
+    const IoResult r = io.await_resume();
+    if (r.error != 0) return std::unexpected(detail::error_of_io(r.error));
+    return {};
+  });
 }
 
 } // namespace qbuem::zero_copy

@@ -57,6 +57,7 @@ void Dispatcher::run() {
   for (auto &r : reactors_) {
     threads.emplace_back([this, reactor = r.get()] {
       qbuem::Thread::set_current_name("qbuem-reactor"); // visible in top -H and debuggers
+      qbuem::Thread::set_current_timer_slack(std::chrono::nanoseconds(1));
       Reactor::set_current(reactor);
       while (!stopped_.load(std::memory_order_acquire)) {
         if (const auto n = reactor->poll(-1); !n) {

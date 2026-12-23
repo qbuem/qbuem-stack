@@ -57,9 +57,9 @@ public:
    * @brief Constructs a histogram with user-defined upper boundaries (in µs).
    *
    * @param upper_bounds List of bucket upper bounds in µs (sorted in ascending order).
-   *                     The last bucket captures all observations >= the maximum value.
+   *                     The last bucket captures all observations above the maximum value.
    *
-   * Example: `{1000, 10000, 100000}` → buckets: [0,1ms), [1ms,10ms), [10ms,100ms), [100ms,∞)
+   * Example: `{1000, 10000, 100000}` → buckets: up to and with 1ms, 10ms, 100ms (like `le` of Prometheus), and above
    */
   explicit HistogramMetrics(std::initializer_list<uint64_t> upper_bounds)
       : bounds_(upper_bounds), buckets_(upper_bounds.size() + 1) {

@@ -40,6 +40,11 @@
 namespace qbuem {
 
 namespace detail {
+/// So that names can be looked up without making a string.
+struct NameHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
 /// With quotes.
 inline std::string quoted_json(std::string_view s) {
   std::string out = "\"";
@@ -193,7 +198,7 @@ public:
   /// @brief Look up a pipeline health record.
   [[nodiscard]] std::optional<PipelineHealth> get(std::string_view name) const {
     std::shared_lock lock(mtx_);
-    auto it = map_.find(std::string(name));
+    auto it = map_.find(name);
     if (it == map_.end()) return std::nullopt;
     return it->second;
   }
@@ -214,7 +219,7 @@ public:
 
 private:
   mutable std::shared_mutex mtx_;
-  std::unordered_map<std::string, PipelineHealth> map_;
+  std::unordered_map<std::string, PipelineHealth, detail::NameHash, std::equal_to<>> map_;
 };
 
 // ---------------------------------------------------------------------------
@@ -241,7 +246,7 @@ public:
 
   [[nodiscard]] std::optional<PipelineVersion> get(std::string_view name) const {
     std::shared_lock lock(mtx_);
-    auto it = versions_.find(std::string(name));
+    auto it = versions_.find(name);
     if (it == versions_.end()) return std::nullopt;
     return it->second;
   }
@@ -254,7 +259,7 @@ public:
 
 private:
   mutable std::shared_mutex mtx_;
-  std::unordered_map<std::string, PipelineVersion> versions_;
+  std::unordered_map<std::string, PipelineVersion, detail::NameHash, std::equal_to<>> versions_;
 };
 
 // ---------------------------------------------------------------------------

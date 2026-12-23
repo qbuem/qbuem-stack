@@ -156,6 +156,10 @@ int main(int argc, char **argv) {
     co_await stream_of("SagaOrchestrator, 3 steps, plain functions", kItems, [&](int n) -> Task<void> {
       for (int i = 0; i < n; ++i) (void)co_await saga.run(i);
     });
+    ActionEnv shared;
+    co_await stream_of("SagaOrchestrator, the same with an ActionEnv", kItems, [&](int n) -> Task<void> {
+      for (int i = 0; i < n; ++i) (void)co_await saga.run(i, shared);
+    });
     IdempotencyFilter<int> once(std::make_shared<InMemoryIdempotencyStore>(100'000));
     std::vector<ActionEnv> envs;
     for (int i = 0; i < 1000; ++i) {
@@ -242,11 +246,11 @@ int main(int argc, char **argv) {
 
     struct Connection final : db::IConnection {
       [[nodiscard]] db::ConnectionState state() const noexcept override { return db::ConnectionState::Idle; }
-      Task<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
-      Task<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
-      Task<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
-      Task<Result<void>> close() override { co_return Result<void>{}; }
-      Task<bool> ping() override { co_return true; }
+      Step<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
+      Step<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
+      Step<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
+      Step<Result<void>> close() override { co_return Result<void>{}; }
+      Step<bool> ping() override { co_return true; }
     };
     db::ConnectionPool pool([]() -> Task<Result<std::unique_ptr<db::IConnection>>> { co_return std::make_unique<Connection>(); });
     co_await stream_of("ConnectionPool: acquire and give back", kItems, [&](int n) -> Task<void> {

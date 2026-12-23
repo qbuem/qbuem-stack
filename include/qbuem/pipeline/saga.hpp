@@ -32,12 +32,16 @@
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
+#include <array>
+#include <coroutine>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -123,32 +127,28 @@ public:
      * @returns `Task<Result<T>>` with the final output on success, or an error on failure.
      */
     Task<Result<T>> run(T input, Context ctx = {}) {
-        std::vector<Done> done;
-        done.reserve(steps_.size());
-        ActionEnv env{.ctx = std::move(ctx), .stop = {}, .worker_idx = 0, .registry = &global_registry()};
-        T current = std::move(input);
-        for (size_t i = 0; i < steps_.size(); ++i) {
-            const auto& step = steps_[i];
-            // Kept only for steps that can be undone, and not for the last: nothing fails after it.
-            const bool keep = step.compensate && i + 1 < steps_.size();
-            std::optional<T> before;
-            if (keep) before.emplace(current);
-            std::optional<Result<T>> result;
-            std::exception_ptr thrown;
-            try {
-                result.emplace(co_await step.execute(std::move(current), env));
-            } catch (...) {
-                thrown = std::current_exception();
+        const ActionEnv env{.ctx = std::move(ctx), .stop = {}, .worker_idx = 0, .registry = &global_registry()};
+        co_return co_await run(std::move(input), env);
+    }
+
+    /**
+     * @brief The same with an environment of yours, e.g. to use a saga as a stage of a pipeline.
+     *
+     * Allocates nothing if no step has to wait and at most four can be undone.
+     * @param env Must stay until the saga has ended, like the saga itself.
+     */
+    StageStep<T> run(T input, const ActionEnv& env) const {
+        Progress p(std::move(input));
+        for (; p.at < steps_.size(); ++p.at) {
+            StageStep<T> step = begin(p, env);
+            if (!step.await_ready()) return go_on(std::move(p), std::move(step), env);
+            if (!take(p, step)) {
+                if (!p.done.empty()) return undo(std::move(p));
+                if (p.thrown) std::rethrow_exception(p.thrown);
+                return Result<T>(unexpected(p.error));
             }
-            if (thrown || !*result) {
-                co_await compensate(done);
-                if (thrown) std::rethrow_exception(thrown);
-                co_return std::move(*result);
-            }
-            current = std::move(**result);
-            if (keep) done.push_back({i, std::move(*before)});
         }
-        co_return current;
+        return Result<T>(std::move(*p.current));
     }
 
     /// Names of the steps whose compensation threw, over all runs: these need to be looked after by hand.
@@ -162,18 +162,102 @@ private:
         size_t step;
         T input;
     };
+    /// What can be undone, the latest last. The first few need no memory of their own.
+    class DoneList {
+    public:
+        [[nodiscard]] bool empty() const noexcept { return n_ == 0; }
+        void push(size_t step, T input) {
+            if (n_ < first_.size()) first_[n_].emplace(step, std::move(input));
+            else more_.emplace_back(step, std::move(input));
+            ++n_;
+        }
+        Done pop() {
+            --n_;
+            if (n_ < first_.size()) {
+                Done d = std::move(*first_[n_]);
+                first_[n_].reset();
+                return d;
+            }
+            Done d = std::move(more_.back());
+            more_.pop_back();
+            return d;
+        }
 
-    /// The latest first.
-    Task<void> compensate(std::vector<Done>& done) {
-        for (; !done.empty(); done.pop_back()) {
-            const SagaStep<T, T>& step = steps_[done.back().step];
+    private:
+        std::array<std::optional<Done>, 4> first_;
+        std::vector<Done> more_;
+        size_t n_ = 0;
+    };
+    struct Progress {
+        explicit Progress(T input) : current(std::move(input)) {}
+        size_t at = 0;
+        std::optional<T> current;
+        std::optional<T> before; ///< Input of the current step, if that can be undone.
+        DoneList done;
+        std::error_code error;
+        std::exception_ptr thrown;
+    };
+
+    StageStep<T> begin(Progress& p, const ActionEnv& env) const {
+        const auto& step = steps_[p.at];
+        // Kept only for steps that can be undone, and not for the last: nothing fails after it.
+        if (step.compensate && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
+        try {
+            return step.execute(std::move(*p.current), env);
+        } catch (...) {
+            p.thrown = std::current_exception();
+        }
+        return Result<T>(unexpected(std::error_code{}));
+    }
+    /// The result of a step that has ended. False if it has failed.
+    static bool take(Progress& p, StageStep<T>& step) {
+        if (p.thrown) return false;
+        try {
+            Result<T> r = step.await_resume();
+            if (!r) {
+                p.error = r.error();
+                return false;
+            }
+            p.current.emplace(std::move(*r));
+        } catch (...) {
+            p.thrown = std::current_exception();
+            return false;
+        }
+        if (p.before) p.done.push(p.at, std::move(*p.before));
+        p.before.reset();
+        return true;
+    }
+    /// From a step on that has to wait.
+    Task<Result<T>> go_on(Progress p, StageStep<T> step, const ActionEnv& env) const {
+        for (;;) {
+            co_await Ended{step};
+            if (!take(p, step)) co_return co_await undo(std::move(p));
+            if (++p.at == steps_.size()) co_return std::move(*p.current);
+            step = begin(p, env);
+        }
+    }
+    /// Waits for a step, and leaves the result in it.
+    struct Ended {
+        StageStep<T>& step;
+        [[nodiscard]] bool await_ready() const noexcept { return step.await_ready(); }
+        auto await_suspend(std::coroutine_handle<> h) const noexcept { return step.await_suspend(h); }
+        void await_resume() const noexcept {}
+    };
+
+    /// The latest first. Then gives what has failed.
+    Task<Result<T>> undo(Progress p) const {
+        while (!p.done.empty()) {
+            Done d = p.done.pop();
+            const SagaStep<T, T>& step = steps_[d.step];
             try {
-                co_await step.compensate(std::move(done.back().input));
+                co_await step.compensate(std::move(d.input));
             } catch (...) {
                 const std::lock_guard lock(failures_->mu);
                 failures_->names.push_back(step.name);
             }
         }
+        if (p.thrown) std::rethrow_exception(p.thrown);
+        co_return unexpected(p.error);
     }
 
     std::vector<SagaStep<T, T>> steps_;

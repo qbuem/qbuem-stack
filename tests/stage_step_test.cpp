@@ -49,6 +49,14 @@ protected:
   }
 };
 
+struct InAnotherThread {
+  bool await_ready() const noexcept { return false; }
+  void await_suspend(std::coroutine_handle<> h) const {
+    std::thread([h] { h.resume(); }).detach();
+  }
+  void await_resume() const noexcept {}
+};
+
 Result<void> refused() { return unexpected(std::make_error_code(std::errc::permission_denied)); }
 
 TEST_F(StageStepTest, IsAResultOrATaskAndCanBecomeATask) {
@@ -222,30 +230,113 @@ TEST_F(StageStepTest, SagaUndoesOnlyWhatWasDoneWithWhatItGot) {
 /// A store that is far away.
 struct SlowStore : IIdempotencyStore {
   InMemoryIdempotencyStore keys;
-  Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
+  Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
     co_await sleep(1);
     co_return co_await keys.set_if_absent(key, ttl);
   }
-  Task<bool> get(std::string_view key) override { return keys.get(key); }
+  Step<bool> get(std::string_view key) override { return keys.get(key); }
+};
+
+/// Does its work in the call, and answers later: asking it twice would lose the item.
+struct EagerStore final : SlowStore {
+  Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
+    auto answer = keys.set_if_absent(key, ttl);
+    return [](bool is_new) -> Task<bool> {
+      co_await sleep(1);
+      co_return is_new;
+    }(answer.await_resume());
+  }
 };
 
 TEST_F(StageStepTest, IdempotencyWithStoresThatAnswerAtOnceAndLater) {
   run([]() -> Task<void> {
     for (const auto &store : std::initializer_list<std::shared_ptr<IIdempotencyStore>>{
-             std::make_shared<InMemoryIdempotencyStore>(), std::make_shared<SlowStore>()}) {
+             std::make_shared<InMemoryIdempotencyStore>(), std::make_shared<SlowStore>(), std::make_shared<EagerStore>()}) {
       IdempotencyFilter<std::string> once(store);
       ActionEnv env;
       EXPECT_EQ(**co_await once.process("no key", env), "no key");
-      auto step = [&] {
-        ActionEnv temporary; // the filter must not need it later
-        temporary.ctx = Context{}.put(IdempotencyKey{"a key that is too long for a small string"});
-        return once.process("first", temporary);
-      }();
-      EXPECT_EQ(**co_await step, "first");
       env.ctx = Context{}.put(IdempotencyKey{"a key that is too long for a small string"});
+      EXPECT_EQ(**co_await once.process("first", env), "first");
       EXPECT_FALSE((co_await once.process("again", env))->has_value());
       EXPECT_TRUE(co_await store->get("a key that is too long for a small string"));
     }
+  });
+}
+
+// Steps that answer at once and later, that fail and throw, in every position.
+TEST_F(StageStepTest, SagasUndoWhatWasDoneWhereverTheyFail) {
+  run([]() -> Task<void> {
+    constexpr size_t kSteps = 7; // more than there is room for in the saga itself
+    enum class How { Now, Later };
+    enum class End { Error, Throw };
+    for (const How how : {How::Now, How::Later})
+      for (const End end : {End::Error, End::Throw})
+        for (size_t bad = 0; bad <= kSteps; ++bad) {
+          std::vector<std::string> undone;
+          SagaOrchestrator<std::string> saga;
+          for (size_t i = 0; i < kSteps; ++i)
+            saga.add_step({std::to_string(i),
+                           [=](std::string x) -> StageStep<std::string> {
+                             if (how == How::Later && i % 2 == 0) co_await sleep(1);
+                             if (i == bad && end == End::Throw) throw std::runtime_error("bad");
+                             if (i == bad) co_return unexpected(std::make_error_code(std::errc::io_error));
+                             co_return x + std::to_string(i);
+                           },
+                           [&undone](std::string x) -> Task<void> {
+                             undone.push_back(std::move(x));
+                             co_await sleep(0);
+                           }});
+          std::vector<std::string> expected;
+          for (size_t i = 0; i < bad; ++i) expected.insert(expected.begin(), std::string("0123456").substr(0, i));
+          const ActionEnv env{};
+          for (const bool own_env : {true, false}) {
+            undone.clear();
+            bool thrown = false;
+            std::optional<Result<std::string>> r;
+            try {
+              if (own_env) r = co_await saga.run("", env);
+              else r = co_await saga.run("");
+            } catch (const std::runtime_error &) {
+              thrown = true;
+            }
+            EXPECT_EQ(thrown, bad < kSteps && end == End::Throw);
+            if (bad == kSteps) {
+              EXPECT_EQ(**r, "0123456");
+              EXPECT_TRUE(undone.empty());
+              continue;
+            }
+            if (!thrown) { EXPECT_EQ(r->error(), std::errc::io_error); }
+            EXPECT_EQ(undone, expected) << bad;
+          }
+        }
+    EXPECT_EQ(*co_await SagaOrchestrator<int>().run(3), 3); // no steps
+  });
+}
+
+TEST_F(StageStepTest, GroupsOfTasksThatEndAtOnceLaterAndElsewhere) {
+  run([&]() -> Task<void> {
+    for (int round = 0; round < 50; ++round) {
+      TaskGroup g;
+      EXPECT_TRUE((co_await g.join()).has_value()); // nobody
+      for (int i = 0; i < 12; ++i)
+        g.spawn([](int v) -> Task<Result<int>> {
+          if (v % 3 == 1) co_await sleep(0);
+          if (v % 3 == 2) co_await InAnotherThread{};
+          co_return v;
+        }(i));
+      g.spawn(Step<Result<int>>(Result<int>(12)));
+      const auto all = co_await g.join_all<int>();
+      EXPECT_EQ(all->size(), 13U);
+      for (int i = 0; i < 13; ++i) EXPECT_EQ((*all)[static_cast<size_t>(i)], i);
+    }
+    TaskGroup failing;
+    failing.spawn(Step<Result<void>>(Result<void>(unexpected(std::make_error_code(std::errc::io_error)))));
+    EXPECT_TRUE(failing.stop_token().stop_requested());
+    failing.spawn([]() -> Task<Result<void>> {
+      throw std::runtime_error("late");
+      co_return Result<void>{};
+    }());
+    EXPECT_EQ((co_await failing.join()).error(), std::errc::io_error) << "the first one";
   });
 }
 

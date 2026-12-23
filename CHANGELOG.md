@@ -69,10 +69,27 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 
   Also `chain()` of coroutines, `RudpSocket` (6 → 4 allocations there and back; the time is the same), `TcpStream::write_all()`
   and `read_exact()`, `DnsResolver` for numeric addresses, `accept()` and `zero_copy`.
-- **Changed interfaces**: `ITransport`, `ISubscription::recv()` and `IConnectionPool::acquire()` return a `Step`. Own
-  classes that return a `Task<...>` have to change the return type; the coroutine can stay as a function they call.
-  `step.await_ready()`, `co_await step` and `Task<T>(std::move(step))` work; `RetryAction`, `CircuitBreakerAction` and
-  `DlqAction` take the `ActionEnv` by reference, so it has to stay until they are done.
+- **Changed interfaces**: `ITransport`, `ISubscription::recv()`, `IConnectionHandler`, `ICheckpointStore`,
+  `IIdempotencyStore`, `ISessionStore` and the interfaces of `db/driver.hpp` return a `Step`, e.g. for each row of a result. In classes of yours, write `Step` where `Task` was in the return type: a coroutine can return one, and
+  a plain function can too, which then allocates nothing. `RetryAction`, `CircuitBreakerAction` and `DlqAction` take the
+  `ActionEnv` by reference, so it has to stay until they are done.
+- **Timers are exact to 1 µs instead of 1 ms.** They were rounded up to the next millisecond, so `sleep(1)` took 2 ms,
+  also with `set_busy_poll()`. `co_await sleep(250us)`, `register_timer(250us, f)`, `with_timeout(t, 250us)` and
+  `TickLoop::next_sleep()` take any duration. How late `sleep(1)` is, p50, on macOS: 1000 → 27 to 39 µs, and 1.5 µs with
+  `set_busy_poll()`; on Linux with `set_busy_poll()` 1000 → 1.3 µs. Without it that depends on the system.
+- macOS puts off the timeouts of `kevent()` by a quarter of their length and `sleep_for()` by up to a half. The reactor and
+  `MicroTicker` use timers that it may not put off (`ExactSleep` for threads of your own): 5 ms were late by 1.3 ms, now by
+  0.05. On Linux the threads of a `Dispatcher` have a timer slack of 1 ns.
+- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and 2 times instead of 5 if it is.
+  `compress()` and other asynchronous middlewares can be plain functions: `AsyncMiddleware` returns a `Step<bool>`.
+- `AcceptLoop`: a frame costs no allocation if its handler does not wait.
+- `SagaOrchestrator::run(input, env)` with an `ActionEnv` of yours allocates nothing (2 before) if no step waits, and makes
+  a saga usable as a stage. `run(input)` allocates once. `TaskGroup` needs no coroutine of its own for a task that ends
+  at once, and `InMemoryCheckpointStore` none at all.
+- `IIdempotencyStore::try_set_if_absent()` is gone: `set_if_absent()` can answer at once itself.
+- Fixed: with io_uring, a socket whose callback had been registered again from within a callback could stay open after
+  `close()`: the other side never learned of the end. The kernel refuses to end a poll while something happens to its file,
+  and that answer was ignored.
 - URLs, JSON strings, logs, HS256 tokens and OTLP batches are written in runs and without strings in between. macOS:
   `url_encode` 266 → 75 ns, `encode_jwt_hs256` 295 → 217 ns and 5 → 1 allocations, an OTLP batch of 512 spans 179 → 89 µs
   and 513 → 1 allocations.

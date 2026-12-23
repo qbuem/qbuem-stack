@@ -42,11 +42,11 @@ struct Fake final : IConnection {
   }
   ~Fake() override { --server.open; }
   [[nodiscard]] ConnectionState state() const noexcept override { return st; }
-  Task<Result<std::unique_ptr<IStatement>>> prepare(std::string_view) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
-  Task<Result<std::unique_ptr<IResultSet>>> query(std::string_view, std::span<const Value>) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
-  Task<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
-  Task<Result<void>> close() override { co_return Result<void>{}; }
-  Task<bool> ping() override {
+  Step<Result<std::unique_ptr<IStatement>>> prepare(std::string_view) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
+  Step<Result<std::unique_ptr<IResultSet>>> query(std::string_view, std::span<const Value>) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
+  Step<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel) override { co_return std::unexpected(std::make_error_code(std::errc::not_supported)); }
+  Step<Result<void>> close() override { co_return Result<void>{}; }
+  Step<bool> ping() override {
     ++server.pings;
     co_return server.alive.load();
   }

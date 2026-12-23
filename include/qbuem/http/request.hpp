@@ -234,20 +234,23 @@ public:
    *          @p name does not matter.
    */
   [[nodiscard]] std::string_view attribute(std::string_view name) const noexcept {
-    for (const auto &[n, v] : attributes_)
-      if (ascii_iequals(n, name)) return v;
+    for (size_t i = 0; i < attribute_count_; ++i)
+      if (ascii_iequals(attributes_[i].first, name)) return attributes_[i].second;
     return {};
   }
 
   /** @brief Set an attribute for the middlewares after this one and for the handler. */
   void set_attribute(std::string_view name, std::string_view value) const {
-    for (auto &[n, v] : attributes_) {
-      if (ascii_iequals(n, name)) {
-        v.assign(value);
+    for (size_t i = 0; i < attribute_count_; ++i) {
+      if (ascii_iequals(attributes_[i].first, name)) {
+        attributes_[i].second.assign(value);
         return;
       }
     }
-    attributes_.emplace_back(name, value);
+    if (attribute_count_ == attributes_.size()) attributes_.emplace_back();
+    auto &[n, v] = attributes_[attribute_count_++]; // with the memory of an earlier request
+    n.assign(name);
+    v.assign(value);
   }
 
   /** @brief Forget the request, for the next one to be parsed into this object. */
@@ -256,7 +259,10 @@ public:
     path_ = query_string_ = body_ = {};
     remote_addr_.clear();
     header_count_ = param_count_ = 0;
-    attributes_.clear();
+    if (attribute_count_ > kKeptAttributes) attributes_.clear();
+    for (size_t i = 0; i < std::min(attribute_count_, kKeptAttributes); ++i)
+      if (attributes_[i].second.capacity() > kKeptValue) attributes_[i].second = {};
+    attribute_count_ = 0;
     stream_ = nullptr;
     body_read_ = false;
   }
@@ -369,7 +375,10 @@ private:
   uint8_t param_count_ = 0;
 
   // Middlewares get a const Request, for they must not change what the client has sent.
+  static constexpr size_t kKeptAttributes = 8;
+  static constexpr size_t kKeptValue = 256;
   mutable std::vector<std::pair<std::string, std::string>> attributes_;
+  mutable size_t attribute_count_ = 0;
 };
 
 } // namespace qbuem

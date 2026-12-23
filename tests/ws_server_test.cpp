@@ -851,6 +851,13 @@ TEST_F(WsStrain, Chaos) {
   for (auto& t : clients) t.join();
   stop = true;
   meddler.join();
+  // All that have been made are there after this one, which was the last.
+  const int last = dial();
+  put(last, hello());
+  BlockingWsClient reader(last);
+  std::string head;
+  EXPECT_TRUE(reader.read_handshake(head));
+  ::close(last);
   for (int i = 0; i < 3000 && on_loop([&] { return server->connection_count(); }) != 0; ++i) std::this_thread::sleep_for(1ms);
   EXPECT_EQ(on_loop([&] { return server->connection_count(); }), 0U);
   EXPECT_EQ(on_loop([&] { return server->room_size("odd") + server->room_size("even"); }), 0U);

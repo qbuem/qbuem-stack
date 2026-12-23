@@ -66,7 +66,7 @@ using Middleware = std::function<bool(const Request &, Response &)>;
  * @endcode
  */
 using NextFn = UniqueFunction<Step<void>(), 32>;
-using AsyncMiddleware = std::function<Task<bool>(const Request &, Response &, NextFn)>;
+using AsyncMiddleware = std::function<Step<bool>(const Request &, Response &, NextFn)>;
 
 /** @brief Variant that stores either a synchronous or asynchronous middleware. */
 using AnyMiddleware = std::variant<Middleware, AsyncMiddleware>;

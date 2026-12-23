@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -114,7 +115,16 @@ struct TraceContext {
 
   /** @brief The header, e.g. `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`. */
   [[nodiscard]] std::string to_traceparent() const {
-    std::string s(kLength + 1, '-'); // one more for the NULs of to_chars()
+    std::array<char, kTraceparentSize> s; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    return std::string(to_traceparent(s));
+  }
+
+  /** @brief Size of the buffer for the other `to_traceparent()`: the header, and one byte more. */
+  static constexpr size_t kTraceparentSize = 56;
+
+  /** @brief The same into memory of yours. */
+  [[nodiscard]] std::string_view to_traceparent(std::span<char, kTraceparentSize> s) const noexcept {
+    s[2] = '-';
     s[0] = s[1] = '0';
     trace_id.to_chars(&s[3], 33);
     s[35] = '-';
@@ -122,8 +132,7 @@ struct TraceContext {
     s[52] = '-';
     s[53] = "0123456789abcdef"[flags >> 4];
     s[54] = "0123456789abcdef"[flags & 15];
-    s.resize(kLength);
-    return s;
+    return {s.data(), kLength};
   }
 
   /**

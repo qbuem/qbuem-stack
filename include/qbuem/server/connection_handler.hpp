@@ -39,6 +39,7 @@ namespace qbuem {
  *
  * `on_connect()`, then `on_frame()` for each frame in order, then `on_disconnect()`. The next one
  * is called when the one before has completed. To answer, use `co_await SendAll{fd, ...}`.
+ * They can be coroutines, or plain functions, which allocate nothing.
  */
 template <typename Frame>
 class IConnectionHandler {
@@ -46,13 +47,13 @@ public:
   virtual ~IConnectionHandler() = default;
 
   /// `fd` belongs to the AcceptLoop and is valid until `on_disconnect()` has completed.
-  virtual Task<void> on_connect(int fd, SocketAddr remote) = 0;
+  virtual Step<void> on_connect(int fd, SocketAddr remote) = 0;
 
   /// An error ends the connection. A frame may refer to the read buffer: it is valid until then.
-  virtual Task<Result<void>> on_frame(Frame frame) = 0;
+  virtual Step<Result<void>> on_frame(Frame frame) = 0;
 
   /// No error if the other side closed the connection between two frames.
-  virtual Task<void> on_disconnect(std::error_code ec) = 0;
+  virtual Step<void> on_disconnect(std::error_code ec) = 0;
 };
 
 /**

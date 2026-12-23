@@ -36,6 +36,7 @@
  * @{
  */
 
+#include <limits>
 #include <qbuem/common.hpp>
 #include <qbuem/core/unique_function.hpp>
 #include <algorithm>
@@ -161,6 +162,17 @@ public:
    */
   virtual Result<int> register_timer(int timeout_ms,
                                      EventCallback callback) = 0;
+
+  /**
+   * @brief The same with any duration. Never early.
+   *
+   * The reactors here are exact to 1 µs, plus what the system takes to wake the thread; see
+   * `set_busy_poll()` for that. The default, for others, rounds up to milliseconds.
+   */
+  virtual Result<int> register_timer(std::chrono::nanoseconds delay, EventCallback callback) {
+    const auto ms = std::clamp<int64_t>(std::chrono::ceil<std::chrono::milliseconds>(delay).count(), 0, std::numeric_limits<int>::max());
+    return register_timer(static_cast<int>(ms), std::move(callback));
+  }
 
   /**
    * @brief Stop watching a file descriptor for the specified event type.

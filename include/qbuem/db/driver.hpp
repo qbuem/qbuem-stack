@@ -110,7 +110,7 @@ public:
      * @returns The row, valid until the next call; `nullptr` after the last one, or if the query
      *          or the connection failed half-way: see `error()`.
      */
-    virtual Task<const IRow*> next() = 0;
+    virtual Step<const IRow*> next() = 0;
 
     /** @brief Why there are no more rows. No error if there were no more. */
     [[nodiscard]] virtual std::error_code error() const noexcept { return {}; }
@@ -139,11 +139,11 @@ public:
      * @param params Array of `db::Value` (created via BoundParams::span()).
      * @returns Async result stream.
      */
-    virtual Task<Result<std::unique_ptr<IResultSet>>>
+    virtual Step<Result<std::unique_ptr<IResultSet>>>
     execute(std::span<const Value> params = {}) = 0;
 
     /** @brief Executes without a result set (INSERT/UPDATE/DELETE). */
-    virtual Task<Result<uint64_t>>
+    virtual Step<Result<uint64_t>>
     execute_dml(std::span<const Value> params = {}) = 0;
 };
 
@@ -159,19 +159,19 @@ public:
     virtual ~ITransaction() = default;
 
     /** @brief Commits the transaction. */
-    virtual Task<Result<void>> commit() = 0;
+    virtual Step<Result<void>> commit() = 0;
 
     /** @brief Rolls back the transaction. */
-    virtual Task<Result<void>> rollback() = 0;
+    virtual Step<Result<void>> rollback() = 0;
 
     /** @brief Creates a savepoint. */
-    virtual Task<Result<void>> savepoint(std::string_view name) = 0;
+    virtual Step<Result<void>> savepoint(std::string_view name) = 0;
 
     /** @brief Rolls back to a savepoint. */
-    virtual Task<Result<void>> rollback_to(std::string_view name) = 0;
+    virtual Step<Result<void>> rollback_to(std::string_view name) = 0;
 
     /** @brief Executes a query directly within this transaction context. */
-    virtual Task<Result<uint64_t>>
+    virtual Step<Result<uint64_t>>
     execute(std::string_view sql, std::span<const Value> params = {}) = 0;
 };
 
@@ -193,7 +193,7 @@ public:
      * @brief Creates a Prepared Statement.
      * @param sql SQL string. Parameters use `$1`, `$2` ... or `?` placeholders.
      */
-    virtual Task<Result<std::unique_ptr<IStatement>>>
+    virtual Step<Result<std::unique_ptr<IStatement>>>
     prepare(std::string_view sql) = 0;
 
     /**
@@ -201,21 +201,21 @@ public:
      * @param sql SQL string.
      * @param params Binding parameters.
      */
-    virtual Task<Result<std::unique_ptr<IResultSet>>>
+    virtual Step<Result<std::unique_ptr<IResultSet>>>
     query(std::string_view sql, std::span<const Value> params = {}) = 0;
 
     /**
      * @brief Begins a transaction.
      * @param level Isolation level.
      */
-    virtual Task<Result<std::unique_ptr<ITransaction>>>
+    virtual Step<Result<std::unique_ptr<ITransaction>>>
     begin(IsolationLevel level = IsolationLevel::ReadCommitted) = 0;
 
     /** @brief Closes the connection (returns to pool). */
-    virtual Task<Result<void>> close() = 0;
+    virtual Step<Result<void>> close() = 0;
 
     /** @brief Ask the server whether it is still there. */
-    [[nodiscard]] virtual Task<bool> ping() = 0;
+    [[nodiscard]] virtual Step<bool> ping() = 0;
 
     /**
      * @brief What the database said about the last error of this connection, for a log.
@@ -297,7 +297,7 @@ public:
      * @param dsn Data Source Name (e.g. "postgresql://user:pass@host:5432/db").
      * @param config Pool configuration.
      */
-    virtual Task<Result<std::unique_ptr<IConnectionPool>>>
+    virtual Step<Result<std::unique_ptr<IConnectionPool>>>
     pool(std::string_view dsn, PoolConfig config = {}) = 0;
 
     /**

@@ -63,11 +63,11 @@ A codec finds messages in a stream of bytes, `AcceptLoop` does the rest:
 ```cpp
 class Shout : public IConnectionHandler<codec::Line> {
 public:
-  Task<void> on_connect(int fd, SocketAddr) override {
+  Step<void> on_connect(int fd, SocketAddr) override {
     fd_ = fd;
     co_return;
   }
-  Task<Result<void>> on_frame(codec::Line line) override {
+  Step<Result<void>> on_frame(codec::Line line) override {
     std::string answer(line.data);
     for (char &c : answer) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     answer += '\n';
@@ -75,7 +75,7 @@ public:
       co_return unexpected(std::make_error_code(std::errc::broken_pipe));
     co_return Result<void>{};
   }
-  Task<void> on_disconnect(std::error_code) override { co_return; }
+  Step<void> on_disconnect(std::error_code) override { co_return; }
 
 private:
   int fd_ = -1;

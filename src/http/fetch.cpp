@@ -474,7 +474,7 @@ FetchRequest &FetchRequest::header(std::string_view name, std::string_view value
 Task<Result<FetchResponse>> FetchRequest::send(std::stop_token stop) const {
   auto limit = data_->options.timeout;
   if (limit <= std::chrono::milliseconds(0)) limit = std::chrono::milliseconds::max();
-  return detail::give_up(detail::run(data_, pool_), limit, std::move(stop));
+  return detail::give_up(detail::run(data_, pool_), detail::in_nanoseconds(limit), std::move(stop));
 }
 
 } // namespace qbuem

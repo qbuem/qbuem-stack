@@ -248,13 +248,13 @@ public:
 
   bool await_suspend(std::coroutine_handle<> h) {
     using namespace std::chrono;
-    const auto left = ceil<milliseconds>(until_ - steady_clock::now()).count();
-    if (left <= 0) return false;
+    const nanoseconds left = until_ - steady_clock::now();
+    if (left.count() <= 0) return false;
     Reactor *r = Reactor::current();
     if (!Base::await_suspend(h)) return false;
     // What wakes this coroutine is run by this reactor, so not before it is back in its loop.
     if (r != nullptr) {
-      if (auto id = r->register_timer(static_cast<int>(std::min<int64_t>(left, 1 << 30)), [this](int) { expire(); }))
+      if (auto id = r->register_timer(left, [this](int) { expire(); }))
         timer_ = *id;
     }
     return true;

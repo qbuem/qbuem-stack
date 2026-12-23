@@ -20,6 +20,14 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// GCC's AddressSanitizer looks for room for each stack frame one by one: a call takes microseconds then.
+#ifdef __SANITIZE_ADDRESS__
+constexpr int kFewer = 10;
+#else
+constexpr int kFewer = 1;
+#endif
+
+
 struct Output {
   std::FILE *file = std::tmpfile();
   ~Output() { std::fclose(file); }
@@ -63,7 +71,7 @@ std::string unescape(std::string_view s) {
 
 TEST(LogText, Json) {
   std::mt19937 rng(1);
-  for (int round = 0; round < 20'000; ++round) {
+  for (int round = 0; round < 20'000 / kFewer; ++round) {
     std::string in(rng() % 30, ' ');
     for (char &c : in) c = static_cast<char>(rng() % (round % 2 == 0 ? 128 : 256));
     std::string out;
@@ -100,7 +108,7 @@ std::string one_by_one(std::string_view in, bool json) {
 TEST(LogText, RunsAreCopiedAsOneByOne) {
   std::mt19937 rng(2);
   const std::array<std::string_view, 9> pieces{"plain words", "\"", "\\", "\n", "\x7f", "é", "\xff", "한글", ""};
-  for (int round = 0; round < 20'000; ++round) {
+  for (int round = 0; round < 20'000 / kFewer; ++round) {
     std::string in;
     for (size_t n = rng() % 8; n-- > 0;) in += pieces[rng() % pieces.size()];
     std::string json = "before ";
@@ -284,13 +292,13 @@ TEST(TraceLogger, ManyThreadsAndLines) {
     std::vector<std::jthread> threads;
     for (int t = 0; t < 4; ++t)
       threads.emplace_back([&, t] {
-        for (int i = 0; i < 5000; ++i) l.logf(tracing::LogLevel::Trace, ctx, "{} {}\n", t, i);
+        for (int i = 0; i < 5000 / kFewer; ++i) l.logf(tracing::LogLevel::Trace, ctx, "{} {}\n", t, i);
       });
     threads.clear();
     EXPECT_EQ(l.dropped(), 0U);
   }
   const auto lines = out.lines();
-  EXPECT_EQ(lines.size(), 20'000U);
+  EXPECT_EQ(lines.size(), 20'000U / kFewer);
   std::vector<int> next(4, 0);
   for (const auto &line : lines) {
     const size_t at = line.find("Z] [TRACE] [" + ctx.to_traceparent() + "] [svc] ");

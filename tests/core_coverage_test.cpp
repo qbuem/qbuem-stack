@@ -207,7 +207,8 @@ TEST(CoreAwaiters, AsyncSleepReadyForNonPositiveTimeout) {
 
 TEST(CoreAwaiters, SleepFactoryProducesAwaiter) {
   AsyncSleep s = qbuem::sleep(25);
-  EXPECT_EQ(s.timeout_ms, 25);
+  EXPECT_EQ(s.time, std::chrono::milliseconds(25));
+  EXPECT_EQ(qbuem::sleep(std::chrono::microseconds(3)).time, std::chrono::microseconds(3));
 }
 
 TEST(CoreAwaiters, AsyncSleepReadyPathRunsInline) {
@@ -276,14 +277,14 @@ namespace {
 // interface delegates to get(); we keep it inherited to cover that default.
 class MemorySessionStore : public ISessionStore {
  public:
-  Task<Result<std::optional<std::string>>> get(
+  Step<Result<std::optional<std::string>>> get(
       std::string_view session_id) override {
     auto it = data_.find(std::string{session_id});
     if (it == data_.end()) co_return std::optional<std::string>{std::nullopt};
     co_return std::optional<std::string>{it->second};
   }
 
-  Task<Result<void>> set(std::string_view session_id, std::string value,
+  Step<Result<void>> set(std::string_view session_id, std::string value,
                          std::chrono::seconds ttl =
                              std::chrono::seconds{3600}) override {
     (void)ttl;
@@ -291,12 +292,12 @@ class MemorySessionStore : public ISessionStore {
     co_return Result<void>{};
   }
 
-  Task<Result<void>> del(std::string_view session_id) override {
+  Step<Result<void>> del(std::string_view session_id) override {
     data_.erase(std::string{session_id});  // deleting absent key is fine
     co_return Result<void>{};
   }
 
-  Task<Result<void>> touch(std::string_view session_id,
+  Step<Result<void>> touch(std::string_view session_id,
                            std::chrono::seconds ttl =
                                std::chrono::seconds{3600}) override {
     (void)ttl;

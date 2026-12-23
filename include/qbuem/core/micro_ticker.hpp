@@ -23,6 +23,7 @@
  */
 
 #include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/exact_sleep.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -52,26 +53,27 @@ public:
     Run(const Run &) = delete;
     Run &operator=(const Run &) = delete;
 
+    /// Sleep, but be awake `spin` before `deadline`. @returns False if stopped.
+    bool wait(std::chrono::steady_clock::time_point deadline, std::chrono::nanoseconds spin) const {
+      // In parts, so that stop() has an effect soon.
+      static constexpr std::chrono::milliseconds kMost{50};
+      for (;;) {
+        if (s_.stopped()) return false;
+        const auto left = deadline - spin - std::chrono::steady_clock::now();
+        if (left <= std::chrono::nanoseconds::zero()) break;
+        sleep_(std::min<std::chrono::nanoseconds>(left, kMost));
+      }
+      while (std::chrono::steady_clock::now() < deadline) {
+        if (s_.stopped()) return false;
+        cpu_pause();
+      }
+      return true;
+    }
+
   private:
     LoopSwitch &s_;
+    ExactSleep sleep_;
   };
-
-  /// Sleep, but be awake `spin` before `deadline`. @returns False if stopped.
-  bool wait(std::chrono::steady_clock::time_point deadline, std::chrono::nanoseconds spin) const {
-    // In parts, so that stop() has an effect soon.
-    static constexpr std::chrono::milliseconds kMost{50};
-    for (;;) {
-      if (stopped()) return false;
-      const auto left = deadline - spin - std::chrono::steady_clock::now();
-      if (left <= std::chrono::nanoseconds::zero()) break;
-      std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(left, kMost));
-    }
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (stopped()) return false;
-      cpu_pause();
-    }
-    return true;
-  }
 
 private:
   std::atomic<bool> stop_{false};
@@ -85,7 +87,7 @@ public:
   using Clock = std::chrono::steady_clock;
   using Duration = std::chrono::nanoseconds;
 
-  /** @param spin How long before a tick to stop sleeping. Linux wakes a thread some 50 µs late unless told otherwise. */
+  /** @param spin How long before a tick to stop sleeping: about what the system takes to wake a thread. */
   explicit MicroTicker(Duration interval, Duration spin = std::chrono::microseconds{60}) noexcept
       : interval_(std::max(interval, Duration{1})), spin_(spin) {}
 
@@ -94,7 +96,7 @@ public:
   void run(F &&callback) {
     const detail::LoopSwitch::Run running(switch_);
     auto deadline = Clock::now() + interval_;
-    for (uint64_t tick = 0; switch_.wait(deadline, spin_); ++tick) {
+    for (uint64_t tick = 0; running.wait(deadline, spin_); ++tick) {
       callback(tick);
       deadline += interval_;
       if (const auto now = Clock::now(); now > deadline) deadline = now + interval_;

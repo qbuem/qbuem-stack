@@ -51,7 +51,7 @@ class [[nodiscard]] GivingUp {
 public:
   using Value = typename OrError<T>::Type;
 
-  GivingUp(Task<T> task, std::chrono::milliseconds limit, std::stop_token stop)
+  GivingUp(Task<T> task, std::chrono::nanoseconds limit, std::stop_token stop)
       : task_(std::move(task)), limit_(limit), stop_(std::move(stop)) {}
   GivingUp(GivingUp &&) = default; // before it is awaited
   GivingUp &operator=(GivingUp &&) = delete;
@@ -62,7 +62,7 @@ public:
   bool await_ready() {
     if (task_.await_ready()) return true;
     if (stop_.stop_requested()) error_ = std::errc::operation_canceled;
-    else if (limit_ <= std::chrono::milliseconds(0)) error_ = std::errc::timed_out;
+    else if (limit_ <= std::chrono::nanoseconds(0)) error_ = std::errc::timed_out;
     if (error_) drop_task();
     return error_.has_value();
   }
@@ -70,9 +70,8 @@ public:
     reactor_ = Reactor::current();
     if (reactor_ != nullptr) {
       waiter_ = h;
-      if (limit_ != std::chrono::milliseconds::max()) {
-        const auto ms = static_cast<int>(std::min<int64_t>(limit_.count(), 1 << 30));
-        if (auto t = reactor_->register_timer(ms, [this](int) {
+      if (limit_ != std::chrono::nanoseconds::max()) {
+        if (auto t = reactor_->register_timer(limit_, [this](int) {
               timer_ = -1;
               give_up(std::errc::timed_out);
             }))
@@ -127,7 +126,7 @@ private:
   }
 
   Task<T> task_;
-  std::chrono::milliseconds limit_;
+  std::chrono::nanoseconds limit_;
   std::stop_token stop_;
   Reactor *reactor_ = nullptr;
   std::coroutine_handle<> waiter_;
@@ -154,8 +153,17 @@ auto to_task(A awaitable) {
     return [](A a) -> Task<Value> { co_return co_await a; }(std::move(awaitable));
   }
 }
+/// The longest there is instead of an overflow.
+template <typename Rep, typename Period>
+std::chrono::nanoseconds in_nanoseconds(std::chrono::duration<Rep, Period> d) noexcept {
+  using Ns = std::chrono::nanoseconds;
+  const std::chrono::duration<double> s(d);
+  if (s >= std::chrono::duration<double>(Ns::max())) return Ns::max();
+  if (s <= std::chrono::duration<double>(Ns::min())) return Ns::min();
+  return std::chrono::duration_cast<Ns>(d);
+}
 template <typename T>
-auto give_up(Task<T> task, std::chrono::milliseconds limit, std::stop_token stop) {
+auto give_up(Task<T> task, std::chrono::nanoseconds limit, std::stop_token stop) {
   return GivingUp<T>(std::move(task), limit, std::move(stop));
 }
 
@@ -169,15 +177,15 @@ auto give_up(Task<T> task, std::chrono::milliseconds limit, std::stop_token stop
  * wrapped in one. Needs a reactor in this thread; without one it waits as long as it takes. The
  * task has to stay on this thread.
  */
-template <typename A>
-[[nodiscard]] auto with_timeout(A task, std::chrono::milliseconds limit) {
-  return detail::give_up(detail::to_task(std::move(task)), limit, {});
+template <typename A, typename Rep, typename Period>
+[[nodiscard]] auto with_timeout(A task, std::chrono::duration<Rep, Period> limit) {
+  return detail::give_up(detail::to_task(std::move(task)), detail::in_nanoseconds(limit), {});
 }
 
 /** @brief Await `task` until `stop` is requested, from any thread: `errc::operation_canceled`. */
 template <typename A>
 [[nodiscard]] auto with_stop(A task, std::stop_token stop) {
-  return detail::give_up(detail::to_task(std::move(task)), std::chrono::milliseconds::max(), std::move(stop));
+  return detail::give_up(detail::to_task(std::move(task)), std::chrono::nanoseconds::max(), std::move(stop));
 }
 
 } // namespace qbuem

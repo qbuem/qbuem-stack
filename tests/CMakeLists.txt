@@ -67,6 +67,10 @@ add_executable(qbuem_stage_step_tests stage_step_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_stage_step_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_stage_step_tests COMMAND qbuem_stage_step_tests)
 
+add_executable(qbuem_small_things_tests small_things_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_small_things_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_small_things_tests COMMAND qbuem_small_things_tests)
+
 add_executable(qbuem_run_ahead_tests run_ahead_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_run_ahead_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_run_ahead_tests COMMAND qbuem_run_ahead_tests)

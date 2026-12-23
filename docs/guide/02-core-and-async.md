@@ -133,7 +133,7 @@ There and back takes some 5 to 20 µs, so it is not worth it for less than about
 
 | | For | Precision |
 | :-- | :-- | :-- |
-| `co_await sleep(ms)` | timeouts, polling | milliseconds, never early |
+| `co_await sleep(10)`, `sleep(250us)` | timeouts, polling | never early; late by what the system needs to wake a thread, or by 1 to 2 µs with `set_busy_poll()` |
 | `MicroTicker` | intervals below a millisecond; missed ticks are left out | µs, uses CPU while it waits for the last part |
 | `TickLoop` | simulation: every tick happens, late ones are caught up | the same with `run_pinned()` |
 | `TickScheduler` | several systems at different rates on a `TickLoop`, pause, slow motion, seeds | |

@@ -39,7 +39,7 @@
  * sched.add_system({.every = 2, .order = 10, .name = "aoi"},
  *                  [&](const qbuem::TickContext&) { broadcast_aoi(); });
  * // reactor coroutine:
- * for (;;) { sched.advance(); co_await qbuem::sleep(sched.next_sleep_ms()); }
+ * for (;;) { sched.advance(); co_await qbuem::sleep(sched.next_sleep()); }
  * @endcode
  *
  * @{
@@ -194,6 +194,8 @@ public:
   }
   void stop() noexcept { loop_.stop(); }
   [[nodiscard]] bool running() const noexcept { return loop_.running(); }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return loop_.next_sleep(); }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep(Clock::time_point now) const noexcept { return loop_.next_sleep(now); }
   [[nodiscard]] int next_sleep_ms() const noexcept { return loop_.next_sleep_ms(); }
   [[nodiscard]] int next_sleep_ms(Clock::time_point now) const noexcept {
     return loop_.next_sleep_ms(now);

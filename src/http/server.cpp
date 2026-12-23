@@ -1785,7 +1785,7 @@ Step<bool> App::Worker::run_chain(size_t index, const HandlerVariant *handler, M
         return without_result(run_chain(next, handler, x));
       });
       if (task.start()) return task.await_resume();
-      return [](Task<bool> mw, Message &m) -> Task<bool> {
+      return [](Step<bool> mw, Message &m) -> Task<bool> {
         try {
           co_return co_await mw;
         } catch (...) {

@@ -111,10 +111,17 @@ inline void compress_response(IBodyEncoder &encoder, const Request &req, Respons
  * @param min_size Shorter bodies are left alone.
  */
 [[nodiscard]] inline AsyncMiddleware compress(IBodyEncoder &encoder, size_t min_size = 256) {
-  return [&encoder, min_size](const Request &req, Response &res, NextFn next) -> Task<bool> {
-    co_await next();
+  return [&encoder, min_size](const Request &req, Response &res, NextFn next) -> Step<bool> {
+    auto rest = next();
+    if (!rest.start())
+      return [](Step<void> r, IBodyEncoder &e, const Request &rq, Response &rs, size_t least) -> Task<bool> {
+        co_await r;
+        compress_response(e, rq, rs, least);
+        co_return true;
+      }(std::move(rest), encoder, req, res, min_size);
+    rest.await_resume();
     compress_response(encoder, req, res, min_size);
-    co_return true;
+    return true;
   };
 }
 

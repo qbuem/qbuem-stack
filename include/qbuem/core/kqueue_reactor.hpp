@@ -35,6 +35,7 @@ private:
 
   int kq_ = -1;
   bool timeout_now_ = false; // a change failed: do not wait
+  uint64_t alarm_ = 0;       // when the timer in the kernel fires, 0: there is none
   std::vector<kevent64_s> changes_;
   std::array<kevent64_s, kMaxEvents> buffer_;
 };

@@ -6,10 +6,12 @@
  * @defgroup qbuem_timer TimerWheel
  * @ingroup qbuem_core
  *
- * Four levels of 256 slots with 1 ms, 256 ms, 65.5 s and 4.7 h per slot. A timer waits on the
+ * Four levels of 256 slots, of 1, 256, 65536 and 16.7 million units each. A timer waits on the
  * level that fits its delay and moves down when its slot comes up, so it fires in exactly the
- * millisecond it was scheduled for. Bitmaps of the occupied slots let the clock jump over
- * empty time.
+ * unit it was scheduled for. Bitmaps of the occupied slots let the clock jump over empty time.
+ *
+ * A unit is what its owner takes it for. The functions say milliseconds, which suits most; the
+ * reactors count in 1.024 µs.
  *
  * Not thread-safe: use a wheel from the thread that owns it.
  * @{
@@ -70,7 +72,7 @@ public:
     n.fn = std::move(fn);
     n.expiry = current_ms_ + delay_ms;
     if (delay_ms == 0) link(kDue, i);
-    else place(i);
+    else wake_at_ = std::min(wake_at_, place(i));
     return make_id(i);
   }
 
@@ -79,6 +81,7 @@ public:
     const auto i = static_cast<uint32_t>(id);
     if (!nodes_.used(i) || make_id(i) != id) return false;
     unlink(i);
+    if (heads_[nodes_[i].list] == kNil) wake_known_ = false; // it may have been the first
     const Callback released = std::move(nodes_[i].fn); // destroyed last: it may call back
     nodes_.free(i);
     return true;
@@ -93,7 +96,13 @@ public:
     size_t fired = run_firing(); // left over if a callback threw
     fired += fire(kDue);
     while (current_ms_ < target) {
-      current_ms_ = next_stop(target);
+      const uint64_t stop = wake_at();
+      if (stop > target) {
+        current_ms_ = target;
+        break;
+      }
+      current_ms_ = stop;
+      wake_known_ = false;
       for (size_t lv = LEVELS - 1; lv > 0; --lv) {
         const uint64_t mask = (uint64_t{1} << (8 * lv)) - 1;
         if ((current_ms_ & mask) == 0) cascade(lv, slot_at(current_ms_, lv));
@@ -128,7 +137,8 @@ public:
    */
   [[nodiscard]] uint64_t next_wakeup_ms() const noexcept {
     if (heads_[kDue] != kNil || heads_[kFiring] != kNil) return 0;
-    return next_slot_ms();
+    const uint64_t at = wake_at();
+    return at == kNever ? kNever : at - current_ms_;
   }
 
   /** @returns The id of the waiting timer stored at an index (the low 32 bits of its id), or `kInvalid`. */
@@ -152,6 +162,7 @@ private:
   using Pool = detail::Slab<Node>;
 
   static constexpr uint32_t kNil = Pool::kNone;
+  static constexpr uint64_t kNever = std::numeric_limits<uint64_t>::max();
   static constexpr size_t kDue = LEVELS * SLOTS_PER_LEVEL; // delay 0
   static constexpr size_t kFiring = kDue + 1;              // expired, about to run
 
@@ -192,14 +203,15 @@ private:
   }
 
   // Level and slot for the time that is left. A timer beyond the last level's range waits in
-  // its farthest slot and is placed again from there.
-  void place(uint32_t i) noexcept {
+  // its farthest slot and is placed again from there. Returns when the slot comes up.
+  uint64_t place(uint32_t i) noexcept {
     const uint64_t left = nodes_[i].expiry - current_ms_;
     size_t lv = 0;
     while (lv + 1 < LEVELS && left >= (uint64_t{1} << (8 * (lv + 1)))) ++lv;
     const uint64_t farthest = (uint64_t{255} << 24);
     const uint64_t at = left > farthest ? current_ms_ + farthest : nodes_[i].expiry;
     link(lv * SLOTS_PER_LEVEL + slot_at(at, lv), i);
+    return at >> (8 * lv) << (8 * lv);
   }
 
   // Slots from the current one to the next occupied one of a level: 1..256, or 0 if none is.
@@ -218,21 +230,19 @@ private:
     return 0;
   }
 
-  // Milliseconds to the next occupied slot of any level.
-  [[nodiscard]] uint64_t next_slot_ms() const noexcept {
-    uint64_t best = std::numeric_limits<uint64_t>::max();
+  // When the next occupied slot of any level comes up. Kept, since it is asked for all the time.
+  [[nodiscard]] uint64_t wake_at() const noexcept {
+    if (wake_known_) return wake_at_;
+    uint64_t best = kNever;
     for (size_t lv = 0; lv < LEVELS; ++lv) {
       const size_t d = distance(lv);
       if (d == 0) continue;
       const uint64_t at = ((current_ms_ >> (8 * lv)) + d) << (8 * lv);
-      if (at - current_ms_ < best) best = at - current_ms_;
+      best = std::min(best, at);
     }
+    wake_at_ = best;
+    wake_known_ = true;
     return best;
-  }
-
-  [[nodiscard]] uint64_t next_stop(uint64_t target) const noexcept {
-    const uint64_t wake = next_slot_ms();
-    return wake > target - current_ms_ ? target : current_ms_ + wake;
   }
 
   // Milliseconds to the first expiry in a list, UINT64_MAX if it is empty.
@@ -293,6 +303,8 @@ private:
   std::array<uint32_t, LEVELS * SLOTS_PER_LEVEL + 2> heads_;
   std::array<uint64_t, LEVELS * 4> bits_{};
   uint64_t current_ms_ = 0;
+  mutable uint64_t wake_at_ = kNever;
+  mutable bool wake_known_ = true;
 };
 
 /** @brief A wheel for `void()` callbacks. */
