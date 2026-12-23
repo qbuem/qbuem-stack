@@ -81,7 +81,7 @@ public:
     auto n = std::make_shared<Node>();
     n->name = name;
     n->workers = std::max<size_t>(workers, 1);
-    n->fn = to_full_action_fn<FnT, T, T>(std::move(fn));
+    n->fn = std::move(fn);
     n->in = std::make_shared<Channel>(chan_cap != 0 ? chan_cap : default_chan_cap_);
     shared_->nodes[std::move(name)] = std::move(n);
     return *this;
@@ -225,7 +225,7 @@ private:
     };
     std::string name;
     size_t workers = 1;
-    std::function<Task<Result<T>>(T, ActionEnv)> fn;
+    StageFn<T, T> fn;
     std::shared_ptr<Channel> in;
     std::vector<Next> next;
     bool is_sink = false;
@@ -259,20 +259,18 @@ private:
   static Task<void> worker(std::shared_ptr<Shared> sh, std::shared_ptr<Node> n, size_t number) {
     {
       const detail::OwnStop stop(sh->stop.get_token());
+      ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = sh->registry};
       while (auto item = co_await n->in->recv()) {
         if (sh->stop.stop_requested()) break;
-        Context ctx = item->ctx;
+        env.ctx = std::move(item->ctx);
         std::optional<Result<T>> result;
         try {
-          result.emplace(co_await n->fn(std::move(item->value), ActionEnv{.ctx = std::move(item->ctx),
-                                                                         .stop = stop.token(),
-                                                                         .worker_idx = number,
-                                                                         .registry = sh->registry}));
+          result.emplace(co_await n->fn(std::move(item->value), env));
         } catch (...) {
           result.emplace(unexpected(detail::error_of(std::current_exception())));
         }
         if (!*result) {
-          if (sh->on_error) sh->on_error(result->error(), ctx);
+          if (sh->on_error) sh->on_error(result->error(), env.ctx);
           continue;
         }
         T &value = **result;
@@ -280,10 +278,10 @@ private:
         Channel *last = n->is_sink ? sh->output.get() : nullptr;
         for (const auto &next : n->next) {
           if (next.when && !next.when(value)) continue;
-          if (last != nullptr) (void)co_await last->send(ContextualItem<T>{value, ctx});
+          if (last != nullptr) (void)co_await last->send(ContextualItem<T>{value, env.ctx});
           last = next.node->in.get();
         }
-        if (last != nullptr) (void)co_await last->send(ContextualItem<T>{std::move(value), std::move(ctx)});
+        if (last != nullptr) (void)co_await last->send(ContextualItem<T>{std::move(value), std::move(env.ctx)});
       }
     }
     if (n->running.fetch_sub(1, std::memory_order_acq_rel) == 1) {

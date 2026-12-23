@@ -1,3 +1,4 @@
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor_base.hpp>
 
 #include <algorithm>
@@ -21,8 +22,6 @@ std::atomic<int> g_in_handler{0};
 std::atomic<uint32_t> g_next_id{1};
 static_assert(std::atomic<ReactorBase *>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free,
               "used in a signal handler");
-
-thread_local const ReactorBase *t_polling = nullptr;
 
 constexpr size_t index_of(EventType type) noexcept { return type == EventType::Read ? 0 : 1; }
 
@@ -269,9 +268,10 @@ void ReactorBase::post(PostCallback fn) {
     const std::lock_guard lock(post_mutex_);
     posts_.push_back(std::move(fn));
   }
-  // One wake-up for everything that is posted until the loop looks. On the loop's own thread
-  // none: it looks before it waits.
-  if (!posted_.exchange(true, std::memory_order_acq_rel) && t_polling != this) wake();
+  // A loop that is awake looks at posted_ before it sleeps, so only one that sleeps needs the
+  // system call. It says that it sleeps and then looks; here it is the other way round, and all
+  // of that is sequentially consistent: one of the two sees the other.
+  if (!posted_.exchange(true, std::memory_order_seq_cst) && asleep_.load(std::memory_order_seq_cst)) wake();
 }
 
 int ReactorBase::run_posted() {
@@ -295,7 +295,7 @@ int ReactorBase::run_posted() {
 
 void ReactorBase::stop() {
   running_.store(false, std::memory_order_release);
-  interrupted_.store(true, std::memory_order_release);
+  interrupted_.store(true, std::memory_order_seq_cst);
   wake();
 }
 
@@ -390,17 +390,77 @@ int64_t ReactorBase::wait_time(int timeout_ms) const noexcept {
   return ns;
 }
 
+void ReactorBase::add_poller(Poller *p) noexcept {
+  p->before_ = nullptr;
+  p->next_ = pollers_;
+  if (pollers_ != nullptr) pollers_->before_ = p;
+  pollers_ = p;
+}
+
+void ReactorBase::remove_poller(Poller *p) noexcept {
+  (p->before_ != nullptr ? p->before_->next_ : pollers_) = p->next_;
+  if (p->next_ != nullptr) p->next_->before_ = p->before_;
+}
+
+void ReactorBase::look_around() {
+  for (Poller *p = pollers_; p != nullptr;) {
+    Poller *const next = p->next_;
+    if (p->look()) remove_poller(p);
+    p = next;
+  }
+}
+
+/// Look again and again instead of sleeping, but not longer than `ns`.
+int ReactorBase::busy_poll(int64_t ns) {
+  int64_t left = busy_poll_ns_.load(std::memory_order_relaxed);
+  if (ns > 0) left = std::min(left, ns);
+  const uint64_t end = now_ns() + static_cast<uint64_t>(left);
+  do {
+    if (const int failed = wait(0); failed != 0 || event_count_ != 0 || !injected_.empty()) return failed;
+    // Asking the kernel takes some hundred nanoseconds, looking at memory almost nothing.
+    for (int i = 0; i < 32; ++i) {
+      look_around();
+      if (has_work()) return 0;
+      cpu_pause();
+    }
+  } while (now_ns() < end);
+  return 0;
+}
+
+int ReactorBase::wait_for_work(int timeout_ms) {
+  const auto time_left = [&] { return has_work() ? 0 : wait_time(timeout_ms); };
+  look_around();
+  int64_t ns = time_left();
+  if (ns != 0 && busy_poll_ns_.load(std::memory_order_relaxed) > 0) {
+    // What it has found comes first, the kernel has only just been asked.
+    if (const int failed = busy_poll(ns); failed != 0 || event_count_ != 0 || !injected_.empty() || has_work()) return failed;
+    ns = time_left();
+    if (timeout_ms > 0 && ns != 0) // part of it is over
+      ns = std::max<int64_t>(ns - busy_poll_ns_.load(std::memory_order_relaxed), 0);
+  }
+  if (ns == 0) return wait(0);
+  if (pollers_ != nullptr) {
+    while (Poller *const p = pollers_) {
+      remove_poller(p);
+      p->before_sleep();
+    }
+    ns = std::min<uint64_t>(static_cast<uint64_t>(ns), static_cast<uint64_t>(time_left())); // -1 is the longest
+  }
+  asleep_.store(true, std::memory_order_seq_cst);
+  const int failed = wait(has_work() ? 0 : ns);
+  asleep_.store(false, std::memory_order_relaxed);
+  return failed;
+}
+
 Result<int> ReactorBase::poll(int timeout_ms) {
   if (polling_) return error(std::errc::resource_deadlock_would_occur);
   struct Polling {
     ReactorBase &r;
-    const ReactorBase *previous = std::exchange(t_polling, &r);
     explicit Polling(ReactorBase &reactor) : r(reactor) { r.polling_ = true; }
     Polling(const Polling &) = delete;
     Polling &operator=(const Polling &) = delete;
     ~Polling() {
       r.polling_ = false;
-      t_polling = previous;
     }
   } const guard(*this);
 
@@ -410,15 +470,13 @@ Result<int> ReactorBase::poll(int timeout_ms) {
     // Events are left over if a callback threw: the kernel will not report them again.
     if (event_next_ == event_count_) {
       event_next_ = event_count_ = 0;
-      const bool now = interrupted_.load(std::memory_order_acquire);
-      const int64_t ns = now ? 0 : wait_time(timeout_ms);
       if (!injected_.empty()) {
         const size_t k = std::min(injected_.size(), kMaxEvents);
         std::copy_n(injected_.begin(), k, events_.begin());
         injected_.erase(injected_.begin(), injected_.begin() + static_cast<std::ptrdiff_t>(k));
         event_count_ = k;
       } else {
-        failed = wait(ns);
+        failed = wait_for_work(timeout_ms);
         if (failed != 0 && failed != EINTR)
           return std::unexpected(std::error_code(failed, std::system_category()));
       }

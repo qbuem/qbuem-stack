@@ -148,18 +148,18 @@ private:
 template <typename In, typename Out>
 class CircuitBreakerAction {
 public:
-  using InnerFn = std::function<Task<Result<Out>>(In, ActionEnv)>;
+  using InnerFn = StageFn<In, Out>;
 
   template <typename FnT>
     requires ActionFn<FnT, In, Out>
   CircuitBreakerAction(std::shared_ptr<CircuitBreaker> cb, FnT fn)
-      : cb_(std::move(cb)), fn_(to_full_action_fn<FnT, In, Out>(std::move(fn))) {}
+      : cb_(std::move(cb)), fn_(std::move(fn)) {}
 
   Task<Result<Out>> operator()(In item, ActionEnv env) {
     if (!cb_->allow_request()) co_return unexpected(std::make_error_code(std::errc::connection_refused));
     std::optional<Result<Out>> result;
     try {
-      result.emplace(co_await fn_(std::move(item), std::move(env)));
+      result.emplace(co_await fn_(std::move(item), env));
     } catch (...) {
       cb_->record_failure();
       throw;

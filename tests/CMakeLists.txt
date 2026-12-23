@@ -58,6 +58,10 @@ add_executable(qbuem_connection_pool_tests connection_pool_test.cpp ${QBUEM_TLS_
 target_link_libraries(qbuem_connection_pool_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_connection_pool_tests COMMAND qbuem_connection_pool_tests)
 
+add_executable(qbuem_stage_fn_tests stage_fn_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_stage_fn_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_stage_fn_tests COMMAND qbuem_stage_fn_tests)
+
 add_executable(qbuem_cancel_tests cancel_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_cancel_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_cancel_tests COMMAND qbuem_cancel_tests)

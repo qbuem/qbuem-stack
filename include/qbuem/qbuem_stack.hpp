@@ -469,6 +469,9 @@ public:
    */
   void stop(int drain_timeout_ms = 5000);
 
+  /// `Reactor::set_busy_poll()` for all threads: lower latency for CPUs that are always busy.
+  void set_busy_poll(std::chrono::nanoseconds limit) noexcept { dispatcher_.set_busy_poll(limit); }
+
   // ── Internal atomic counters (updated by reactor threads) ────────────────
   // Placed on separate 64-byte cache lines to prevent false sharing across cores.
   static constexpr size_t kCacheLine = 64;

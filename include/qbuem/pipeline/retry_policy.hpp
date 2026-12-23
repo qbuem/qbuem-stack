@@ -67,7 +67,7 @@ template <typename In, typename Out>
 class RetryAction {
 public:
     /** @brief Inner action function type. */
-    using InnerFn = std::function<Task<Result<Out>>(In, ActionEnv)>;
+    using InnerFn = StageFn<In, Out>;
 
     /**
      * @brief Constructs a RetryAction.
@@ -77,7 +77,7 @@ public:
     template <typename FnT>
       requires ActionFn<FnT, In, Out>
     RetryAction(FnT fn, RetryConfig cfg = {})
-        : fn_(to_full_action_fn<FnT, In, Out>(std::move(fn))), cfg_(std::move(cfg)) {}
+        : fn_(std::move(fn)), cfg_(std::move(cfg)) {}
 
     /**
      * @brief Executes the action with retry logic.

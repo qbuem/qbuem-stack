@@ -223,30 +223,35 @@ Task<void> send_some(Channel &c, uint64_t from, uint64_t n, std::atomic<int> &do
 } // namespace
 
 TEST_P(SHMWaiting, WakesQuickly) {
+  using Clock = std::chrono::steady_clock;
   const Name name;
   auto c = made(name, 4);
   auto peer = opened(name);
-  std::atomic<uint64_t> sum{0};
-  std::atomic<int> bad{0};
-  std::atomic<int> done{0};
+  // The receiver takes the time. If this thread were to spin until then it might occupy the very
+  // CPU on which the receiver is to run.
+  std::vector<Clock::time_point> arrived;
+  std::atomic<bool> done{false};
   Loop loop(1, kind);
-  loop.d.spawn(receive_all(*c, sum, bad, done));
-  std::vector<double> us;
-  for (uint64_t i = 1; i <= 50; ++i) {
+  loop.d.spawn([](Channel &ch, std::vector<Clock::time_point> &times, std::atomic<bool> &d) -> Task<void> {
+    while (auto v = co_await ch.recv()) times.push_back((*v)->good() ? Clock::now() : Clock::time_point{});
+    d = true;
+  }(*c, arrived, done));
+  std::vector<Clock::time_point> sent;
+  for (uint64_t i = 0; i < 50; ++i) {
     std::this_thread::sleep_for(2ms); // so that it sleeps
-    const uint64_t before = sum;
-    const auto t = std::chrono::steady_clock::now();
+    sent.push_back(Clock::now());
     ASSERT_TRUE(peer->try_send(Msg::make(0, i)));
-    while (sum == before) std::this_thread::yield();
-    us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count());
   }
+  peer->close();
+  ASSERT_TRUE(eventually([&] { return done.load(); }));
+  ASSERT_EQ(arrived.size(), sent.size());
+  std::vector<double> us;
+  for (size_t i = 0; i < sent.size(); ++i)
+    us.push_back(std::chrono::duration<double, std::micro>(arrived[i] - sent[i]).count());
   std::ranges::sort(us);
   RecordProperty("median_us", std::to_string(us[25]));
+  EXPECT_GE(us[0], 0);
   EXPECT_LT(us[25], 900.0); // not found by looking every millisecond or second
-  peer->close();
-  EXPECT_TRUE(eventually([&] { return done == 1; }));
-  EXPECT_EQ(sum, 50U * 51 / 2);
-  EXPECT_EQ(bad, 0);
 }
 
 TEST_P(SHMWaiting, ManySendersAndReceivers) {
@@ -267,6 +272,49 @@ TEST_P(SHMWaiting, ManySendersAndReceivers) {
   ASSERT_TRUE(eventually([&] { return received == 6; }));
   EXPECT_EQ(sum, 6 * (kEach * (kEach + 1) / 2));
   EXPECT_EQ(bad, 0);
+}
+
+TEST_P(SHMWaiting, ReactorsThatLookAroundBeforeTheySleep) {
+  const Name name;
+  auto a = made(name, 4);
+  auto b = opened(name);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> received{0};
+  std::atomic<int> sent{0};
+  constexpr uint64_t kEach = 3000;
+  Loop busy(2, kind);
+  Loop lazy(2, kind);
+  busy.d.set_busy_poll(20us);
+  for (int i = 0; i < 6; ++i) (i % 2 ? busy : lazy).d.spawn(receive_all(i % 2 ? *a : *b, sum, bad, received));
+  for (uint64_t i = 0; i < 6; ++i) (i % 2 ? lazy : busy).d.spawn(send_some(i % 2 ? *a : *b, i, kEach, sent));
+  ASSERT_TRUE(eventually([&] { return sent == 6; }));
+  a->close();
+  ASSERT_TRUE(eventually([&] { return received == 6; }));
+  EXPECT_EQ(sum, 6 * (kEach * (kEach + 1) / 2));
+  EXPECT_EQ(bad, 0);
+}
+
+TEST_P(SHMWaiting, DestroyedInEveryStageOfWaiting) {
+  const Name name;
+  auto c = made(name, 4);
+  const auto r = make_reactor(kind);
+  Reactor::set_current(r.get());
+  const auto wait_once = [](Channel &ch) -> Task<void> { (void)co_await ch.recv(); };
+  for (const int polls : {0, 1, 2}) {
+    for (const bool message : {false, true}) {
+      auto t = std::make_unique<Task<void>>(wait_once(*c));
+      t->handle.resume();
+      if (polls == 1) (void)r->poll(0); // still being asked
+      if (polls == 2) (void)r->poll(1); // asleep
+      if (message) (void)c->try_send(Msg::make(0, 1));
+      t.reset();
+      (void)r->poll(0);
+      if (message) EXPECT_TRUE(c->try_recv()) << polls;
+      EXPECT_FALSE(c->try_recv());
+    }
+  }
+  Reactor::set_current(nullptr);
 }
 
 TEST_P(SHMWaiting, CloseEndsAllWaiting) {

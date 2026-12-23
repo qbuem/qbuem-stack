@@ -235,7 +235,7 @@ template <typename In, typename Out>
 class DlqAction {
 public:
     /** @brief Inner action function type. */
-    using InnerFn = std::function<Task<Result<Out>>(In, ActionEnv)>;
+    using InnerFn = StageFn<In, Out>;
 
     /**
      * @brief Creates a DlqAction.
@@ -248,7 +248,7 @@ public:
     DlqAction(FnT fn,
               std::shared_ptr<DeadLetterQueue<In>> dlq,
               size_t max_attempts = 3)
-        : fn_(to_full_action_fn<FnT, In, Out>(std::move(fn)))
+        : fn_(std::move(fn))
         , dlq_(std::move(dlq))
         , max_attempts_(max_attempts) {}
 

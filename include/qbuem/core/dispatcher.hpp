@@ -98,6 +98,11 @@ public:
    */
   void stop();
 
+  /// `Reactor::set_busy_poll()` for all threads.
+  void set_busy_poll(std::chrono::nanoseconds limit) noexcept {
+    for (auto &r : reactors_) r->set_busy_poll(limit);
+  }
+
   /**
    * @brief Register an incoming fd with a worker Reactor.
    *

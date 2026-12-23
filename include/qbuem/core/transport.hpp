@@ -94,7 +94,7 @@ public:
    *
    * @returns `"h2"` (HTTP/2), `"http/1.1"` (HTTP/1.1), or `""` (no negotiation).
    */
-  virtual std::string_view negotiated_protocol() const noexcept { return ""; }
+  [[nodiscard]] virtual std::string_view negotiated_protocol() const noexcept { return ""; }
 
   /**
    * @brief Return the peer X.509 certificate fingerprint (optional).
@@ -102,7 +102,7 @@ public:
    * Used for client authentication in mTLS environments.
    * Returns an empty string if not supported.
    */
-  virtual std::string_view peer_certificate_fingerprint() const noexcept {
+  [[nodiscard]] virtual std::string_view peer_certificate_fingerprint() const noexcept {
     return "";
   }
 };

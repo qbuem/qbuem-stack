@@ -133,7 +133,7 @@ struct ScatterGatherConfig {
 template <typename In, typename SubIn, typename SubOut, typename Out>
 struct ScatterGatherState : detail::StageState<In, Out> {
   std::function<std::vector<SubIn>(In)> scatter;
-  std::function<Task<Result<SubOut>>(SubIn, ActionEnv)> process;
+  StageFn<SubIn, SubOut> process;
   std::function<Out(In, std::vector<SubOut>)> gather;
   ScatterGatherConfig cfg;
 };
@@ -160,7 +160,7 @@ public:
       : Handle(std::make_shared<State>()) {
     State &st = *this->state_;
     st.scatter = std::move(scatter);
-    st.process = to_full_action_fn<FnT, SubIn, SubOut>(std::move(process));
+    st.process = std::move(process);
     st.gather = std::move(gather);
     st.cfg = std::move(cfg);
     st.cfg.max_parallel = std::max<size_t>(st.cfg.max_parallel, 1);

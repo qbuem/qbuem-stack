@@ -238,6 +238,47 @@ public:
    */
   virtual void post(PostCallback fn) = 0;
 
+  /**
+   * @brief How long to look for work again and again before the thread goes to sleep. Default: not at all.
+   *
+   * To wake a sleeping thread takes the system several to some hundred microseconds. A reactor that
+   * is still looking finds a post(), a message or a packet within about one. The price is a CPU
+   * that is busy for this long each time there is nothing to do, or always, if the limit is
+   * longer than the pauses between the work. With more such threads than CPUs all get slower.
+   *
+   * @note Thread-safe, also while the loop runs.
+   */
+  virtual void set_busy_poll(std::chrono::nanoseconds limit) noexcept = 0;
+
+  /**
+   * @brief Something that waits for a change of memory, of which the kernel knows nothing.
+   *
+   * While the reactor is awake it looks by itself. Whoever makes the change needs a system call
+   * only once the reactor has gone to sleep. All of this happens on the thread of the reactor.
+   */
+  class Poller {
+  public:
+    Poller() = default;
+    Poller(const Poller &) = delete;
+    Poller &operator=(const Poller &) = delete;
+    /// @returns true if it has found what it waits for: it is not asked again. It must not resume
+    ///          a coroutine but `post()` that.
+    virtual bool look() = 0;
+    /// The reactor is about to sleep and will not ask again: arrange to be woken.
+    virtual void before_sleep() = 0;
+
+  protected:
+    ~Poller() = default;
+
+  private:
+    friend class ReactorBase;
+    Poller *next_ = nullptr;
+    Poller *before_ = nullptr;
+  };
+  virtual void add_poller(Poller *p) noexcept = 0;
+  /// Only while it is still being asked.
+  virtual void remove_poller(Poller *p) noexcept = 0;
+
   /** @brief `post()` for threads that do not know whether the reactor still exists. */
   class Link {
   public:

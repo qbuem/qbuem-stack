@@ -54,7 +54,7 @@ class DynamicPipeline {
 
 public:
   using Config = DynamicPipelineConfig;
-  using StageFn = std::function<Task<Result<T>>(T, ActionEnv)>;
+  using StageFn = qbuem::StageFn<T, T>;
 
   explicit DynamicPipeline(Config cfg = {}) : shared_(std::make_shared<Shared>(std::move(cfg))) {}
   DynamicPipeline(const DynamicPipeline &) = delete;
@@ -79,7 +79,7 @@ public:
     stage->name = std::move(name);
     stage->workers = std::max<size_t>(workers != 0 ? workers : cfg.default_workers, 1);
     stage->in = std::make_shared<Channel>(chan_cap != 0 ? chan_cap : cfg.default_channel_cap);
-    auto full = std::make_shared<const StageFn>(to_full_action_fn<FnT, T, T>(std::move(fn)));
+    auto full = std::make_shared<const StageFn>(std::move(fn));
     auto to_stage = std::make_shared<Sender>(stage->in);
 
     const std::lock_guard lock(shared_->mu);
@@ -120,7 +120,7 @@ public:
   template <typename FnT>
     requires ActionFn<FnT, T, T>
   bool hot_swap(std::string_view name, FnT new_fn) {
-    auto fn = std::make_shared<const StageFn>(to_full_action_fn<FnT, T, T>(std::move(new_fn)));
+    auto fn = std::make_shared<const StageFn>(std::move(new_fn));
     return change(name, [&](Plan &p) { p.fn = std::move(fn); });
   }
 
@@ -282,6 +282,7 @@ private:
     const Config &cfg = sh->cfg;
     const detail::OwnStop stop(sh->stop.get_token());
     ServiceRegistry *registry = cfg.registry != nullptr ? cfg.registry : &global_registry();
+    ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = registry};
     Plan plan;
     uint64_t version = 0;
     for (;;) {
@@ -300,18 +301,15 @@ private:
         (void)co_await plan.next->channel->send(std::move(*item));
         continue;
       }
-      Context ctx = item->ctx;
+      env.ctx = std::move(item->ctx);
       std::optional<Result<T>> result;
       try {
-        result.emplace(co_await (*plan.fn)(std::move(item->value), ActionEnv{.ctx = std::move(item->ctx),
-                                                                            .stop = stop.token(),
-                                                                            .worker_idx = number,
-                                                                            .registry = registry}));
+        result.emplace(co_await (*plan.fn)(std::move(item->value), env));
       } catch (...) {
         result.emplace(unexpected(detail::error_of(std::current_exception())));
       }
-      if (*result) (void)co_await plan.next->channel->send(ContextualItem<T>{std::move(**result), std::move(ctx)});
-      else if (cfg.on_error) cfg.on_error(result->error(), ctx);
+      if (*result) (void)co_await plan.next->channel->send(ContextualItem<T>{std::move(**result), std::move(env.ctx)});
+      else if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
     }
     plan = {};
     if (stage->running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage->change([](Plan &p) { p.next.reset(); });

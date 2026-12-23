@@ -59,9 +59,7 @@ namespace detail {
 
 template <typename In, typename Out>
 struct ActionState : StageState<In, Out> {
-  using Fn = std::function<Task<Result<Out>>(In, ActionEnv)>;
-
-  Fn fn;
+  StageFn<In, Out> fn;
   ActionConfig cfg;
   std::optional<ErrorBudgetTracker> slo;
   Dispatcher *dispatcher = nullptr;
@@ -131,6 +129,8 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
   const bool timed = cfg.observer != nullptr || st->slo.has_value();
   ServiceRegistry *registry = cfg.registry != nullptr ? cfg.registry : &global_registry();
 
+  ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = registry};
+
   while (auto item = co_await st->in->recv()) {
     if (st->stop.stop_requested()) break;
     const size_t wanted = st->wanted.load(std::memory_order_relaxed);
@@ -146,13 +146,10 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     if (cfg.observer) cfg.observer->on_item_start(cfg.name, id);
     const auto began = timed ? Clock::now() : Clock::time_point{};
 
-    Context ctx = item->ctx;
+    env.ctx = std::move(item->ctx);
     std::optional<Result<Out>> result;
     try {
-      result.emplace(co_await st->fn(std::move(item->value), ActionEnv{.ctx = std::move(item->ctx),
-                                                                      .stop = stop.token(),
-                                                                      .worker_idx = number,
-                                                                      .registry = registry}));
+      result.emplace(co_await st->fn(std::move(item->value), env));
     } catch (...) {
       result.emplace(unexpected(error_of(std::current_exception())));
     }
@@ -170,10 +167,10 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
       }
     }
     if (!*result) {
-      if (cfg.on_error) cfg.on_error(result->error(), ctx);
+      if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
     } else if (st->out) {
       // An error means that nobody wants results any more.
-      if (!co_await st->out->send(ContextualItem<Out>{std::move(**result), std::move(ctx)})) st->in->close();
+      if (!co_await st->out->send(ContextualItem<Out>{std::move(**result), std::move(env.ctx)})) st->in->close();
     }
 
     const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
@@ -196,8 +193,8 @@ public:
   using Config = ActionConfig;
 
   /**
-   * @param fn `Task<Result<Out>>(In)`, with a `std::stop_token` or an `ActionEnv` as second
-   *           argument if it likes. Several workers call it at the same time.
+   * @param fn `Out(In)`, `Result<Out>(In)` or, if it waits for something, `Task<Result<Out>>(In)`,
+   *           with a `std::stop_token` or an `ActionEnv` as second argument if it likes. Several workers call it at the same time.
    */
   template <typename FnT>
     requires ActionFn<FnT, In, Out>
@@ -209,7 +206,7 @@ public:
   Action(FnT fn, Config cfg, std::shared_ptr<AsyncChannel<ContextualItem<In>>> in)
       : Handle(std::make_shared<State>()) {
     State &st = *this->state_;
-    st.fn = to_full_action_fn<FnT, In, Out>(std::move(fn));
+    st.fn = std::move(fn);
     st.cfg = std::move(cfg);
     st.cfg.min_workers = std::max<size_t>(st.cfg.min_workers, 1);
     if (st.cfg.slo) st.slo.emplace(*st.cfg.slo, st.cfg.name);

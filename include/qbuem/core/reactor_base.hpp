@@ -47,6 +47,9 @@ public:
   Result<int> poll(int timeout_ms) final;
   void post(PostCallback fn) final;
   void stop() final;
+  void add_poller(Poller *p) noexcept final;
+  void remove_poller(Poller *p) noexcept final;
+  void set_busy_poll(std::chrono::nanoseconds limit) noexcept final { busy_poll_ns_.store(limit.count(), std::memory_order_relaxed); }
   [[nodiscard]] bool is_running() const final;
 
 protected:
@@ -150,6 +153,12 @@ private:
   int run_timers();
   [[nodiscard]] uint64_t now_ns() const noexcept;
   [[nodiscard]] int64_t wait_time(int timeout_ms) const noexcept;
+  int wait_for_work(int timeout_ms);
+  int busy_poll(int64_t ns);
+  void look_around();
+  [[nodiscard]] bool has_work() const noexcept {
+    return posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
+  }
 
   const bool keeps_interest_;
   const uint32_t id_; // of the reactor, in tickets
@@ -157,6 +166,8 @@ private:
   std::atomic<bool> running_{true};
   std::atomic<bool> posted_{false};      // something is in posts_, and the loop knows
   std::atomic<bool> interrupted_{false}; // stop() or a signal: return from poll()
+  std::atomic<bool> asleep_{false};      // in wait(), or about to be: post() has to wake it
+  std::atomic<int64_t> busy_poll_ns_{0};
   std::atomic<uint64_t> pending_signals_{0};
 
   std::vector<std::unique_ptr<Chunk>> watches_; // by fd
@@ -166,6 +177,7 @@ private:
   size_t event_count_ = 0;
   size_t event_next_ = 0;
   std::vector<Event> injected_;
+  Poller *pollers_ = nullptr;
 
   std::mutex post_mutex_;
   std::vector<PostCallback> posts_;

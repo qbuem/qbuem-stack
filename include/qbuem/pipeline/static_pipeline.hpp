@@ -334,7 +334,13 @@ public:
     return std::move(*this).with_sink(std::move(sink), std::move(on_error));
   }
 
-  /// Another stage. See Action for `fn` and `cfg`.
+  /// Another stage. See Action for `fn` and `cfg`, and chain() for several functions in one stage.
+  template <typename FnT>
+    requires ActionFn<FnT, CurOut, stage_out_t<FnT, CurOut>>
+  auto add(FnT fn, ActionConfig cfg = {}) {
+    return add<stage_out_t<FnT, CurOut>, FnT>(std::move(fn), std::move(cfg));
+  }
+  /// The same, with the type of the results.
   template <typename NextOut, typename FnT>
     requires ActionFn<FnT, CurOut, NextOut>
   PipelineBuilder<OrigIn, NextOut> add(FnT fn, ActionConfig cfg = {}) {

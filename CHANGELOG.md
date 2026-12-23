@@ -16,6 +16,22 @@ Nearly every module was checked against what its documentation promised, and muc
 wake-ups, wrong results, and features that were not connected to anything. They were repaired or written anew, which
 was not possible without changing interfaces. Numbers: [docs/performance.md](docs/performance.md).
 
+### Latency between threads, processes and stages
+
+- `set_busy_poll(limit)` of `App`, `Dispatcher` and `Reactor`: look for work for so long before the thread sleeps. Off
+  by default, because it occupies a CPU. `SHMChannel`, there and back after 2 ms without a message, Linux epoll:
+  p50 28 → 0.5 µs, p99 213 → 5 µs.
+- `post()` to another thread makes a system call only if that thread is asleep.
+- A receiver of an `SHMChannel` is woken through the FIFO only if its reactor sleeps. While that is awake it looks at the
+  ring itself.
+- The function of a stage may be a plain one, `Out(In)` or `Result<Out>(In)`: nothing is allocated for it.
+- `chain(f, g, h)` makes one stage of several functions, without channels in between. Four steps on one thread: 32 ns per
+  item instead of 163 as four stages of coroutines (macOS).
+- `PipelineBuilder::add(f)` finds out the type of the results by itself.
+- `Reactor` has new pure virtual functions: `set_busy_poll()`, `add_poller()` and `remove_poller()`. Own reactors should
+  derive from `ReactorBase`.
+- `bench/bench_latency` measures all of this.
+
 ### Upgrading from 2.x
 
 **HTTP and server**

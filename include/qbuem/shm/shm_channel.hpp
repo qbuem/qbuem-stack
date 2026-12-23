@@ -10,8 +10,9 @@
  * each message goes to one receiver. While messages are there, no system call is made and nothing
  * is copied but the message itself, into the ring.
  *
- * Whoever has to wait sleeps in its reactor, and is woken by a byte in a FIFO (a named pipe).
- * That is a system call on both sides, but only when somebody does sleep.
+ * Whoever has to wait lets its reactor look at the ring. Only when the reactor has nothing else to
+ * do and goes to sleep must it be woken, by a byte in a FIFO (a named pipe): a system call on both
+ * sides. With `Reactor::set_busy_poll()` that happens rarely or never.
  *
  * @code
  * // One process
@@ -429,7 +430,7 @@ public:
         for (Sleeper *w : local->sleepers) {
           if (w->id != id) continue;
           l.unlock(); // it can only go away on this thread
-          w->look();
+          w->look_and_wake();
           return;
         }
       });
@@ -458,10 +459,10 @@ private:
   friend View;
   static constexpr size_t kRing = (sizeof(SHMHeader) + alignof(Slot) - 1) / alignof(Slot) * alignof(Slot);
 
-  struct Sleeper {
+  struct Sleeper : Reactor::Poller {
     Reactor *reactor = nullptr;
     uint64_t id = 0;
-    virtual void look() = 0;
+    virtual void look_and_wake() = 0;
 
   protected:
     ~Sleeper() = default;
@@ -558,9 +559,13 @@ private:
   public:
     Wait(SHMChannel &c, Op op) noexcept : c_(c), op_(std::move(op)) {}
     ~Wait() {
-      if (stage_ == Stage::Asleep) { // the coroutine is destroyed
+      // The coroutine is destroyed while it waits.
+      if (stage_ == Stage::Asleep) {
         (void)take_one(op_.waiting(c_));
         get_up();
+      } else if (stage_ == Stage::Polling) {
+        this->reactor->remove_poller(this);
+        leave();
       } else if (stage_ == Stage::Posted) {
         this->reactor->cancel_posted(this);
       }
@@ -568,7 +573,7 @@ private:
 
     using Value = decltype(std::declval<Op &>().take());
     operator Task<Value>() && { // NOLINT(google-explicit-constructor)
-      return [](Wait w) -> Task<Value> { co_return co_await w; }(std::move(*this));
+      return [](SHMChannel *c, Op op) -> Task<Value> { co_return co_await Wait(*c, std::move(op)); }(&c_, std::move(op_));
     }
 
     bool await_ready() noexcept {
@@ -589,11 +594,13 @@ private:
         this->reactor->post([this, r = this->reactor] {
           if (r->was_cancelled(this)) return;
           stage_ = Stage::Awake;
-          if (spin() || !sleep()) handle_.resume();
+          if (spin()) handle_.resume();
+          else wait();
         });
         return true;
       }
-      return sleep();
+      wait();
+      return true;
     }
     Value await_resume() noexcept { return op_.take(); }
 
@@ -622,16 +629,26 @@ private:
       (void)take_one(op_.waiting(c_)); // or its byte is on the way, and wakes somebody for nothing
       return true;
     }
-    bool sleep() {
-      fd_ = op_.fifo(c_).borrow();
+    /// As long as the reactor is awake it calls look(). Only before it sleeps comes before_sleep().
+    void wait() {
+      stage_ = Stage::Polling;
       {
         const std::scoped_lock lock(c_.local_->mutex);
         this->id = ++c_.local_->next_id;
         c_.local_->sleepers.push_back(this);
       }
+      this->reactor->add_poller(this);
+    }
+    bool look() override {
+      if (!op_.attempt(c_)) return false;
+      go_on_soon();
+      return true;
+    }
+    void before_sleep() override {
+      fd_ = op_.fifo(c_).borrow();
       if (announce()) { // after it is in the list: stop() either finds it there or is seen
-        leave();
-        return false;
+        go_on_soon();
+        return;
       }
       const bool watched = fd_ >= 0 && this->reactor->register_event(fd_, EventType::Read, [this](int) {
         while (detail::WakeFifo::take(fd_))
@@ -640,21 +657,30 @@ private:
       stage_ = Stage::Asleep;
       if (!watched) look_after_ms_ = 1; // no more fds
       start_timer();
-      return true;
+    }
+    void go_on_soon() {
+      leave();
+      stage_ = Stage::Posted;
+      this->reactor->post([this, r = this->reactor] {
+        if (r->was_cancelled(this)) return;
+        stage_ = Stage::Awake;
+        handle_.resume(); // last
+      });
     }
     void start_timer() {
       const auto t = this->reactor->register_timer(look_after_ms_, [this](int) {
         timer_ = -1;
-        look();
+        look_and_wake();
       });
       timer_ = t ? *t : -1;
     }
-    void look() override {
+    void look_and_wake() override {
       if (op_.attempt(c_)) {
-        (void)take_one(op_.waiting(c_));
+        if (stage_ == Stage::Asleep) (void)take_one(op_.waiting(c_));
+        else this->reactor->remove_poller(this);
         return wake();
       }
-      if (timer_ < 0) start_timer();
+      if (stage_ == Stage::Asleep && timer_ < 0) start_timer();
     }
     void wake() {
       get_up();
@@ -667,7 +693,7 @@ private:
       leave();
     }
     void leave() {
-      if (fd_ >= 0) op_.fifo(c_).give_back(fd_);
+      if (fd_ >= 0) op_.fifo(c_).give_back(std::exchange(fd_, -1));
       const std::scoped_lock lock(c_.local_->mutex);
       std::erase(c_.local_->sleepers, static_cast<Sleeper *>(this));
     }
@@ -687,7 +713,7 @@ private:
     int fd_ = -1;
     int timer_ = -1;
     int look_after_ms_ = kLookAnywayMs;
-    enum class Stage : uint8_t { Awake, Posted, Asleep } stage_ = Stage::Awake;
+    enum class Stage : uint8_t { Awake, Posted, Polling, Asleep } stage_ = Stage::Awake;
   };
 
   SHMSegment seg_;

@@ -79,15 +79,23 @@ void allow_many_files() {
   setrlimit(RLIMIT_NOFILE, &l);
 }
 
-class ReactorTest : public testing::TestWithParam<ReactorKind> {
+/// Every test runs with a reactor that sleeps at once, and with one that looks around before.
+struct Variant {
+  ReactorKind kind;
+  std::chrono::nanoseconds busy;
+};
+
+class ReactorTest : public testing::TestWithParam<Variant> {
 protected:
   void SetUp() override {
-    r = make_reactor(GetParam());
-    if (GetParam() == ReactorKind::IoUring && r->name() != "io_uring")
+    r = make_reactor(kind());
+    if (kind() == ReactorKind::IoUring && r->name() != "io_uring")
       GTEST_SKIP() << "io_uring is not available here";
+    r->set_busy_poll(GetParam().busy);
     Reactor::set_current(r.get());
   }
   void TearDown() override { Reactor::set_current(nullptr); }
+  static ReactorKind kind() { return GetParam().kind; }
 
   bool pump(const std::function<bool()> &done, int budget_ms = 2000) {
     const auto start = Clock::now();
@@ -101,11 +109,15 @@ protected:
 
 INSTANTIATE_TEST_SUITE_P(All, ReactorTest,
 #ifdef QBUEM_HAS_IOURING
-                         testing::Values(ReactorKind::Default, ReactorKind::IoUring),
+                         testing::Values(Variant{ReactorKind::Default, 0ns}, Variant{ReactorKind::Default, 200us},
+                                         Variant{ReactorKind::IoUring, 0ns}, Variant{ReactorKind::IoUring, 200us}),
 #else
-                         testing::Values(ReactorKind::Default),
+                         testing::Values(Variant{ReactorKind::Default, 0ns}, Variant{ReactorKind::Default, 200us}),
 #endif
-                         [](const auto &i) { return i.param == ReactorKind::Default ? "Default" : "IoUring"; });
+                         [](const auto &i) {
+                           return std::string(i.param.kind == ReactorKind::Default ? "Default" : "IoUring") +
+                                  (i.param.busy > 0ns ? "Busy" : "");
+                         });
 
 // ─── Timers ──────────────────────────────────────────────────────────────────
 
@@ -373,7 +385,7 @@ TEST_P(ReactorTest, ReusedNumberIsAnotherFile) {
       old = p.a;
       ASSERT_TRUE(r->register_event(p.a, EventType::Read, [](int) { ADD_FAILURE() << "event of a closed file"; }));
       ASSERT_TRUE(r->poll(0));
-      if (GetParam() == ReactorKind::IoUring) ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
+      if (kind() == ReactorKind::IoUring) ASSERT_TRUE(r->unregister_event(p.a, EventType::Read));
     }
     Pair q;
     ASSERT_EQ(q.a, old);
@@ -462,6 +474,75 @@ TEST_P(ReactorTest, PostWakesALoopThatWaitsForever) {
     std::jthread t([&] { r->post([&] { ran = true; }); });
     while (!ran) ASSERT_TRUE(r->poll(-1));
   }
+}
+
+TEST_P(ReactorTest, NoPostIsMissedAtTheMomentOfFallingAsleep) {
+  // Two reactors wake each other. A lost wake-up would leave both asleep.
+  Dispatcher d(2, kind());
+  d.set_busy_poll(GetParam().busy / 100);
+  std::jthread t([&] { d.run(); });
+  std::atomic<int> left{100'000};
+  std::function<void(size_t)> hit = [&](size_t to) {
+    if (left.fetch_sub(1) > 1) d.post_to(to, [&, to] { hit(1 - to); });
+  };
+  hit(0);
+  const auto start = Clock::now();
+  while (left > 0 && ms_since(start) < 60'000) std::this_thread::sleep_for(1ms);
+  EXPECT_LE(left, 0);
+  d.stop();
+}
+
+namespace {
+struct Flag final : Reactor::Poller {
+  std::atomic<bool> set{false};
+  int looks = 0;
+  int found = 0;
+  int slept = 0;
+  bool look() override {
+    ++looks;
+    if (!set) return false;
+    ++found;
+    return true;
+  }
+  void before_sleep() override { ++slept; }
+};
+} // namespace
+
+TEST_P(ReactorTest, PollerIsAskedUntilItHasFoundSomethingOrTheReactorSleeps) {
+  Flag a, b, c;
+  for (Flag *f : {&a, &b, &c}) r->add_poller(f);
+  ASSERT_TRUE(r->poll(0)); // does not sleep
+  EXPECT_TRUE(a.looks > 0 && b.looks > 0 && c.looks > 0);
+  EXPECT_EQ(a.slept + b.slept + c.slept, 0);
+  b.set = true;
+  ASSERT_TRUE(r->poll(0));
+  EXPECT_EQ(b.found, 1);
+  r->remove_poller(&a);
+  const int looks_a = a.looks, looks_b = b.looks;
+  ASSERT_TRUE(r->poll(2));
+  EXPECT_EQ(a.looks, looks_a);
+  EXPECT_EQ(b.looks, looks_b);
+  EXPECT_EQ(c.slept, 1);
+  const int looks_c = c.looks;
+  ASSERT_TRUE(r->poll(1));
+  EXPECT_EQ(c.looks, looks_c) << "it has been told that nobody will ask any more";
+  EXPECT_EQ(a.slept + b.slept, 0);
+}
+
+TEST_P(ReactorTest, TimerSetBeforeSleepIsNotOverslept) {
+  struct SetsTimer final : Reactor::Poller {
+    Reactor *r = nullptr;
+    bool fired = false;
+    bool look() override { return false; }
+    void before_sleep() override {
+      ASSERT_TRUE(r->register_timer(5, [this](int) { fired = true; }));
+    }
+  } p;
+  p.r = r.get();
+  r->add_poller(&p);
+  const auto start = Clock::now();
+  EXPECT_TRUE(pump([&] { return p.fired || (r->poll(2000), p.fired); }));
+  EXPECT_LT(ms_since(start), 1500);
 }
 
 TEST_P(ReactorTest, PostFromACallbackRunsWithoutWaiting) {
@@ -798,13 +879,15 @@ TEST_P(ReactorTest, RandomOperationsAgainstAModel) {
 // ─── Dispatcher ──────────────────────────────────────────────────────────────
 
 TEST_P(ReactorTest, DispatcherStoppedBeforeItRunsReturns) {
-  Dispatcher d(2, GetParam());
+  Dispatcher d(2, kind());
+  d.set_busy_poll(GetParam().busy);
   d.stop();
   d.run(); // must not hang
 }
 
 TEST_P(ReactorTest, DispatcherRunsWorkOnAllThreadsAndEndsAtOnce) {
-  Dispatcher d(4, GetParam());
+  Dispatcher d(4, kind());
+  d.set_busy_poll(GetParam().busy);
   std::jthread t([&] { d.run(); });
   std::atomic<int> ran{0};
   for (int i = 0; i < 40'000; ++i) d.post([&] { ran.fetch_add(1, std::memory_order_relaxed); });
@@ -816,7 +899,8 @@ TEST_P(ReactorTest, DispatcherRunsWorkOnAllThreadsAndEndsAtOnce) {
 }
 
 TEST_P(ReactorTest, IdleDispatcherSleeps) {
-  Dispatcher d(4, GetParam());
+  Dispatcher d(4, kind());
+  d.set_busy_poll(GetParam().busy);
   std::jthread t([&] { d.run(); });
   std::this_thread::sleep_for(20ms);
   const double cpu = cpu_ms();
