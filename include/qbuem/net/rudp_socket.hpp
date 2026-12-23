@@ -2,545 +2,763 @@
 
 /**
  * @file qbuem/net/rudp_socket.hpp
- * @brief Reliable UDP (RUDP) — sequencing, selective ACK, and sliding window.
+ * @brief RudpSocket and RudpListener — messages over UDP that arrive, once each.
  * @defgroup qbuem_rudp Reliable UDP
  * @ingroup qbuem_net
  *
- * ## Overview
- *
- * TCP's head-of-line blocking makes it unsuitable for real-time applications
- * (online games, voice/video, HFT tick synchronisation) where a single lost
- * packet must not stall the entire receive stream. `RudpSocket` provides a
- * lightweight reliability layer over UDP:
- *
- * | Feature           | Description                                              |
- * |-------------------|----------------------------------------------------------|
- * | Sequencing        | Every segment carries a 32-bit sequence number           |
- * | Cumulative ACK    | Receiver acknowledges the highest in-order seq received  |
- * | Selective NACK    | Receiver requests retransmission of specific gaps        |
- * | Sliding window    | Sender throttles to at most `kWindowSize` unacked segs   |
- * | Retransmit timer  | Exponential backoff; segment dropped after `kMaxRetries` |
- * | Ordered delivery  | Optional reordering buffer for in-order receive          |
- *
- * ## Wire format (RUDP segment header — 20 bytes)
- * ```
- * 0        1        2        3
- * 0123456789012345678901234567890 1
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * |           Sequence Number      |  4 bytes
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * |        Acknowledgment Number   |  4 bytes
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * | Flags  | Reserved |  Window    |  2 bytes flags + 2 bytes window
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * |         NACK Count (8b)  |   |  1 byte count + 3 bytes padding
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * |  NACK Sequence Numbers (var)   |  up to kMaxNacks × 4 bytes
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * |           Payload ...          |
- * +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
- * ```
- *
- * ## Usage
  * @code
- * // Server (passive open)
- * auto server = co_await RudpSocket::listen(
- *     SocketAddr::from_ipv4("0.0.0.0", 7000), st);
+ * // Server
+ * auto listener = RudpListener::bind(*SocketAddr::from_ipv4("0.0.0.0", 7000));
+ * while (auto socket = co_await listener->accept()) serve(std::move(*socket));
  *
- * // Client (active open)
- * auto client = co_await RudpSocket::connect(
- *     SocketAddr::from_ipv4("127.0.0.1", 7000), st);
- *
- * // Send a message
- * co_await client->send(std::as_bytes(std::span{"hello RUDP"}), st);
- *
- * // Receive (in-order, blocking until next segment arrives)
- * std::array<std::byte, 1024> buf{};
- * auto n = co_await server->recv(buf, st);
+ * // Client
+ * auto socket = co_await RudpSocket::connect(*SocketAddr::from_ipv4("192.0.2.1", 7000));
+ * if (!socket) co_return socket.error();
+ * co_await socket->send(std::as_bytes(std::span{text}));
+ * auto message = co_await socket->recv();       // Result<std::optional<std::vector<std::byte>>>
+ * co_await socket->close();                     // returns when everything has arrived
  * @endcode
  *
+ * When to use it: for messages that should not wait for each other (`RudpConfig::ordered = false`),
+ * or that must not be held up by TCP's timers when a datagram is lost.
+ * When not: for bulk data, TCP is faster, because the kernel does its work. Nothing is encrypted:
+ * who can read the traffic can also change it. The numbers of a connection only keep out those
+ * who cannot. The protocol is our own: both ends have to use this library.
+ *
+ * Use an object on the thread of the reactor where it was made.
  * @{
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random.hpp>
+#include <qbuem/net/rudp.hpp>
 #include <qbuem/net/socket_addr.hpp>
-#include <qbuem/net/udp_socket.hpp>
+#include <qbuem/net/socket_compat.hpp>
 
+#include <algorithm>
 #include <array>
-#include <atomic>
+#include <bit>
+#include <cerrno>
 #include <chrono>
+#include <coroutine>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <span>
-#include <stop_token>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
 
-// ─── RUDP segment header constants ───────────────────────────────────────────
+namespace rudp {
 
-/** @brief Maximum payload per RUDP segment (fits in one Ethernet frame). */
-inline constexpr size_t kRudpMtu        = 1400;
-
-/** @brief Maximum send window size (segments in flight). */
-inline constexpr uint16_t kRudpWindow   = 128;
-
-/** @brief Maximum selective NACK entries per header. */
-inline constexpr size_t kRudpMaxNacks   = 8;
-
-/** @brief Fixed RUDP segment header size (without NACK list). */
-inline constexpr size_t kRudpHeaderBase = 12;  // seq(4) + ack(4) + flags(2) + win(2)
-
-/** @brief Full header size with maximum NACK list. */
-inline constexpr size_t kRudpHeaderMax  = kRudpHeaderBase + 4 + kRudpMaxNacks * 4;
-
-/** @brief Maximum retransmission attempts before dropping a segment. */
-inline constexpr int kRudpMaxRetries    = 8;
-
-// ─── RudpFlags ───────────────────────────────────────────────────────────────
-
-/**
- * @brief RUDP flag bits (low byte of the flags field).
- */
-namespace RudpFlags {
-    inline constexpr uint8_t Syn  = 0x01; ///< Connection open / keep-alive
-    inline constexpr uint8_t Ack  = 0x02; ///< Acknowledgment field is valid
-    inline constexpr uint8_t Fin  = 0x04; ///< Graceful connection close
-    inline constexpr uint8_t Data = 0x08; ///< Segment carries payload bytes
-    inline constexpr uint8_t Nack = 0x10; ///< Selective NACK list present
-    inline constexpr uint8_t Rst  = 0x20; ///< Hard connection reset
-} // namespace RudpFlags
-
-// ─── RudpHeader ──────────────────────────────────────────────────────────────
-
-/**
- * @brief Parsed representation of an RUDP segment header.
- */
-struct RudpHeader {
-    uint32_t seq{0};        ///< Sender sequence number
-    uint32_t ack{0};        ///< Cumulative acknowledgment number
-    uint8_t  flags{0};      ///< Flag bits (RudpFlags::*)
-    uint8_t  nack_count{0}; ///< Number of NACK entries that follow
-    uint16_t window{kRudpWindow}; ///< Receiver window (segments)
-    std::array<uint32_t, kRudpMaxNacks> nacks{}; ///< Selective NACK sequence numbers
-
-    /** @brief Serialise into wire format. Returns bytes written. */
-    [[nodiscard]] size_t encode(std::span<std::byte> out) const noexcept {
-        if (out.size() < kRudpHeaderBase) return 0;
-        auto store32 = [&](size_t off, uint32_t v) {
-            out[off+0] = std::byte((v >> 24) & 0xFF);
-            out[off+1] = std::byte((v >> 16) & 0xFF);
-            out[off+2] = std::byte((v >>  8) & 0xFF);
-            out[off+3] = std::byte( v        & 0xFF);
-        };
-        store32(0, seq);
-        store32(4, ack);
-        out[8] = std::byte(flags);
-        out[9] = std::byte(nack_count);
-        out[10] = std::byte((window >> 8) & 0xFF);
-        out[11] = std::byte( window       & 0xFF);
-        size_t off = kRudpHeaderBase;
-        for (size_t i = 0; i < nack_count && i < kRudpMaxNacks; ++i, off += 4)
-            store32(off, nacks[i]);
-        return off;
+/// SipHash-2-4, for numbers that only who knows the key can compute.
+inline uint64_t siphash(const std::array<uint64_t, 2> &key, Bytes data) noexcept {
+  uint64_t a = key[0] ^ 0x736f6d6570736575U;
+  uint64_t b = key[1] ^ 0x646f72616e646f6dU;
+  uint64_t c = key[0] ^ 0x6c7967656e657261U;
+  uint64_t d = key[1] ^ 0x7465646279746573U;
+  const auto mix = [&](int rounds) {
+    while (rounds-- > 0) {
+      a += b, b = std::rotl(b, 13) ^ a, a = std::rotl(a, 32);
+      c += d, d = std::rotl(d, 16) ^ c;
+      a += d, d = std::rotl(d, 21) ^ a;
+      c += b, b = std::rotl(b, 17) ^ c, c = std::rotl(c, 32);
     }
+  };
+  const auto add = [&](uint64_t m) { d ^= m, mix(2), a ^= m; };
+  uint64_t last = static_cast<uint64_t>(data.size()) << 56U;
+  for (; data.size() >= 8; data = data.subspan(8)) {
+    uint64_t m = 0;
+    for (unsigned i = 0; i < 8; ++i) m |= std::to_integer<uint64_t>(data[i]) << (8 * i);
+    add(m);
+  }
+  for (unsigned i = 0; i < data.size(); ++i) last |= std::to_integer<uint64_t>(data[i]) << (8 * i);
+  add(last);
+  c ^= 0xff;
+  mix(4);
+  return a ^ b ^ c ^ d;
+}
 
-    /** @brief Deserialise from wire format. Returns bytes consumed, or 0 on error. */
-    size_t decode(std::span<const std::byte> in) noexcept {
-        if (in.size() < kRudpHeaderBase) return 0;
-        auto load32 = [&](size_t off) -> uint32_t {
-            return (static_cast<uint32_t>(in[off+0]) << 24) |
-                   (static_cast<uint32_t>(in[off+1]) << 16) |
-                   (static_cast<uint32_t>(in[off+2]) <<  8) |
-                    static_cast<uint32_t>(in[off+3]);
-        };
-        seq        = load32(0);
-        ack        = load32(4);
-        flags      = static_cast<uint8_t>(in[8]);
-        nack_count = static_cast<uint8_t>(in[9]);
-        window     = (static_cast<uint16_t>(in[10]) << 8) |
-                      static_cast<uint16_t>(in[11]);
-        size_t off = kRudpHeaderBase;
-        for (size_t i = 0; i < nack_count && i < kRudpMaxNacks &&
-                           off + 4 <= in.size(); ++i, off += 4) {
-            nacks[i] = load32(off);
-        }
-        return off;
-    }
+struct Connection;
+
+/// A coroutine that waits for something to happen to a connection.
+struct Waiter {
+  std::coroutine_handle<> handle;
+  bool (*is_over)(Connection &);
 };
 
-// ─── RudpSegment (send-side retransmit entry) ─────────────────────────────────
-
-/**
- * @brief Buffered outgoing segment kept until acknowledged.
- */
-struct RudpSegment {
-    RudpHeader                header;
-    std::vector<std::byte>    payload;
-    std::chrono::steady_clock::time_point sent_at;
-    int                       retries{0};
-    std::chrono::milliseconds rto{200}; ///< Current retransmission timeout
+struct Connection {
+  Connection(const RudpConfig &config, uint32_t local, uint32_t peer, bool opened_here, const sockaddr_storage &a,
+             socklen_t size)
+      : link(config, local, peer, opened_here, Clock::now()), address(a), address_size(size) {}
+  Link link;
+  sockaddr_storage address;
+  socklen_t address_size;
+  std::vector<Waiter *> waiters;
+  int timer = -1;
+  Clock::time_point timer_at;
+  bool aborted = false;
+  bool detached = false; ///< Nobody has the socket any more. What was sent is still delivered.
+  bool touched = false;
 };
 
-// ─── RudpSocket ──────────────────────────────────────────────────────────────
+inline bool same_address(const sockaddr_storage &a, const sockaddr_storage &b) noexcept {
+  if (a.ss_family != b.ss_family) return false;
+  if (a.ss_family == AF_INET) {
+    const auto &x = reinterpret_cast<const sockaddr_in &>(a);
+    const auto &y = reinterpret_cast<const sockaddr_in &>(b);
+    return x.sin_port == y.sin_port && x.sin_addr.s_addr == y.sin_addr.s_addr;
+  }
+  const auto &x = reinterpret_cast<const sockaddr_in6 &>(a);
+  const auto &y = reinterpret_cast<const sockaddr_in6 &>(b);
+  return x.sin6_port == y.sin6_port && x.sin6_scope_id == y.sin6_scope_id &&
+         std::memcmp(&x.sin6_addr, &y.sin6_addr, sizeof(in6_addr)) == 0;
+}
+
+/// A UDP socket and its connections. Lives as long as one of them, or the listener.
+class Endpoint : public std::enable_shared_from_this<Endpoint> {
+public:
+  using Ptr = std::shared_ptr<Endpoint>;
+  using ConnectionPtr = std::shared_ptr<Connection>;
+
+  static Result<Ptr> open(const SocketAddr &local, const SocketAddr *remote, const RudpConfig &config, size_t backlog,
+                          bool reuse_port = false) {
+    Reactor *reactor = Reactor::current();
+    if (reactor == nullptr) return std::unexpected(std::make_error_code(std::errc::operation_not_permitted));
+    if (local.family() == SocketAddr::Family::Unix || (remote != nullptr && remote->family() != local.family()))
+      return std::unexpected(std::make_error_code(std::errc::address_family_not_supported));
+    auto e = std::make_shared<Endpoint>();
+    const auto failed = [] { return std::unexpected(std::error_code(errno, std::system_category())); };
+    e->fd_ = net::make_socket(local.family() == SocketAddr::Family::IPv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    if (e->fd_ < 0) return failed();
+    for (const int option : {SO_RCVBUF, SO_SNDBUF}) { // as much as the system allows of it
+      const int size = 1 << 20;
+      ::setsockopt(e->fd_, SOL_SOCKET, option, &size, sizeof(size));
+    }
+    const int on = 1;
+    if (reuse_port && ::setsockopt(e->fd_, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) return failed();
+    sockaddr_storage a{};
+    socklen_t size = 0;
+    if (auto r = local.to_sockaddr(a, size); !r) return std::unexpected(r.error());
+    if (::bind(e->fd_, reinterpret_cast<const sockaddr *>(&a), size) != 0) return failed();
+    if (remote != nullptr) { // the kernel drops what others send, and tells if nobody listens there
+      if (auto r = remote->to_sockaddr(a, size); !r) return std::unexpected(r.error());
+      if (::connect(e->fd_, reinterpret_cast<const sockaddr *>(&a), size) != 0) return failed();
+      e->is_client_ = true;
+    }
+    std::array<uint64_t, 2> key{};
+    if (auto r = crypto::random_fill(std::span(reinterpret_cast<uint8_t *>(key.data()), sizeof(key))); !r)
+      return std::unexpected(r.error());
+    e->key_ = key;
+    e->config_ = config;
+    e->backlog_ = backlog;
+    e->listening_ = remote == nullptr;
+    e->reactor_ = reactor;
+    if (auto r = reactor->register_event(e->fd_, EventType::Read, [e](int) { e->on_readable(); }); !r)
+      return std::unexpected(r.error());
+    return e;
+  }
+
+  Endpoint() = default;
+  Endpoint(const Endpoint &) = delete;
+  Endpoint &operator=(const Endpoint &) = delete;
+  ~Endpoint() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+
+  // ── Client: opening ──────────────────────────────────────────────────────
+
+  struct Opening {
+    Endpoint *endpoint;
+    std::coroutine_handle<> handle;
+    uint32_t id = 0;
+    int timer = -1;
+    std::chrono::milliseconds interval{200};
+    Clock::time_point until;
+    Result<ConnectionPtr> result = std::unexpected(std::make_error_code(std::errc::operation_canceled));
+
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) {
+      handle = h;
+      endpoint->opening_ = this;
+      until = Clock::now() + endpoint->config_.connect_timeout;
+      id = static_cast<uint32_t>(endpoint->key_[0]);
+      knock();
+    }
+    Result<ConnectionPtr> await_resume() noexcept { return std::move(result); }
+    ~Opening() {
+      std::erase(endpoint->resume_, handle);
+      if (endpoint->opening_ != this) return;
+      endpoint->opening_ = nullptr;
+      stop_timer();
+    }
+    void stop_timer() {
+      if (timer >= 0) (void)endpoint->reactor_->unregister_timer(std::exchange(timer, -1));
+    }
+    void knock() {
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+      if (left.count() > 0) {
+        Header h;
+        h.flags = Syn;
+        h.from = id;
+        endpoint->say(h, nullptr, 0);
+      }
+      const auto wait = std::clamp<std::chrono::milliseconds>(left, std::chrono::milliseconds(0), interval);
+      interval *= 2;
+      auto t = endpoint->reactor_->register_timer(static_cast<int>(wait.count()), [this](int) {
+        timer = -1;
+        if (Clock::now() < until) knock();
+        else finish(std::unexpected(std::make_error_code(std::errc::timed_out)));
+      });
+      if (t) timer = *t;
+      else endpoint->reactor_->post([this, e = t.error()] { finish(std::unexpected(e)); });
+    }
+    void finish(Result<ConnectionPtr> r) {
+      endpoint->opening_ = nullptr;
+      stop_timer();
+      result = std::move(r);
+      handle.resume(); // last
+    }
+  };
+
+  // ── Server: accepting ────────────────────────────────────────────────────
+
+  struct Accept {
+    Endpoint *endpoint;
+    std::coroutine_handle<> handle;
+    [[nodiscard]] bool await_ready() const noexcept { return !endpoint->accepted_.empty() || !endpoint->listening_; }
+    void await_suspend(std::coroutine_handle<> h) {
+      handle = h;
+      endpoint->accepting_.push_back(this);
+    }
+    void await_resume() const noexcept {}
+    ~Accept() {
+      std::erase(endpoint->accepting_, this);
+      if (handle) std::erase(endpoint->resume_, handle);
+    }
+  };
+  /// The next connection, or null: wait for `Accept`.
+  ConnectionPtr take_accepted() {
+    if (accepted_.empty()) return nullptr;
+    auto c = std::move(accepted_.front());
+    accepted_.pop_front();
+    return c;
+  }
+  [[nodiscard]] bool is_listening() const noexcept { return listening_; }
+  void stop_listening() {
+    const auto self = shared_from_this();
+    if (!std::exchange(listening_, false)) return;
+    for (const auto &c : std::exchange(accepted_, {})) abort(*c);
+    for (const Accept *a : accepting_) resume_.push_back(a->handle);
+    accepting_.clear();
+    finish();
+  }
+
+  // ── Connections ──────────────────────────────────────────────────────────
+
+  struct Wait : Waiter {
+    Endpoint *endpoint;
+    Connection *connection;
+    Wait(Endpoint &e, Connection &c, bool (*is_over)(Connection &))
+        : Waiter{{}, is_over}, endpoint(&e), connection(&c) {}
+    Wait(const Wait &) = delete;
+    Wait &operator=(const Wait &) = delete;
+    [[nodiscard]] bool await_ready() const { return is_over(*connection); }
+    void await_suspend(std::coroutine_handle<> h) {
+      handle = h;
+      connection->waiters.push_back(this);
+    }
+    void await_resume() const noexcept {}
+    ~Wait() {
+      std::erase(connection->waiters, this);
+      if (handle) std::erase(endpoint->resume_, handle);
+    }
+  };
+
+  /// Send what the connection has to send, and wake up who waits for it.
+  void update(Connection &c) {
+    const auto self = shared_from_this();
+    pump(c);
+    finish();
+  }
+  void abort(Connection &c) {
+    if (!c.link.error() && !is_gone(c)) {
+      Header h;
+      h.flags = Rst;
+      h.to = c.link.peer_id();
+      h.from = c.link.local_id();
+      say(h, &c.address, c.address_size);
+    }
+    c.aborted = true;
+    pump(c);
+  }
+  void drop_socket(Connection &c) {
+    c.detached = true;
+    c.link.close();
+    update(c);
+  }
+  [[nodiscard]] Reactor *reactor() const noexcept { return reactor_; }
+  [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
+    sockaddr_storage a{};
+    socklen_t size = sizeof(a);
+    if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&a), &size) != 0)
+      return std::unexpected(std::error_code(errno, std::system_category()));
+    return SocketAddr::from_sockaddr(a);
+  }
+
+private:
+  static constexpr int kDatagramsPerTurn = 128;
+  static constexpr auto kEpoch = std::chrono::seconds(10);
+
+  [[nodiscard]] bool is_gone(const Connection &c) const noexcept { return !connections_.contains(c.link.local_id()); }
+
+  // The number of a connection that a client at this address opens now, or did `ago` epochs before.
+  [[nodiscard]] uint32_t number_for(const sockaddr_storage &a, uint32_t client, unsigned ago) const noexcept {
+    std::array<std::byte, 40> text{};
+    const uint64_t epoch = static_cast<uint64_t>(Clock::now().time_since_epoch() / kEpoch) - ago;
+    std::memcpy(text.data(), &epoch, 8);
+    std::memcpy(text.data() + 8, &client, 4);
+    if (a.ss_family == AF_INET) {
+      const auto &v4 = reinterpret_cast<const sockaddr_in &>(a);
+      std::memcpy(text.data() + 12, &v4.sin_port, 2);
+      std::memcpy(text.data() + 16, &v4.sin_addr, 4);
+    } else {
+      const auto &v6 = reinterpret_cast<const sockaddr_in6 &>(a);
+      std::memcpy(text.data() + 12, &v6.sin6_port, 2);
+      std::memcpy(text.data() + 16, &v6.sin6_addr, 16);
+      std::memcpy(text.data() + 32, &v6.sin6_scope_id, 4);
+    }
+    return static_cast<uint32_t>(siphash(key_, text));
+  }
+
+  void on_readable() {
+    const auto self = shared_from_this();
+    std::array<std::byte, 65'536> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init): written by recvfrom
+    std::error_code refused;
+    bool is_more = true;
+    for (int n = 0; n < kDatagramsPerTurn && fd_ >= 0; ++n) {
+      if (accepted_.size() >= backlog_ && !resume_.empty()) break; // accept() can make room
+      sockaddr_storage from{};
+      socklen_t size = sizeof(from);
+      const ssize_t got = ::recvfrom(fd_, buffer.data(), buffer.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&from), &size);
+      if (got >= 0) {
+        take({buffer.data(), static_cast<size_t>(got)}, from, size);
+        continue;
+      }
+      if (detail::would_block(errno)) {
+        is_more = false;
+        break;
+      }
+      if (errno != EINTR) refused = {errno, std::system_category()}; // reported once, the next call goes on
+    }
+    if (is_more) // let the others have a turn
+      reactor_->post([weak = weak_from_this()] {
+        if (const auto e = weak.lock(); e && e->fd_ >= 0) e->on_readable();
+      });
+    for (const auto &c : std::exchange(touched_, {})) {
+      c->touched = false;
+      pump(*c);
+    }
+    if (opening_ != nullptr && refused) return opening_->finish(std::unexpected(refused));
+    finish();
+  }
+
+  void take(Bytes datagram, const sockaddr_storage &from, socklen_t size) {
+    Header h;
+    const size_t head = h.decode(datagram);
+    if (head == 0) return;
+    if (opening_ != nullptr) {
+      if ((h.flags & (Syn | Ack)) != (Syn | Ack) || h.to != opening_->id) {
+        if ((h.flags & Rst) != 0 && h.to == opening_->id)
+          opening_->finish(std::unexpected(std::make_error_code(std::errc::connection_refused)));
+        return;
+      }
+      auto c = std::make_shared<Connection>(config_, h.to, h.from, true, sockaddr_storage{}, 0);
+      connections_.emplace(h.to, c);
+      touch(c);
+      opening_->result = c;
+      resume_.push_back(opening_->handle);
+      opening_->stop_timer();
+      opening_ = nullptr;
+      return;
+    }
+    if ((h.flags & Syn) != 0 && h.to == 0) {
+      if (!listening_) return;
+      Header answer;
+      answer.flags = Syn | Ack;
+      answer.to = h.from;
+      answer.from = number_for(from, h.from, 0);
+      if (answer.from != 0) say(answer, &from, size);
+      return;
+    }
+    auto it = connections_.find(h.to);
+    if (it == connections_.end()) {
+      if ((h.flags & Rst) != 0) return;
+      const bool is_new = (h.flags & Syn) != 0 && listening_ && !closed_now_.contains(h.to) && !closed_before_.contains(h.to) &&
+                          (h.to == number_for(from, h.from, 0) || h.to == number_for(from, h.from, 1));
+      if (!is_new) {
+        Header answer;
+        answer.flags = Rst;
+        answer.to = h.from;
+        answer.from = h.to;
+        return say(answer, is_client_ ? nullptr : &from, size);
+      }
+      if (accepted_.size() >= backlog_) return; // the client asks again
+      auto c = std::make_shared<Connection>(config_, h.to, h.from, false, from, size);
+      it = connections_.emplace(h.to, c).first;
+      accepted_.push_back(std::move(c));
+      if (!accepting_.empty()) {
+        resume_.push_back(accepting_.front()->handle);
+        accepting_.erase(accepting_.begin());
+      }
+    }
+    const auto &c = it->second;
+    if (!is_client_ && !same_address(from, c->address)) return;
+    c->link.receive(h, datagram.subspan(head), Clock::now());
+    touch(c);
+  }
+  void touch(const ConnectionPtr &c) {
+    if (!std::exchange(c->touched, true)) touched_.push_back(c);
+  }
+
+  /// @returns false if it has to wait; the datagram is kept.
+  bool transmit(const std::byte *data, size_t n, const sockaddr_storage *to, socklen_t size) {
+    if (is_client_) to = nullptr;
+    ssize_t r = 0;
+    do {
+      r = ::sendto(fd_, data, n, MSG_DONTWAIT | detail::kNoSignal, reinterpret_cast<const sockaddr *>(to), to == nullptr ? 0 : size);
+    } while (r < 0 && errno == EINTR);
+    if (r >= 0 || !detail::would_block(errno)) return true; // other errors: as if it had been lost on the way
+    return false;
+  }
+  void say(const Header &h, const sockaddr_storage *to, socklen_t size) {
+    std::array<std::byte, kMaxHeader> text; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    (void)transmit(text.data(), h.encode(text.data()), to, size);
+  }
+
+  void pump(Connection &c) {
+    if (is_gone(c)) return wake(c);
+    const auto now = Clock::now();
+    if (!c.aborted) {
+      c.link.on_time(now);
+      if (c.detached) while (c.link.front() != nullptr) c.link.pop();
+      if (scratch_.size() < c.link.max_datagram()) scratch_.resize(c.link.max_datagram());
+      while (!is_blocked_) {
+        const size_t n = c.link.next_datagram(scratch_.data(), now);
+        if (n == 0) break;
+        if (!transmit(scratch_.data(), n, &c.address, c.address_size)) wait_until_writable({scratch_.data(), n}, c);
+      }
+    }
+    wake(c);
+    if (c.aborted || c.link.error() || (c.detached && c.link.is_flushed())) return forget(c);
+    const auto at = c.link.deadline();
+    if (c.timer >= 0 && c.timer_at <= at) return; // it looks again when it fires
+    stop_timer(c);
+    const auto wait = std::chrono::ceil<std::chrono::milliseconds>(std::max(at - now, Clock::duration{}));
+    auto t = reactor_->register_timer(static_cast<int>(wait.count()), [weak = weak_from_this(), id = c.link.local_id()](int) {
+      const auto self = weak.lock();
+      if (!self) return;
+      const auto it = self->connections_.find(id);
+      if (it == self->connections_.end()) return;
+      const auto connection = it->second;
+      connection->timer = -1;
+      self->update(*connection);
+    });
+    if (!t) return;
+    c.timer = *t;
+    c.timer_at = at;
+  }
+  void stop_timer(Connection &c) {
+    if (c.timer >= 0) (void)reactor_->unregister_timer(std::exchange(c.timer, -1));
+  }
+  void wake(Connection &c) {
+    std::erase_if(c.waiters, [&](Waiter *w) {
+      if (!w->is_over(c)) return false;
+      resume_.push_back(w->handle);
+      return true;
+    });
+  }
+  void forget(Connection &c) {
+    stop_timer(c);
+    const uint32_t id = c.link.local_id();
+    if (!is_client_) { // so that a datagram that comes late does not open it again
+      const auto epoch = Clock::now().time_since_epoch() / kEpoch;
+      if (epoch != epoch_) {
+        closed_before_ = epoch == epoch_ + 1 ? std::move(closed_now_) : std::unordered_set<uint32_t>{};
+        closed_now_.clear();
+        epoch_ = epoch;
+      }
+      closed_now_.insert(id);
+    }
+    connections_.erase(id);
+  }
+
+  void wait_until_writable(Bytes datagram, const Connection &c) {
+    unsent_.assign(datagram.begin(), datagram.end());
+    unsent_to_ = c.address;
+    unsent_to_size_ = c.address_size;
+    is_blocked_ = reactor_->register_event(fd_, EventType::Write, [this](int) {
+      if (!transmit(unsent_.data(), unsent_.size(), &unsent_to_, unsent_to_size_)) return;
+      const auto self = shared_from_this();
+      is_blocked_ = false;
+      (void)reactor_->unregister_event(fd_, EventType::Write);
+      std::vector<ConnectionPtr> all;
+      all.reserve(connections_.size());
+      for (const auto &[id, connection] : connections_) all.push_back(connection);
+      for (const auto &connection : all) pump(*connection);
+      self->finish();
+    }).has_value();
+  }
+
+  /// Resume the coroutines whose time has come. The last thing to do: they may do anything.
+  void finish() {
+    if (!listening_ && connections_.empty() && opening_ == nullptr && fd_ >= 0) close();
+    if (is_resuming_) return;
+    is_resuming_ = true;
+    while (!resume_.empty()) {
+      const auto h = resume_.front();
+      resume_.pop_front();
+      h.resume();
+    }
+    is_resuming_ = false;
+  }
+
+public:
+  /// Nobody needs it any more.
+  void close() {
+    const int fd = std::exchange(fd_, -1);
+    if (fd < 0) return;
+    const auto self = shared_from_this();
+    if (std::exchange(is_blocked_, false)) (void)reactor_->unregister_event(fd, EventType::Write);
+    (void)reactor_->unregister_event(fd, EventType::Read);
+    ::close(fd);
+  }
+
+private:
+  int fd_ = -1;
+  Reactor *reactor_ = nullptr;
+  RudpConfig config_;
+  std::array<uint64_t, 2> key_{};
+  bool is_client_ = false;
+  std::unordered_map<uint32_t, ConnectionPtr> connections_;
+  std::vector<ConnectionPtr> touched_;
+  std::vector<std::byte> scratch_;
+  std::deque<std::coroutine_handle<>> resume_;
+  bool is_resuming_ = false;
+
+  Opening *opening_ = nullptr;
+
+  bool listening_ = false;
+  size_t backlog_ = 0;
+  std::deque<ConnectionPtr> accepted_;
+  std::vector<Accept *> accepting_;
+  std::unordered_set<uint32_t> closed_now_;
+  std::unordered_set<uint32_t> closed_before_;
+  Clock::rep epoch_ = 0;
+
+  bool is_blocked_ = false;
+  std::vector<std::byte> unsent_;
+  sockaddr_storage unsent_to_{};
+  socklen_t unsent_to_size_ = 0;
+};
+
+} // namespace rudp
 
 /**
- * @brief Reliable UDP socket — provides ordered, loss-resistant delivery.
+ * @brief A connection over UDP. See the top of this file.
  *
- * Built on top of `UdpSocket`. A single `RudpSocket` represents one connected
- * RUDP endpoint (identified by the remote `SocketAddr`).
- *
- * ### Concurrency model
- * A background `run_loop()` coroutine (spawned by `connect()`/`listen()`) drives
- * retransmissions and processes incoming ACK/NACK frames. All public methods
- * must be called from the same reactor thread.
- *
- * ### Sequence number arithmetic
- * 32-bit sequence numbers with wraparound. The window comparison uses signed
- * arithmetic: `(int32_t)(a - b) < kRudpWindow` for wrap-safe comparisons.
+ * One that is destroyed says goodbye like `close()`, and what was sent is still delivered in the
+ * background as long as the reactor runs. Do not destroy or move it while a call on it is waiting.
  */
 class RudpSocket {
 public:
-    // ── Factory — active open ─────────────────────────────────────────────────
+  using Message = std::vector<std::byte>;
 
-    /**
-     * @brief Open a new RUDP connection to `remote`.
-     *
-     * Sends a SYN segment and waits for a SYN+ACK from the server.
-     *
-     * @param local   Local bind address.
-     * @param remote  Remote endpoint address.
-     * @param st      Cancellation token.
-     * @returns Connected `RudpSocket`, or error.
-     */
-    [[nodiscard]] static Task<Result<std::unique_ptr<RudpSocket>>>
-    connect(SocketAddr local, SocketAddr remote, const std::stop_token& st) {
-        auto udp = UdpSocket::bind(local);
-        if (!udp) co_return std::unexpected(udp.error());
-
-        auto sock = std::make_unique<RudpSocket>(std::move(*udp), remote);
-        sock->send_seq_ = 0;
-        sock->recv_seq_ = 0;
-
-        // Send SYN
-        auto r = co_await sock->send_ctrl(RudpFlags::Syn, st);
-        if (!r) co_return std::unexpected(r.error());
-
-        // Wait for SYN+ACK (simple: receive next segment)
-        std::array<std::byte, kRudpHeaderMax + kRudpMtu> buf{};
-        auto res_sa = co_await sock->udp_.recv_from(buf);
-        if (!res_sa) co_return std::unexpected(res_sa.error());
-        auto& [n, from] = *res_sa;
-        (void)from;
-        RudpHeader hdr;
-        hdr.decode(buf);
-        if ((hdr.flags & RudpFlags::Ack) == 0u)
-            co_return std::unexpected(std::make_error_code(std::errc::connection_refused));
-
-        sock->remote_window_ = hdr.window;
-        co_return sock;
+  /**
+   * @brief Connect to a `RudpListener`.
+   * @param local Where to send from. By default the system chooses.
+   * @returns `timed_out` if there was no answer within `connect_timeout`, `connection_refused` if
+   *          the system there says that nobody listens.
+   */
+  [[nodiscard]] static Task<Result<RudpSocket>> connect(SocketAddr remote, RudpConfig config = {},
+                                                        std::optional<SocketAddr> local = std::nullopt) {
+    if (!local) {
+      const auto any = remote.family() == SocketAddr::Family::IPv6 ? SocketAddr::from_ipv6("::", 0) : SocketAddr::from_ipv4("0.0.0.0", 0);
+      local = *any;
     }
+    auto e = rudp::Endpoint::open(*local, &remote, config, 0);
+    if (!e) co_return std::unexpected(e.error());
+    struct Closer { // also if this coroutine is destroyed while it waits
+      rudp::Endpoint::Ptr endpoint;
+      ~Closer() {
+        if (endpoint) endpoint->close();
+      }
+    } closer{*e};
+    auto c = co_await rudp::Endpoint::Opening{.endpoint = e->get(), .handle = {}, .until = {}};
+    if (!c) co_return std::unexpected(c.error());
+    closer.endpoint.reset();
+    co_return RudpSocket(std::move(*e), std::move(*c), remote);
+  }
 
-    /**
-     * @brief Passively receive a connection from `remote`.
-     *
-     * Binds to `local`, waits for a SYN, responds with SYN+ACK.
-     *
-     * @param local  Local bind address.
-     * @param st     Cancellation token.
-     * @returns `RudpSocket` for the first incoming connection.
-     */
-    [[nodiscard]] static Task<Result<std::unique_ptr<RudpSocket>>>
-    listen(SocketAddr local, const std::stop_token& st) {
-        auto udp = UdpSocket::bind(local);
-        if (!udp) co_return std::unexpected(udp.error());
-
-        // Wait for SYN
-        std::array<std::byte, kRudpHeaderMax + kRudpMtu> buf{};
-        while (!st.stop_requested()) {
-            auto res = co_await udp->recv_from(buf);
-            if (!res) co_return std::unexpected(res.error());
-            auto& [n, from] = *res;
-
-            RudpHeader hdr;
-            size_t hlen = hdr.decode(std::span<const std::byte>(buf.data(), n));
-            if (hlen == 0) continue;
-            if ((hdr.flags & RudpFlags::Syn) == 0u) continue;
-
-            // Found SYN — create socket
-            auto sock = std::make_unique<RudpSocket>(std::move(*udp), from);
-            sock->recv_seq_ = hdr.seq + 1;
-
-            // Send SYN+ACK
-            co_await sock->send_ctrl(RudpFlags::Syn | RudpFlags::Ack, st);
-            co_return sock;
-        }
-        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+  RudpSocket(RudpSocket &&) noexcept = default;
+  RudpSocket &operator=(RudpSocket &&other) noexcept {
+    if (this != &other) {
+      let_go();
+      endpoint_ = std::move(other.endpoint_);
+      connection_ = std::move(other.connection_);
+      remote_ = other.remote_;
     }
+    return *this;
+  }
+  RudpSocket(const RudpSocket &) = delete;
+  RudpSocket &operator=(const RudpSocket &) = delete;
+  ~RudpSocket() { let_go(); }
 
-    // ── Send ──────────────────────────────────────────────────────────────────
+  /**
+   * @brief Send a message. Returns when it is in the send buffer; waits while that is full.
+   *
+   * `message` is copied. What the other side has not read is not lost: it slows this side down.
+   */
+  [[nodiscard]] Task<Result<void>> send(std::span<const std::byte> message) {
+    const auto [e, c] = std::pair(endpoint_, connection_);
+    if (message.size() > max_message()) co_return std::unexpected(std::make_error_code(std::errc::message_size));
+    while (!over(*c) && !c->link.can_send())
+      co_await rudp::Endpoint::Wait(*e, *c, [](rudp::Connection &x) { return over(x) || x.link.can_send(); });
+    if (over(*c)) co_return std::unexpected(reason(*c));
+    if (c->link.is_closing()) co_return std::unexpected(std::make_error_code(std::errc::broken_pipe));
+    c->link.send(message);
+    e->update(*c);
+    co_return {};
+  }
 
-    /**
-     * @brief Send `data` reliably to the remote endpoint.
-     *
-     * Fragments `data` into MTU-sized segments if necessary. Each segment is
-     * buffered in the retransmit queue until acknowledged. Respects the remote
-     * receive window (sliding window flow control).
-     *
-     * @param data  Payload bytes to deliver.
-     * @param st    Cancellation token.
-     * @returns Number of application bytes sent, or error.
-     */
-    [[nodiscard]] Task<Result<size_t>>
-    send(std::span<const std::byte> data, const std::stop_token& st) {
-        size_t total = 0;
-        while (!data.empty()) {
-            if (st.stop_requested())
-                co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-
-            // Respect remote window
-            while (unacked_count() >= remote_window_ && !st.stop_requested())
-                co_await drain_acks(st);
-
-            size_t chunk = std::min(data.size(), kRudpMtu);
-            auto seg = make_data_segment(data.subspan(0, chunk));
-            auto r = co_await transmit(seg, st);
-            if (!r) co_return std::unexpected(r.error());
-
-            data = data.subspan(chunk);
-            total += chunk;
-        }
-        co_return total;
+  /**
+   * @brief Receive a message.
+   * @returns nothing if the other side has closed the connection, after all it has sent.
+   */
+  [[nodiscard]] Task<Result<std::optional<Message>>> recv() {
+    const auto [e, c] = std::pair(endpoint_, connection_);
+    const auto ready = [](rudp::Connection &x) { return x.link.front() != nullptr || x.link.peer_closed() || over(x); };
+    while (!ready(*c)) co_await rudp::Endpoint::Wait(*e, *c, ready);
+    if (c->link.front() == nullptr) {
+      if (c->link.peer_closed() && !c->aborted) co_return std::optional<Message>{};
+      co_return std::unexpected(reason(*c));
     }
+    Message m = c->link.take_front();
+    if (c->link.has_news()) e->update(*c); // there is room again
+    co_return std::optional<Message>(std::move(m));
+  }
 
-    // ── Receive ───────────────────────────────────────────────────────────────
+  /** @brief Wait until everything that was sent has arrived. */
+  [[nodiscard]] Task<Result<void>> flush() {
+    const auto [e, c] = std::pair(endpoint_, connection_);
+    const auto ready = [](rudp::Connection &x) { return over(x) || x.link.is_flushed(); };
+    while (!ready(*c)) co_await rudp::Endpoint::Wait(*e, *c, ready);
+    if (over(*c)) co_return std::unexpected(reason(*c));
+    co_return {};
+  }
 
-    /**
-     * @brief Receive the next in-order data segment.
-     *
-     * Out-of-order segments are buffered and delivered in sequence order.
-     * Sends a cumulative ACK (and NACK for gaps) after receiving each segment.
-     *
-     * @param out  Buffer for received payload bytes.
-     * @param st   Cancellation token.
-     * @returns Number of bytes written into `out`, or error.
-     */
-    [[nodiscard]] Task<Result<size_t>>
-    recv(std::span<std::byte> out, const std::stop_token& st) {
-        while (!st.stop_requested()) {
-            // Check in-order receive buffer first
-            if (auto it = recv_buf_.find(recv_seq_); it != recv_buf_.end()) {
-                auto& payload = it->second;
-                size_t n = std::min(out.size(), payload.size());
-                std::memcpy(out.data(), payload.data(), n);
-                recv_buf_.erase(it);
-                recv_seq_++;
-                co_return n;
-            }
+  /** @brief Send nothing more, and wait until everything has arrived. `recv()` still works. */
+  [[nodiscard]] Task<Result<void>> close() {
+    connection_->link.close();
+    endpoint_->update(*connection_);
+    return flush();
+  }
 
-            // Wait for next UDP datagram
-            std::array<std::byte, kRudpHeaderMax + kRudpMtu> buf{};
-            auto res = co_await udp_.recv_from(buf);
-            if (!res) co_return std::unexpected(res.error());
-            auto& [n, from] = *res;
-            (void)from;
+  /** @brief End the connection at once, on both sides. Calls that wait return `operation_canceled`. */
+  void abort() {
+    const auto [e, c] = std::pair(endpoint_, connection_);
+    e->abort(*c);
+    e->update(*c);
+  }
 
-            RudpHeader hdr;
-            size_t hlen = hdr.decode(std::span<const std::byte>(buf.data(), n));
-            if (hlen == 0 || n < hlen) continue;
-
-            // Process ACK
-            if ((hdr.flags & RudpFlags::Ack) != 0u) process_ack(hdr);
-
-            // Process NACK
-            if ((hdr.flags & RudpFlags::Nack) != 0u) process_nack(hdr, st);
-
-            // FIN — connection close
-            if ((hdr.flags & RudpFlags::Fin) != 0u) {
-                co_await send_ctrl(RudpFlags::Fin | RudpFlags::Ack, st);
-                co_return size_t{0};
-            }
-
-            // Data segment
-            if ((hdr.flags & RudpFlags::Data) != 0u) {
-                size_t payload_len = n - hlen;
-                std::vector<std::byte> payload(
-                    buf.data() + hlen, buf.data() + hlen + payload_len);
-
-                if (hdr.seq == recv_seq_) {
-                    // In-order: deliver immediately
-                    size_t copy_n = std::min(out.size(), payload.size());
-                    std::memcpy(out.data(), payload.data(), copy_n);
-                    recv_seq_++;
-                    co_await send_ack(st);
-                    co_return copy_n;
-                } else if (static_cast<int32_t>(hdr.seq - recv_seq_) > 0) {
-                    // Future segment: buffer ONLY if it falls inside the receive
-                    // window. Without this bound a peer (UDP source is spoofable)
-                    // could send ever-increasing seq numbers and never the gap,
-                    // growing recv_buf_ without limit → OOM. Out-of-window
-                    // segments are dropped; the NACK still asks for the gap.
-                    if (static_cast<uint32_t>(hdr.seq - recv_seq_) < kRudpWindow) {
-                        recv_buf_[hdr.seq] = std::move(payload);
-                    }
-                    co_await send_nack(st);
-                }
-                // Past segment (duplicate): silently discard
-            }
-        }
-        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-    }
-
-    // ── Close ─────────────────────────────────────────────────────────────────
-
-    /**
-     * @brief Gracefully close the RUDP connection (sends FIN).
-     * @param st Cancellation token.
-     */
-    Task<void> close(const std::stop_token& st) {
-        co_await send_ctrl(RudpFlags::Fin, st);
-    }
-
-    // ── Accessors ─────────────────────────────────────────────────────────────
-
-    [[nodiscard]] const SocketAddr& remote() const noexcept { return remote_; }
-    [[nodiscard]] uint32_t send_seq()        const noexcept { return send_seq_; }
-    [[nodiscard]] uint32_t recv_seq()        const noexcept { return recv_seq_; }
-    [[nodiscard]] size_t   unacked_count()   const noexcept { return retransmit_q_.size(); }
-
-    // Constructor is public to allow std::make_unique inside static factory methods.
-    // Do not call directly — use connect() or listen() instead.
-    RudpSocket(UdpSocket udp, SocketAddr remote)
-        : udp_(std::move(udp)), remote_(remote) {}
+  [[nodiscard]] const SocketAddr &remote() const noexcept { return remote_; }
+  /** @brief Time for a datagram to the other side and back, smoothed. 0 if not known yet. */
+  [[nodiscard]] std::chrono::microseconds round_trip() const noexcept { return connection_->link.round_trip(); }
+  /** @brief Datagrams that had to be sent again. */
+  [[nodiscard]] uint64_t retransmits() const noexcept { return connection_->link.retransmits(); }
+  [[nodiscard]] size_t max_message() const noexcept { return connection_->link.max_message(); }
 
 private:
-    // ── Construction (internal) ───────────────────────────────────────────────
+  friend class RudpListener;
+  RudpSocket(rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c, SocketAddr remote)
+      : endpoint_(std::move(e)), connection_(std::move(c)), remote_(remote) {}
 
-    // Workaround: structured binding co_return not valid in all compilers
-    #define co_return_pair
+  static bool over(const rudp::Connection &c) noexcept { return c.aborted || c.link.error(); }
+  static std::error_code reason(const rudp::Connection &c) noexcept {
+    return c.aborted ? std::make_error_code(std::errc::operation_canceled) : c.link.error();
+  }
+  void let_go() {
+    if (!connection_) return;
+    endpoint_->drop_socket(*connection_);
+    connection_.reset();
+    endpoint_.reset();
+  }
 
-    // ── Segment construction ──────────────────────────────────────────────────
+  rudp::Endpoint::Ptr endpoint_;
+  rudp::Endpoint::ConnectionPtr connection_;
+  SocketAddr remote_;
+};
 
-    RudpSegment make_data_segment(std::span<const std::byte> payload) {
-        RudpSegment seg;
-        seg.header.seq   = send_seq_++;
-        seg.header.ack   = recv_seq_;
-        seg.header.flags = RudpFlags::Data | RudpFlags::Ack;
-        seg.header.window = kRudpWindow;
-        seg.payload.assign(payload.begin(), payload.end());
-        seg.sent_at = std::chrono::steady_clock::now();
-        return seg;
+/** @brief Accepts connections on a UDP port. See the top of this file. */
+class RudpListener {
+public:
+  /**
+   * @param backlog Connections that may wait for `accept()`. More are let in as soon as there is room.
+   * @param reuse_port Several listeners, one per thread, share the port. Linux spreads the clients
+   *        over them; macOS gives them all to one.
+   */
+  [[nodiscard]] static Result<RudpListener> bind(const SocketAddr &local, const RudpConfig &config = {}, size_t backlog = 128,
+                                                 bool reuse_port = false) {
+    auto e = rudp::Endpoint::open(local, nullptr, config, std::max<size_t>(backlog, 1), reuse_port);
+    if (!e) return std::unexpected(e.error());
+    return RudpListener(std::move(*e));
+  }
+  RudpListener(RudpListener &&) noexcept = default;
+  RudpListener &operator=(RudpListener &&other) noexcept {
+    if (this != &other) {
+      close();
+      endpoint_ = std::move(other.endpoint_);
     }
+    return *this;
+  }
+  RudpListener(const RudpListener &) = delete;
+  RudpListener &operator=(const RudpListener &) = delete;
+  ~RudpListener() { close(); }
 
-    // ── Transmit / retransmit ─────────────────────────────────────────────────
-
-    Task<Result<void>> transmit(RudpSegment& seg, const std::stop_token& st) {
-        (void)st; // stop_token reserved for future retransmit cancellation
-        std::array<std::byte, kRudpHeaderMax + kRudpMtu> frame{};
-        size_t hlen = seg.header.encode(frame);
-        std::memcpy(frame.data() + hlen, seg.payload.data(), seg.payload.size());
-
-        auto r = co_await udp_.send_to(
-            std::span<const std::byte>(frame.data(), hlen + seg.payload.size()),
-            remote_);
-        if (!r) co_return std::unexpected(r.error());
-
-        retransmit_q_.push_back(std::move(seg));
-        co_return {};
+  /** @brief The next connection. `operation_canceled` after `close()`. */
+  [[nodiscard]] Task<Result<RudpSocket>> accept() {
+    const auto e = endpoint_;
+    while (true) {
+      if (auto c = e->take_accepted()) {
+        const auto remote = SocketAddr::from_sockaddr(c->address);
+        co_return RudpSocket(e, std::move(c), remote);
+      }
+      if (!e->is_listening()) co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+      co_await rudp::Endpoint::Accept{e.get(), {}};
     }
+  }
+  /** @brief Accept no more. Connections that were accepted go on. */
+  void close() {
+    if (endpoint_) endpoint_->stop_listening();
+  }
+  /** @brief The address with the port that the system chose, if it was bound to port 0. */
+  [[nodiscard]] Result<SocketAddr> local_address() const noexcept { return endpoint_->local_address(); }
 
-    Task<void> drain_acks(const std::stop_token& st) {
-        // Non-blocking drain: just yield once to let reactor process events
-        co_await udp_.recv_from(std::span<std::byte>{});
-        (void)st;
-    }
-
-    // ── Control frames ────────────────────────────────────────────────────────
-
-    [[nodiscard]] Task<Result<void>> send_ctrl(uint8_t flags, const std::stop_token& st) {
-        (void)st; // stop_token reserved for future send cancellation
-        RudpHeader hdr;
-        hdr.seq    = send_seq_;
-        hdr.ack    = recv_seq_;
-        hdr.flags  = flags;
-        hdr.window = kRudpWindow;
-
-        std::array<std::byte, kRudpHeaderBase> frame{};
-        (void)hdr.encode(frame);
-        auto r = co_await udp_.send_to(frame, remote_);
-        if (!r) co_return std::unexpected(r.error());
-        co_return {};
-    }
-
-    Task<void> send_ack(const std::stop_token& st) {
-        co_await send_ctrl(RudpFlags::Ack, st);
-    }
-
-    [[nodiscard]] Task<void> send_nack(const std::stop_token& st) {
-        (void)st; // stop_token reserved for future send cancellation
-        RudpHeader hdr;
-        hdr.seq    = send_seq_;
-        hdr.ack    = recv_seq_;
-        hdr.flags  = RudpFlags::Ack | RudpFlags::Nack;
-        hdr.window = kRudpWindow;
-
-        // List the first few gaps we are waiting for
-        size_t nacks = 0;
-        for (uint32_t s = recv_seq_ + 1; nacks < kRudpMaxNacks; ++s) {
-            if (recv_buf_.contains(s)) hdr.nacks[nacks++] = s;
-            else break;
-        }
-        hdr.nack_count = static_cast<uint8_t>(nacks);
-
-        std::array<std::byte, kRudpHeaderMax> frame{};
-        size_t len = hdr.encode(frame);
-        co_await udp_.send_to(std::span<const std::byte>(frame.data(), len), remote_);
-    }
-
-    // ── ACK / NACK processing ─────────────────────────────────────────────────
-
-    void process_ack(const RudpHeader& hdr) {
-        // Remove all segments with seq < hdr.ack from the retransmit queue
-        while (!retransmit_q_.empty() &&
-               static_cast<int32_t>(retransmit_q_.front().header.seq - hdr.ack) < 0) {
-            retransmit_q_.pop_front();
-        }
-        remote_window_ = hdr.window;
-    }
-
-    void process_nack(const RudpHeader& hdr, const std::stop_token& /*st*/) {
-        // Mark segments listed in the NACK for immediate retransmission
-        for (size_t i = 0; i < hdr.nack_count && i < kRudpMaxNacks; ++i) {
-            for (auto& seg : retransmit_q_) {
-                if (seg.header.seq == hdr.nacks[i]) {
-                    // Reset RTO to trigger retransmission on next timer tick
-                    seg.rto = std::chrono::milliseconds{0};
-                    break;
-                }
-            }
-        }
-    }
-
-    // ── Members ───────────────────────────────────────────────────────────────
-
-    UdpSocket  udp_;                      ///< Underlying UDP socket
-    SocketAddr remote_;                   ///< Remote endpoint
-
-    uint32_t send_seq_{0};                ///< Next sequence number to send
-    uint32_t recv_seq_{0};                ///< Next expected receive sequence number
-
-    uint16_t remote_window_{kRudpWindow}; ///< Remote receiver window
-
-    std::deque<RudpSegment>               retransmit_q_;  ///< Unacknowledged sent segments
-    std::unordered_map<uint32_t,
-        std::vector<std::byte>>           recv_buf_;       ///< Out-of-order receive buffer
+private:
+  explicit RudpListener(rudp::Endpoint::Ptr e) : endpoint_(std::move(e)) {}
+  rudp::Endpoint::Ptr endpoint_;
 };
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_rudp
+/** @} */

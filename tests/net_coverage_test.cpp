@@ -20,8 +20,6 @@
  *                         join/leave_group, group()/fd() accessors, IPv6 graceful.
  *   - udp_mmsg.hpp      : bind, SendBatch add/size/empty/clear/full, RecvBatch
  *                         accessors, move semantics.
- *   - rudp_socket.hpp   : RudpHeader::encode/decode round trip (pure logic),
- *                         flags, NACK list, truncation guards.
  *   - dns.hpp           : DnsResolver::resolve IPv4/IPv6 literal fast-path
  *                         (synchronous, no thread, no reactor) + invalid host.
  *
@@ -34,7 +32,6 @@
 #include <qbuem/io/iovec.hpp>
 #include <qbuem/io/scattered_span.hpp>
 #include <qbuem/net/dns.hpp>
-#include <qbuem/net/rudp_socket.hpp>
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/socket_compat.hpp>
 #include <qbuem/net/udp_mmsg.hpp>
@@ -516,79 +513,6 @@ TEST(UdpMmsg, RecvBatchEmptyAccessorsAndConstants) {
   // Default mmsg socket batch constants.
   EXPECT_EQ(UdpMmsgSocket::kDefaultBatch, 64u);
   EXPECT_EQ(UdpMmsgSocket::kDefaultBufSize, 1500u);
-}
-
-// ─── rudp_socket.hpp (pure header codec — no syscalls) ───────────────────────
-
-TEST(RudpHeader, EncodeDecodeRoundTrip) {
-  RudpHeader h;
-  h.seq = 0xDEADBEEF;
-  h.ack = 0x01020304;
-  h.flags = RudpFlags::Data | RudpFlags::Ack;
-  h.window = 64;
-  h.nack_count = 0;
-
-  std::array<std::byte, kRudpHeaderMax> buf{};
-  size_t written = h.encode(buf);
-  EXPECT_EQ(written, kRudpHeaderBase); // no NACKs => base header only
-
-  RudpHeader d;
-  size_t consumed = d.decode(std::span<const std::byte>(buf.data(), written));
-  EXPECT_EQ(consumed, written);
-  EXPECT_EQ(d.seq, 0xDEADBEEFu);
-  EXPECT_EQ(d.ack, 0x01020304u);
-  EXPECT_EQ(d.flags, static_cast<uint8_t>(RudpFlags::Data | RudpFlags::Ack));
-  EXPECT_EQ(d.window, 64u);
-  EXPECT_EQ(d.nack_count, 0u);
-}
-
-TEST(RudpHeader, EncodeDecodeWithNackList) {
-  RudpHeader h;
-  h.seq = 100;
-  h.ack = 99;
-  h.flags = RudpFlags::Ack | RudpFlags::Nack;
-  h.nack_count = 3;
-  h.nacks[0] = 101;
-  h.nacks[1] = 103;
-  h.nacks[2] = 107;
-
-  std::array<std::byte, kRudpHeaderMax> buf{};
-  size_t written = h.encode(buf);
-  EXPECT_EQ(written, kRudpHeaderBase + 3 * 4);
-
-  RudpHeader d;
-  size_t consumed = d.decode(std::span<const std::byte>(buf.data(), written));
-  EXPECT_EQ(consumed, written);
-  EXPECT_EQ(d.nack_count, 3u);
-  EXPECT_EQ(d.nacks[0], 101u);
-  EXPECT_EQ(d.nacks[1], 103u);
-  EXPECT_EQ(d.nacks[2], 107u);
-}
-
-TEST(RudpHeader, EncodeRejectsUndersizedBuffer) {
-  RudpHeader h;
-  h.seq = 1;
-  std::array<std::byte, kRudpHeaderBase - 1> tiny{};
-  EXPECT_EQ(h.encode(tiny), 0u); // too small => 0 bytes written
-}
-
-TEST(RudpHeader, DecodeRejectsUndersizedInput) {
-  RudpHeader d;
-  std::array<std::byte, kRudpHeaderBase - 1> tiny{};
-  EXPECT_EQ(d.decode(std::span<const std::byte>(tiny)), 0u);
-}
-
-TEST(RudpHeader, FlagBitsAreDistinct) {
-  EXPECT_EQ(RudpFlags::Syn, 0x01);
-  EXPECT_EQ(RudpFlags::Ack, 0x02);
-  EXPECT_EQ(RudpFlags::Fin, 0x04);
-  EXPECT_EQ(RudpFlags::Data, 0x08);
-  EXPECT_EQ(RudpFlags::Nack, 0x10);
-  EXPECT_EQ(RudpFlags::Rst, 0x20);
-  // Constants sanity.
-  EXPECT_EQ(kRudpHeaderBase, 12u);
-  EXPECT_EQ(kRudpMaxNacks, 8u);
-  EXPECT_EQ(kRudpWindow, 128u);
 }
 
 // ─── dns.hpp (literal fast-path — synchronous, no thread/reactor) ─────────────
