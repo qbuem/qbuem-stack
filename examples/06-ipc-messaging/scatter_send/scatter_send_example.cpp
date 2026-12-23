@@ -13,9 +13,6 @@
  * - make_scattered_span() factory
  * - IOVec<N>::as_scattered() shorthand
  *
- * ## Coverage — qbuem/net/uds_advanced.hpp
- * - uds::send_fds(fd, fds, scattered_span) — multi-segment sendmsg payload
- *
  * ## Why scattered_span?
  *
  * Instead of gathering discontiguous buffers into a single heap allocation
@@ -30,7 +27,6 @@
 
 #include <qbuem/io/scattered_span.hpp>
 #include <qbuem/io/iovec.hpp>
-#include <qbuem/net/uds_advanced.hpp>
 #include <qbuem/compat/print.hpp>
 
 #include <array>
@@ -241,73 +237,7 @@ static void demo_make_scattered_span() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §6  uds::send_fds with scattered_span — multi-segment sendmsg payload
-// ─────────────────────────────────────────────────────────────────────────────
-
-static void demo_uds_send_fds() {
-    println("── §6  uds::send_fds(fd, fds, scattered_span) ──");
-
-    // Create a Unix socket pair
-    int sv[2];
-    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-
-    // Create a dummy fd to pass (a pipe read end)
-    int pipe_fds[2];
-    CHECK(::pipe(pipe_fds) == 0);
-
-    // Multi-segment payload: frame_header + payload_data
-    static const unsigned char frame_header[] = {0xCA, 0xFE, 0x00, 0x06};
-    static const unsigned char payload_data[] = {0xDE, 0xAD, 0xBE, 0xEF, 0xAB, 0xCD};
-
-    IOVec<2> vec;
-    vec.push(frame_header, sizeof(frame_header));
-    vec.push(payload_data, sizeof(payload_data));
-
-    // One sendmsg syscall: passes pipe_fds[0] as SCM_RIGHTS + two payload segments
-    auto result = uds::send_fds(sv[0], std::span<const int>{&pipe_fds[0], 1},
-                                scattered_span{vec});
-    if (!result) {
-        println("  send_fds error: {}", result.error().message());
-    } else {
-        println("  send_fds sent {} bytes + 1 fd", *result);
-
-        // Receive the fd and payload
-        std::array<unsigned char, 32> recv_buf{};
-        int recv_fd = -1;
-        std::array<char, CMSG_SPACE(sizeof(int))> cmsg_buf{};
-
-        iovec iov{recv_buf.data(), recv_buf.size()};
-        msghdr msg{};
-        msg.msg_iov        = &iov;
-        msg.msg_iovlen     = 1;
-        msg.msg_control    = cmsg_buf.data();
-        msg.msg_controllen = cmsg_buf.size();
-
-        ssize_t r = ::recvmsg(sv[1], &msg, 0);
-        if (r > 0) {
-            cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-            if (cmsg && cmsg->cmsg_type == SCM_RIGHTS) {
-                std::memcpy(&recv_fd, CMSG_DATA(cmsg), sizeof(int));
-                println("  received fd: {} (valid: {})", recv_fd, recv_fd >= 0 ? "yes" : "no");
-            }
-            println("  received {} payload bytes", r);
-            CHECK(r == static_cast<ssize_t>(sizeof(frame_header) + sizeof(payload_data)));
-            CHECK(recv_buf[0] == 0xCA && recv_buf[1] == 0xFE);
-            CHECK(recv_buf[4] == 0xDE && recv_buf[5] == 0xAD);
-            println("  [OK] payload correct");
-            if (recv_fd >= 0) ::close(recv_fd);
-        }
-    }
-
-    ::close(pipe_fds[0]);
-    ::close(pipe_fds[1]);
-    ::close(sv[0]);
-    ::close(sv[1]);
-    println("");
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// §7  Benchmark: scattered_span vs gather-copy baseline
+// §6  Benchmark: scattered_span vs gather-copy baseline
 //
 // Uses non-blocking sockets so the benchmark is self-contained — no threads.
 // Each round writes header+body; if the socket buffer fills we drain and retry.
@@ -320,7 +250,7 @@ static void drain_nonblock(int fd) {
 }
 
 static void demo_benchmark() {
-    println("── §7  Benchmark: scattered_span vs gather-copy ──");
+    println("── §6  Benchmark: scattered_span vs gather-copy ──");
 
     static constexpr int kRounds = 20'000;
 
@@ -386,7 +316,6 @@ int main() {
     demo_range_iteration();
     demo_subspan();
     demo_make_scattered_span();
-    demo_uds_send_fds();
     demo_benchmark();
 
     println("=== All sections complete ===");

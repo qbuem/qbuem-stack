@@ -251,7 +251,7 @@ qbuem_module(metrics        DEPS pipeline)
 # HTTP: parser, router, request and response, HPACK, the HTTP/2 protocol
 qbuem_module(http
     SOURCES src/http/parser.cpp src/http/request.cpp src/http/response.cpp src/http/router.cpp
-            src/http/hpack.cpp src/http/http2.cpp
+            src/http/hpack.cpp src/http/http2.cpp src/http/url.cpp src/http/fetch.cpp
     DEPS reactor net io pipeline tracing)
 
 # App and everything else

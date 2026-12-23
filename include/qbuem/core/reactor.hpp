@@ -40,6 +40,8 @@
 #include <qbuem/core/unique_function.hpp>
 #include <algorithm>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -92,7 +94,7 @@ using PostCallback = UniqueFunction<void()>;
 class Reactor {
 public:
   /** @brief Virtual destructor. Allows derived classes to release resources safely. */
-  virtual ~Reactor() = default;
+  virtual ~Reactor() { unlink(); }
 
   /**
    * @brief Run what has been posted, and nothing else. For the time after the loop has ended.
@@ -236,6 +238,29 @@ public:
    */
   virtual void post(PostCallback fn) = 0;
 
+  /** @brief `post()` for threads that do not know whether the reactor still exists. */
+  class Link {
+  public:
+    explicit Link(Reactor *r) noexcept : reactor_(r) {}
+    /** @returns false if the reactor is gone; `fn` is destroyed then. */
+    bool post(PostCallback fn) {
+      const std::scoped_lock lock(mutex_);
+      if (reactor_ == nullptr) return false;
+      reactor_->post(std::move(fn));
+      return true;
+    }
+
+  private:
+    friend class Reactor;
+    std::mutex mutex_;
+    Reactor *reactor_;
+  };
+  /** @brief Get one on this reactor's thread and give it to the other thread. */
+  [[nodiscard]] std::shared_ptr<Link> link() {
+    if (!link_) link_ = std::make_shared<Link>(this);
+    return link_;
+  }
+
   /**
    * @brief Set a write deadline for the given fd.
    *
@@ -299,8 +324,17 @@ public:
     return true;
   }
 
+protected:
+  /// Implementations call this first when they are destroyed.
+  void unlink() noexcept {
+    if (!link_) return;
+    const std::scoped_lock lock(link_->mutex_);
+    link_->reactor_ = nullptr;
+  }
+
 private:
   std::vector<const void *> cancelled_;
+  std::shared_ptr<Link> link_;
 };
 
 } // namespace qbuem

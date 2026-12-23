@@ -46,6 +46,7 @@ size_t ReactorBase::run_leftovers() noexcept {
 }
 
 void ReactorBase::shutdown() noexcept {
+  unlink();
   for (int round = 0; round < 64 && run_leftovers() > 0; ++round) {}
   if (Reactor::current() == this) Reactor::set_current(nullptr);
 }

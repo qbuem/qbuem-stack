@@ -66,6 +66,10 @@ add_executable(qbuem_datagram_tests datagram_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_datagram_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_datagram_tests COMMAND qbuem_datagram_tests)
 
+add_executable(qbuem_fetch_tests fetch_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_fetch_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_fetch_tests COMMAND qbuem_fetch_tests)
+
 add_executable(qbuem_rudp_tests rudp_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_rudp_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_rudp_tests COMMAND qbuem_rudp_tests)

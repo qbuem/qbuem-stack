@@ -30,14 +30,20 @@ if ! $CXX $COMMON $SAN "$OUT/probe.cpp" -o "$OUT/probe" 2>"$OUT/probe.err"; then
   exit 2
 fi
 
+core_src() {
+  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
+}
+
 # target name -> extra source files (http parser needs its .cpp implementation).
 extra_src() {
   case "$1" in
     http_framing) echo "src/http/parser.cpp" ;;
     http_parser) echo "src/http/parser.cpp src/http/request.cpp" ;;
+    url) echo "src/http/url.cpp" ;;
+    response) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
     hpack) echo "src/http/hpack.cpp" ;;
     http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
-    grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp" ;;
+    grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;
     *) echo "" ;;
   esac
 }

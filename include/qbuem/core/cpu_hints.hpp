@@ -109,30 +109,6 @@ inline void prefetch_ahead(const T* arr, size_t cur, size_t count) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Compiler hint macros
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Informs the compiler that the condition is likely true.
- */
-#define QBUEM_LIKELY(x)   __builtin_expect(!!(x), 1)
-
-/**
- * @brief Informs the compiler that the condition is likely false.
- */
-#define QBUEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
-
-/**
- * @brief Informs the compiler that this function is rarely called (cold path).
- */
-#define QBUEM_COLD __attribute__((cold))
-
-/**
- * @brief Informs the compiler that this function is frequently called (hot path).
- */
-#define QBUEM_HOT  __attribute__((hot))
-
-// ---------------------------------------------------------------------------
 // Cache-line alignment helper
 // ---------------------------------------------------------------------------
 

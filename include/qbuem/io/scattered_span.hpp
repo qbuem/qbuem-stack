@@ -41,8 +41,6 @@
  * |-----|--------------------------|
  * | `TcpStream::writev(span<const iovec>)` | Pass `scatter.as_iovec()` or let implicit conversion apply |
  * | `TcpStream::readv(span<iovec>)` | Build `IOVec<N>` of mutable bufs, pass `vec.as_span()` directly |
- * | `uds::send_fds(sockfd, fds, data)` | Use `scattered_span` overload for multi-segment payloads |
- * | `Http1Handler` response send | `IOVec<2>{header, body}` → `scattered_span` → single `writev` |
  * | `::writev(fd, ...)` raw syscall | `::writev(fd, scatter.iov_data(), scatter.iov_count())` |
  * | `::sendmsg` | Set `msg.msg_iov = scatter.iov_data(); msg.msg_iovlen = scatter.iov_count()` |
  *

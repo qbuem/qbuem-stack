@@ -68,6 +68,10 @@ add_executable(ws_game_server
     02-network/ws_game_server/ws_game_server.cpp)
 target_link_libraries(ws_game_server PRIVATE qbuem-stack::qbuem)
 
+add_executable(udp_advanced_example
+    02-network/udp_advanced/udp_advanced_example.cpp)
+target_link_libraries(udp_advanced_example PRIVATE qbuem-stack::qbuem)
+
 add_executable(http_fetch_example
     02-network/http_fetch/http_fetch_example.cpp)
 target_link_libraries(http_fetch_example PRIVATE qbuem-stack::qbuem)
@@ -163,7 +167,7 @@ add_executable(priority_spsc_channel_example
     06-ipc-messaging/priority_spsc_channel/priority_spsc_channel_example.cpp)
 target_link_libraries(priority_spsc_channel_example PRIVATE qbuem-stack::qbuem)
 
-# scattered_span: zero-copy scatter-gather I/O + uds::send_fds
+# scattered_span: zero-copy scatter-gather I/O
 add_executable(scatter_send_example
     06-ipc-messaging/scatter_send/scatter_send_example.cpp)
 target_link_libraries(scatter_send_example PRIVATE qbuem-stack::io)
@@ -328,6 +332,10 @@ add_executable(transport_codec_example
     04-codec-security/transport_codec/transport_codec_example.cpp)
 target_link_libraries(transport_codec_example PRIVATE qbuem-stack::qbuem)
 
+add_executable(dynamic_router_example
+    05-pipeline/dynamic_router/dynamic_router_example.cpp)
+target_link_libraries(dynamic_router_example PRIVATE qbuem-stack::qbuem)
+
 add_executable(backpressure_monitor_example
     05-pipeline/backpressure_monitor/backpressure_monitor_example.cpp)
 target_link_libraries(backpressure_monitor_example PRIVATE qbuem-stack::qbuem)
@@ -362,8 +370,3 @@ target_link_libraries(quota_example PRIVATE qbuem-stack::qbuem)
 add_executable(otlp_export_example
     12-saas/otlp_export/otlp_export_example.cpp)
 target_link_libraries(otlp_export_example PRIVATE qbuem-stack::qbuem)
-
-# NOT registered — these orphaned examples exist on disk but exercise stale or
-# experimental APIs and do NOT compile (deferred, tracked in docs/audit/):
-#   udp_advanced   — uses a removed Dispatcher::current()->spawn API
-#   dynamic_router — DynamicRouter RouteEntry is not move-insertable

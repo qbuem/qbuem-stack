@@ -33,13 +33,15 @@
 #include <qbuem/middleware/security.hpp>
 #include <qbuem/middleware/request_id.hpp>
 
-// Networking — UDS FD passing, DNS, UDP infrastructure
+// Networking
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/net/dns.hpp>
 #include <qbuem/net/rudp_socket.hpp>
+#include <qbuem/net/udp_socket.hpp>
+#include <qbuem/net/unix_socket.hpp>
 
-// HTTP — curl-free fetch client + template engine
+// HTTP client, templates
 #include <qbuem/http/fetch.hpp>
-#include <qbuem/http/fetch_client.hpp>
 #include <qbuem/http/template_engine.hpp>
 
 // Pipeline extras (core pipeline lives under qbuem/pipeline/*)

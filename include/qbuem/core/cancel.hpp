@@ -80,7 +80,7 @@ public:
       }
       if (stop_.stop_possible()) {
         self_ = std::make_shared<GivingUp *>(this);
-        on_stop_ = std::make_unique<std::stop_callback<OnStop>>(stop_, OnStop{reactor_, self_});
+        on_stop_ = std::make_unique<std::stop_callback<OnStop>>(stop_, OnStop{reactor_->link(), self_});
       }
     }
     return task_.await_suspend(h);
@@ -102,10 +102,10 @@ public:
 
 private:
   struct OnStop { // in any thread
-    Reactor *reactor;
+    std::shared_ptr<Reactor::Link> reactor;
     std::shared_ptr<GivingUp *> self;
     void operator()() const {
-      reactor->post([s = self] {
+      (void)reactor->post([s = self] {
         if (*s != nullptr) (*s)->give_up(std::errc::operation_canceled);
       });
     }

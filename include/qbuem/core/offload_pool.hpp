@@ -44,7 +44,7 @@
 
 namespace qbuem {
 
-/** @brief See the top of this file. May be used from any thread. Must outlive the reactors that wait for it. */
+/** @brief See the top of this file. May be used from any thread. */
 class OffloadPool {
   using Job = UniqueFunction<void()>;
 
@@ -52,18 +52,17 @@ public:
   /**
    * @param threads How many functions can run at the same time. For work that computes the number
    *        of processors (the default), for work that waits as many as you want to have waiting.
+   *        They are created when they are needed.
    */
-  explicit OffloadPool(std::size_t threads = default_threads()) {
-    workers_.reserve(std::max<std::size_t>(threads, 1));
-    for (std::size_t i = 0; i < std::max<std::size_t>(threads, 1); ++i) workers_.emplace_back([this] { work(); });
-  }
+  explicit OffloadPool(std::size_t threads = default_threads()) : limit_(std::max<std::size_t>(threads, 1)) {}
   ~OffloadPool() { shutdown(); }
   OffloadPool(const OffloadPool &) = delete;
   OffloadPool &operator=(const OffloadPool &) = delete;
 
   static std::size_t default_threads() noexcept { return std::max(1U, std::thread::hardware_concurrency()); }
 
-  [[nodiscard]] std::size_t thread_count() const noexcept { return workers_.size(); }
+  /** @brief How many threads there can be. */
+  [[nodiscard]] std::size_t thread_count() const noexcept { return limit_; }
 
   /** @brief Functions that wait for a thread. */
   [[nodiscard]] std::size_t queued() const {
@@ -74,12 +73,23 @@ public:
   /**
    * @brief Run `job` some time. It must not throw.
    * @returns false after `shutdown()`: it will not run.
+   * @throws std::system_error if the first thread cannot be created.
    */
   bool submit(Job job) {
     {
       const std::scoped_lock lock(mutex_);
       if (stopping_) return false;
       queue_.push_back(std::move(job));
+      if (queue_.size() > idle_ && workers_.size() < limit_) {
+        try {
+          workers_.emplace_back([this] { work(); });
+        } catch (const std::system_error &) { // no more threads: go on with those there are
+          if (workers_.empty()) {
+            queue_.pop_back();
+            throw;
+          }
+        }
+      }
     }
     wake_.notify_one();
     return true;
@@ -151,10 +161,10 @@ private:
     bool await_suspend(std::coroutine_handle<> h) {
       const auto state = state_; // without a reactor this may be gone before submit() returns
       state->waiter = h;
-      const bool taken = pool_->submit([state, reactor = Reactor::current()]() mutable {
+      const bool taken = pool_->submit([state, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
         state->call();
         if (reactor == nullptr) return state->waiter.resume();
-        reactor->post([s = std::move(state)] {
+        (void)reactor->post([s = std::move(state)] {
           if (s->waiter) s->waiter.resume();
         });
       });
@@ -178,7 +188,9 @@ private:
       Job job;
       {
         std::unique_lock lock(mutex_);
+        ++idle_;
         wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        --idle_;
         if (queue_.empty()) return;
         job = std::move(queue_.front());
         queue_.pop_front();
@@ -191,6 +203,8 @@ private:
   std::condition_variable wake_;
   std::deque<Job> queue_;
   bool stopping_ = false;
+  std::size_t limit_;
+  std::size_t idle_ = 0;
   std::vector<Thread> workers_;
 };
 
