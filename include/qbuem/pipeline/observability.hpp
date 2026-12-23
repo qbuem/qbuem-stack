@@ -12,7 +12,7 @@
  * - `PipelineMetrics`  : Aggregate metrics for an entire pipeline
  * - `PipelineObserver` : Event hook interface
  * - `LoggingObserver`  : Standard output logging implementation
- * - `NoopObserver`     : Zero-overhead inactive implementation
+ * - `NoopObserver`     : does nothing
  *
  * @{
  */
@@ -227,7 +227,7 @@ struct PipelineMetrics {
    */
   [[nodiscard]] uint64_t total_processed() const noexcept {
     uint64_t total = 0;
-    for (const auto &[name, m] : actions)
+    for (const auto &[action, m] : actions)
       total += m.items_processed.load(std::memory_order_relaxed);
     return total;
   }
@@ -237,7 +237,7 @@ struct PipelineMetrics {
    */
   [[nodiscard]] uint64_t total_errors() const noexcept {
     uint64_t total = 0;
-    for (const auto &[name, m] : actions)
+    for (const auto &[action, m] : actions)
       total += m.errors.load(std::memory_order_relaxed);
     return total;
   }
@@ -436,7 +436,7 @@ public:
 // ─── NoopObserver ─────────────────────────────────────────────────────────────
 
 /**
- * @brief Zero-overhead implementation used when observability is disabled.
+ * @brief An observer that does nothing.
  *
  * All methods are empty virtual functions, so the compiler can fully inline/eliminate them.
  * Using this class instead of leaving `PipelineObserver*` as nullptr allows safe

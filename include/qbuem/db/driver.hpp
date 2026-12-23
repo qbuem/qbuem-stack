@@ -8,11 +8,7 @@
  *
  * `IDBDriver` is the top-level interface of the unified DB abstraction layer in qbuem-stack.
  *
- * ## Design Principles
- * - **O(1) Connection Handover**: Connection acquisition uses lock-free ring buffer indexing.
- * - **Stateless Protocol Parsing**: Parser processes only the buffer without external state.
- * - **Zero Allocation**: No heap allocation during query preparation or result streaming.
- * - **Reactor Alignment**: All I/O is based on `IReactor` / `io_uring`.
+ * There are only interfaces here, and `ConnectionPool` for any of them. qbuem-db has drivers.
  *
  * ## Implementation Layers
  * ```

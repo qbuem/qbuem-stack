@@ -37,7 +37,7 @@ namespace qbuem {
  * 1. **Thread pool management**: Creates and manages `thread_count` worker threads.
  * 2. **Reactor assignment**: Assigns an independent Reactor to each worker thread.
  * 3. **Listener registration**: Registers incoming fds with specific worker Reactors.
- * 4. **Load distribution**: Selects workers based on fd hash.
+ * 4. **Distribution**: a descriptor belongs to worker `fd % thread_count()`, spawned tasks go to the workers in turn.
  *
  * ### Usage Example
  * @code

@@ -85,6 +85,7 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   optimized.
 - `ErasureCoder` could not restore some of the losses it promised to: 146 of 10,626 patterns with 20 + 4 pieces.
 - macOS: the server stopped accepting connections under load.
+- `App::listen_unix()` took the socket file away from a server that was still running.
 - Lost wake-ups in channels, pools and shared memory.
 - Many smaller ones; see the history of each file.
 

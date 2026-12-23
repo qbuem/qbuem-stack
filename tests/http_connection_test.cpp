@@ -366,6 +366,45 @@ TEST(HttpConnectionMw, AsyncChainRejectionIsAnswered) {
   th.join();
 }
 
+TEST(HttpConnectionUnix, TakesOnlyAFileThatNobodyUses) {
+  const std::string path = "/tmp/qbuem_http_unix_" + std::to_string(::getpid()) + ".sock";
+  const auto answers = [&] {
+    for (int i = 0; i < 100; ++i, std::this_thread::sleep_for(20ms)) {
+      Client c{path.c_str()};
+      if (!c.ok()) continue;
+      c.send("GET /hello HTTP/1.1\r\n\r\n");
+      return c.recv();
+    }
+    return std::string("nobody");
+  };
+  { auto stale = UnixSocket::bind(path); ASSERT_TRUE(stale); } // closed, the file is still there
+  App first{1};
+  add_routes(first);
+  std::thread one([&] { EXPECT_TRUE(first.listen_unix(path)); });
+  EXPECT_EQ(answers(), "200 hi");
+
+  App second{1};
+  EXPECT_EQ(second.listen_unix(path).error(), std::errc::address_in_use);
+  EXPECT_EQ(answers(), "200 hi");
+
+  // The file is taken away and another server puts its own there: the end of the first leaves it alone.
+  ASSERT_EQ(::unlink(path.c_str()), 0);
+  App third{1};
+  add_routes(third);
+  std::thread three([&] { EXPECT_TRUE(third.listen_unix(path)); });
+  EXPECT_EQ(answers(), "200 hi");
+  first.stop();
+  one.join();
+  EXPECT_EQ(answers(), "200 hi");
+  third.stop();
+  three.join();
+  EXPECT_NE(::access(path.c_str(), F_OK), 0);
+
+  std::ofstream(path) << "not a socket";
+  EXPECT_EQ(second.listen_unix(path).error(), std::errc::address_in_use);
+  EXPECT_EQ(::unlink(path.c_str()), 0);
+}
+
 // ─── The server under strain, on every reactor ───────────────────────────────
 
 namespace {

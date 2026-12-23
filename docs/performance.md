@@ -106,3 +106,9 @@ In this order:
 4. `QBUEM_ENABLE_LTO`. Measure whether it helps you.
 5. Pin threads to CPUs (`pin_reactor_to_cpu()`) if the machine has nothing else to do.
 6. `ReactorKind::IoUring` for HTTP/2 with many streams.
+
+## Tried and not adopted
+
+- **Reusing the memory of coroutines** instead of allocating it: four allocations less per request, the same p50 and
+  p99, 2 % more requests per second, which is within the variation between runs. In return memory errors would stay
+  hidden from AddressSanitizer.

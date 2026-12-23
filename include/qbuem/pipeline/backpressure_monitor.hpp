@@ -2,13 +2,13 @@
 
 /**
  * @file qbuem/pipeline/backpressure_monitor.hpp
- * @brief v2.5.0 BackpressureMonitor — real-time stage pressure and latency metrics via atomics
+ * @brief BackpressureMonitor: how full the stages of a pipeline are, and how long items take
  * @defgroup qbuem_backpressure_monitor BackpressureMonitor
  * @ingroup qbuem_pipeline
  *
  * ## Overview
  *
- * BackpressureMonitor provides zero-overhead per-stage telemetry for pipeline health:
+ * Counters for each stage. Recording an item is a few atomic additions:
  *
  * - `StageMetrics`         : Cache-line-aligned atomic counters for queue depth, throughput,
  *                            and latency per pipeline stage.

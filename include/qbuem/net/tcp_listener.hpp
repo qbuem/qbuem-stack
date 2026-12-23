@@ -5,13 +5,8 @@
  * @brief Asynchronous TCP listening socket type.
  * @ingroup qbuem_net
  *
- * `TcpListener` manages a SO_REUSEPORT listen socket via RAII and provides
- * a coroutine-based asynchronous accept interface.
- *
- * ### Design Principles
- * - Move-only: non-copyable, fd is automatically closed in the destructor
- * - SO_REUSEPORT enabled by default (multiple workers share the same port)
- * - TCP_FASTOPEN and TCP_DEFER_ACCEPT (Linux only) applied automatically when available
+ * Move-only; the destructor closes the socket. Several listeners can have the same port, one for each
+ * thread: Linux then spreads the connections (SO_REUSEPORT).
  * @{
  */
 
@@ -96,10 +91,7 @@ public:
   /**
    * @brief Bind to the specified address and create a listening socket.
    *
-   * The following options are applied automatically:
-   * - SO_REUSEPORT: allows multiple workers to share the same port
-   * - TCP_FASTOPEN: enables TFO when available (queue size 128)
-   * - TCP_DEFER_ACCEPT: on Linux, defers accept until data arrives
+   * With SO_REUSEPORT and SO_REUSEADDR. As many connections as the system allows wait to be accepted.
    *
    * @param addr Local address to bind to.
    * @returns TcpListener on success, or an error code on failure.
@@ -152,9 +144,7 @@ public:
   /**
    * @brief Asynchronously accept a client connection.
    *
-   * Waits for a Reactor event until the listen socket becomes readable, then
-   * accepts a client socket via `accept4(2)`.
-   * The returned TcpStream socket is configured with SOCK_NONBLOCK | SOCK_CLOEXEC.
+   * The new socket is non-blocking and is not inherited by other programs.
    *
    * @returns Client TcpStream on success, or an error code on failure.
    */

@@ -48,7 +48,7 @@
 #include <qbuem/pipeline/backpressure_monitor.hpp>
 #include <qbuem/pipeline/dynamic_router.hpp>
 
-// Erasure coding (SIMD) — for spatial/storage applications
+// Erasure coding
 #include <qbuem/buf/simd_erasure.hpp>
 
 // Observability — in-process lifecycle tracing + trace-correlated logging +
@@ -57,7 +57,7 @@
 #include <qbuem/tracing/trace_logger.hpp>
 #include <qbuem/tracing/otlp_exporter.hpp>
 
-// Zero-allocation config + Secret<T> management
+// Settings and Secret<T>
 #include <qbuem/config/config_manager.hpp>
 
 #include <atomic>
@@ -441,7 +441,8 @@ public:
    * @brief Listen on a Unix Domain Socket path (AF_UNIX SOCK_STREAM).
    *
    * Useful for local IPC (reverse proxy, containers) without TCP overhead.
-   * The socket file is removed on graceful shutdown.
+   * The file is removed at the end. If there is one that nobody listens to any more it is replaced;
+   * if another server does, or it is no socket, the error is `address_in_use`.
    *
    * Example:
    *   app.listen_unix("/tmp/myapp.sock");

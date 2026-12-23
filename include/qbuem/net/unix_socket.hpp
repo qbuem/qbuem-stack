@@ -186,6 +186,9 @@ public:
   /** @brief -1 if there is none. */
   [[nodiscard]] int fd() const noexcept { return fd_; }
 
+  /** @brief Give the descriptor away: the caller closes it. */
+  [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
+
 private:
   static std::error_code last_error(int instead_of_ok = EIO) noexcept {
     return {errno != 0 ? errno : instead_of_ok, std::system_category()};

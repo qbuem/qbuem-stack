@@ -34,7 +34,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
-#include <sys/un.h>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -1908,32 +1907,18 @@ Result<void> App::listen(int port, bool ipv6) {
 }
 
 Result<void> App::listen_unix(std::string_view path) {
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (path.empty() || path.size() >= sizeof(addr.sun_path))
-    return std::unexpected(std::make_error_code(std::errc::filename_too_long));
-  std::memcpy(addr.sun_path, path.data(), path.size());
-
-  OwnedFd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
-  if (fd.get() < 0) return std::unexpected(last_error());
-  ::fcntl(fd.get(), F_SETFL, O_NONBLOCK);
-  ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-
+  auto socket = UnixSocket::bind(path);
+  if (!socket) return std::unexpected(socket.error());
   const std::string name(path);
-  struct stat st{};
-  if (::lstat(name.c_str(), &st) == 0) {
-    // Left over from an earlier run. Anything else is not ours to delete.
-    if (!S_ISSOCK(st.st_mode)) return std::unexpected(std::make_error_code(std::errc::file_exists));
-    ::unlink(name.c_str());
-  }
-  if (::bind(fd.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0 ||
-      ::listen(fd.get(), SOMAXCONN) != 0)
-    return std::unexpected(last_error());
+  struct stat ours{};
+  const bool is_file = ::lstat(name.c_str(), &ours) == 0;
   std::cout << "qbuem-stack v" << Version::string << " listening on unix:" << name << std::endl;
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
-  auto r = serve({fd.release()});
-  ::unlink(name.c_str());
+  auto r = serve({socket->release()});
+  struct stat now{}; // another server may have put its own there meanwhile
+  if (is_file && ::lstat(name.c_str(), &now) == 0 && now.st_ino == ours.st_ino && now.st_dev == ours.st_dev)
+    ::unlink(name.c_str());
   return r;
 }
 
