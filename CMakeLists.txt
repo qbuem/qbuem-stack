@@ -154,6 +154,13 @@ endif()
 #
 # Makes the target qbuem_<name>, known to users as qbuem-stack::<name>, with or without
 # installation. Without sources it consists of headers only.
+# Shared libraries are installed side by side and find each other wherever that is.
+if(APPLE)
+    set(QBUEM_RPATH "@loader_path")
+else()
+    set(QBUEM_RPATH "$ORIGIN")
+endif()
+
 set(QBUEM_MODULES "")
 function(qbuem_module name)
     cmake_parse_arguments(ARG "" "" "SOURCES;DEPS" ${ARGN})
@@ -168,6 +175,7 @@ function(qbuem_module name)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${QBUEM_WERROR}>:-Werror>)
         set_target_properties(${target} PROPERTIES
             VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
+            INSTALL_RPATH "${QBUEM_RPATH}"
             INTERPROCEDURAL_OPTIMIZATION $<BOOL:${QBUEM_IPO_SUPPORTED}>)
     else()
         set(scope INTERFACE)
