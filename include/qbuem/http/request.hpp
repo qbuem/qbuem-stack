@@ -23,6 +23,7 @@
 #include <string_view>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 
 namespace qbuem {
 
@@ -210,12 +211,37 @@ public:
     return scan_kv(body_, '&', key);
   }
 
+  /**
+   * @brief What a middleware has found out about the request, such as who sent it.
+   *
+   * Unlike a header it never comes from the client: only the server sets attributes.
+   * @returns The value, valid as long as the request, or an empty string. The case of
+   *          @p name does not matter.
+   */
+  [[nodiscard]] std::string_view attribute(std::string_view name) const noexcept {
+    for (const auto &[n, v] : attributes_)
+      if (ascii_iequals(n, name)) return v;
+    return {};
+  }
+
+  /** @brief Set an attribute for the middlewares after this one and for the handler. */
+  void set_attribute(std::string_view name, std::string_view value) const {
+    for (auto &[n, v] : attributes_) {
+      if (ascii_iequals(n, name)) {
+        v.assign(value);
+        return;
+      }
+    }
+    attributes_.emplace_back(name, value);
+  }
+
   /** @brief Forget the request, for the next one to be parsed into this object. */
   void clear() noexcept {
     method_ = Method::Unknown;
     path_ = query_string_ = body_ = {};
     remote_addr_.clear();
     header_count_ = param_count_ = 0;
+    attributes_.clear();
     stream_ = nullptr;
     body_read_ = false;
   }
@@ -326,6 +352,9 @@ private:
   std::array<std::pair<std::string_view, std::string_view>, kMaxInlineParams>
       params_flat_{};
   uint8_t param_count_ = 0;
+
+  // Middlewares get a const Request, for they must not change what the client has sent.
+  mutable std::vector<std::pair<std::string, std::string>> attributes_;
 };
 
 } // namespace qbuem

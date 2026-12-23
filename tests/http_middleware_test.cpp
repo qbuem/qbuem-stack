@@ -88,6 +88,9 @@ TEST(CorsMiddlewareTest, WildcardOriginAllowsRequest) {
 TEST(CorsMiddlewareTest, PreflightReturns204AndHaltsChain) {
     auto mw = cors();
     auto tr = make_options("/api/data");
+    const std::string names[] = {"Origin", "Access-Control-Request-Method"};
+    const std::string values[] = {"https://a.example", "PUT"};
+    for (int i = 0; i < 2; ++i) tr.req.add_header(names[i], values[i]);
     Response res;
     bool cont = mw(tr.req, res);
     EXPECT_FALSE(cont);  // chain halted

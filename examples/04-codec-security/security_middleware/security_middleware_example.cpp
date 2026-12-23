@@ -21,7 +21,7 @@
  *
  * ## Coverage — middleware/body_encoder.hpp
  * - IBodyEncoder               — body encoder interface
- * - compress()                 — apply encoder middleware
+ * - compress()                 — middleware that compresses every response (App::use_async)
  * - compress_response()        — encode response body inside a handler
  */
 
@@ -109,8 +109,8 @@ static void demo_bearer_auth() {
     auto auth_mw  = bearer_auth(verifier);
 
     // Valid token
-    // On success, bearer_auth() forwards claims into res headers:
-    //   X-Auth-Sub  → claims.subject
+    // On success, bearer_auth() sets attributes of the request, X-Auth-Sub from claims.subject.
+    // A header of that name could come from anybody.
     {
         Request req;
         req.add_header("Authorization", "Bearer valid-token-abc123");
@@ -118,7 +118,7 @@ static void demo_bearer_auth() {
         bool ok = auth_mw(req, res);
         println("  Valid token: {} (sub={})",
                     ok ? "pass" : "blocked",
-                    ok ? std::string(res.get_header("X-Auth-Sub")) : "-");
+                    ok ? std::string(req.attribute("X-Auth-Sub")) : "-");
     }
 
     // Invalid token
@@ -224,43 +224,41 @@ static void demo_static_files() {
 // §5  Body Encoder (compress.hpp shim → body_encoder.hpp)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// IBodyEncoder concrete implementation: identity (passthrough).
-// encode(string_view src, string& dst) -> bool
-// encoding_name() -> string_view
-// accept_token()  -> string_view
-class IdentityEncoder : public IBodyEncoder {
+// A toy: runs of the same character become the character and a digit. Write such a class around
+// zlib or brotli in a real program.
+class RunLengthEncoder : public IBodyEncoder {
 public:
     bool encode(std::string_view src, std::string &dst) noexcept override {
-        dst.assign(src.data(), src.size());
+        dst.clear();
+        for (size_t i = 0; i < src.size();) {
+            size_t n = 1;
+            while (n < 9 && i + n < src.size() && src[i + n] == src[i]) ++n;
+            dst += src[i];
+            dst += static_cast<char>('0' + n);
+            i += n;
+        }
         return true;
     }
-    std::string_view encoding_name() const noexcept override { return "identity"; }
-    std::string_view accept_token()  const noexcept override { return "identity"; }
+    std::string_view encoding_name() const noexcept override { return "x-runs"; }
+    std::string_view accept_token()  const noexcept override { return "x-runs"; }
 };
 
 static void demo_body_encoder() {
     println("── §5  Body Encoder ──");
 
-    // IdentityEncoder — passthrough without transformation
-    IdentityEncoder identity;
-    std::string body = "Hello, qbuem body encoder!";
-    std::string encoded;
-    bool ok = identity.encode(body, encoded);
-    println("  IdentityEncoder: in={} out={} same={}",
-                body.size(), encoded.size(),
-                (ok && body == encoded) ? "yes" : "no");
-    println("  content-encoding: {}", identity.encoding_name());
-
-    // compress() middleware: returned Middleware always returns true (pre-handler stub).
-    // compress_response() is the in-handler post-processing helper.
-    auto mw = compress(identity);
-
-    Request req;
-    Response res;
-    res.body(body);
-    mw(req, res);
-    println("  body size after compress() middleware: {}\n",
-                res.get_body().size());
+    // In a server: app.use_async(compress(encoder)); it does this after every handler.
+    RunLengthEncoder encoder;
+    for (const char *accept : {"gzip, x-runs", "gzip"}) {
+        Request req;
+        req.add_header("Accept-Encoding", accept);
+        Response res;
+        res.header("Content-Type", "text/plain").body(std::string(900, 'a'));
+        compress_response(encoder, req, res);
+        println("  Accept-Encoding: {:<14} {} bytes, Content-Encoding: {}", accept,
+                    res.get_body().size(),
+                    res.get_header("Content-Encoding").empty() ? "-" : res.get_header("Content-Encoding"));
+    }
+    println("");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

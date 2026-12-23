@@ -931,7 +931,7 @@ static Handler make_post_room(GameServer& s) {
         auto dto = CreateRoomRequest::from_json(req.body());
         auto info = s.reg->create_room(dto ? dto->room_name : "untitled");
         // creator joins automatically
-        auto creator = res.get_header("X-Auth-Sub");
+        auto creator = req.attribute("X-Auth-Sub");
         if (!creator.empty()) {
             if (auto joined = s.reg->join_room(info.room_id, std::string(creator)))
                 info = *joined;
@@ -972,7 +972,7 @@ static Handler make_post_join(GameServer& s) {
         try { id = std::stoull(std::string(req.param("id"))); } catch (...) {
             res.status(400).body(qbuem::write(ErrorResponse{"invalid room id"})); return;
         }
-        auto player = res.get_header("X-Auth-Sub");
+        auto player = req.attribute("X-Auth-Sub");
         if (player.empty()) {
             res.status(401).body(qbuem::write(ErrorResponse{"authentication required"})); return;
         }
@@ -996,7 +996,7 @@ static AsyncHandler make_post_action(GameServer& s) {
             co_return;
         }
 
-        auto player = res.get_header("X-Auth-Sub");
+        auto player = req.attribute("X-Auth-Sub");
         if (player.empty()) {
             res.status(401).header("Content-Type", "application/json")
                .body(qbuem::write(ErrorResponse{"authentication required"}));

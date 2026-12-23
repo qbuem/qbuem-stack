@@ -2,56 +2,28 @@
 
 /**
  * @file qbuem/server/websocket_handler.hpp
- * @brief RFC 6455 WebSocket handler — HTTP/1.1 upgrade handshake and frame processing
+ * @brief The WebSocket wire format (RFC 6455): frames and the answer to the handshake.
  * @defgroup qbuem_websocket_handler WebSocket Handler
  * @ingroup qbuem_server
  *
- * This header provides the core implementation of the RFC 6455 WebSocket protocol.
- *
- * ### Key features
- * - **HTTP/1.1 upgrade handshake**: Generates `101 Switching Protocols` response.
- * - **`Sec-WebSocket-Accept` computation**: SHA-1 + Base64 key derivation per RFC 6455 §4.2.2.
- * - **Frame encoding/decoding**: Variable-length payload, masking support (RFC 6455 §5.3).
- * - **Control frames**: Automatic Ping/Pong/Close handling.
- * - **Message handler injection**: Delivers received frames to the application via a constructor callback.
- *
- * ### SHA-1 note
- * SHA-1 is required for the `Sec-WebSocket-Accept` computation in the WebSocket handshake.
- * This implementation includes an inline SHA-1 based on RFC 3174 with no external dependencies,
- * used exclusively for the handshake and not for TLS security purposes.
- *
+ * Only functions, no I/O: for a server see `App::ws()` and `WsServer`, which use them.
  * @{
  */
 
 #include <qbuem/common.hpp>
 #include <qbuem/crypto.hpp>
+#include <qbuem/crypto/base64.hpp>
 
-#include <algorithm>
 #include <array>
-#include <cerrno>
+#include <bit>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
-#include <unistd.h>
 #include <utility>
 #include <vector>
-
-// x86 AVX2/SSE2 or ARM NEON: vectorised XOR masking
-#if defined(__AVX2__)
-#  include <immintrin.h>
-#  define QBUEM_WS_AVX2 1
-#elif defined(__SSE2__)
-#  include <emmintrin.h>
-#  define QBUEM_WS_SSE2 1
-#elif defined(__ARM_NEON)
-#  include <arm_neon.h>
-#  define QBUEM_WS_NEON 1
-#endif
 
 namespace qbuem {
 
@@ -115,70 +87,29 @@ struct WsFrame {
 class WebSocketHandler {
 public:
   /**
-   * @brief XOR-mask a buffer in-place using RFC 6455 §5.3 masking.
+   * @brief Mask or unmask bytes (RFC 6455 §5.3): `dst[i] = src[i] ^ key[i % 4]`.
    *
-   * Applies `out[i] = src[i] ^ key[i % 4]` for all bytes.
-   * On AArch64 uses 16-byte NEON chunks for a 4× throughput increase.
-   *
-   * @param src  Source buffer (may equal dst for in-place).
-   * @param dst  Destination buffer.
-   * @param len  Number of bytes.
-   * @param key  4-byte masking key.
+   * @p dst may be @p src, but must not overlap it otherwise.
    */
   static void xor_mask(const uint8_t* src, uint8_t* dst, size_t len,
                        const std::array<uint8_t, 4>& key) noexcept {
-#if defined(QBUEM_WS_AVX2)
-    // Broadcast 4-byte RFC 6455 key to 32 bytes; process 32 bytes/iteration.
-    const uint32_t key32 = key[0]
-        | (static_cast<uint32_t>(key[1]) <<  8)
-        | (static_cast<uint32_t>(key[2]) << 16)
-        | (static_cast<uint32_t>(key[3]) << 24);
-    const __m256i vkey256 = _mm256_set1_epi32(static_cast<int>(key32));
+    const auto half = std::bit_cast<uint32_t>(key);
+    const uint64_t k = uint64_t{half} << 32 | half;
     size_t i = 0;
-    for (; i + 32 <= len; i += 32) {
-      const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
-                          _mm256_xor_si256(chunk, vkey256));
+    // By way of a local block, so that the compiler can use vectors whether or not dst is src.
+    std::array<uint64_t, 8> block; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    for (; len - i >= sizeof(block); i += sizeof(block)) {
+      std::memcpy(block.data(), src + i, sizeof(block));
+      for (uint64_t& w : block) w ^= k;
+      std::memcpy(dst + i, block.data(), sizeof(block));
     }
-    // 16-byte tail: extract lower 128 bits (zero-cost cast, no instruction emitted)
-    const __m128i vkey128 = _mm256_castsi256_si128(vkey256);
-    for (; i + 16 <= len; i += 16) {
-      const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
-                       _mm_xor_si128(chunk, vkey128));
+    for (; len - i >= 8; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, src + i, 8);
+      w ^= k;
+      std::memcpy(dst + i, &w, 8);
     }
-    for (; i < len; ++i) dst[i] = src[i] ^ key[i & 3];
-
-#elif defined(QBUEM_WS_SSE2)
-    // Broadcast 4-byte RFC 6455 key to 16 bytes; process 16 bytes/iteration.
-    const uint32_t key32 = key[0]
-        | (static_cast<uint32_t>(key[1]) <<  8)
-        | (static_cast<uint32_t>(key[2]) << 16)
-        | (static_cast<uint32_t>(key[3]) << 24);
-    const __m128i vkey = _mm_set1_epi32(static_cast<int>(key32));
-    size_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-      const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
-                       _mm_xor_si128(chunk, vkey));
-    }
-    for (; i < len; ++i) dst[i] = src[i] ^ key[i & 3];
-
-#elif defined(QBUEM_WS_NEON)
-    // AArch64 NEON: expand 4-byte key to 16 bytes; process 16 bytes/iteration.
-    alignas(16) uint8_t key16[16];
-    for (int i = 0; i < 16; ++i) key16[i] = key[i & 3];
-    const uint8x16_t vkey = vld1q_u8(key16);
-    size_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-      const uint8x16_t chunk = vld1q_u8(src + i);
-      vst1q_u8(dst + i, veorq_u8(chunk, vkey));
-    }
-    for (; i < len; ++i) dst[i] = src[i] ^ key[i & 3];
-
-#else
-    for (size_t i = 0; i < len; ++i) dst[i] = src[i] ^ key[i % 4];
-#endif
+    for (; i < len; ++i) dst[i] = src[i] ^ key[i % 4];
   }
 
   /**
@@ -321,121 +252,40 @@ public:
   }
 
   /**
-   * @brief Computes the `Sec-WebSocket-Accept` header value per RFC 6455 §4.2.2.
+   * @brief The `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key` (RFC 6455 §4.2.2).
    *
-   * Applies SHA-1 to `key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"`
-   * and encodes the result in Base64.
-   *
-   * The SHA-1 implementation follows RFC 3174 with no external dependencies.
-   * This function is for WebSocket handshake purposes only, not for security cryptography.
-   *
-   * @param key `Sec-WebSocket-Key` header value.
-   * @returns Base64-encoded `Sec-WebSocket-Accept` value.
+   * It is the Base64 of a SHA-1, which only shows that the server knows the protocol. SHA-1 is not
+   * safe for anything else, so it is not in qbuem/crypto.
    */
   static std::string compute_accept_key(std::string_view key) {
-    static constexpr std::string_view kMagic =
-        "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    std::string msg(key);
+    msg += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const uint64_t bits = uint64_t{msg.size()} * 8;
+    msg += '\x80';
+    msg.resize((msg.size() + 8 + 63) / 64 * 64);
+    for (size_t i = 0; i < 8; ++i) msg[msg.size() - 1 - i] = static_cast<char>(bits >> (8 * i));
 
-    std::string input(key);
-    input.append(kMagic);
-
-    // ── Inline SHA-1 (RFC 3174) ──────────────────────────────────────────
-    auto rotl32 = [](uint32_t v, uint32_t n) -> uint32_t {
-      return (v << n) | (v >> (32u - n));
-    };
-
-    std::array<uint32_t, 5> h = {
-        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
-
-    // Message padding
-    std::vector<uint8_t> msg(input.begin(), input.end());
-    uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8u;
-    msg.push_back(0x80u);
-    while (msg.size() % 64 != 56) msg.push_back(0x00u);
-    for (int i = 7; i >= 0; --i) {
-      msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFu));
-    }
-
-    // Block processing
-    for (size_t offset = 0; offset < msg.size(); offset += 64) {
+    std::array<uint32_t, 5> h{0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    for (size_t at = 0; at < msg.size(); at += 64) {
       std::array<uint32_t, 80> w{};
-      for (int i = 0; i < 16; ++i) {
-        w[static_cast<size_t>(i)] =
-            (static_cast<uint32_t>(msg[offset + static_cast<size_t>(i) * 4    ]) << 24u) |
-            (static_cast<uint32_t>(msg[offset + static_cast<size_t>(i) * 4 + 1]) << 16u) |
-            (static_cast<uint32_t>(msg[offset + static_cast<size_t>(i) * 4 + 2]) <<  8u) |
-            (static_cast<uint32_t>(msg[offset + static_cast<size_t>(i) * 4 + 3]));
+      for (size_t i = 0; i < 64; ++i) w[i / 4] = w[i / 4] << 8 | static_cast<uint8_t>(msg[at + i]);
+      for (size_t i = 16; i < 80; ++i) w[i] = std::rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      auto [a, b, c, d, e] = h;
+      for (size_t i = 0; i < 80; ++i) {
+        uint32_t f = b ^ c ^ d;
+        if (i < 20) f = ((b & c) | (~b & d)) + 0x5A827999;
+        else if (i < 40) f += 0x6ED9EBA1;
+        else if (i < 60) f = ((b & c) | (b & d) | (c & d)) + 0x8F1BBCDC;
+        else f += 0xCA62C1D6;
+        const uint32_t next = std::rotl(a, 5) + f + e + w[i];
+        e = std::exchange(d, std::exchange(c, std::rotl(std::exchange(b, std::exchange(a, next)), 30)));
       }
-      for (int i = 16; i < 80; ++i) {
-        size_t si = static_cast<size_t>(i);
-        w[si] = rotl32(w[si-3] ^ w[si-8] ^ w[si-14] ^ w[si-16], 1);
-      }
-
-      uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-      for (int i = 0; i < 80; ++i) {
-        size_t si = static_cast<size_t>(i);
-        uint32_t f, k;
-        if (i < 20) {
-          f = (b & c) | (~b & d);
-          k = 0x5A827999u;
-        } else if (i < 40) {
-          f = b ^ c ^ d;
-          k = 0x6ED9EBA1u;
-        } else if (i < 60) {
-          f = (b & c) | (b & d) | (c & d);
-          k = 0x8F1BBCDCu;
-        } else {
-          f = b ^ c ^ d;
-          k = 0xCA62C1D6u;
-        }
-        uint32_t temp = rotl32(a, 5) + f + e + k + w[si];
-        e = d; d = c;
-        c = rotl32(b, 30);
-        b = a; a = temp;
-      }
-      h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+      h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
     }
-
-    // SHA-1 digest (20 bytes)
     std::array<uint8_t, 20> digest{};
-    for (int i = 0; i < 5; ++i) {
-      size_t si = static_cast<size_t>(i);
-      digest[si * 4    ] = static_cast<uint8_t>(h[si] >> 24u);
-      digest[si * 4 + 1] = static_cast<uint8_t>(h[si] >> 16u);
-      digest[si * 4 + 2] = static_cast<uint8_t>(h[si] >>  8u);
-      digest[si * 4 + 3] = static_cast<uint8_t>(h[si]);
-    }
-
-    // ── Base64 encoding ──────────────────────────────────────────────────
-    static constexpr std::string_view kBase64Chars =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    std::string encoded;
-    encoded.reserve(28); // ceil(20/3)*4 = 28
-
-    for (size_t i = 0; i < 20; i += 3) {
-      uint32_t triple = static_cast<uint32_t>(digest[i]) << 16u;
-      if (i + 1 < 20) triple |= static_cast<uint32_t>(digest[i + 1]) << 8u;
-      if (i + 2 < 20) triple |= static_cast<uint32_t>(digest[i + 2]);
-
-      encoded.push_back(kBase64Chars[(triple >> 18u) & 0x3Fu]);
-      encoded.push_back(kBase64Chars[(triple >> 12u) & 0x3Fu]);
-      encoded.push_back((i + 1 < 20) ? kBase64Chars[(triple >>  6u) & 0x3Fu] : '=');
-      encoded.push_back((i + 2 < 20) ? kBase64Chars[(triple       ) & 0x3Fu] : '=');
-    }
-
-    return encoded;
+    for (size_t i = 0; i < 20; ++i) digest[i] = static_cast<uint8_t>(h[i / 4] >> (24 - 8 * (i % 4)));
+    return crypto::base64_encode(digest);
   }
-
-  // ── Socket I/O helpers ───────────────────────────────────────────────────
-
-  /**
-   * @brief Repeatedly writes to a socket until all data is sent.
-   *
-   * @param fd   Target socket file descriptor.
-   * @param data Data to send.
-   * @returns true on success, false on error.
-   */
 };
 
 } // namespace qbuem

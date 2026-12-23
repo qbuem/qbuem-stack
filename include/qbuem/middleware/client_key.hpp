@@ -1,0 +1,139 @@
+#pragma once
+
+/**
+ * @file qbuem/middleware/client_key.hpp
+ * @brief Who a request counts for, and a table of counters by that; for `rate_limit()` and
+ *        `quota()`.
+ * @ingroup qbuem_middleware
+ */
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+
+#include <qbuem/crypto/random.hpp>
+#include <qbuem/crypto/siphash.hpp>
+#include <qbuem/http/request.hpp>
+#include <qbuem/http/response.hpp>
+
+namespace qbuem::middleware {
+
+/**
+ * @brief The address of the client.
+ *
+ * @param trusted_proxies How many proxies of your own a request comes through. Each of them adds
+ *        the address that it sees to the end of `X-Forwarded-For`, so with one proxy the last
+ *        address is right, with two the last but one. What stands before that was sent by the
+ *        client, who can write anything. With 0, the header is not looked at.
+ */
+[[nodiscard]] inline std::string_view client_address(const Request &req,
+                                                     unsigned trusted_proxies = 0) noexcept {
+  if (trusted_proxies != 0) {
+    std::string_view list = req.header("X-Forwarded-For");
+    for (unsigned i = 1; !list.empty(); ++i) {
+      const size_t comma = list.rfind(',');
+      if (i == trusted_proxies || comma == std::string_view::npos)
+        return trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
+      list = list.substr(0, comma);
+    }
+  }
+  return req.remote_addr();
+}
+
+namespace detail {
+
+/**
+ * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock,
+ * and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
+ * key, so nobody can choose a key that falls on the one of somebody else.
+ */
+class CounterTable {
+public:
+  explicit CounterTable(size_t max_keys)
+      : mask_(std::bit_ceil(std::max<size_t>(max_keys, 1) / kWays + 1) - 1),
+        sets_(std::make_unique<Set[]>(mask_ + 1)) { // NOLINT(modernize-avoid-c-arrays)
+    if (auto r = crypto::random_bytes<sizeof(seed_)>())
+      seed_ = std::bit_cast<crypto::SipKey>(*r);
+  }
+
+  /**
+   * Changes the number of @p key with `next(old)` until nobody else changes it meanwhile. New
+   * keys start from 0. They take a free place, or else the one whose number has the least
+   * `worth(number)`; 0 means that forgetting it changes nothing.
+   */
+  template <typename Next, typename Worth>
+  void update(std::string_view key, Next next, Worth worth) noexcept {
+    const uint64_t tag = crypto::siphash(seed_, key) | 1; // 0 is a free place
+    Set &set = sets_[(tag >> 1) & mask_];
+    std::atomic<uint64_t> *number = nullptr;
+    for (size_t w = 0; w < kWays && number == nullptr; ++w)
+      if (set.tags[w].load(std::memory_order_acquire) == tag)
+        number = &set.numbers[w];
+    if (number == nullptr)
+      number = &claim(set, tag, worth);
+    uint64_t old = number->load(std::memory_order_relaxed);
+    while (!number->compare_exchange_weak(old, next(old), std::memory_order_relaxed)) {
+    }
+  }
+
+private:
+  static constexpr size_t kWays = 4;
+  struct alignas(64) Set {
+    std::array<std::atomic<uint64_t>, kWays> tags{};
+    std::array<std::atomic<uint64_t>, kWays> numbers{};
+  };
+
+  template <typename Worth>
+  [[nodiscard]] static std::atomic<uint64_t> &claim(Set &set, uint64_t tag, Worth worth) noexcept {
+    for (int attempt = 0;; ++attempt) {
+      size_t way = 0;
+      uint64_t least = UINT64_MAX;
+      uint64_t old = 0;
+      for (size_t w = 0; w < kWays; ++w) {
+        const uint64_t t = set.tags[w].load(std::memory_order_acquire);
+        if (t == tag)
+          return set.numbers[w]; // another thread was faster
+        const uint64_t value =
+            t == 0 ? 0 : worth(set.numbers[w].load(std::memory_order_relaxed));
+        if (value < least) {
+          least = value;
+          way = w;
+          old = t;
+        }
+      }
+      if (set.tags[way].compare_exchange_strong(old, tag, std::memory_order_acq_rel)) {
+        set.numbers[way].store(0, std::memory_order_relaxed);
+        return set.numbers[way];
+      }
+      if (attempt == 8) // others keep taking the places: count for one of theirs
+        return set.numbers[way];
+    }
+  }
+
+  crypto::SipKey seed_{};
+  size_t mask_;
+  std::unique_ptr<Set[]> sets_; // NOLINT(modernize-avoid-c-arrays)
+};
+
+/** Nanoseconds since the first call, from 1 on. */
+[[nodiscard]] inline uint64_t ticks() noexcept {
+  static const auto start = std::chrono::steady_clock::now();
+  return static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()) + 1;
+}
+
+/** Writes @p v into a field without an allocation. */
+inline void number_header(Response &res, std::string_view name, int64_t v) {
+  std::array<char, 24> b;
+  const auto r = std::to_chars(b.data(), b.data() + b.size(), v);
+  res.header(name, std::string_view(b.data(), static_cast<size_t>(r.ptr - b.data())));
+}
+
+} // namespace detail
+} // namespace qbuem::middleware

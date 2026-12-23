@@ -1,120 +1,98 @@
 #pragma once
 
 /**
- * @file cors.hpp
- * @brief CORS (Cross-Origin Resource Sharing) middleware for Draco WAS.
+ * @file qbuem/middleware/cors.hpp
+ * @brief Lets pages of other origins use the server (Cross-Origin Resource Sharing).
+ * @ingroup qbuem_middleware
  *
- * Usage:
+ * @code
+ * app.use(cors());                                        // everybody, without cookies
+ * app.use(cors({.allow_origins = {"https://app.example.com"},
+ *               .allow_credentials = true}));             // one origin, with cookies
+ * @endcode
  *
- *   #include <qbuem/middleware/cors.hpp>
+ * CORS tells browsers what a page may read. It keeps nobody else away: requests still
+ * arrive and run, so it does not replace authentication.
  *
- *   // Allow all origins (development / public API)
- *   app.use(qbuem::middleware::cors());
- *
- *   // Restrict to specific origin
- *   app.use(qbuem::middleware::cors({
- *       .allow_origin      = "https://example.com",
- *       .allow_methods     = "GET, POST, PUT, DELETE",
- *       .allow_headers     = "Content-Type, Authorization",
- *       .allow_credentials = true,
- *       .max_age           = 3600,
- *   }));
- *
- * Preflight (OPTIONS) requests are handled automatically: the middleware
- * returns a 204 No Content response and halts the middleware chain.
+ * Preflight requests, the questions that a browser asks first, are answered here with 204. Other
+ * OPTIONS requests go on to the routes. Register it before `bearer_auth()`: a preflight has no
+ * token.
  */
+
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 #include <qbuem/http/router.hpp>
-
-#include <string>
-#include <unordered_set>
-#include <vector>
+#include <qbuem/middleware/header_list.hpp>
 
 namespace qbuem::middleware {
 
-/** @brief Configuration for the CORS middleware. */
+/** @brief Settings of `cors()`. */
 struct CorsConfig {
-  /**
-   * Value of Access-Control-Allow-Origin. Use "*" for public APIs.
-   *
-   * When allow_origins (whitelist) is set, this field is ignored and the
-   * reflected request Origin is returned when it matches the whitelist.
-   */
-  std::string allow_origin  = "*";
+  /// The origin that may use the server, or "*" for all. Not used if there are `allow_origins`.
+  std::string allow_origin = "*";
 
-  /**
-   * Dynamic origin whitelist.  When non-empty, the middleware reflects the
-   * request Origin header only if it appears in this set.  Origins not in
-   * the whitelist get no CORS headers and the chain continues.
-   *
-   * Example:
-   *   qbuem::middleware::CorsConfig cfg;
-   *   cfg.allow_origins = {"https://app.example.com", "https://admin.example.com"};
-   */
+  /// Several origins, each exactly as browsers send it: `https://app.example.com`.
   std::vector<std::string> allow_origins;
 
-  /** Comma-separated list of allowed HTTP methods. */
+  /// What a preflight allows.
   std::string allow_methods = "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD";
-
-  /** Comma-separated list of allowed request headers. */
   std::string allow_headers = "Content-Type, Authorization";
 
-  /**
-   * Set to true to include Access-Control-Allow-Credentials: true.
-   * Must be used together with a concrete (non-wildcard) allow_origin.
-   */
-  bool        allow_credentials = false;
+  /// Response headers that pages may read besides the common ones, for example "ETag, X-Request-ID".
+  std::string expose_headers;
 
-  /** Max-Age for preflight cache in seconds (default 24 h). */
-  int         max_age = 86400;
+  /// Let pages send cookies. Needs origins by name, not "*".
+  bool allow_credentials = false;
+
+  /// For how many seconds a browser may remember the answer to a preflight.
+  int max_age = 86400;
 };
 
 /**
- * @brief Return a CORS middleware with the given configuration.
- *
- * Register via app.use(qbuem::middleware::cors(...)).
- *
- * The middleware:
- *   1. Adds CORS headers to every response (single origin or whitelist match).
- *   2. Short-circuits OPTIONS (preflight) with 204 and stops the chain.
+ * @brief Middleware for CORS.
+ * @throws std::invalid_argument for "*" together with credentials, which browsers refuse.
  */
-inline Middleware cors(CorsConfig cfg = {}) {
-  // Pre-build a hash set for O(1) whitelist lookup.
-  std::unordered_set<std::string> whitelist(cfg.allow_origins.begin(),
-                                             cfg.allow_origins.end());
-  return [cfg = std::move(cfg),
-          wl  = std::move(whitelist)](const Request &req, Response &res) -> bool {
-    std::string effective_origin = cfg.allow_origin;
+[[nodiscard]] inline Middleware cors(CorsConfig cfg = {}) {
+  if (cfg.allow_origins.empty())
+    cfg.allow_origins.push_back(cfg.allow_origin);
+  else
+    cfg.allow_origin.clear();
+  const bool all = cfg.allow_origin == "*";
+  if (cfg.allow_credentials && std::ranges::find(cfg.allow_origins, "*") != cfg.allow_origins.end())
+    throw std::invalid_argument("cors: credentials need origins by name, not \"*\"");
 
-    // Dynamic whitelist: reflect the request Origin only if whitelisted.
-    if (!wl.empty()) {
-      std::string_view req_origin = req.header("Origin");
-      if (!req_origin.empty() && wl.contains(std::string(req_origin))) {
-        effective_origin = std::string(req_origin);
-        res.header("Vary", "Origin"); // instruct caches to vary on Origin
-      } else {
-        // Origin not in whitelist — do not add CORS headers, let chain continue.
+  return [cfg = std::move(cfg), all](const Request &req, Response &res) -> bool {
+    const std::string_view origin = req.header("Origin");
+    if (all) {
+      res.header("Access-Control-Allow-Origin", "*");
+    } else {
+      // Caches must know that the answer depends on who asks, also when the answer is no.
+      add_vary(res, "Origin");
+      if (origin.empty() || std::ranges::find(cfg.allow_origins, origin) == cfg.allow_origins.end())
         return true;
-      }
+      res.header("Access-Control-Allow-Origin", origin);
     }
-
-    res.header("Access-Control-Allow-Origin",  effective_origin);
-    res.header("Access-Control-Allow-Methods", cfg.allow_methods);
-    res.header("Access-Control-Allow-Headers", cfg.allow_headers);
-
     if (cfg.allow_credentials)
       res.header("Access-Control-Allow-Credentials", "true");
 
-    if (req.method() == Method::Options) {
-      // Preflight response: 204 No Content, no body.
-      res.status(204)
-         .header("Access-Control-Max-Age", std::to_string(cfg.max_age));
-      return false; // halt chain — response sent by the framework
+    if (req.method() != Method::Options || origin.empty() ||
+        req.header("Access-Control-Request-Method").empty()) {
+      if (!cfg.expose_headers.empty())
+        res.header("Access-Control-Expose-Headers", cfg.expose_headers);
+      return true;
     }
-
-    return true; // continue to next middleware / route handler
+    res.status(204)
+        .header("Access-Control-Allow-Methods", cfg.allow_methods)
+        .header("Access-Control-Allow-Headers", cfg.allow_headers)
+        .header("Access-Control-Max-Age", std::to_string(cfg.max_age));
+    return false;
   };
 }
 

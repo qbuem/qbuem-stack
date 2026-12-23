@@ -2,123 +2,200 @@
 
 /**
  * @file qbuem/middleware/jwt_verifier.hpp
- * @brief HS256 JWT ITokenVerifier — drop-in auth for the token_auth middleware.
+ * @brief Checks JSON Web Tokens that were signed with a shared secret (HS256).
  * @ingroup qbuem_middleware
  *
- * Bridges the zero-dependency `crypto::verify_jwt_hs256` to the
- * `ITokenVerifier` interface so a service can require JWT auth without pulling
- * in OpenSSL (the previous documented path). Signature + `alg` are verified by
- * the crypto layer; this adapter additionally enforces `exp`/`nbf` and extracts
- * the standard claims into `TokenClaims`.
- *
  * @code
- * auto verifier = std::make_shared<qbuem::middleware::HmacJwtVerifier>(secret);
- * app.use(qbuem::middleware::bearer_auth(verifier));   // bearer_auth is a sync Middleware
+ * auto v = std::make_shared<Hs256JwtVerifier>(secret);
+ * v->expect_issuer("https://login.example.com").expect_audience("orders").require_expiry();
+ * app.use(bearer_auth(v));
  * @endcode
+ *
+ * By itself a verifier checks the signature, the algorithm and the times that a token has
+ * (`exp`, `nbf`). Say as well what you expect: without `expect_audience()`, tokens that were
+ * made for another service with the same secret or issuer are good here too (RFC 8725 §3.8),
+ * and without `require_expiry()` a token without `exp` is good for ever.
  */
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <qbuem/core/json_object.hpp>
 #include <qbuem/crypto/jwt.hpp>
 #include <qbuem/middleware/token_auth.hpp>
 
-#include <chrono>
-#include <string>
-#include <string_view>
-
 namespace qbuem::middleware {
 
-namespace detail::jwtclaims {
-
-// Minimal flat-JSON claim extraction. The signature guarantees the payload was
-// produced by the trusted issuer, so a naive scan of standard top-level claims
-// is sufficient (an attacker cannot alter the payload without breaking the MAC).
-inline std::string find_string(std::string_view json, std::string_view key) {
-  std::string needle = "\"";
-  needle += key;
-  needle += "\"";
-  auto pos = json.find(needle);
-  if (pos == std::string_view::npos) return {};
-  pos += needle.size();
-  while (pos < json.size() &&
-         (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ':'))
-    ++pos;
-  if (pos >= json.size() || json[pos] != '"') return {};
-  ++pos;
-  std::string out;
-  while (pos < json.size() && json[pos] != '"') {
-    if (json[pos] == '\\' && pos + 1 < json.size()) ++pos; // skip escape
-    out.push_back(json[pos]);
-    ++pos;
-  }
-  return out;
-}
-
-inline long find_number(std::string_view json, std::string_view key) {
-  std::string needle = "\"";
-  needle += key;
-  needle += "\"";
-  auto pos = json.find(needle);
-  if (pos == std::string_view::npos) return -1;
-  pos += needle.size();
-  while (pos < json.size() &&
-         (json[pos] == ' ' || json[pos] == '\t' || json[pos] == ':'))
-    ++pos;
-  long val = 0;
-  bool any = false;
-  while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
-    val = val * 10 + (json[pos] - '0');
-    ++pos;
-    any = true;
-  }
-  return any ? val : -1;
-}
-
-} // namespace detail::jwtclaims
+/** @brief What the claims of a token have to be like. */
+struct JwtRules {
+  int64_t leeway_seconds = 0;        ///< How much clocks may differ, for `exp` and `nbf`.
+  bool require_expiry = false;       ///< Refuse tokens without `exp`.
+  std::string issuer;                ///< Refuse tokens with another `iss`, unless empty.
+  std::string audience;              ///< Refuse tokens that do not have it in `aud`, unless empty.
+  std::vector<std::string> pass_on;  ///< Other claims to put into `TokenClaims::custom`.
+};
 
 /**
- * @brief ITokenVerifier that validates HS256 JWTs with the library's own HMAC.
+ * @brief Reads the payload of a token whose signature is right, and applies the rules.
  *
- * Rejects: bad signature, `alg != HS256` (incl. `none`), expired (`exp`),
- * not-yet-valid (`nbf`). Extracts `sub`/`iss`/`aud`/`exp`/`nbf`.
+ * A claim of a wrong type or one that is there twice makes a token invalid; it is not taken
+ * for a missing one. Claims to pass on that are not strings are passed on as JSON.
+ *
+ * @param now Seconds since 1970.
  */
-class HmacJwtVerifier : public ITokenVerifier {
+[[nodiscard]] inline std::optional<TokenClaims> read_jwt_claims(std::string_view json,
+                                                                const JwtRules &rules,
+                                                                int64_t now) {
+  using namespace qbuem::detail;
+  TokenClaims c;
+  enum : unsigned { kSub = 1, kIss = 2, kAud = 4, kExp = 8, kNbf = 16 };
+  unsigned seen = 0;
+  bool audience_ok = rules.audience.empty();
+
+  const auto once = [&seen](unsigned claim) {
+    const bool first = (seen & claim) == 0;
+    seen |= claim;
+    return first;
+  };
+  const auto text = [](std::string_view raw, std::string &to) {
+    auto s = json_string(raw);
+    if (s)
+      to = std::move(*s);
+    return s.has_value();
+  };
+  const auto time = [](std::string_view raw, int64_t &to) {
+    const auto v = json_integer(raw);
+    to = v.value_or(0);
+    return v.has_value();
+  };
+  const bool ok = json_members(json, [&](std::string_view n, std::string_view raw) {
+    if (n == "sub")
+      return once(kSub) && text(raw, c.subject);
+    if (n == "iss")
+      return once(kIss) && text(raw, c.issuer);
+    if (n == "exp")
+      return once(kExp) && time(raw, c.exp);
+    if (n == "nbf")
+      return once(kNbf) && time(raw, c.nbf);
+    if (n == "aud") {
+      const auto one = [&](std::string_view r) {
+        auto s = json_string(r);
+        if (!s)
+          return false;
+        if (!rules.audience.empty() && *s == rules.audience)
+          audience_ok = true;
+        if (c.audience.empty() || *s == rules.audience)
+          c.audience = std::move(*s);
+        return true;
+      };
+      return once(kAud) && (raw.starts_with('[') ? json_elements(raw, one) : one(raw));
+    }
+    if (std::ranges::find(rules.pass_on, n) != rules.pass_on.end()) {
+      auto s = raw.starts_with('"') ? json_string(raw) : std::string(raw);
+      return s && c.custom.emplace(n, std::move(*s)).second;
+    }
+    return true;
+  });
+  if (!ok || !audience_ok || (rules.require_expiry && (seen & kExp) == 0) ||
+      (!rules.issuer.empty() && c.issuer != rules.issuer))
+    return std::nullopt;
+
+  const auto add = [](int64_t a, int64_t b) {
+    int64_t r = 0;
+    if (__builtin_add_overflow(a, b, &r))
+      r = b > 0 ? INT64_MAX : INT64_MIN;
+    return r;
+  };
+  // "exp" is the first second at which it must not be accepted any more (RFC 7519 §4.1.4).
+  if ((seen & kExp) != 0 && now >= add(c.exp, rules.leeway_seconds))
+    return std::nullopt;
+  if ((seen & kNbf) != 0 && add(now, rules.leeway_seconds) < c.nbf)
+    return std::nullopt;
+  if ((seen & kExp) == 0)
+    c.exp = -1;
+  return c;
+}
+
+/** @brief The settings that all JWT verifiers have. Set them before the first request. */
+template <typename Self>
+class JwtVerifierBase : public ITokenVerifier {
 public:
-  /** @param secret HMAC signing secret (shared with the issuer). */
-  explicit HmacJwtVerifier(std::string secret) : secret_(std::move(secret)) {}
+  /** @brief Only tokens from this issuer (RFC 8725 §3.8). */
+  Self &expect_issuer(std::string issuer) {
+    rules_.issuer = std::move(issuer);
+    return self();
+  }
+  /** @brief Only tokens for this audience, alone or among others (RFC 8725 §3.9). */
+  Self &expect_audience(std::string audience) {
+    rules_.audience = std::move(audience);
+    return self();
+  }
+  /** @brief Only tokens that expire. */
+  Self &require_expiry(bool on = true) {
+    rules_.require_expiry = on;
+    return self();
+  }
+  /** @brief Clocks may differ by this much. */
+  Self &leeway(std::chrono::seconds s) {
+    rules_.leeway_seconds = s.count();
+    return self();
+  }
+  /** @brief Claims for `TokenClaims::custom`, such as `scope`. */
+  Self &pass_on(std::vector<std::string> names) {
+    rules_.pass_on = std::move(names);
+    return self();
+  }
 
-  /** @param leeway_seconds Clock-skew tolerance applied to exp/nbf checks. */
-  HmacJwtVerifier(std::string secret, long leeway_seconds)
-      : secret_(std::move(secret)), leeway_(leeway_seconds) {}
+protected:
+  explicit JwtVerifierBase(int64_t leeway_seconds) { rules_.leeway_seconds = leeway_seconds; }
 
-  std::optional<TokenClaims> verify(std::string_view token) noexcept override {
-    auto payload = crypto::verify_jwt_hs256(token, secret_);
-    if (!payload) return std::nullopt; // bad signature / alg / structure
-
-    const std::string& json = *payload;
-    const long now = static_cast<long>(
-        std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-
-    const long exp = detail::jwtclaims::find_number(json, "exp");
-    if (exp >= 0 && now > exp + leeway_) return std::nullopt; // expired
-    const long nbf = detail::jwtclaims::find_number(json, "nbf");
-    if (nbf >= 0 && now + leeway_ < nbf) return std::nullopt; // not yet valid
-
-    TokenClaims c;
-    c.subject  = detail::jwtclaims::find_string(json, "sub");
-    c.issuer   = detail::jwtclaims::find_string(json, "iss");
-    c.audience = detail::jwtclaims::find_string(json, "aud");
-    c.exp = exp;
-    c.nbf = nbf;
-    return c;
+  [[nodiscard]] std::optional<TokenClaims> claims(std::string_view payload) const {
+    return read_jwt_claims(payload, rules_,
+                           std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count());
   }
 
 private:
-  std::string secret_;
-  long        leeway_ = 0;
+  Self &self() noexcept { return static_cast<Self &>(*this); }
+
+  JwtRules rules_;
 };
 
-/** @brief Algorithm-named alias for `HmacJwtVerifier` (mirrors `Rs256JwtVerifier`). */
+/** @brief Checks tokens that were signed with HS256. */
+class HmacJwtVerifier final : public JwtVerifierBase<HmacJwtVerifier> {
+public:
+  /** @param secret At least 32 random bytes; whoever has it can make tokens. */
+  explicit HmacJwtVerifier(std::string_view secret, int64_t leeway_seconds = 0)
+      : JwtVerifierBase(leeway_seconds), keys_{crypto::HmacSha256(secret)} {}
+
+  /**
+   * @brief Accepts tokens of another secret as well, to change secrets without logging
+   *        everybody out. Set it before the first request.
+   */
+  HmacJwtVerifier &accept_also(std::string_view secret) {
+    keys_.emplace_back(secret);
+    return *this;
+  }
+
+  std::optional<TokenClaims> verify(std::string_view token) noexcept override {
+    for (const crypto::HmacSha256 &key : keys_)
+      if (const auto payload = crypto::verify_jwt_hs256(token, key))
+        return claims(*payload);
+    return std::nullopt;
+  }
+
+private:
+  std::vector<crypto::HmacSha256> keys_;
+};
+
+/** @brief The same class by the name of its algorithm, as `Rs256JwtVerifier`. */
 using Hs256JwtVerifier = HmacJwtVerifier;
 
 } // namespace qbuem::middleware

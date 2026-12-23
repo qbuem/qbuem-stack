@@ -34,6 +34,7 @@
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random.hpp>
+#include <qbuem/crypto/siphash.hpp>
 #include <qbuem/net/rudp.hpp>
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/socket_compat.hpp>
@@ -60,34 +61,6 @@
 namespace qbuem {
 
 namespace rudp {
-
-/// SipHash-2-4, for numbers that only who knows the key can compute.
-inline uint64_t siphash(const std::array<uint64_t, 2> &key, Bytes data) noexcept {
-  uint64_t a = key[0] ^ 0x736f6d6570736575U;
-  uint64_t b = key[1] ^ 0x646f72616e646f6dU;
-  uint64_t c = key[0] ^ 0x6c7967656e657261U;
-  uint64_t d = key[1] ^ 0x7465646279746573U;
-  const auto mix = [&](int rounds) {
-    while (rounds-- > 0) {
-      a += b, b = std::rotl(b, 13) ^ a, a = std::rotl(a, 32);
-      c += d, d = std::rotl(d, 16) ^ c;
-      a += d, d = std::rotl(d, 21) ^ a;
-      c += b, b = std::rotl(b, 17) ^ c, c = std::rotl(c, 32);
-    }
-  };
-  const auto add = [&](uint64_t m) { d ^= m, mix(2), a ^= m; };
-  uint64_t last = static_cast<uint64_t>(data.size()) << 56U;
-  for (; data.size() >= 8; data = data.subspan(8)) {
-    uint64_t m = 0;
-    for (unsigned i = 0; i < 8; ++i) m |= std::to_integer<uint64_t>(data[i]) << (8 * i);
-    add(m);
-  }
-  for (unsigned i = 0; i < data.size(); ++i) last |= std::to_integer<uint64_t>(data[i]) << (8 * i);
-  add(last);
-  c ^= 0xff;
-  mix(4);
-  return a ^ b ^ c ^ d;
-}
 
 struct Connection;
 
@@ -338,7 +311,7 @@ private:
       std::memcpy(text.data() + 16, &v6.sin6_addr, 16);
       std::memcpy(text.data() + 32, &v6.sin6_scope_id, 4);
     }
-    return static_cast<uint32_t>(siphash(key_, text));
+    return static_cast<uint32_t>(crypto::siphash(key_, std::span<const std::byte>(text)));
   }
 
   void on_readable() {

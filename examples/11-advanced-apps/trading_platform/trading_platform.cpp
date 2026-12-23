@@ -918,7 +918,7 @@ static AsyncHandler make_post_order(TradingPlatform& p) {
         // inject auth info into Context
         auto ctx = Context{}
             .put(RequestId{std::string(req.header("X-Request-ID"))})
-            .put(AuthSubject{std::string(req.header("X-Auth-Sub"))});
+            .put(AuthSubject{std::string(req.attribute("X-Auth-Sub"))});
 
         // submit to Pipeline (async)
         auto resp_ch = p.begin_order(*cmd, ctx);

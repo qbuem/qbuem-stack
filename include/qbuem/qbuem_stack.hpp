@@ -19,7 +19,6 @@
 #include <qbuem/shm/shm_bus.hpp>
 
 // Security — zero-dep JWT (parse + pipeline action) + RSA verify primitive
-#include <qbuem/security/simd_jwt.hpp>
 #include <qbuem/security/jwt_action.hpp>
 #include <qbuem/crypto/rsa.hpp>
 
@@ -95,7 +94,7 @@ struct Metrics {
 };
 
 /**
- * @brief Main application class for Draco WAS.
+ * @brief Main application class of a server.
  */
 // App is a cold singleton — constructed once at startup, never on a hot path —
 // so its struct padding has no performance impact. Suppress the opt-in padding
@@ -181,7 +180,7 @@ public:
    * @brief Register a HEAD route.
    *
    * If no explicit HEAD handler is registered but a GET handler exists for the
-   * same path, Draco automatically serves HEAD using the GET handler and strips
+   * same path, the server automatically serves HEAD using the GET handler and strips
    * the response body before sending.
    */
   void head(std::string_view path, HandlerVariant handler);
@@ -492,7 +491,7 @@ private:
 
 // ─── StackController ─────────────────────────────────────────────────────────
 /**
- * @brief Global lifecycle controller for the Draco WAS framework.
+ * @brief Global lifecycle controller for the program.
  *
  * StackController owns one or more App instances and provides centralized
  * startup, graceful shutdown, and signal handling.

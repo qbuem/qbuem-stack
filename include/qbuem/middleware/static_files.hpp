@@ -2,16 +2,15 @@
 
 /**
  * @file qbuem/middleware/static_files.hpp
- * @brief Static file serving helpers: MIME detection, ETag generation.
- *
- * Used internally by App::serve_static().  Can also be used standalone to
- * compose custom file-serving handlers.
+ * @brief Answers requests with files. `App::serve_static()` does it for a whole directory.
+ * @ingroup qbuem_middleware
  */
 
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 
-#include <cstring>
+#include <array>
+#include <cstdio>
 #include <ctime>
 #include <string>
 #include <string_view>
@@ -19,8 +18,6 @@
 #include <utility>
 
 namespace qbuem::middleware {
-
-// ─── MIME type table ──────────────────────────────────────────────────────────
 
 /**
  * Return the MIME type for a file extension (including the leading dot).
@@ -81,45 +78,43 @@ inline std::string_view file_extension(std::string_view path) {
   return path.substr(dot);
 }
 
-// ─── File info ────────────────────────────────────────────────────────────────
-
 /**
- * Serve a file at @p fs_path into @p res.
+ * @brief Answers with a file.
  *
- * On success: sets status 200, Content-Type, ETag, Last-Modified, and body.
- * On not found:  sets status 404.
+ * Sets `Content-Type`, `ETag` and `Last-Modified`; 404 if there is no such file or it is not a
+ * regular one. The server then answers `If-None-Match` and `Range` by itself, and sends the file
+ * with sendfile(2) without reading it into memory.
  *
- * The ETag is a weak tag of the form W/"<size>-<mtime>".
+ * @param fs_path Is opened as it is: never pass on a path from a request without a check. Symbolic
+ *                links are followed. `App::serve_static()` refuses `..`.
  */
 inline void serve_file(std::string_view fs_path, Response &res) {
-  std::string path_str(fs_path);
+  const std::string path(fs_path);
   struct ::stat st{};
-  if (::stat(path_str.c_str(), &st) != 0) {
+  if (fs_path.find('\0') != std::string_view::npos || ::stat(path.c_str(), &st) != 0 ||
+      !S_ISREG(st.st_mode)) {
     res.status(404).body("Not Found");
     return;
   }
 
-  // Only serve regular files.
-  if (!S_ISREG(st.st_mode)) {
-    res.status(404).body("Not Found");
-    return;
-  }
-
-  // Build weak ETag: W/"<size>-<mtime>"
-  std::string etag_val = "W/\"" + std::to_string(st.st_size) + "-" +
-                         std::to_string(st.st_mtime) + "\"";
-
-  // MIME type from extension.
-  auto ext  = file_extension(fs_path);
-  auto mime = mime_type(ext);
+  // Changes with every write, or replacement, of the file: size, time in nanoseconds and inode.
+#ifdef __APPLE__
+  const struct ::timespec changed = st.st_mtimespec;
+#else
+  const struct ::timespec changed = st.st_mtim;
+#endif
+  std::array<char, 80> tag; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const int n = std::snprintf(tag.data(), tag.size(), "\"%llx-%llx.%lx-%llx\"",
+                              static_cast<unsigned long long>(st.st_size),
+                              static_cast<unsigned long long>(changed.tv_sec),
+                              static_cast<unsigned long>(changed.tv_nsec),
+                              static_cast<unsigned long long>(st.st_ino));
 
   res.status(200)
-     .header("Content-Type", mime)
-     .header("ETag", etag_val)
-     .last_modified(static_cast<std::time_t>(st.st_mtime));
-
-  // The server sends it with sendfile(2), whatever its size and without reading it into memory.
-  res.sendfile_path(path_str, static_cast<size_t>(st.st_size));
+      .header("Content-Type", mime_type(file_extension(fs_path)))
+      .header("ETag", std::string_view(tag.data(), static_cast<size_t>(n)))
+      .last_modified(changed.tv_sec);
+  res.sendfile_path(path, static_cast<size_t>(st.st_size));
 }
 
 } // namespace qbuem::middleware

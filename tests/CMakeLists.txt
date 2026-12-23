@@ -90,17 +90,6 @@ add_executable(qbuem_rudp_tests rudp_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_rudp_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_rudp_tests COMMAND qbuem_rudp_tests)
 
-# ── v1.5.0: Security & TLS tests ─────────────────────────────────────────────
-add_executable(qbuem_v15_tests
-    security_v15_test.cpp
-    ${QBUEM_TLS_FIX}
-)
-target_link_libraries(qbuem_v15_tests
-    PRIVATE
-    qbuem-stack::qbuem
-    GTest::gtest_main
-)
-
 # ── Crypto primitives: SHA, HMAC, Base64, PBKDF2, HKDF, ChaCha20-Poly1305, AES-GCM
 add_executable(qbuem_crypto_tests
     crypto_primitives_test.cpp
@@ -112,7 +101,7 @@ target_link_libraries(qbuem_crypto_tests
     GTest::gtest_main
 )
 
-# ── LockFreeConnectionPool + FutexSync + JwtAuthAction tests ──────────────────
+# ── LockFreeConnectionPool + FutexSync tests ──────────────────
 add_executable(qbuem_enhancement_tests
     enhancement_test.cpp
     ${QBUEM_TLS_FIX}
@@ -260,6 +249,15 @@ add_executable(qbuem_quota_tests quota_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_quota_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_quota_tests COMMAND qbuem_quota_tests)
 
+# ── Tokens, limits per client and the other middlewares, against hostile input ─
+add_executable(qbuem_auth_tests auth_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_auth_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_auth_tests COMMAND qbuem_auth_tests)
+
+add_executable(qbuem_middleware_rules_tests middleware_rules_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_middleware_rules_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_middleware_rules_tests COMMAND qbuem_middleware_rules_tests)
+
 # ── OTLP/JSON span exporter (off-process tracing) ──────────────────────────────
 add_executable(qbuem_otlp_exporter_tests otlp_exporter_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_otlp_exporter_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
@@ -382,7 +380,6 @@ add_test(NAME qbuem_canary_scatter_tests   COMMAND qbuem_canary_scatter_tests)
 add_test(NAME qbuem_tests                  COMMAND qbuem_tests)
 add_test(NAME qbuem_ext_tests              COMMAND qbuem_ext_tests)
 add_test(NAME qbuem_v14_tests              COMMAND qbuem_v14_tests)
-add_test(NAME qbuem_v15_tests              COMMAND qbuem_v15_tests)
 add_test(NAME qbuem_crypto_tests           COMMAND qbuem_crypto_tests)
 add_test(NAME qbuem_enhancement_tests      COMMAND qbuem_enhancement_tests)
 add_test(NAME qbuem_pipeline_guide_tests   COMMAND qbuem_pipeline_guide_tests)

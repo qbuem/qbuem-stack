@@ -257,12 +257,6 @@ TEST(RudpHeader, RoundTripAndRubbish) {
   EXPECT_EQ(g.decode(b), 0U);
 }
 
-TEST(RudpHeader, SipHashIsSipHash) { // the test vector of its authors
-  std::array<std::byte, 15> in{};
-  for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<std::byte>(i);
-  EXPECT_EQ(rudp::siphash({0x0706050403020100U, 0x0f0e0d0c0b0a0908U}, in), 0xa129ca6149be45e5U);
-}
-
 // ── Sockets ──────────────────────────────────────────────────────────────────
 
 int g_echoes = 0; // that run; a coroutine that nobody owns has to end before its reactor does

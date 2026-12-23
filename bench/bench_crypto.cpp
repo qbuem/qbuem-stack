@@ -110,8 +110,7 @@ void bench_aes_gcm() {
 
         auto sres = bench::run(
             "seal " + std::to_string(sz) + "B", 1000, 50000, [&] {
-                ctx->seal(nonce, {}, {pt.data(), pt.size()},
-                          {ct.data(), ct.size()}, tag);
+                (void)ctx->seal(nonce, {}, pt, ct, tag);
                 bench::do_not_optimize(ct);
             });
         sres.print_throughput(sz);

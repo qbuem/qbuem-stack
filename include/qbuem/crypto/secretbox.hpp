@@ -2,32 +2,24 @@
 
 /**
  * @file qbuem/crypto/secretbox.hpp
- * @brief Misuse-resistant high-level AEAD + password hashing.
- * @defgroup qbuem_secretbox Secretbox (easy AEAD)
+ * @brief Encryption and password hashes without anything to get wrong.
  * @ingroup qbuem_crypto
  *
- * The raw `chacha20_poly1305_seal/open` primitives require the caller to supply
- * a unique 12-byte nonce by hand — and nonce reuse with the same key is a
- * catastrophic, silent failure (it leaks the keystream and allows forgery).
- * This header removes that footgun:
- *
- * - `seal_easy()` generates a fresh random nonce from the CSPRNG and packs
- *   `nonce(12) || ciphertext || tag(16)` into one buffer.
- * - `open_easy()` unpacks and verifies it.
- *
- * It also provides `password_hash()` / `verify_password()` over PBKDF2-HMAC-
- * SHA-256 with a random salt and a self-describing PHC-style string, so callers
- * never hand-roll salt/iteration/encoding plumbing.
- *
  * @code
- * auto key = qbuem::crypto::random_bytes<32>().value();
- * auto box = qbuem::crypto::seal_easy(key, plaintext).value();   // nonce||ct||tag
- * auto pt  = qbuem::crypto::open_easy(key, box).value();
+ * auto key = random_bytes<32>().value();
+ * auto box = seal_easy(key, plaintext).value();
+ * auto text = open_easy(key, box);                 // an error if somebody has changed it
  *
- * auto phc = qbuem::crypto::password_hash("hunter2").value();
- * bool ok  = qbuem::crypto::verify_password("hunter2", phc);     // constant-time
+ * auto stored = password_hash("hunter2").value();  // for the database
+ * bool ok = verify_password("hunter2", stored);
  * @endcode
- * @{
+ *
+ * `seal_easy()` picks a random nonce of 96 bits by itself. Two boxes with the same nonce give
+ * away what is in them, and with random ones that gets likely some day: take another key after
+ * 2^32 boxes (NIST SP 800-38D gives the same limit for AES-GCM).
+ *
+ * Password hashes are PBKDF2-HMAC-SHA-256. That is slow on purpose, some 40 ms with the default:
+ * call them with `OffloadPool`, not on a reactor.
  */
 
 #include <qbuem/crypto/base64.hpp>
@@ -107,25 +99,29 @@ open_easy(const AeadKey& key, std::span<const uint8_t> sealed,
 
 // ─── Password hashing (PBKDF2-HMAC-SHA-256) ──────────────────────────────────
 
-/** @brief Default PBKDF2 iteration count (OWASP 2023 baseline). */
+/** @brief The number of rounds that OWASP recommends for PBKDF2-HMAC-SHA-256 (2023). */
 inline constexpr uint32_t kPasswordHashIterations = 600'000;
+
+/** @brief Hashes with more rounds are refused: one could keep a server busy for hours. */
+inline constexpr uint32_t kMaxPasswordHashIterations = 10'000'000;
 
 /**
  * @brief Hash a password into a self-describing PHC-style string.
  *
  * Format: `pbkdf2_sha256$<iterations>$<salt_b64url>$<hash_b64url>` (16-byte
  * random salt, 32-byte derived key). Store this string; verify with
- * verify_password(). Run on an offload thread — PBKDF2 is CPU-bound.
+ * verify_password().
  */
 [[nodiscard]] inline Result<std::string>
 password_hash(std::string_view password,
               uint32_t iterations = kPasswordHashIterations) {
+  if (iterations == 0 || iterations > kMaxPasswordHashIterations)
+    return detail::fail(std::errc::invalid_argument);
   auto salt_r = random_bytes<16>();
   if (!salt_r) return std::unexpected(salt_r.error());
   const auto salt = *salt_r;
 
-  const auto pw = std::span<const uint8_t>(
-      reinterpret_cast<const uint8_t*>(password.data()), password.size());
+  const auto pw = detail::bytes(password);
   std::array<uint8_t, 32> hash{};
   pbkdf2_hmac_sha256(pw, salt, iterations, hash);
 
@@ -142,7 +138,7 @@ password_hash(std::string_view password,
 /**
  * @brief Verify a password against a string produced by password_hash().
  *
- * Constant-time digest comparison. Returns false on any parse error or mismatch.
+ * False if it is another password, or if @p phc is not from password_hash().
  */
 [[nodiscard]] inline bool verify_password(std::string_view password,
                                           std::string_view phc) {
@@ -160,7 +156,8 @@ password_hash(std::string_view password,
 
   uint32_t iters = 0;
   auto [ptr, ec] = std::from_chars(f[1].data(), f[1].data() + f[1].size(), iters);
-  if (ec != std::errc{} || ptr != f[1].data() + f[1].size() || iters == 0)
+  if (ec != std::errc{} || ptr != f[1].data() + f[1].size() || iters == 0 ||
+      iters > kMaxPasswordHashIterations)
     return false;
 
   auto salt_r = base64url_decode(f[2]);
@@ -170,22 +167,16 @@ password_hash(std::string_view password,
   const std::string& hash = *hash_r;
   if (hash.size() != 32) return false;
 
-  const auto pw = std::span<const uint8_t>(
-      reinterpret_cast<const uint8_t*>(password.data()), password.size());
+  const auto pw = detail::bytes(password);
   std::array<uint8_t, 32> computed{};
   pbkdf2_hmac_sha256(
       pw,
-      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(salt.data()),
-                               salt.size()),
+      detail::bytes(salt),
       iters, computed);
 
-  volatile uint8_t diff = 0;
-  for (size_t i = 0; i < 32; ++i)
-    diff |= computed[i] ^ static_cast<uint8_t>(hash[i]);
+  const bool same = detail::same_bytes(computed.data(), detail::bytes(hash).data(), computed.size());
   secure_zero(computed.data(), computed.size());
-  return diff == 0;
+  return same;
 }
 
 } // namespace qbuem::crypto
-
-/** @} */

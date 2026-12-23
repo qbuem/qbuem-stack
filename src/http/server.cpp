@@ -745,7 +745,8 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
     r.status = status;
     r.duration_us = us.count();
     r.remote_addr = req.remote_addr();
-    r.request_id = req.header("X-Request-Id");
+    r.request_id = req.attribute("X-Request-Id"); // from request_id(), which checks what comes in
+    if (r.request_id.empty()) r.request_id = req.header("X-Request-Id");
     r.trace_id = req.header("X-B3-TraceId");
     if (r.trace_id.empty()) r.trace_id = req.header("traceparent");
     app.structured_logger_(r);

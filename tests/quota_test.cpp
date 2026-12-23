@@ -29,10 +29,10 @@ TestReq make_get(const char* path, const char* tenant) {
   TestReq tr;
   tr.raw = std::make_unique<std::string>(
       std::string("GET ") + path + " HTTP/1.1\r\nHost: x\r\n");
-  if (tenant) *tr.raw += std::string("X-Tenant-Id: ") + tenant + "\r\n";
   *tr.raw += "\r\n";
   HttpParser parser;
   parser.parse(*tr.raw, tr.req);
+  if (tenant) tr.req.set_attribute("X-Auth-Sub", tenant); // as bearer_auth() does
   return tr;
 }
 

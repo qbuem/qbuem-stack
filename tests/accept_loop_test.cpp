@@ -39,7 +39,7 @@ public:
     ++log_->connected;
     EXPECT_NE(remote.port(), 0);
     const std::string_view hi = "hello\r\n";
-    co_await SendAll{fd, hi.data(), hi.size()};
+    (void)co_await SendAll{fd, hi.data(), hi.size()}; // the client may be gone already
   }
   Task<Result<void>> on_frame(Line line) override {
     if (line.data == "throw") throw std::runtime_error("x");

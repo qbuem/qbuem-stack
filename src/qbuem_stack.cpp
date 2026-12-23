@@ -52,24 +52,15 @@ void App::serve_static(std::string_view url_prefix, std::string_view root_dir) {
       Handler([prefix = std::string(url_prefix),
                root   = std::string(root_dir)](const Request &req,
                                                Response &res) {
-        // The router stores the path suffix (after the prefix) in param "**".
-        std::string rel = std::string(req.param("**"));
-
-        // Normalize: ensure leading '/' is stripped.
-        while (!rel.empty() && rel[0] == '/') rel = rel.substr(1);
-
-        // Index file fallback for empty suffix.
+        std::string_view rel = req.param("**");
+        while (rel.starts_with('/')) rel.remove_prefix(1);
         if (rel.empty()) rel = "index.html";
-
-        // ── Local path traversal guard ──────────────────────────────
-        // The server-level guard already caught %2e%2e before dispatch,
-        // but apply a defence-in-depth check on the reconstructed path.
-        if (rel.find("..") != std::string::npos) {
+        // The server has refused paths that climb out before; this does not rely on it.
+        if (("/" + std::string(rel) + "/").find("/../") != std::string::npos) {
           res.status(400).body("Bad Request");
           return;
         }
-
-        std::string fs_path = root + "/" + rel;
+        const std::string fs_path = root + "/" + std::string(rel);
         middleware::serve_file(fs_path, res);
       }));
 }

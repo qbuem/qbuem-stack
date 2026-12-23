@@ -2,233 +2,178 @@
 
 /**
  * @file qbuem/middleware/rs256_verifier.hpp
- * @brief RS256 (RSASSA-PKCS1-v1.5 + SHA-256) JWT `ITokenVerifier` with JWKS —
- *        drop-in auth for tokens issued by an external IdP (Auth0, Cognito,
- *        Firebase, Okta, …).
+ * @brief Checks JSON Web Tokens of an identity provider (Auth0, Cognito, Firebase, Okta, ...),
+ *        signed with RS256.
  * @ingroup qbuem_middleware
  *
- * Bridges the zero-dependency `crypto::rsa_pkcs1_v15_sha256_verify` to the
- * `ITokenVerifier` port. The signature is checked against the IdP's RSA public
- * key (selected by the token's `kid` from a JWKS key set); `alg` is strictly
- * pinned to `RS256` (rejecting `none`/`HS256` downgrade attacks), and `exp`/`nbf`
- * are enforced. No third-party dependency — an OpenSSL/mbedTLS adapter could
- * replace the RSA step behind this same port without changing callers.
+ * Needs the public keys of the provider, a JSON Web Key Set (RFC 7517). qbuem-stack has no TLS
+ * and does not fetch it: do that with the client of your choice and hand it over, again every
+ * now and then, because providers change their keys.
  *
  * @code
- * auto v = std::make_shared<qbuem::middleware::Rs256JwtVerifier>(
- *     qbuem::middleware::Rs256JwtVerifier::from_jwks(jwks_json));
- * v->expect_issuer("https://idp.example.com").expect_audience("my-api");
- * app.use(qbuem::middleware::bearer_auth(v));   // bearer_auth is a sync Middleware
+ * auto v = std::make_shared<Rs256JwtVerifier>(parse_jwks(jwks_json));
+ * v->expect_issuer("https://idp.example.com/").expect_audience("my-api").require_expiry();
+ * app.use(bearer_auth(std::make_shared<CachingTokenVerifier>(v)));
+ *
+ * v->set_keys(parse_jwks(newer_jwks_json));  // at any time, from any thread
  * @endcode
  *
- * JWKS *fetching* over HTTPS is intentionally out of scope here (the core has no
- * TLS — see docs/saas-readiness.md, edge-terminated TLS). Supply the JWKS
- * document out-of-band / from config; an opt-in HTTPS fetch adapter can come later.
+ * A check takes some 40 µs, which is why there is a `CachingTokenVerifier`.
  */
 
-#include <qbuem/crypto/base64.hpp>
-#include <qbuem/crypto/rsa.hpp>
-#include <qbuem/middleware/jwt_verifier.hpp> // reuse detail::jwtclaims + ITokenVerifier
-#include <qbuem/middleware/token_auth.hpp>
-
-#include <chrono>
+#include <array>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include <qbuem/core/json_object.hpp>
+#include <qbuem/crypto/base64.hpp>
+#include <qbuem/crypto/jwt.hpp>
+#include <qbuem/crypto/rsa.hpp>
+#include <qbuem/middleware/jwt_verifier.hpp>
+#include <qbuem/middleware/token_auth.hpp>
 
 namespace qbuem::middleware {
 
-/** @brief One RSA public key from a JWK / JWKS document. */
+/** @brief An RSA public key from a key set. */
 struct JwkRsaKey {
-  std::string          kid; ///< Key ID ("" if the JWK had none).
-  std::vector<uint8_t> n;   ///< Modulus, big-endian (decoded from the JWK `n`).
-  std::vector<uint8_t> e;   ///< Public exponent, big-endian (decoded from `e`).
+  std::string kid;        ///< Its name; empty if it has none.
+  std::vector<uint8_t> n; ///< The modulus, most significant byte first.
+  std::vector<uint8_t> e; ///< The exponent, likewise.
 };
 
 /**
- * @brief Parse a JWKS document (or a single bare JWK) into its RSA public keys.
+ * @brief The keys for RS256 in a JSON Web Key Set, or in a single key.
  *
- * Non-RSA entries and malformed keys are skipped. `n`/`e` are base64url-decoded
- * to big-endian bytes. The input is the IdP's trusted key endpoint, so a minimal
- * scan of the flat JWK fields is sufficient (base64url values contain no braces,
- * so object boundaries are found by brace counting).
+ * Others are left out: of another type, for encryption (`use`), or for another algorithm
+ * (`alg`). The result is empty if the text is not JSON.
  */
 [[nodiscard]] inline std::vector<JwkRsaKey> parse_jwks(std::string_view json) {
+  using namespace qbuem::detail;
   std::vector<JwkRsaKey> out;
-
-  auto add_object = [&](std::string_view obj) {
-    if (detail::jwtclaims::find_string(obj, "kty") != "RSA") return;
-    const std::string n_b64 = detail::jwtclaims::find_string(obj, "n");
-    const std::string e_b64 = detail::jwtclaims::find_string(obj, "e");
-    if (n_b64.empty() || e_b64.empty()) return;
-    auto n = crypto::base64url_decode(n_b64);
-    auto e = crypto::base64url_decode(e_b64);
-    if (!n || !e) return;
-    JwkRsaKey k;
-    k.kid = detail::jwtclaims::find_string(obj, "kid");
-    k.n.assign(n->begin(), n->end());
-    k.e.assign(e->begin(), e->end());
-    out.push_back(std::move(k));
+  const auto add = [&out](std::string_view raw) {
+    std::optional<std::string> kty;
+    std::optional<std::string> use;
+    std::optional<std::string> alg;
+    std::optional<std::string> kid;
+    std::optional<std::string> n;
+    std::optional<std::string> e;
+    const bool ok = json_members(raw, [&](std::string_view name, std::string_view value) {
+      auto *to = name == "kty"   ? &kty
+                 : name == "use" ? &use
+                 : name == "alg" ? &alg
+                 : name == "kid" ? &kid
+                 : name == "n"   ? &n
+                 : name == "e"   ? &e
+                                 : nullptr;
+      if (to != nullptr)
+        *to = json_string(value);
+      return true;
+    });
+    if (!ok || kty != "RSA" || !n || !e || use.value_or("sig") != "sig" ||
+        alg.value_or("RS256") != "RS256")
+      return true; // not one of ours; the next may be
+    const auto nb = crypto::base64url_decode(*n);
+    const auto eb = crypto::base64url_decode(*e);
+    if (nb && eb && !nb->empty() && !eb->empty())
+      out.push_back({kid.value_or(""), {nb->begin(), nb->end()}, {eb->begin(), eb->end()}});
+    return true;
   };
-
-  const auto keys_pos = json.find("\"keys\"");
-  if (keys_pos == std::string_view::npos) {
-    add_object(json); // a single bare JWK
-    return out;
-  }
-  const auto lb = json.find('[', keys_pos);
-  if (lb == std::string_view::npos) return out;
-
-  int    depth = 0;
-  size_t obj_start = std::string_view::npos;
-  for (size_t i = lb + 1; i < json.size(); ++i) {
-    const char c = json[i];
-    if (c == ']' && depth == 0) break;
-    if (c == '{') {
-      if (depth == 0) obj_start = i;
-      ++depth;
-    } else if (c == '}') {
-      if (depth > 0) --depth;
-      if (depth == 0 && obj_start != std::string_view::npos) {
-        add_object(json.substr(obj_start, i - obj_start + 1));
-        obj_start = std::string_view::npos;
-      }
-    }
-  }
+  if (const auto keys = json_member(json, "keys"))
+    (void)json_elements(*keys, add);
+  else
+    (void)add(json);
   return out;
 }
 
-/**
- * @brief ITokenVerifier validating RS256 JWTs against a JWKS RSA key set.
- *
- * Rejects: malformed token, `alg != RS256` (incl. `none`/`HS256`), unknown `kid`,
- * bad signature, expired (`exp`), not-yet-valid (`nbf`). Extracts
- * `sub`/`iss`/`aud`/`exp`/`nbf`.
- */
-class Rs256JwtVerifier : public ITokenVerifier {
+/** @brief Checks tokens that were signed with RS256. Keys have at least 2048 bits (RFC 7518). */
+class Rs256JwtVerifier final : public JwtVerifierBase<Rs256JwtVerifier> {
 public:
-  /** @brief From a parsed JWKS key set. */
-  explicit Rs256JwtVerifier(std::vector<JwkRsaKey> keys, long leeway_seconds = 0)
-      : keys_(std::move(keys)), leeway_(leeway_seconds) {}
+  explicit Rs256JwtVerifier(const std::vector<JwkRsaKey> &keys, int64_t leeway_seconds = 0)
+      : JwtVerifierBase(leeway_seconds), keys_(prepare(keys)) {}
 
-  /** @brief From a single raw RSA public key (modulus + exponent, big-endian). */
+  /** @brief From one key, the most significant bytes first. */
   Rs256JwtVerifier(std::vector<uint8_t> modulus, std::vector<uint8_t> exponent,
-                   long leeway_seconds = 0)
-      : leeway_(leeway_seconds) {
-    keys_.push_back(JwkRsaKey{"", std::move(modulus), std::move(exponent)});
+                   int64_t leeway_seconds = 0)
+      : Rs256JwtVerifier({JwkRsaKey{"", std::move(modulus), std::move(exponent)}}, leeway_seconds) {
   }
 
-  /** @brief Build from a JWKS JSON document. */
+  Rs256JwtVerifier(Rs256JwtVerifier &&other) noexcept
+      : JwtVerifierBase(std::move(other)), keys_(std::move(other.keys_)) {}
+  Rs256JwtVerifier(const Rs256JwtVerifier &) = delete;
+  Rs256JwtVerifier &operator=(const Rs256JwtVerifier &) = delete;
+  Rs256JwtVerifier &operator=(Rs256JwtVerifier &&) = delete;
+  ~Rs256JwtVerifier() override = default;
+
+  /** @brief From the JSON of a key set. */
   [[nodiscard]] static Rs256JwtVerifier from_jwks(std::string_view jwks_json,
-                                                  long leeway_seconds = 0) {
+                                                  int64_t leeway_seconds = 0) {
     return Rs256JwtVerifier(parse_jwks(jwks_json), leeway_seconds);
   }
 
-  /** @brief Number of RSA keys loaded. */
-  [[nodiscard]] size_t key_count() const noexcept { return keys_.size(); }
-
-  /**
-   * @brief Require the token's `iss` to equal @p issuer (RFC 8725 §3.1).
-   * Empty (default) = no issuer check. Fluent; set before first use.
-   */
-  Rs256JwtVerifier& expect_issuer(std::string issuer) {
-    expected_issuer_ = std::move(issuer);
-    return *this;
+  /** @brief Replaces the keys. Requests that are being checked still use the old ones. */
+  void set_keys(const std::vector<JwkRsaKey> &keys) {
+    auto next = prepare(keys);
+    const std::scoped_lock lock(mutex_);
+    keys_.swap(next);
   }
 
-  /**
-   * @brief Require the token's `aud` to equal @p audience (RFC 8725 §3.2).
-   * Empty (default) = no audience check. Note: only a string `aud` is matched;
-   * array audiences are not yet supported. Fluent; set before first use.
-   */
-  Rs256JwtVerifier& expect_audience(std::string audience) {
-    expected_audience_ = std::move(audience);
-    return *this;
-  }
+  /** @brief How many keys there are that can be used. */
+  [[nodiscard]] size_t key_count() const { return keys()->size(); }
 
   std::optional<TokenClaims> verify(std::string_view token) noexcept override {
-    // Split "header.payload.signature" — exactly three base64url parts.
-    const auto d1 = token.find('.');
-    if (d1 == std::string_view::npos) return std::nullopt;
-    const auto d2 = token.find('.', d1 + 1);
-    if (d2 == std::string_view::npos) return std::nullopt;
-    const std::string_view h_b64 = token.substr(0, d1);
-    const std::string_view p_b64 = token.substr(d1 + 1, d2 - (d1 + 1));
-    const std::string_view s_b64 = token.substr(d2 + 1);
-    if (s_b64.find('.') != std::string_view::npos) return std::nullopt;
-    const std::string_view signing_input = token.substr(0, d2); // header.payload
-
-    // Header: pin alg == RS256 (reject none/HS256 downgrade), read kid.
-    auto header = crypto::base64url_decode(h_b64);
-    if (!header) return std::nullopt;
-    if (detail::jwtclaims::find_string(*header, "alg") != "RS256")
+    const auto parts = crypto::split_jwt(token);
+    if (!parts)
       return std::nullopt;
-    const std::string kid = detail::jwtclaims::find_string(*header, "kid");
-
-    const JwkRsaKey* key = find_key(kid);
-    if (key == nullptr) return std::nullopt;
-
-    // Verify the signature over the ASCII signing input.
-    auto sig = crypto::base64url_decode(s_b64);
-    if (!sig) return std::nullopt;
-    const auto* in_p = reinterpret_cast<const uint8_t*>(signing_input.data());
-    const auto* sig_p = reinterpret_cast<const uint8_t*>(sig->data());
-    if (!crypto::rsa_pkcs1_v15_sha256_verify(
-            key->n, key->e,
-            std::span<const uint8_t>(in_p, signing_input.size()),
-            std::span<const uint8_t>(sig_p, sig->size())))
+    const auto header = crypto::read_jwt_header(parts->header);
+    if (!header || header->alg != "RS256")
+      return std::nullopt;
+    std::array<uint8_t, crypto::RsaPublicKey::kMaxBits / 8> signature;
+    const auto length = crypto::base64url_decode(parts->signature, signature);
+    if (!length)
       return std::nullopt;
 
-    // Signature is valid → trust the payload; enforce exp/nbf, extract claims.
-    auto payload = crypto::base64url_decode(p_b64);
-    if (!payload) return std::nullopt;
-    const std::string& json = *payload;
-
-    const long now = static_cast<long>(
-        std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    const long exp = detail::jwtclaims::find_number(json, "exp");
-    if (exp >= 0 && now > exp + leeway_) return std::nullopt; // expired
-    const long nbf = detail::jwtclaims::find_number(json, "nbf");
-    if (nbf >= 0 && now + leeway_ < nbf) return std::nullopt; // not yet valid
-
-    TokenClaims c;
-    c.subject  = detail::jwtclaims::find_string(json, "sub");
-    c.issuer   = detail::jwtclaims::find_string(json, "iss");
-    c.audience = detail::jwtclaims::find_string(json, "aud");
-    c.exp = exp;
-    c.nbf = nbf;
-
-    // RFC 8725 §3.1/§3.2: validate issuer/audience when configured.
-    if (!expected_issuer_.empty() && c.issuer != expected_issuer_)
-      return std::nullopt;
-    if (!expected_audience_.empty() && c.audience != expected_audience_)
-      return std::nullopt;
-    return c;
+    const auto all = keys();
+    for (const Key &k : *all) {
+      // With a single key it does not matter what the token calls it: the signature decides.
+      if (all->size() > 1 && k.kid != header->kid)
+        continue;
+      if (!k.key.verify_sha256(crypto::detail::bytes(parts->signing_input),
+                               std::span(signature).first(*length)))
+        continue;
+      const auto payload = crypto::base64url_decode(parts->payload);
+      return payload ? claims(*payload) : std::nullopt;
+    }
+    return std::nullopt;
   }
 
 private:
-  // kid selection. With MULTIPLE keys we require a matching kid (true JWKS key
-  // rotation). With a SINGLE configured key we use it regardless of the token's
-  // kid — this is safe because the RSA signature check is the real gate: a token
-  // signed by any other key simply fails verification. (Single-key mode is the
-  // raw-key constructor or a one-entry JWKS.)
-  [[nodiscard]] const JwkRsaKey* find_key(std::string_view kid) const noexcept {
-    if (keys_.size() == 1) return &keys_[0];
-    if (kid.empty()) return nullptr;
-    for (const auto& k : keys_)
-      if (k.kid == kid) return &k;
-    return nullptr;
+  struct Key {
+    std::string kid;
+    crypto::RsaPublicKey key;
+  };
+  using Keys = std::shared_ptr<const std::vector<Key>>;
+
+  [[nodiscard]] static Keys prepare(const std::vector<JwkRsaKey> &keys) {
+    std::vector<Key> out;
+    for (const JwkRsaKey &k : keys)
+      if (auto key = crypto::RsaPublicKey::create(k.n, k.e); key && key->bits() >= 2048)
+        out.push_back({k.kid, std::move(*key)});
+    return std::make_shared<const std::vector<Key>>(std::move(out));
   }
 
-  std::vector<JwkRsaKey> keys_;
-  long                   leeway_ = 0;
-  std::string            expected_issuer_;   // empty = no iss check
-  std::string            expected_audience_; // empty = no aud check
+  [[nodiscard]] Keys keys() const {
+    const std::scoped_lock lock(mutex_);
+    return keys_;
+  }
+
+  mutable std::mutex mutex_;
+  Keys keys_;
 };
 
 } // namespace qbuem::middleware

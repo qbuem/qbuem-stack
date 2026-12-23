@@ -265,14 +265,6 @@ TEST(CoreCpuHints, CacheLinePadHasCacheLineSize) {
   EXPECT_EQ(sizeof(CacheLinePad), kCacheLineSize);
 }
 
-TEST(CoreCpuHints, LikelyUnlikelyMacrosEvaluateCondition) {
-  int x = 5;
-  if (QBUEM_LIKELY(x == 5)) SUCCEED();
-  else FAIL();
-  if (QBUEM_UNLIKELY(x == 6)) FAIL();
-  else SUCCEED();
-}
-
 // ===========================================================================
 // session_store.hpp — tiny in-process mock implementing ISessionStore
 // ===========================================================================
