@@ -267,7 +267,10 @@ private:
       if (state_ == State::Open) in_.assign(bytes.begin() + static_cast<std::ptrdiff_t>(used), bytes.end());
       return;
     }
-    in_.insert(in_.end(), bytes.begin(), bytes.end());
+    // Not insert(): GCC 14 warns about it (-Wstringop-overflow), also in the user's code.
+    const size_t before = in_.size();
+    in_.resize(before + bytes.size());
+    std::memcpy(in_.data() + before, bytes.data(), bytes.size());
     const size_t used = frames(in_);
     if (used == in_.size() || state_ != State::Open) {
       in_.clear();

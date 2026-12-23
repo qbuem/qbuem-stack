@@ -8,6 +8,8 @@
 #include <qbuem/middleware/static_files.hpp>
 #include <gtest/gtest.h>
 
+#include <fstream>
+
 using namespace qbuem;
 
 TEST(HttpParserTest, BasicParse) {

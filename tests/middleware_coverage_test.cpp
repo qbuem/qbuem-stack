@@ -365,14 +365,9 @@ TEST(StaticFiles, ServeExistingTempFile) {
   EXPECT_FALSE(res.get_header("ETag").empty());
   EXPECT_FALSE(res.get_header("Last-Modified").empty());
 
-#ifdef __linux__
-  // Linux uses the zero-copy sendfile() path: body stays empty, path stored.
+  // The file goes out with sendfile(): the body stays empty.
   EXPECT_TRUE(res.has_sendfile());
   EXPECT_EQ(res.sendfile_size(), contents.size());
-#else
-  // macOS / portable fallback reads the file into the body.
-  EXPECT_EQ(res.get_body(), contents);
-#endif
 
   std::remove(path);
 }

@@ -1,5 +1,4 @@
 #include <qbuem/http/response.hpp>
-#include <qbuem/core/awaiters.hpp>   // qbuem::WriteAll (mid-handler socket flush)
 #include <qbuem/http/request.hpp>     // ascii_iequals
 #include <algorithm>
 #include <array>
@@ -114,8 +113,8 @@ void Response::clear() noexcept {
   status_code_ = 200;
   sendfile_size_ = 0;
   chunked_ = ended_ = false;
-  stream_fd_ = -1;
-  header_sent_ = streamed_ = stream_ended_ = false;
+  stream_ = nullptr;
+  streamed_ = stream_ended_ = false;
   streamed_bytes_ = 0;
 }
 
@@ -123,6 +122,10 @@ void Response::clear() noexcept {
 
 Response &Response::chunk(std::string_view data) {
   if (data.empty() || ended_) return *this;
+  if (!framed_) {
+    body_ += data;
+    return *this;
+  }
   // Chunked framing: "<hex-size>\r\n<data>\r\n"
   std::array<char, 16> sz{};
   int  n = std::snprintf(sz.data(), sz.size(), "%zx\r\n", data.size());
@@ -133,59 +136,44 @@ Response &Response::chunk(std::string_view data) {
 }
 
 Response &Response::end_chunks() {
-  chunked_ = true;
   if (ended_) return *this;
   ended_ = true;
+  if (!framed_) return *this;
+  chunked_ = true;
   chunk_buf_ += "0\r\n"; // encode_trailers() has what comes after it
   return *this;
 }
 
-// ── Streaming (flush-on-suspend) ──────────────────────────────────────────────
+// ── Streaming ─────────────────────────────────────────────────────────────────
 
-Task<void> Response::flush() {
-  if (stream_fd_ < 0) co_return; // buffered mode → unchanged behavior
-  std::string out;
-  if (!header_sent_) {
-    chunked_ = true;                 // announce Transfer-Encoding: chunked
-    out = serialize_header();        // status line + headers + chunked framing line
-    header_sent_ = true;
-    streamed_ = true;                // → App::listen skips the post-handler send
-  }
-  out += chunk_buf_;                 // accumulated "<hex>\r\n<data>\r\n" frames
-  chunk_buf_.clear();
-  if (out.empty()) co_return;
-  bool ok = co_await WriteAll{stream_fd_, out.data(), out.size()};
-  if (ok) streamed_bytes_ += out.size();
-  else    stream_fd_ = -1;           // socket dead → further flushes become no-ops
-  co_return;
-}
+Task<void> Response::flush() { return send_part(false); }
+Task<void> Response::flush_end() { return send_part(true); }
 
-Task<void> Response::flush_end() {
-  if (stream_fd_ < 0) co_return;
+Task<void> Response::send_part(bool end) {
+  if (stream_ == nullptr) co_return;
   std::string out;
-  if (!header_sent_) {               // close without ever flushing → still valid
+  if (!streamed_) {
     chunked_ = true;
     out = serialize_header();
-    header_sent_ = true;
     streamed_ = true;
   }
-  end_chunks();
+  if (end) end_chunks();
   out += chunk_buf_;
   chunk_buf_.clear();
-  out += encode_trailers();
-  bool ok = co_await WriteAll{stream_fd_, out.data(), out.size()};
+  if (end) out += encode_trailers();
+  if (out.empty()) co_return;
+  const bool ok = co_await stream_->send(out);
   if (ok) {
     streamed_bytes_ += out.size();
-    stream_ended_ = true;
+    stream_ended_ = end;
   }
-  stream_fd_ = -1;
-  co_return;
+  if (!ok || end) stream_ = nullptr;
 }
 
 // ── HTTP Trailers (RFC 7230 §4.1.2) ──────────────────────────────────────────
 
 Response &Response::trailer(std::string_view key, std::string_view value) {
-  if (!chunked_) return *this; // trailers only meaningful with chunked encoding
+  if (!chunked_ && framed_) return *this; // there is no place for them
 
   if (!is_token(key) || is_framing(key)) return *this;
 

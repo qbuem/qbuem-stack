@@ -13,7 +13,7 @@
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/task.hpp>   // Task<void> for the streaming flush API
+#include <qbuem/core/task.hpp>
 
 #include <array>
 #include <concepts>
@@ -34,6 +34,17 @@ struct CookieOptions {
   int         max_age    = -1;  // < 0 → omit Max-Age (session cookie)
   bool        http_only  = false;
   bool        secure     = false;
+};
+
+/// Sends parts of a response while the handler is running.
+class ResponseStream {
+public:
+  ResponseStream() = default;
+  ResponseStream(const ResponseStream &) = delete;
+  ResponseStream &operator=(const ResponseStream &) = delete;
+  virtual ~ResponseStream() = default;
+  /// @returns False if the client is gone. `bytes` stay valid until then.
+  virtual Task<bool> send(std::string_view bytes) = 0;
 };
 
 /**
@@ -227,39 +238,33 @@ public:
   /** @brief Returns the pre-encoded chunked body (framing included). */
   std::string_view chunk_buf() const noexcept { return chunk_buf_; }
 
-  // ── Streaming (flush-on-suspend) — opt-in true chunked/SSE streaming ────────
-  // Without this, chunk()/SSE buffer into chunk_buf_ and only reach the socket
-  // when the handler returns. When the connection injects a socket fd (async
-  // handlers only — see App::listen), flush() writes the pending chunk buffer to
-  // the socket MID-handler, sending the HTTP header on the first flush, so a
-  // long-lived SSE/stream loop streams live. No-op if set_stream_fd was not called
-  // (every existing response is unchanged: stream_fd_ stays -1, streamed_ false).
-
-  /** @brief Inject the connection's socket fd to enable mid-handler streaming. */
-  void set_stream_fd(int fd) noexcept { stream_fd_ = fd; }
-  /** @brief True once flush() has written part of the response to the socket. */
-  bool is_streamed() const noexcept { return streamed_; }
-  /** @brief True once flush_end() has written the end of the response. */
-  bool is_stream_ended() const noexcept { return stream_ended_; }
-  /** @brief True while the stream fd is live; becomes false after a failed flush
-   *  (client disconnect) — a streaming loop should stop when this goes false. */
-  bool is_stream_open() const noexcept { return stream_fd_ >= 0; }
-  /** @brief Total bytes flushed to the socket by flush()/flush_end(). */
-  std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
+  // ── Streaming ──────────────────────────────────────────────────────────────
+  // Without flush() a response is sent when the handler has returned. An AsyncHandler can send
+  // parts of it before: co_await flush() after chunk(). Where that is not possible (HTTP/1.0,
+  // HEAD, plain handlers) flush() does nothing, and everything is sent at the end.
 
   /**
-   * @brief Flush the pending chunk buffer to the socket (header first).
+   * @brief Send the header, if that has not been done, and the chunks so far.
    *
-   * No-op unless set_stream_fd() was called. Sends the serialized HTTP header
-   * (with Transfer-Encoding: chunked) on the first flush, then the accumulated
-   * chunk frames, then clears the buffer. Must run on the connection's reactor
-   * thread (uses Reactor::current()). After any flush, is_streamed() is true and
-   * the connection skips its normal post-handler send.
+   * Returns when the kernel has taken it all. If the client does not take anything for the
+   * write timeout of the App, the connection is given up; is_stream_open() is false then.
    */
-  qbuem::Task<void> flush();
+  Task<void> flush();
+  /// flush(), and the end of the response. Happens by itself when the handler returns.
+  Task<void> flush_end();
 
-  /** @brief Flush any remainder + the terminal 0-length chunk, closing the stream. */
-  qbuem::Task<void> flush_end();
+  /// Part of the response has been sent: status and header cannot be changed any more.
+  bool is_streamed() const noexcept { return streamed_; }
+  bool is_stream_ended() const noexcept { return stream_ended_; }
+  /// flush() can send something. A loop that streams should end when this is false: the client is gone.
+  bool is_stream_open() const noexcept { return stream_ != nullptr; }
+  std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
+
+  /// For connections: false if the protocol has no chunks (HTTP/1.0) or its own framing. chunk()
+  /// then adds to the body. Not changed by clear().
+  void set_framed(bool framed) noexcept { framed_ = framed; }
+  /// For connections: where flush() sends to.
+  void set_stream(ResponseStream *stream) noexcept { stream_ = stream; }
 
 private:
   void append_field(std::string_view key, std::string_view value);
@@ -275,14 +280,15 @@ private:
   // Chunked transfer encoding accumulator
   bool        chunked_      = false;
   bool        ended_        = false; // end_chunks() was called
+  bool        framed_       = true;
   std::string chunk_buf_;   // encoded chunked body (framing included)
 
-  // Streaming (flush-on-suspend) state — see set_stream_fd()/flush().
-  int         stream_fd_     = -1;     // socket fd injected by the connection (-1 = buffered)
-  bool        header_sent_   = false;  // HTTP header already written to the socket
-  bool        streamed_      = false;  // some bytes already streamed → skip post-handler send
-  bool        stream_ended_  = false;  // the terminal chunk is written
-  std::size_t streamed_bytes_ = 0;     // bytes written by flush()/flush_end()
+  ResponseStream *stream_ = nullptr;
+  bool        streamed_      = false;
+  bool        stream_ended_  = false;
+  std::size_t streamed_bytes_ = 0;
+
+  Task<void> send_part(bool end);
 
   std::string trailers_; // fields sent after the last chunk (RFC 9110 §6.5), like fields_
 };

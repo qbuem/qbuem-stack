@@ -352,7 +352,7 @@ private:
 
 // ─── A connection ────────────────────────────────────────────────────────────
 
-struct App::Worker::Connection {
+struct App::Worker::Connection : ResponseStream {
   enum class Phase : uint8_t { Idle, Reading, Handling, Writing };
 
   Connection(Worker &worker, int socket) noexcept : w(worker), fd(socket), next(worker.connections) {
@@ -547,6 +547,17 @@ private:
     co_return r.value == 0;
   }
 
+  /// Response::flush(), called by the handler.
+  Task<bool> send(std::string_view bytes) override {
+    if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+    phase = Phase::Writing;
+    sent_at_check = sent;
+    set_deadline(w.app.timeouts_.write);
+    const IoResult r = co_await async_try<EventType::Write>(fd, SendOp{this, bytes, {}, 0});
+    phase = Phase::Handling;
+    co_return r.value == 0;
+  }
+
   Task<bool> send_file(FileBody &file) {
     phase = Phase::Writing;
     sent_at_check = sent;
@@ -700,7 +711,7 @@ Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, boo
   phase = Phase::Handling;
   if (x->req.method() != Method::Head && !x->parser.is_http_1_0()) {
     // The handler may send the header itself, with Response::flush().
-    x->res.header("Date", w.date().substr(6, 29)).set_stream_fd(fd);
+    x->res.header("Date", w.date().substr(6, 29)).set_stream(this);
     if (!keep_alive) x->res.header("Connection", "close");
   }
   if (w.app.router_.has_async_middlewares()) (void)co_await w.run_chain(0, *handler, *x);
@@ -721,6 +732,7 @@ App::Worker::Connection::start_request(const Peer &peer, std::string_view peer_i
   Request &req = x->req;
   Response &res = x->res;
   req.set_remote_addr(peer_ip);
+  res.set_framed(!x->parser.is_http_1_0());
   w.requests.add(1);
   phase = Phase::Handling;
 

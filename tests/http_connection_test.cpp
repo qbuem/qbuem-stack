@@ -508,6 +508,62 @@ TEST_P(Server, SlowReaderDoesNotHoldUpOthers) {
   ::close(slow);
 }
 
+// Parts go out while the handler is running, and a client that stops taking them, or has gone,
+// ends the stream instead of holding the handler for ever.
+TEST_P(Server, Streaming) {
+  std::atomic<int> ended{0};
+  std::atomic<bool> go_on{false};
+  app.get("/parts", AsyncHandler([&](const Request &, Response &res) -> Task<void> {
+    res.header("X-A", "b").chunk("one");
+    co_await res.flush();
+    while (!go_on) co_await sleep(1);
+    res.chunk("two").trailer("X-T", "t");
+  }));
+  app.get("/endless", AsyncHandler([&](const Request &, Response &res) -> Task<void> {
+    const std::string part(1 << 16, 'p');
+    while (res.is_stream_open()) {
+      res.chunk(part);
+      co_await res.flush();
+    }
+    ended.fetch_add(1);
+  }));
+  app.set_timeouts({.idle = 30'000, .read = 10'000, .write = 300});
+  run();
+
+  const int fd = connect();
+  put(fd, "GET /hello HTTP/1.1\r\n\r\nGET /parts HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  std::string in;
+  std::array<char, 4096> buf{};
+  for (ssize_t n = 0; !has(in, "one\r\n") && (n = read_some(fd, buf.data(), buf.size())) > 0;)
+    in.append(buf.data(), static_cast<size_t>(n));
+  EXPECT_TRUE(has(in, "X-A: b\r\n"));
+  EXPECT_TRUE(has(in, "Transfer-Encoding: chunked\r\n"));
+  EXPECT_TRUE(has(in, "\r\n\r\n3\r\none\r\n"));
+  EXPECT_FALSE(has(in, "two"));
+  go_on = true;
+  for (ssize_t n = 0; (n = read_some(fd, buf.data(), buf.size())) > 0;) in.append(buf.data(), static_cast<size_t>(n));
+  EXPECT_TRUE(has(in, "3\r\ntwo\r\n0\r\nX-T: t\r\n\r\nHTTP/1.1 200 OK\r\n")) << in;
+  ::close(fd);
+
+  // HTTP/1.0 has no chunks: everything comes at the end.
+  const int old = connect();
+  put(old, "GET /parts HTTP/1.0\r\n\r\n");
+  const std::string all = read_to_end(old);
+  ::close(old);
+  EXPECT_FALSE(has(all, "Transfer-Encoding"));
+  EXPECT_EQ(body_of(all), "onetwo");
+
+  const int stalled = connect(4096);
+  put(stalled, "GET /endless HTTP/1.1\r\n\r\n");
+  const int gone = connect(4096);
+  put(gone, "GET /endless HTTP/1.1\r\n\r\n");
+  std::this_thread::sleep_for(20ms);
+  ::close(gone);
+  for (int i = 0; i < 300 && ended < 2; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(ended, 2);
+  ::close(stalled);
+}
+
 TEST_P(Server, Timeouts) {
   app.set_timeouts({.idle = 150, .read = 150, .write = 150});
   run();
