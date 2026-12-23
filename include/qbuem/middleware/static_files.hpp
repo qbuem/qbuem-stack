@@ -116,7 +116,7 @@ inline void serve_file(std::string_view fs_path, Response &res) {
   char *end = tag.data();
   const auto put = [&](char before, uint64_t v) {
     *end++ = before;
-    end = std::to_chars(end, tag.data() + tag.size(), v, 16).ptr;
+    end = std::to_chars(end, end + 16, v, 16).ptr; // 4 of them are 68 characters at most
   };
   put('"', static_cast<uint64_t>(st.st_size));
   put('-', static_cast<uint64_t>(changed.tv_sec));

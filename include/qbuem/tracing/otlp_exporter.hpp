@@ -160,10 +160,10 @@ public:
   /** @brief Send all that waits, on this thread. What cannot be sent waits for the next time. */
   void flush() override {
     const std::scoped_lock sending(sending_);
-    std::vector<SpanData> spans;
+    std::vector<SpanData> &spans = in_hand_;
     {
       const std::scoped_lock lock(mutex_);
-      spans.swap(queue_);
+      spans.swap(queue_); // which gets memory for as many, so that those who hand over spans need not wait for it
     }
     size_t sent = 0;
     try {
@@ -175,7 +175,7 @@ public:
     } catch (...) {
       failures_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (sent == spans.size()) return;
+    if (sent == spans.size()) return spans.clear();
     // Back to the front, as many as there is room for.
     const std::scoped_lock lock(mutex_);
     const size_t room = cfg_.max_queue - std::min(cfg_.max_queue, queue_.size());
@@ -184,6 +184,7 @@ public:
     const auto from = spans.begin() + static_cast<std::ptrdiff_t>(sent);
     queue_.insert(queue_.begin(), std::make_move_iterator(from),
                   std::make_move_iterator(from + static_cast<std::ptrdiff_t>(back)));
+    spans.clear();
   }
 
   /** @brief Stop the thread and try once more to send what waits. Later spans are dropped. */
@@ -226,6 +227,7 @@ private:
   std::vector<SpanData> queue_;
   bool stop_ = false;
   std::mutex sending_; ///< One caller of the transport at a time.
+  std::vector<SpanData> in_hand_; ///< Of that one. Empty in between.
   std::mutex shutting_down_;
   std::atomic<uint64_t> dropped_{0};
   std::atomic<uint64_t> failures_{0};

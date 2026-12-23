@@ -26,13 +26,20 @@
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/tcp_stream.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <functional>
+#include <mutex>
 #include <netdb.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <system_error>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -52,13 +59,34 @@ public:
   static constexpr size_t kMaxThreads = 16;
 
   /**
+   * @brief Remember the addresses of names for so long. 0, as it is at first: ask the system each time.
+   *
+   * The system does not say how long an address is good for, so this is for you to decide: until
+   * then connections go to the old address. Failures are not remembered. For the whole process.
+   */
+  static void keep_for(std::chrono::nanoseconds time) {
+    Cache &c = cache();
+    const std::lock_guard lock(c.mu);
+    c.keep = std::max(time, std::chrono::nanoseconds(0));
+    c.is_on.store(c.keep.count() > 0, std::memory_order_relaxed);
+    c.names.clear();
+  }
+
+  /**
    * @brief All addresses of a host, never none, best first in the opinion of the system.
-   * @param host A name, or an IPv4 or IPv6 address (without brackets).
+   * @param host A name, or an IPv4 or IPv6 address (without brackets). "localhost" and names below
+   *             it are this machine, whatever the system says (RFC 6761).
    */
   [[nodiscard]] static Step<Result<std::vector<SocketAddr>>> resolve_all(std::string host, uint16_t port) {
     if (host.empty() || host.find('\0') != std::string::npos)
       return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     if (const auto a = literal(host, port)) return Result<std::vector<SocketAddr>>(std::in_place, 1, *a);
+    if (is_localhost(host)) return Result<std::vector<SocketAddr>>({*SocketAddr::from_ipv4("127.0.0.1", port), *SocketAddr::from_ipv6("::1", port)});
+    if (cache().is_on.load(std::memory_order_relaxed))
+      if (auto known = cache().find(host)) {
+        for (SocketAddr &a : *known) a = with_port(a, port);
+        return Result<std::vector<SocketAddr>>(std::move(*known));
+      }
     return ask(std::move(host), port);
   }
 
@@ -66,16 +94,71 @@ public:
   [[nodiscard]] static Step<Result<SocketAddr>> resolve(std::string host, uint16_t port) {
     if (host.find('\0') == std::string::npos)
       if (const auto a = literal(host, port)) return Result<SocketAddr>(*a);
-    return [](Step<Result<std::vector<SocketAddr>>> addresses) -> Task<Result<SocketAddr>> {
-      const auto all = co_await addresses;
-      if (!all) co_return std::unexpected(all.error());
-      for (const SocketAddr &a : *all)
-        if (a.family() == SocketAddr::Family::IPv4) co_return a;
-      co_return all->front();
-    }(resolve_all(std::move(host), port));
+    auto all = resolve_all(std::move(host), port);
+    if (all.await_ready()) return best(all.await_resume());
+    return [](Step<Result<std::vector<SocketAddr>>> a) -> Task<Result<SocketAddr>> { co_return best(co_await a); }(std::move(all));
   }
 
 private:
+  static Result<SocketAddr> best(const Result<std::vector<SocketAddr>> &all) {
+    if (!all) return std::unexpected(all.error());
+    for (const SocketAddr &a : *all)
+      if (a.family() == SocketAddr::Family::IPv4) return a;
+    return all->front();
+  }
+  static bool is_localhost(std::string_view host) noexcept {
+    if (host.ends_with('.')) host.remove_suffix(1);
+    constexpr std::string_view kName = "localhost";
+    if (host.size() < kName.size()) return false;
+    const size_t at = host.size() - kName.size();
+    return (at == 0 || host[at - 1] == '.') &&
+           std::ranges::equal(host.substr(at), kName, [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a + 32 : a) == b; });
+  }
+
+  struct Cache {
+    static constexpr size_t kMost = 1024;
+    struct Hash {
+      using is_transparent = void;
+      size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct Known {
+      std::vector<SocketAddr> addresses;
+      std::chrono::steady_clock::time_point until;
+    };
+    std::optional<std::vector<SocketAddr>> find(std::string_view host) {
+      const std::lock_guard lock(mu);
+      const auto it = names.find(host);
+      if (it == names.end() || it->second.until <= std::chrono::steady_clock::now()) return std::nullopt;
+      return it->second.addresses;
+    }
+    void put(const std::string &host, const std::vector<SocketAddr> &addresses) {
+      const std::lock_guard lock(mu);
+      if (keep.count() == 0) return;
+      const auto now = std::chrono::steady_clock::now();
+      if (names.size() >= kMost && !names.contains(host)) {
+        std::erase_if(names, [&](const auto &n) { return n.second.until <= now; });
+        if (names.size() >= kMost) names.erase(names.begin());
+      }
+      const bool ends = keep < std::chrono::steady_clock::time_point::max() - now;
+      names[host] = {addresses, ends ? now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(keep) : std::chrono::steady_clock::time_point::max()};
+    }
+    std::atomic<bool> is_on{false};
+    std::mutex mu;
+    std::chrono::nanoseconds keep{0};
+    std::unordered_map<std::string, Known, Hash, std::equal_to<>> names;
+  };
+  static Cache &cache() {
+    static Cache &c = *new Cache; // NOLINT(cppcoreguidelines-owning-memory): lookups may outlast the end of main()
+    return c;
+  }
+  static SocketAddr with_port(const SocketAddr &a, uint16_t port) {
+    sockaddr_storage s{};
+    socklen_t n{};
+    (void)a.to_sockaddr(s, n);
+    if (s.ss_family == AF_INET6) return SocketAddr::from_sockaddr_in6(*reinterpret_cast<const sockaddr_in6 *>(&s), port);
+    return SocketAddr::from_sockaddr_in(*reinterpret_cast<const sockaddr_in *>(&s), port);
+  }
+
   static std::optional<SocketAddr> literal(const std::string &host, uint16_t port) {
     if (const auto a = SocketAddr::from_ipv4(host.c_str(), port)) return *a;
     if (const auto a = SocketAddr::from_ipv6(host.c_str(), port)) return *a;
@@ -109,6 +192,7 @@ private:
     }
     ::freeaddrinfo(list);
     if (all.empty()) return std::unexpected(std::error_code(EAI_NONAME, dns_category()));
+    if (cache().is_on.load(std::memory_order_relaxed)) cache().put(host, all);
     return all;
   }
 };
@@ -119,15 +203,42 @@ private:
  * Tries its addresses one after the other. One that does not answer gets `patience`, only the last
  * as long as the system waits; put `with_timeout()` around it to limit the whole.
  *
- * @returns The connection, or the error of the last address.
+ * @returns The connection, or the error of the first address: the one the system thinks best of.
  */
-[[nodiscard]] inline Task<Result<TcpStream>> connect_tcp(std::string host, uint16_t port,
+[[nodiscard]] inline Step<Result<TcpStream>> connect_tcp(std::string host, uint16_t port,
                                                          std::chrono::milliseconds patience = std::chrono::seconds(2)) {
-  const auto addresses = co_await DnsResolver::resolve_all(std::move(host), port);
-  if (!addresses) co_return std::unexpected(addresses.error());
-  for (size_t i = 0; i + 1 < addresses->size(); ++i)
-    if (auto s = co_await with_timeout(TcpStream::connect((*addresses)[i]), patience)) co_return std::move(*s);
-  co_return co_await TcpStream::connect(addresses->back());
+  struct Rest {
+    /// From the attempt at address `i` on.
+    static Task<Result<TcpStream>> of(std::vector<SocketAddr> all, size_t i, Step<Result<TcpStream>> attempt,
+                                      std::chrono::milliseconds patience) {
+      std::error_code first;
+      while (true) {
+        auto s = i + 1 < all.size() ? co_await with_timeout(std::move(attempt), patience) : co_await attempt;
+        if (s) co_return std::move(*s);
+        if (!first) first = s.error();
+        if (++i == all.size()) co_return std::unexpected(first);
+        attempt = TcpStream::connect(all[i]);
+      }
+    }
+    static Task<Result<TcpStream>> after(Step<Result<std::vector<SocketAddr>>> lookup, std::chrono::milliseconds patience) {
+      auto all = co_await lookup;
+      if (!all) co_return std::unexpected(all.error());
+      auto attempt = TcpStream::connect(all->front());
+      co_return co_await of(std::move(*all), 0, std::move(attempt), patience);
+    }
+  };
+  auto lookup = DnsResolver::resolve_all(std::move(host), port);
+  if (!lookup.await_ready()) return Rest::after(std::move(lookup), patience);
+  auto all = lookup.await_resume();
+  if (!all) return std::unexpected(all.error());
+  auto attempt = TcpStream::connect(all->front());
+  if (all->size() == 1) return attempt;
+  if (attempt.await_ready()) {
+    auto s = attempt.await_resume();
+    if (s) return Result<TcpStream>(std::move(*s));
+    attempt = Result<TcpStream>(std::unexpected(s.error()));
+  }
+  return Rest::of(std::move(*all), 0, std::move(attempt), patience);
 }
 
 } // namespace qbuem

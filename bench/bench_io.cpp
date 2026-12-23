@@ -14,6 +14,7 @@
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/server/connection_handler.hpp>
+#include <qbuem/tracing/otlp_exporter.hpp>
 #include <qbuem/transport/plain_transport.hpp>
 
 #include <netinet/tcp.h>
@@ -343,6 +344,29 @@ void clocks() {
   }
 }
 
+// ─── Spans for an exporter ────────────────────────────────────────────────────
+
+void spans() {
+  bench::section("OtlpHttpExporter: what handing over a span takes");
+  tracing::OtlpHttpExporter exporter([](std::string_view body) { bench::do_not_optimize(body); },
+                                     {.service_name = "bench", .flush_interval = 20ms, .max_queue = 100'000, .max_batch = 512});
+  tracing::Tracer tracer(std::shared_ptr<tracing::SpanExporter>(&exporter, [](auto *) {}));
+  std::vector<uint64_t> ns;
+  ns.reserve(200'000);
+  const uint64_t before = g_allocations;
+  for (int i = 0; i < 200'000; ++i) {
+    tracing::Span span = tracer.start_span("GET", "http", "request");
+    const uint64_t t = bench::now_ns();
+    span.end();
+    ns.push_back(bench::now_ns() - t);
+    if (i % 100 == 0) std::this_thread::sleep_for(100us); // a million a second would be too many
+  }
+  std::ranges::sort(ns);
+  const auto at = [&](double q) { return ns[static_cast<size_t>(q * static_cast<double>(ns.size() - 1))]; };
+  std::println("  p50 {} ns  p99 {} ns  p99.9 {} ns  p99.99 {} ns  most {} ns  {:.3f} allocations, {} lost", at(0.5), at(0.99), at(0.999),
+               at(0.9999), ns.back(), static_cast<double>(g_allocations - before) / static_cast<double>(ns.size()), exporter.dropped());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -352,5 +376,6 @@ int main(int argc, char **argv) {
   sending();
   records();
   tracing_requests();
+  spans();
   clocks();
 }

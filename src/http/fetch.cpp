@@ -368,21 +368,6 @@ Task<std::error_code> receive(ITransport &stream, ResponseParser &parser) {
   co_return *n == 0 ? parser.end() : parser.feed({buffer.data(), *n});
 }
 
-Task<Result<FetchStream>> connect(const ParsedUrl &url, FetchPool *pool) {
-  FetchStream stream;
-  if (url.scheme == "https") {
-    auto s = co_await pool->tls(url.host, url.port);
-    if (!s) co_return std::unexpected(s.error());
-    stream.tls = std::move(*s);
-  } else {
-    auto s = co_await connect_tcp(url.host, url.port);
-    if (!s) co_return std::unexpected(s.error());
-    s->set_nodelay(true);
-    stream.tcp = std::move(*s);
-  }
-  co_return stream;
-}
-
 Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shared_ptr<FetchPool> pool) {
   auto url = ParsedUrl::parse(data->url);
   if (!url) co_return std::unexpected(url.error());
@@ -393,7 +378,7 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
   for (int redirects = 0;; ++redirects) {
     if (step.url.scheme != "http" && (step.url.scheme != "https" || !pool || !pool->tls))
       co_return std::unexpected(std::make_error_code(std::errc::protocol_not_supported));
-    const std::string key = step.url.scheme + " " + step.url.host + " " + std::to_string(step.url.port);
+    const std::string key = pool ? step.url.scheme + " " + step.url.host + " " + std::to_string(step.url.port) : std::string();
     const bool repeatable = step.method != Method::Post && step.method != Method::Patch;
     const std::string_view body = step.with_body ? std::string_view(data->body) : std::string_view{};
     Exchange x;
@@ -401,9 +386,17 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
       auto stream = pool ? pool->take(key) : std::nullopt;
       again = stream.has_value() && repeatable;
       if (!stream) {
-        auto s = co_await connect(step.url, pool.get());
-        if (!s) co_return std::unexpected(s.error());
-        stream = std::move(*s);
+        stream.emplace();
+        if (step.url.scheme == "https") {
+          auto s = co_await pool->tls(step.url.host, step.url.port);
+          if (!s) co_return std::unexpected(s.error());
+          stream->tls = std::move(*s);
+        } else {
+          auto s = co_await connect_tcp(step.url.host, step.url.port);
+          if (!s) co_return std::unexpected(s.error());
+          s->set_nodelay(true);
+          stream->tcp = std::move(*s);
+        }
       }
       x = Exchange{};
       head_of(stream->out, step, *data, pool != nullptr);

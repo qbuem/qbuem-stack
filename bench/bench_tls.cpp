@@ -59,7 +59,7 @@ struct Certificate {
 /// Answers each piece it reads: with the same, or with a response of HTTP.
 class Server {
 public:
-  Server(const Certificate *cert, bool http) : ctx_(SSL_CTX_new(TLS_server_method())) {
+  Server(const Certificate *cert, bool http, int cpu) : ctx_(SSL_CTX_new(TLS_server_method())) {
     SSL_CTX_use_certificate(ctx_, cert->x509);
     SSL_CTX_use_PrivateKey(ctx_, cert->key);
     sockaddr_in a{};
@@ -69,9 +69,9 @@ public:
     if (bind(listener_, reinterpret_cast<sockaddr *>(&a), n) != 0 || listen(listener_, 64) != 0) std::abort();
     getsockname(listener_, reinterpret_cast<sockaddr *>(&a), &n);
     port = ntohs(a.sin_port);
-    thread_ = std::thread([this, http] {
+    thread_ = std::thread([this, http, cpu] {
       t_is_server = true;
-      take_next_cpu();
+      if (cpu >= 0) (void)pin_thread_to_cpu(cpu);
       for (int fd = 0; (fd = accept(listener_, nullptr, nullptr)) >= 0; close(fd)) serve(fd, http);
     });
   }
@@ -107,7 +107,7 @@ private:
 
 template <typename F>
 Task<void> measure(const char *name, size_t rounds, F round) {
-  for (size_t i = 0; i < rounds / 10; ++i)
+  for (size_t i = 0; i < rounds / 10; ++i) // not counted
     if (!co_await round()) co_return std::println("  {}: failed", name);
   std::vector<uint64_t> ns;
   ns.reserve(rounds);
@@ -134,7 +134,7 @@ Task<bool> echo(ITransport &t, std::span<std::byte> data, std::span<std::byte> i
   co_return true;
 }
 
-Task<void> all(TlsContext tls, uint16_t echoes, uint16_t http) {
+Task<void> all(TlsContext tls, TlsContext fresh, uint16_t echoes, uint16_t http) {
   std::vector<std::byte> data(65536);
   std::vector<std::byte> in(65536);
   auto t = co_await TlsTransport::connect(tls, "localhost", echoes);
@@ -144,10 +144,12 @@ Task<void> all(TlsContext tls, uint16_t echoes, uint16_t http) {
   co_await measure("4 KiB there and back", 20'000, [&] { return echo(**t, std::span(data).first(4096), in); });
   co_await measure("64 KiB there and back", 3000, [&] { return echo(**t, data, in); });
   (void)co_await (*t)->close();
-  co_await measure("connect, handshake, 64 bytes, close", 2000, [&]() -> Task<bool> {
-    auto c = co_await TlsTransport::connect(tls, "localhost", echoes);
-    co_return c && co_await echo(**c, std::span(data).first(64), in);
-  });
+  for (const bool resume : {true, false})
+    co_await measure(resume ? "connect, continue a session, 64 bytes, close" : "connect, a new session, 64 bytes, close", 2000,
+                     [&]() -> Task<bool> {
+                       auto c = co_await TlsTransport::connect(resume ? tls : fresh, "localhost", echoes);
+                       co_return c && (*c)->is_resumed() == resume && co_await echo(**c, std::span(data).first(64), in);
+                     });
   FetchClient client;
   client.set_tls(tls_connector(tls));
   const std::string url = "https://localhost:" + std::to_string(http) + "/";
@@ -179,13 +181,16 @@ int main(int argc, char **argv) {
   PEM_write_X509(f, cert.x509);
   std::fclose(f);
   auto tls = TlsContext::client({.ca_file = file, .cert_file = {}, .key_file = {}});
+  auto fresh = TlsContext::client({.ca_file = file, .cert_file = {}, .key_file = {}, .resume = false});
   std::remove(file.c_str());
-  if (!tls) return 1;
-  Server echoes(&cert, false);
-  Server http(&cert, true);
+  if (!tls || !fresh) return 1;
+  const int cpu = next_cpu();
+  Server echoes(&cert, false, cpu);
+  Server http(&cert, true, cpu);
   for (const auto busy : {std::chrono::nanoseconds(0), std::chrono::nanoseconds(2'000'000)}) {
     std::println("  {}", busy.count() == 0 ? "the client sleeps while it waits:" : "the client with set_busy_poll(2 ms):");
     Loop loop(1, busy);
-    run_on(loop.dispatcher, all(*tls, echoes.port, http.port));
+    run_on(loop.dispatcher, all(*tls, *fresh, echoes.port, http.port));
+    (void)next_cpu(); // the one of the servers
   }
 }

@@ -71,6 +71,55 @@ the time, and of the allocations where it is one of ours (marked with *):
 
 Where only the server is busy, the sleeping client is what takes the time in the third column.
 
+### Connections, files, tracing
+
+`bench/bench_io`, Linux with epoll, client and server on one CPU:
+
+| | p50 | p99 | Allocations |
+| :-- | --: | --: | --: |
+| `AcceptLoop`, a frame of 64 bytes there and back | 2.8 µs | 5.8 µs | 0 |
+| connect, accept, one byte, close, both sides ours | 9.6 µs | 19 µs | 2 |
+| `FetchClient`, a new connection for each request | 17 µs | 26 µs | 18 |
+| 1 MiB into a socket: `zero_copy::sendfile()` | 74 µs | 178 µs | 1 |
+| `AsyncFile::read_at()` and `write_all()` | 106 µs | 317 µs | 1 |
+| `write_all()`, from memory | 38 µs | 198 µs | 1 |
+| `zero_copy::send_zerocopy()` | 97 µs | 113 µs | 1 |
+| an HTTP request | 3.1 µs | 5.8 µs | 0 |
+| the same with `make_trace_middleware()`, not recorded | 3.4 µs | 5.4 µs | 0 |
+| the same, recorded | 3.7 µs | 5.7 µs | 3 |
+
+`send_zerocopy()` is slower here: on loopback the kernel copies after all. It is for large pieces over a network card.
+
+### Timers
+
+How late `co_await sleep(1)` is:
+
+| | p50 | p99 |
+| :-- | --: | --: |
+| macOS | 30 µs | 0.7 ms |
+| macOS, `set_busy_poll(2ms)` | 1.4 µs | 26 µs |
+| Linux in our virtual machine | 2.0 ms | 3.5 ms |
+| the same, `set_busy_poll(2ms)` | 1.3 µs | 4.3 µs |
+
+The third line is the virtual machine: a plain `clock_nanosleep()` is just as late there. On a machine of your own
+measure with `bench_io`; we had none with Linux.
+
+### TLS
+
+`bench/bench_tls`: `TlsTransport` and `FetchClient` against a server that is nothing but OpenSSL 3.0 in a thread, on the
+same CPU, Linux with epoll. Medians of three runs. TLS 1.3, a P-256 certificate. All times include the work of the server.
+
+| | p50 | p99 | Allocations of the client |
+| :-- | --: | --: | --: |
+| 64 bytes there and back | 5.7 µs | 10 µs | 6, of which 4 are OpenSSL's |
+| 4 KiB there and back | 9.3 µs | 13 µs | 6 |
+| 64 KiB there and back | 75 µs | 83 µs | 18 |
+| `FetchClient`, https, a kept connection | 7.8 µs | 14 µs | 16 |
+| connect, continue a session, 64 bytes, close | 406 µs | 484 µs | 684 |
+| the same with a new session (`resume = false`) | 611 µs | 756 µs | 1600 |
+
+A new connection costs a hundred times as much as a message: keep connections.
+
 HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 
 | Connections × streams | Requests/s |

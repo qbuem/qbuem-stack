@@ -101,27 +101,20 @@ public:
    * @param addr Remote socket address to connect to.
    * @returns TcpStream on success, or an error code on failure.
    */
-  static Task<Result<TcpStream>> connect(SocketAddr addr) {
-    int fd = net::make_socket(
-        addr.family() == SocketAddr::Family::IPv6 ? AF_INET6 : AF_INET,
-        SOCK_STREAM, 0);
-    if (fd < 0) {
-      co_return std::unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-
-    TcpStream stream(fd);
-
-    sockaddr_storage ss{};
-    socklen_t len{};
-    auto r = addr.to_sockaddr(ss, len);
-    if (!r) co_return std::unexpected(r.error());
-
-    if (::connect(fd, reinterpret_cast<const sockaddr *>(&ss), len) != 0) {
-      const int error = errno == EINPROGRESS ? (co_await async_connected(fd)).error : errno;
-      if (error != 0) co_return std::unexpected(std::error_code(error, std::system_category()));
-    }
-    co_return std::move(stream);
+  static Step<Result<TcpStream>> connect(const SocketAddr &addr) {
+    sockaddr_storage to{};
+    socklen_t size{};
+    if (const auto r = addr.to_sockaddr(to, size); !r) return std::unexpected(r.error());
+    TcpStream stream(net::make_socket(to.ss_family, SOCK_STREAM, 0));
+    const int fd = stream.fd();
+    if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    const auto *peer = reinterpret_cast<const sockaddr *>(&to);
+    int error = ::connect(fd, peer, size) == 0 ? 0 : errno;
+    // On this machine it is done by now, and asking again takes less than waiting for the reactor.
+    if (error == EINPROGRESS) error = ::connect(fd, peer, size) == 0 ? 0 : errno;
+    if (error == EALREADY || error == EINPROGRESS || error == EINTR) return wait_for(std::move(stream));
+    if (error != 0 && error != EISCONN) return std::unexpected(std::error_code(error, std::system_category()));
+    return Result<TcpStream>(std::move(stream));
   }
 
   // ─── Asynchronous I/O ────────────────────────────────────────────────────
@@ -253,6 +246,11 @@ public:
   [[nodiscard]] int fd() const noexcept { return fd_; }
 
 private:
+  static Task<Result<TcpStream>> wait_for(TcpStream stream) {
+    if (const int e = (co_await async_connected(stream.fd())).error; e != 0)
+      co_return std::unexpected(std::error_code(e, std::system_category()));
+    co_return std::move(stream);
+  }
   static std::error_code no_progress(const Result<size_t> &n) noexcept {
     if (!n) return n.error();
     return *n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code{};

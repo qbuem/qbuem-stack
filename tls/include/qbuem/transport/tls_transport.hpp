@@ -19,6 +19,9 @@
  * @endcode
  *
  * The certificate of the server is checked, and that it belongs to the host. TLS 1.2 at least.
+ *
+ * A `TlsContext` remembers the sessions that servers offer. The next connection to the same host and
+ * port continues one, which saves both sides most of the work of a handshake.
  */
 
 #include <qbuem/core/awaiters.hpp>
@@ -37,12 +40,15 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace qbuem {
 
@@ -70,13 +76,23 @@ public:
     std::string key_file;
     /** @brief False: talk to anybody. For tests only: it lets everyone on the way read and change everything. */
     bool verify = true;
+    /**
+     * @brief Continue earlier sessions. The certificate is not checked again then: it was when the session began,
+     *        which TLS 1.3 allows to be 7 days ago at most.
+     */
+    bool resume = true;
+    /**
+     * @brief Give the buffers of a connection back whenever they are empty. Saves 34 KB for each that has nothing
+     *        to do, and costs allocations for each message.
+     */
+    bool release_buffers = false;
   };
 
   /** @returns The error if a file cannot be read. */
   static Result<TlsContext> client(const Options &options) {
     TlsContext c;
-    c.ctx_.reset(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
-    SSL_CTX *ctx = c.ctx_.get();
+    c.shared_ = std::make_shared<Shared>();
+    SSL_CTX *ctx = c.native();
     if (ctx == nullptr) return std::unexpected(last_error());
     bool ok = SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) == 1;
     ok = ok && (options.ca_file.empty() ? SSL_CTX_set_default_verify_paths(ctx)
@@ -86,12 +102,21 @@ public:
            SSL_CTX_use_PrivateKey_file(ctx, options.key_file.c_str(), SSL_FILETYPE_PEM) == 1 && SSL_CTX_check_private_key(ctx) == 1;
     if (!ok) return std::unexpected(last_error());
     SSL_CTX_set_verify(ctx, options.verify ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
-    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS); // 34 KB less for a connection that has nothing to do
+    if (options.release_buffers) SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_read_ahead(ctx, 1); // else each record is read in two parts
+    if (options.resume) {
+      SSL_CTX_set_app_data(ctx, c.shared_.get());
+      SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
+      SSL_CTX_sess_set_new_cb(ctx, [](SSL *ssl, SSL_SESSION *session) {
+        const auto *server = static_cast<const std::string *>(SSL_get_app_data(ssl));
+        return server != nullptr && static_cast<Shared *>(SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl)))->keep(*server, session) ? 1 : 0;
+      });
+    }
     return c;
   }
   static Result<TlsContext> client() { return client(Options{}); }
 
-  [[nodiscard]] SSL_CTX *native() const noexcept { return ctx_.get(); }
+  [[nodiscard]] SSL_CTX *native() const noexcept { return shared_->ctx.get(); }
 
   /** @brief The first error in the queue of OpenSSL, which is empty afterwards. */
   static std::error_code last_error() noexcept {
@@ -103,8 +128,55 @@ public:
   }
 
 private:
+  friend class TlsTransport;
+  struct Free {
+    void operator()(SSL_CTX *c) const noexcept { SSL_CTX_free(c); }
+    void operator()(SSL_SESSION *s) const noexcept { SSL_SESSION_free(s); }
+  };
+  using Session = std::unique_ptr<SSL_SESSION, Free>;
+
+  struct Shared {
+    std::unique_ptr<SSL_CTX, Free> ctx{SSL_CTX_new(TLS_client_method())};
+
+    /// Takes the session, if it returns true.
+    bool keep(const std::string &server, SSL_SESSION *session) noexcept try {
+      Session s(session);
+      if (SSL_SESSION_is_resumable(session) == 0) return static_cast<void>(s.release()), false;
+      const std::lock_guard lock(mu_);
+      if (sessions_.size() >= kMostServers && !sessions_.contains(server)) sessions_.erase(sessions_.begin());
+      auto &all = sessions_[server];
+      if (all.size() >= kMostOfOne) all.erase(all.begin());
+      all.push_back(std::move(s));
+      return true;
+    } catch (...) { // no memory: do without it
+      return true;  // it has been freed
+    }
+    /// The latest. One of TLS 1.3 is used once only, so that nobody can tell that two connections belong together.
+    Session take(const std::string &server) {
+      const std::lock_guard lock(mu_);
+      const auto it = sessions_.find(server);
+      if (it == sessions_.end()) return nullptr;
+      while (!it->second.empty() && SSL_SESSION_is_resumable(it->second.back().get()) == 0) it->second.pop_back();
+      if (it->second.empty()) return nullptr;
+      SSL_SESSION *const last = it->second.back().get();
+      if (SSL_SESSION_get_protocol_version(last) < TLS1_3_VERSION) {
+        SSL_SESSION_up_ref(last);
+        return Session(last);
+      }
+      Session s = std::move(it->second.back());
+      it->second.pop_back();
+      return s;
+    }
+
+  private:
+    static constexpr size_t kMostServers = 256;
+    static constexpr size_t kMostOfOne = 8;
+    std::mutex mu_;
+    std::unordered_map<std::string, std::vector<Session>> sessions_; ///< By host and port.
+  };
+
   TlsContext() = default;
-  std::shared_ptr<SSL_CTX> ctx_;
+  std::shared_ptr<Shared> shared_;
 };
 
 /** @brief A connection with TLS. Belongs to the thread of its reactor. Destroying it closes the connection. */
@@ -126,7 +198,7 @@ public:
 
   /** @brief TLS over a connection there is already. Call `handshake()` next. */
   static Result<std::unique_ptr<TlsTransport>> over(const TlsContext &context, TcpStream tcp, const std::string &host) {
-    std::unique_ptr<TlsTransport> t(new TlsTransport(std::move(tcp))); // NOLINT(cppcoreguidelines-owning-memory)
+    std::unique_ptr<TlsTransport> t(new TlsTransport(std::move(tcp), context)); // NOLINT(cppcoreguidelines-owning-memory)
     t->ssl_.reset(SSL_new(context.native()));
     SSL *ssl = t->ssl_.get();
     BIO *bio = ssl != nullptr ? BIO_new(method()) : nullptr;
@@ -140,8 +212,25 @@ public:
                             : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host.c_str(), host.size()) == 1 && SSL_set_tlsext_host_name(ssl, host.c_str()) == 1;
     if (!ok) return std::unexpected(TlsContext::last_error());
     X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(ssl), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    if (SSL_CTX_get_app_data(context.native()) != nullptr) {
+      sockaddr_storage peer{};
+      socklen_t size = sizeof(peer);
+      if (::getpeername(t->fd(), reinterpret_cast<sockaddr *>(&peer), &size) == 0)
+        t->server_ = host + ':' + std::to_string(SocketAddr::from_sockaddr(peer).port());
+      if (!t->server_.empty()) {
+        SSL_set_app_data(ssl, &t->server_);
+        if (const auto session = context.shared_->take(t->server_)) (void)SSL_set_session(ssl, session.get());
+      }
+    }
     return t;
   }
+
+  ~TlsTransport() override {
+    // Without this OpenSSL takes the end for an accident, after which the session must not be continued.
+    if (ssl_ && !broken_) SSL_set_shutdown(ssl_.get(), SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);
+  }
+  TlsTransport(const TlsTransport &) = delete;
+  TlsTransport &operator=(const TlsTransport &) = delete;
 
 private:
   /// Repeats a call of OpenSSL until it does not want to read any more.
@@ -239,6 +328,8 @@ public:
   }
   /** @brief "TLSv1.3" or "TLSv1.2". */
   [[nodiscard]] std::string_view version() const noexcept { return SSL_get_version(ssl_.get()); }
+  /** @brief Whether this connection continues a session of an earlier one. After the handshake. */
+  [[nodiscard]] bool is_resumed() const noexcept { return SSL_session_reused(ssl_.get()) == 1; }
   [[nodiscard]] int fd() const noexcept { return tcp_.fd(); }
 
 private:
@@ -247,7 +338,7 @@ private:
     void operator()(SSL *s) const noexcept { SSL_free(s); }
   };
 
-  explicit TlsTransport(TcpStream tcp) noexcept : tcp_(std::move(tcp)) {}
+  TlsTransport(TcpStream tcp, TlsContext context) noexcept : context_(std::move(context)), tcp_(std::move(tcp)) {}
 
   static int cut(size_t n) noexcept { return static_cast<int>(std::min<size_t>(n, INT_MAX)); }
 
@@ -329,6 +420,8 @@ private:
     return static_cast<int>(size);
   }
 
+  TlsContext context_; ///< OpenSSL refers to it.
+  std::string server_; ///< Host and port, for sessions.
   TcpStream tcp_;
   StreamState state_;
   std::unique_ptr<SSL, Free> ssl_;

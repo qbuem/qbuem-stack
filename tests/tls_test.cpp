@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace qbuem;
 using namespace std::chrono_literals;
@@ -86,7 +87,7 @@ struct Server {
   using Serve = std::function<void(SSL *, int fd)>;
   int listener = ::socket(AF_INET, SOCK_STREAM, 0);
   uint16_t port = 0;
-  SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+  std::atomic<SSL_CTX *> ctx = SSL_CTX_new(TLS_server_method());
   std::atomic<int> handshakes{0};
   std::atomic<int> current{-1};
   std::atomic<bool> stopping{false};
@@ -361,6 +362,90 @@ TEST_P(Tls, GivenUpWhileWaiting) {
     const auto t = co_await with_timeout(TlsTransport::connect(trusting(), "localhost", ntohs(in.sin_port)), 20ms);
     EXPECT_EQ(t.error(), std::errc::timed_out);
   }(s.port));
+}
+
+TEST_P(Tls, ContinuesSessionsOnlyWithTheSameServer) {
+  for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
+    Server s(echo, "DNS:localhost,IP:127.0.0.1", 3600, version);
+    Server other(echo, "DNS:localhost", 3600, version);
+    run([](uint16_t port, uint16_t another) -> Task<void> {
+      const auto resumed = [](TlsContext c, const char *host, uint16_t to, bool proper) -> Task<int> {
+        auto t = co_await TlsTransport::connect(std::move(c), host, to);
+        if (!t) co_return -1;
+        const bool yes = (*t)->is_resumed();
+        if (!co_await write_n(**t, "ping") || co_await read_n(**t, 4) != "ping") co_return -2;
+        if (proper) (void)co_await (*t)->close();
+        co_return yes ? 1 : 0;
+      };
+      const TlsContext c = trusting();
+      EXPECT_EQ(co_await resumed(c, "localhost", port, true), 0);
+      for (int i = 0; i < 30; ++i) EXPECT_EQ(co_await resumed(c, "localhost", port, i % 2 == 0), 1) << i;
+      EXPECT_EQ(co_await resumed(c, "127.0.0.1", port, true), 0) << "another name: its certificate is to be checked";
+      EXPECT_EQ(co_await resumed(c, "127.0.0.1", port, true), 1);
+      EXPECT_EQ(co_await resumed(c, "localhost", another, true), 0) << "another port";
+      EXPECT_EQ(co_await resumed(trusting(), "localhost", port, true), 0) << "another context";
+      const auto never = *TlsContext::client({.ca_file = ca_file(), .cert_file = {}, .key_file = {}, .resume = false});
+      EXPECT_EQ(co_await resumed(never, "localhost", port, true), 0);
+      EXPECT_EQ(co_await resumed(never, "localhost", port, true), 0);
+      const auto small = *TlsContext::client({.ca_file = ca_file(), .cert_file = {}, .key_file = {}, .release_buffers = true});
+      EXPECT_EQ(co_await resumed(small, "localhost", port, true), 0);
+      EXPECT_EQ(co_await resumed(small, "localhost", port, true), 1);
+    }(s.port, other.port));
+  }
+}
+
+// Somebody else has the port now, whose certificate is not good: an old session must not help.
+TEST_P(Tls, SessionsAreOfNoUseToOthers) {
+  const TlsContext c = trusting();
+  uint16_t port = 0;
+  const auto connect = [&] {
+    bool ok = false;
+    run([](TlsContext context, uint16_t to, bool &out) -> Task<void> {
+      auto t = co_await TlsTransport::connect(std::move(context), "localhost", to);
+      out = t.has_value();
+      if (t && co_await write_n(**t, "ping")) (void)co_await read_n(**t, 4);
+    }(c, port, ok));
+    return ok;
+  };
+  Server s(echo);
+  port = s.port;
+  EXPECT_TRUE(connect());
+  EXPECT_TRUE(connect());
+  const Certificate wrong("DNS:example.com", &ca());
+  SSL_CTX *mine = SSL_CTX_new(TLS_server_method()); // has other keys for tickets
+  SSL_CTX_use_certificate(mine, wrong.x509);
+  SSL_CTX_use_PrivateKey(mine, wrong.key);
+  mine = s.ctx.exchange(mine);
+  EXPECT_FALSE(connect());
+  mine = s.ctx.exchange(mine);
+  EXPECT_TRUE(connect());
+  SSL_CTX_free(mine);
+}
+
+TEST(TlsThreads, ShareAContext) {
+  std::vector<std::unique_ptr<Server>> servers;
+  for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION, TLS1_3_VERSION, TLS1_2_VERSION})
+    servers.push_back(std::make_unique<Server>(echo, "DNS:localhost", 3600, version));
+  std::atomic<int> good{0};
+  {
+    const TlsContext c = trusting();
+    std::vector<std::jthread> threads;
+    for (size_t t = 0; t < 4; ++t)
+      threads.emplace_back([&, t] {
+        const auto reactor = make_reactor(ReactorKind::Default);
+        Reactor::set_current(reactor.get());
+        for (size_t i = 0; i < 40; ++i) {
+          auto task = [](TlsContext context, uint16_t port, std::atomic<int> &n) -> Task<void> {
+            auto x = co_await TlsTransport::connect(std::move(context), "localhost", port);
+            if (x && co_await write_n(**x, "ping") && co_await read_n(**x, 4) == "ping") ++n;
+          }(c, servers[(i + t) % servers.size()]->port, good);
+          task.resume();
+          for (int k = 0; k < 3000 && !task.await_ready(); ++k) (void)reactor->poll(10);
+        }
+        Reactor::set_current(nullptr);
+      });
+  }
+  EXPECT_EQ(good, 160);
 }
 
 INSTANTIATE_TEST_SUITE_P(, Tls, testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });

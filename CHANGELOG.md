@@ -76,16 +76,28 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - **Timers are exact to 1 µs instead of 1 ms.** They were rounded up to the next millisecond, so `sleep(1)` took 2 ms,
   also with `set_busy_poll()`. `co_await sleep(250us)`, `register_timer(250us, f)`, `with_timeout(t, 250us)` and
   `TickLoop::next_sleep()` take any duration. How late `sleep(1)` is, p50, on macOS: 1000 → 27 to 39 µs, and 1.5 µs with
-  `set_busy_poll()`; on Linux with `set_busy_poll()` 1000 → 1.3 µs. Without it that depends on the system.
+  `set_busy_poll()`; on Linux with `set_busy_poll()` 1000 → 1.3 µs. Without it that
+  depends on the system: in our virtual machine `clock_nanosleep()` itself is 1 to 2 ms late.
 - macOS puts off the timeouts of `kevent()` by a quarter of their length and `sleep_for()` by up to a half. The reactor and
   `MicroTicker` use timers that it may not put off (`ExactSleep` for threads of your own): 5 ms were late by 1.3 ms, now by
   0.05. On Linux the threads of a `Dispatcher` have a timer slack of 1 ns.
-- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and 2 times instead of 5 if it is.
+- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and 3 times instead of 6 if it is (Linux).
   `compress()` and other asynchronous middlewares can be plain functions: `AsyncMiddleware` returns a `Step<bool>`.
 - `AcceptLoop`: a frame costs no allocation if its handler does not wait.
 - `SagaOrchestrator::run(input, env)` with an `ActionEnv` of yours allocates nothing (2 before) if no step waits, and makes
   a saga usable as a stage. `run(input)` allocates once. `TaskGroup` needs no coroutine of its own for a task that ends
   at once, and `InMemoryCheckpointStore` none at all.
+- TLS: a `TlsContext` continues sessions of earlier connections to the same host and port (`Options::resume`), reads whole
+  records at once, and keeps its buffers (`Options::release_buffers` for the old way). Connect, handshake, 64 bytes there
+  and back, close, client and server on one CPU of Linux: 627 → 410 µs, 1613 → 684 allocations, nearly all of them of
+  OpenSSL. `TlsTransport::is_resumed()`.
+- Connecting: `TcpStream::connect()` and `connect_tcp()` return a `Step` and do not wait for the reactor if the connection is
+  there at once, as on the same machine. "localhost" and names below it are answered without asking the system (RFC 6761).
+  `DnsResolver::keep_for(time)` remembers other names; it is off at first. If no address of a host answers, the error is
+  that of the first one, not the last. Medians of three runs, Linux, client and server on one CPU: a new connection with
+  `FetchClient` 19.1 → 16.8 µs, 21 → 18 allocations; looking up "localhost" 12.4 → 0.17 µs.
+- `OtlpHttpExporter` keeps the memory of its queue. Handing over a span, macOS, medians of three runs: p99 1.7 → 0.17 µs,
+  p99.9 18 → 4.6 µs.
 - `IIdempotencyStore::try_set_if_absent()` is gone: `set_if_absent()` can answer at once itself.
 - Fixed: with io_uring, a socket whose callback had been registered again from within a callback could stay open after
   `close()`: the other side never learned of the end. The kernel refuses to end a poll while something happens to its file,

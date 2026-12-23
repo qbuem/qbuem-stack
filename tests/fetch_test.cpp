@@ -477,7 +477,7 @@ TEST_P(Fetch, Names) {
     EXPECT_FALSE(none);
     std::vector<Task<Result<SocketAddr>>> many; // more than there are threads
     for (int i = 0; i < 100; ++i) {
-      many.push_back(DnsResolver::resolve("localhost", static_cast<uint16_t>(i + 1)));
+      many.push_back(DnsResolver::resolve("127.1", static_cast<uint16_t>(i + 1))); // only the system knows that
       many.back().resume();
     }
     for (int i = 0; i < 100; ++i) {
@@ -488,12 +488,87 @@ TEST_P(Fetch, Names) {
   }());
 }
 
+TEST_P(Fetch, NamesOfThisMachineAndNamesThatAreKept) {
+  run([]() -> Task<void> {
+    for (const auto *name : {"localhost", "LocalHost.", "a.b.localhost"}) {
+      auto step = DnsResolver::resolve_all(name, 7);
+      EXPECT_TRUE(step.await_ready()) << name;
+      const auto all = co_await step;
+      CO_ASSERT(all);
+      EXPECT_EQ(all->size(), 2U);
+      EXPECT_EQ(all->front().family(), SocketAddr::Family::IPv4);
+      EXPECT_EQ(all->back().family(), SocketAddr::Family::IPv6);
+      EXPECT_EQ(all->back().port(), 7);
+    }
+    EXPECT_FALSE(DnsResolver::resolve_all("notlocalhost", 7).await_ready());
+    EXPECT_FALSE(DnsResolver::resolve_all("localhost.com", 7).await_ready());
+
+    const auto is_kept = [](uint16_t port) -> Task<bool> {
+      auto step = DnsResolver::resolve("127.1", port);
+      const bool kept = step.await_ready();
+      const auto a = co_await step;
+      EXPECT_TRUE(a && a->port() == port && a->family() == SocketAddr::Family::IPv4);
+      co_return kept;
+    };
+    EXPECT_FALSE(co_await is_kept(1));
+    EXPECT_FALSE(co_await is_kept(2)) << "only if one asks for it";
+    DnsResolver::keep_for(1h);
+    EXPECT_FALSE(co_await is_kept(3));
+    EXPECT_TRUE(co_await is_kept(4));
+    EXPECT_TRUE(co_await is_kept(5)) << "for all ports";
+    (void)co_await DnsResolver::resolve("no-such-host.invalid", 1);
+    EXPECT_FALSE(DnsResolver::resolve("no-such-host.invalid", 1).await_ready()) << "failures are not kept";
+    DnsResolver::keep_for(20ms);
+    EXPECT_FALSE(co_await is_kept(6));
+    co_await sleep(30);
+    EXPECT_FALSE(co_await is_kept(7)) << "too old";
+    DnsResolver::keep_for(std::chrono::nanoseconds::max());
+    EXPECT_FALSE(co_await is_kept(8));
+    EXPECT_TRUE(co_await is_kept(9));
+    DnsResolver::keep_for(0s);
+    EXPECT_FALSE(co_await is_kept(10));
+  }());
+}
+
+TEST_P(Fetch, ConnectsToWhicheverAddressAnswers) {
+  run([]() -> Task<void> {
+    for (const bool six : {false, true}) {
+      const auto listener = TcpListener::bind(six ? *SocketAddr::from_ipv6("::1", 0) : *SocketAddr::from_ipv4("127.0.0.1", 0));
+      if (!listener) continue; // no IPv6 here
+      sockaddr_storage in{};
+      socklen_t n = sizeof(in);
+      ::getsockname(listener->fd(), reinterpret_cast<sockaddr *>(&in), &n);
+      const uint16_t port = SocketAddr::from_sockaddr(in).port();
+      for (const auto *name : {"localhost", six ? "::1" : "127.0.0.1"}) {
+        const auto s = co_await connect_tcp(name, port);
+        EXPECT_TRUE(s.has_value()) << name << (six ? ", IPv6" : ", IPv4");
+      }
+      EXPECT_EQ((co_await connect_tcp(six ? "127.0.0.1" : "::1", port)).has_value(), false);
+    }
+    // Nobody there: a port that was free a moment ago.
+    uint16_t port = 0;
+    {
+      const auto listener = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+      sockaddr_storage in{};
+      socklen_t n = sizeof(in);
+      ::getsockname(listener->fd(), reinterpret_cast<sockaddr *>(&in), &n);
+      port = SocketAddr::from_sockaddr(in).port();
+    }
+    for (const auto *name : {"localhost", "127.0.0.1", "127.1"})
+      EXPECT_EQ((co_await connect_tcp(name, port)).error(), std::errc::connection_refused) << name;
+    // One that does not answer. (Or the network says at once that there is no way.)
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(co_await with_timeout(connect_tcp("192.0.2.1", 9), 30ms));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+  }());
+}
+
 // The answer comes when nobody is there any more.
 TEST(Names, ReactorGoesAwayFirst) {
   for (int i = 0; i < 20; ++i) {
     auto r = make_reactor();
     Reactor::set_current(r.get());
-    auto t = DnsResolver::resolve("localhost", 1);
+    Task<Result<SocketAddr>> t = DnsResolver::resolve("127.1", 1);
     t.resume();
     if (i % 2 == 0) std::this_thread::sleep_for(std::chrono::microseconds(100 * i));
     { const auto gone = std::move(t); }
