@@ -372,6 +372,45 @@ TEST_P(File, Splice) {
   }());
 }
 
+#ifdef __linux__
+// The pipe is used again, but not while something is in it that belongs to a transfer that was given up.
+TEST_P(File, SpliceLeavesNothingBehind) {
+  run([]() -> Task<void> {
+    const auto passes = [](std::string text) -> Task<void> {
+      Pair in;
+      Pair out;
+      CO_ASSERT(co_await in.a.write(bytes(text)));
+      const auto n = co_await zero_copy::splice(in.b.fd(), out.a.fd(), 1000);
+      CO_ASSERT(n && *n == text.size());
+      std::array<char, 100> got{};
+      EXPECT_EQ(::recv(out.b.fd(), got.data(), got.size(), MSG_DONTWAIT), static_cast<ssize_t>(text.size()));
+      EXPECT_EQ(std::string_view(got.data(), text.size()), text);
+    };
+    const int before = ::dup(0);
+    ::close(before);
+    for (int i = 0; i < 3; ++i) co_await passes("message " + std::to_string(i));
+    {
+      Pair in;
+      Pair full;
+      const std::string block(65'536, 'f');
+      while (::send(full.a.fd(), block.data(), block.size(), MSG_DONTWAIT) > 0) {}
+      CO_ASSERT(co_await in.a.write(bytes(std::string("left over"))));
+      const auto r = co_await with_timeout(zero_copy::splice(in.b.fd(), full.a.fd(), 1000), 20ms);
+      EXPECT_EQ(r.error(), std::errc::timed_out);
+    }
+    {
+      Pair in; // given up before there was anything
+      Pair out;
+      EXPECT_EQ((co_await with_timeout(zero_copy::splice(in.b.fd(), out.a.fd(), 1000), 5ms)).error(), std::errc::timed_out);
+    }
+    for (int i = 0; i < 3; ++i) co_await passes("after " + std::to_string(i));
+    const int after = ::dup(0);
+    ::close(after);
+    EXPECT_LE(after, before + 2) << "at most the two ends of one pipe are kept";
+  }());
+}
+#endif
+
 TEST_P(File, SendZerocopy) {
   run([]() -> Task<void> {
 #ifdef __linux__

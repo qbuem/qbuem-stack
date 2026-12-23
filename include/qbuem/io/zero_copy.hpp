@@ -20,6 +20,8 @@
  * @{
  */
 
+#include <utility>
+#include <array>
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
@@ -94,6 +96,48 @@ inline auto sendfile(int out_fd, int in_fd,
 
 // ─── splice ──────────────────────────────────────────────────────────────────
 
+#if defined(__linux__)
+namespace detail {
+/// A pipe for one transfer. Each thread keeps one for the next: to make one takes longer than to use it.
+class SplicePipe {
+public:
+  SplicePipe() = default;
+  SplicePipe(const SplicePipe &) = delete;
+  SplicePipe &operator=(const SplicePipe &) = delete;
+  ~SplicePipe() {
+    if (is_empty && ends_[0] >= 0 && spare().ends[0] < 0) std::swap(ends_, spare().ends);
+    else Spare{ends_};
+  }
+  [[nodiscard]] bool open() noexcept {
+    std::swap(ends_, spare().ends);
+    return ends_[0] >= 0 || ::pipe2(ends_.data(), O_NONBLOCK | O_CLOEXEC) == 0;
+  }
+  [[nodiscard]] int out() const noexcept { return ends_[0]; }
+  [[nodiscard]] int in() const noexcept { return ends_[1]; }
+
+  bool is_empty = true; ///< Otherwise nobody else may have it.
+
+private:
+  using Ends = std::array<int, 2>;
+  struct Spare {
+    Ends ends{-1, -1};
+    explicit Spare(Ends e) noexcept : ends(e) {}
+    Spare(const Spare &) = delete;
+    Spare &operator=(const Spare &) = delete;
+    ~Spare() {
+      for (const int fd : ends)
+        if (fd >= 0) ::close(fd);
+    }
+  };
+  static Spare &spare() noexcept {
+    static thread_local Spare one{Ends{-1, -1}};
+    return one;
+  }
+  Ends ends_{-1, -1};
+};
+} // namespace detail
+#endif
+
 /**
  * @brief Zero-copy fd-to-fd transfer via a pipe using `splice(2)`.
  *
@@ -114,33 +158,25 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
   (void)in_fd; (void)out_fd; (void)count;
   co_return unexpected(std::make_error_code(std::errc::function_not_supported));
 #else
-  struct Pipe {
-    int fds[2] = {-1, -1}; // NOLINT(modernize-avoid-c-arrays)
-    Pipe() = default;
-    Pipe(const Pipe &) = delete;
-    Pipe &operator=(const Pipe &) = delete;
-    ~Pipe() {
-      if (fds[0] >= 0) ::close(fds[0]);
-      if (fds[1] >= 0) ::close(fds[1]);
-    }
-  } pipe;
-  if (::pipe2(pipe.fds, O_NONBLOCK | O_CLOEXEC) != 0)
-    co_return std::unexpected(std::error_code(errno, std::system_category()));
+  detail::SplicePipe pipe;
+  if (!pipe.open()) co_return std::unexpected(std::error_code(errno, std::system_category()));
 
   const IoResult r = co_await async_try<EventType::Read>(in_fd, [&](int fd) -> ssize_t {
-    return ::splice(fd, nullptr, pipe.fds[1], nullptr, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    return ::splice(fd, nullptr, pipe.in(), nullptr, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
   });
   if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
 
   // What is in the pipe has left in_fd for good, so all of it must reach out_fd.
   size_t left = static_cast<size_t>(r.value);
+  pipe.is_empty = left == 0;
   while (left > 0) {
     const IoResult w = co_await async_try<EventType::Write>(out_fd, [&](int fd) -> ssize_t {
-      return ::splice(pipe.fds[0], nullptr, fd, nullptr, left, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+      return ::splice(pipe.out(), nullptr, fd, nullptr, left, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
     });
     if (w.error != 0) co_return std::unexpected(std::error_code(w.error, std::system_category()));
     left -= static_cast<size_t>(w.value);
   }
+  pipe.is_empty = true;
   co_return static_cast<size_t>(r.value);
 #endif
 }

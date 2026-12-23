@@ -49,7 +49,7 @@ private:
   struct Positions {
     Positions() = default;
     Positions(const Positions &) = default;
-    Positions(Positions &&o) noexcept : Positions(std::as_const(o)) { o.body = o.count = 0; }
+    Positions(Positions &&o) noexcept : body(std::exchange(o.body, 0)), count(std::exchange(o.count, 0)), first(o.first) {}
     Positions &operator=(const Positions &) = default;
     Positions &operator=(Positions &&o) noexcept {
       *this = std::as_const(o);
