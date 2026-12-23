@@ -44,6 +44,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 
 namespace qbuem::db {
 
@@ -95,8 +96,10 @@ public:
 /**
  * @brief Async result stream interface.
  *
- * `next()` co_awaits until the next row is ready.
- * Returns `nullptr` when no more rows are available.
+ * @code
+ * while (const db::IRow *row = co_await rows->next()) use(*row);
+ * if (rows->error()) co_return std::unexpected(rows->error());   // those were not all
+ * @endcode
  */
 class IResultSet {
 public:
@@ -104,9 +107,13 @@ public:
 
     /**
      * @brief Asynchronously fetches the next row.
-     * @returns `IRow*` if a row exists (lifetime managed by ResultSet), otherwise `nullptr`.
+     * @returns The row, valid until the next call; `nullptr` after the last one, or if the query
+     *          or the connection failed half-way: see `error()`.
      */
     virtual Task<const IRow*> next() = 0;
+
+    /** @brief Why there are no more rows. No error if there were no more. */
+    [[nodiscard]] virtual std::error_code error() const noexcept { return {}; }
 
     /** @brief Number of rows affected (INSERT/UPDATE/DELETE). */
     [[nodiscard]] virtual uint64_t affected_rows() const noexcept = 0;
@@ -171,9 +178,9 @@ public:
 // ─── Connection ───────────────────────────────────────────────────────────────
 
 /**
- * @brief Single DB connection interface.
+ * @brief One session with a database. It does one thing at a time.
  *
- * Acquired from a ConnectionPool and automatically returned to the pool on RAII destruction.
+ * One from a pool goes back there when it is destroyed.
  */
 class IConnection {
 public:
@@ -207,8 +214,16 @@ public:
     /** @brief Closes the connection (returns to pool). */
     virtual Task<Result<void>> close() = 0;
 
-    /** @brief Connection health check (ping). Used for O(1) handover validation. */
+    /** @brief Ask the server whether it is still there. */
     [[nodiscard]] virtual Task<bool> ping() = 0;
+
+    /**
+     * @brief What the database said about the last error of this connection, for a log.
+     *
+     * Valid until the next operation. It may contain values out of the query: do not send it to
+     * a client.
+     */
+    [[nodiscard]] virtual std::string_view error_message() const noexcept { return {}; }
 };
 
 // ─── ConnectionPool ───────────────────────────────────────────────────────────
@@ -225,7 +240,7 @@ public:
      *
      * Waits if all connections are in use.
      *
-     * @returns A connection to give back with `return_connection()`: `PooledConnection` does that.
+     * @returns A connection that goes back to the pool when it is destroyed.
      */
     virtual Task<Result<std::unique_ptr<IConnection>>> acquire() = 0;
 
@@ -241,7 +256,7 @@ public:
     /** @brief Drains the pool (closes all connections). */
     virtual Task<void> drain() = 0;
 
-    /** @brief Takes a connection back. Called from the PooledConnection destructor. */
+    /** @brief The same as destroying the connection. */
     virtual void return_connection(std::unique_ptr<IConnection>) noexcept {}
 };
 

@@ -37,12 +37,15 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <span>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace qbuem::db {
 
-/** @brief See the top of this file. May be used from any thread; must outlive what it gave out. */
+/** @brief See the top of this file. May be used from any thread, and destroyed before what it gave out. */
 class ConnectionPool final : public IConnectionPool {
   using Clock = std::chrono::steady_clock;
   using Connection = std::unique_ptr<IConnection>;
@@ -58,7 +61,7 @@ public:
   ~ConnectionPool() override { state_->close(); }
 
   /**
-   * @brief Get a connection. Give it back with `return_connection()`, or use `PooledConnection`.
+   * @brief Get a connection. It goes back when it is destroyed, or with its `close()`.
    *
    * @returns `timed_out` after `acquire_timeout_ms` of waiting, `operation_canceled` after
    *          `drain()`, or the error of the factory. Without a reactor on this thread it cannot
@@ -71,22 +74,22 @@ public:
     Place place(*s);
     if (g.connection) {
       if (Clock::now() - g.since < std::chrono::milliseconds(s->config.check_after_ms) || co_await g.connection->ping()) {
+        Connection lease = std::make_unique<Lease>(s, std::move(g.connection));
         place.keep();
-        co_return std::move(g.connection);
+        co_return lease;
       }
       g.connection.reset(); // and make another in its place
     }
     auto r = co_await factory_();
     if (!r) co_return std::unexpected(r.error());
     if (!*r) co_return std::unexpected(std::make_error_code(std::errc::not_connected));
+    Connection lease = std::make_unique<Lease>(s, std::move(*r));
     place.keep();
-    co_return std::move(*r);
+    co_return lease;
   }
 
-  /** @brief Take back a connection that `acquire()` gave out. */
-  void return_connection(Connection c) noexcept override {
-    if (c) state_->give_back(std::move(c));
-  }
+  /** @brief Take back a connection that `acquire()` gave out: the same as destroying it. */
+  void return_connection(Connection c) noexcept override { c.reset(); }
 
   /** @brief Connect until there are `min_size` connections. */
   Task<Result<void>> warmup() {
@@ -258,6 +261,46 @@ private:
     bool timer_running = false;
   };
 
+  /// What the user holds: gives the connection back when it goes away, however that happens.
+  class Lease final : public IConnection {
+  public:
+    Lease(std::shared_ptr<State> s, Connection c) noexcept : state_(std::move(s)), connection_(std::move(c)) {}
+    Lease(const Lease &) = delete;
+    Lease &operator=(const Lease &) = delete;
+    ~Lease() override { give_back(); }
+
+    [[nodiscard]] ConnectionState state() const noexcept override { return connection_ ? connection_->state() : ConnectionState::Closed; }
+    Task<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
+      return connection_ ? connection_->prepare(sql) : gone<std::unique_ptr<IStatement>>();
+    }
+    Task<Result<std::unique_ptr<IResultSet>>> query(std::string_view sql, std::span<const Value> params) override {
+      return connection_ ? connection_->query(sql, params) : gone<std::unique_ptr<IResultSet>>();
+    }
+    Task<Result<std::unique_ptr<ITransaction>>> begin(IsolationLevel level) override {
+      return connection_ ? connection_->begin(level) : gone<std::unique_ptr<ITransaction>>();
+    }
+    Task<Result<void>> close() override {
+      give_back();
+      co_return Result<void>{};
+    }
+    [[nodiscard]] Task<bool> ping() override { return connection_ ? connection_->ping() : no(); }
+    [[nodiscard]] std::string_view error_message() const noexcept override {
+      return connection_ ? connection_->error_message() : std::string_view{};
+    }
+
+  private:
+    template <typename T>
+    static Task<Result<T>> gone() {
+      co_return std::unexpected(std::make_error_code(std::errc::not_connected));
+    }
+    static Task<bool> no() { co_return false; }
+    void give_back() noexcept {
+      if (connection_) state_->give_back(std::move(connection_));
+    }
+    std::shared_ptr<State> state_;
+    Connection connection_;
+  };
+
   /// The right to have one connection more, given back unless the connection was made.
   class Place {
   public:
@@ -338,7 +381,7 @@ private:
 /// The name of earlier versions. It never was lock-free, and has no need to be.
 using LockFreeConnectionPool = ConnectionPool;
 
-/** @brief Gives a connection back to its pool when it is destroyed. */
+/** @brief A connection of a pool as a value that can be moved, and given back with `release()`. */
 class PooledConnection {
 public:
   PooledConnection() = default;

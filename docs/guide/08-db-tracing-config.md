@@ -38,11 +38,15 @@ Task<Result<int64_t>> count(db::IConnectionPool &pool) {
   auto rows = co_await conn->get().query("SELECT count(*) FROM users");
   if (!rows) co_return unexpected(rows.error());
   auto row = co_await (*rows)->next();
-  co_return row ? row->get(0).get<int64_t>() : 0;
+  if (!row) co_return unexpected((*rows)->error());
+  co_return row->get(0).get<int64_t>();
 } // the connection goes back here
 ```
 
-`db::ConnectionPool` makes a pool from any function that connects. It belongs to one thread.
+`next()` gives a null pointer after the last row, and also if the query fails half-way: `error()` tells which.
+
+`db::ConnectionPool` makes a pool from any function that connects. It may be used from any thread; what a
+coroutine waits for comes back to the thread where it waits.
 
 ## Tracing
 

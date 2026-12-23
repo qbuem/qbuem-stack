@@ -50,10 +50,14 @@ struct Fake final : IConnection {
     ++server.pings;
     co_return server.alive.load();
   }
+  [[nodiscard]] std::string_view error_message() const noexcept override { return {reinterpret_cast<const char *>(this), sizeof(*this)}; }
   Server &server;
   ConnectionState st = ConnectionState::Idle;
   std::atomic<int> users{0};
 };
+
+/// The one behind what the pool gives out.
+Fake &fake_of(IConnection &c) { return *const_cast<Fake *>(reinterpret_cast<const Fake *>(c.error_message().data())); }
 
 ConnectionPool::ConnFactory factory(Server &s) {
   return [&s]() -> Task<Result<std::unique_ptr<IConnection>>> {
@@ -132,7 +136,7 @@ TEST(ConnectionPool, NeverMoreThanTheLimit) {
           ADD_FAILURE() << c.error().message();
           co_return;
         }
-        auto &fake = static_cast<Fake &>(c->get());
+        Fake &fake = fake_of(c->get());
         if (++fake.users != 1) ++shared;
         if (k % 4 == 0) co_await sleep(1);
         if ((i + k) % 11 == 0) fake.st = ConnectionState::Closed;
@@ -215,7 +219,7 @@ TEST(ConnectionPool, BrokenOnesAreNotUsedAgain) {
   loop.start([&]() -> Task<void> {
     auto c = co_await PooledConnection::acquire(pool);
     co_await sleep(10);
-    static_cast<Fake &>(c->get()).st = ConnectionState::Transaction; // forgotten
+    fake_of(c->get()).st = ConnectionState::Transaction; // forgotten
   });
   loop.start([&]() -> Task<void> { // waits; gets the place, not the connection
     auto c = co_await PooledConnection::acquire(pool);
@@ -298,4 +302,27 @@ TEST(ConnectionPool, AssignmentGivesTheOldOneBack) {
     EXPECT_EQ(pool.active_count(), 1U);
     EXPECT_EQ(pool.idle_count(), 1U);
   });
+}
+
+TEST(ConnectionPool, DroppedOnesComeBackToo) {
+  Server s;
+  auto pool = std::make_unique<ConnectionPool>(factory(s), PoolConfig{.min_size = 0, .max_size = 1});
+  Loop loop;
+  std::unique_ptr<IConnection> kept;
+  loop.run([&]() -> Task<void> {
+    for (int i = 0; i < 3; ++i) EXPECT_TRUE(co_await pool->acquire()); // without PooledConnection
+    EXPECT_EQ(pool->active_count(), 0U);
+    EXPECT_EQ(s.made, 1);
+    auto c = std::move(*co_await pool->acquire());
+    EXPECT_TRUE(co_await c->close()); // now
+    EXPECT_EQ(pool->idle_count(), 1U);
+    EXPECT_EQ(c->state(), ConnectionState::Closed);
+    EXPECT_EQ((co_await c->query("SELECT 1")).error(), std::errc::not_connected);
+    EXPECT_FALSE(co_await c->ping());
+    kept = std::move(*co_await pool->acquire());
+  });
+  pool.reset(); // the user of a connection may outlive it
+  EXPECT_EQ(s.open, 1);
+  kept.reset();
+  EXPECT_EQ(s.open, 0);
 }

@@ -118,16 +118,15 @@ TEST(DbValueDeep, EmptyTextAndBlob) {
     EXPECT_EQ(vbl.get<BufferView>().size(), 0u);
 }
 
-TEST(DbValueDeep, BlobEqualityIsIdentityBased) {
+TEST(DbValueDeep, BlobsAreEqualIfTheirBytesAre) {
     static const uint8_t a[] = {1, 2, 3};
     static const uint8_t b[] = {1, 2, 3};
     Value va = BufferView{a, sizeof(a)};
     Value va2 = BufferView{a, sizeof(a)};
     Value vb = BufferView{b, sizeof(b)};
-    // Same pointer + size → equal.
     EXPECT_EQ(va, va2);
-    // Same bytes but different pointer → NOT equal (identity comparison).
-    EXPECT_NE(va, vb);
+    EXPECT_EQ(va, vb);
+    EXPECT_NE(va, Value(BufferView(b, 2)));
 }
 
 TEST(DbValueDeep, FloatEqualityAndTypeTagSeparation) {
@@ -139,9 +138,9 @@ TEST(DbValueDeep, FloatEqualityAndTypeTagSeparation) {
 
 TEST(DbValueDeep, BoundParamsFilledToBrim) {
     BoundParams<3> p;
-    p.bind(int64_t{10});
-    p.bind(2.0);
-    p.bind(std::string_view{"x"});
+    EXPECT_TRUE(p.bind(int64_t{10}));
+    EXPECT_TRUE(p.bind(2.0));
+    EXPECT_TRUE(p.bind(std::string_view{"x"}));
     auto sp = p.span();
     EXPECT_EQ(sp.size(), 3u);
     EXPECT_EQ(sp[0].get<int64_t>(), 10);
@@ -152,7 +151,7 @@ TEST(DbValueDeep, BoundParamsFilledToBrim) {
 TEST(DbValueDeep, BoundParamsSpanReflectsPartialFill) {
     BoundParams<8> p;
     EXPECT_EQ(p.span().size(), 0u);  // nothing bound yet
-    p.bind(int64_t{7});
+    EXPECT_TRUE(p.bind(int64_t{7}));
     EXPECT_EQ(p.span().size(), 1u);
 }
 
@@ -343,8 +342,8 @@ TEST(DbDriverMock, PrepareValueAndErrorPaths) {
 
     // Statement execute_dml value path returns param count.
     BoundParams<2> p;
-    p.bind(int64_t{1});
-    p.bind(int64_t{2});
+    EXPECT_TRUE(p.bind(int64_t{1}));
+    EXPECT_TRUE(p.bind(int64_t{2}));
     auto dml = sync_await((*ok)->execute_dml(p.span()));
     ASSERT_TRUE(dml.has_value());
     EXPECT_EQ(*dml, 2u);
