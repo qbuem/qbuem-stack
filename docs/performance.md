@@ -10,6 +10,28 @@ conformance tests. Your numbers will be others: measure on your machine, with yo
   than everything below.
 - **No comparison** with other frameworks. We have not made one that would be fair to them.
 
+## First: where the threads are
+
+On Linux a message between two threads costs very different things, and nothing says so unless you look:
+
+| One round trip between two threads | p50 | p99 |
+| :-- | --: | --: |
+| both on the same CPU | 1.5 µs | 1.6 µs |
+| on two CPUs; the other one sleeps and has to be woken | 20 µs | 36 µs |
+| on two CPUs, both with `set_busy_poll()` | 0.8 µs | 1.3 µs |
+
+The system decides where threads run, and may decide otherwise in the next run. So all numbers for Linux below
+say where the threads were (`QBUEM_BENCH_CPUS=0,1`). Waking a CPU goes through the virtual machine here; without
+one it should take less, but we have not measured that. epoll and io_uring do not differ in this.
+
+`set_busy_poll(limit)` of `App`, `Dispatcher` and `Reactor` looks for work for so long before the thread sleeps.
+
+- It occupies a CPU for each thread while there is little to do. It is off unless you ask for it.
+- Every thread needs a CPU **of its own**. On a shared one the threads keep each other waiting:
+  `SHMChannel::set_spin()` took 103 µs instead of 0.17.
+- It helps between threads and processes of yours. A client that sleeps still has to be woken.
+- On macOS it helps channels, but not sockets, which got slower with it.
+
 ## HTTP
 
 `bench/bench_server`: a server with **one** thread, a client that uses plain sockets. The time includes the system
@@ -17,15 +39,37 @@ calls of the client. HTTP/1.1, kept connections.
 
 | | p50 | p99 | p99.9 | Requests/s |
 | :-- | --: | --: | --: | --: |
-| Linux epoll, 1 connection | 3.0 µs | 7.6 µs | 17 µs | 314,000 |
-| Linux io_uring, 1 connection | 3.3 µs | 3.8 µs | 14 µs | 293,000 |
-| macOS, 1 connection | 24 µs | 51 µs | 94 µs | 41,000 |
-| Linux epoll, 64 connections at once | 144 µs for all 64 | 218 µs | 288 µs | 413,000 |
-| macOS, 64 connections at once | 361 µs for all 64 | 800 µs | 833 µs | 153,000 |
+| Linux epoll, 1 connection, same CPU | 3.1 µs | 5.8 µs | 10 µs | 312,000 |
+| Linux io_uring, 1 connection, same CPU | 3.4 µs | 3.7 µs | 9.6 µs | 291,000 |
+| Linux epoll, 1 connection, two CPUs | 26 µs | 39 µs | 59 µs | 40,000 |
+| the same, the server with `set_busy_poll()` | 9.3 µs | 58 µs | 64 µs | 65,000 |
+| macOS, 1 connection | 24 µs | 49 µs | 85 µs | 42,000 |
+| Linux epoll, 64 connections at once, two CPUs | 161 µs for all 64 | 251 µs | 310 µs | 387,000 |
+| the same, the server with `set_busy_poll()` | 123 µs for all 64 | 160 µs | 173 µs | 513,000 |
+| macOS, 64 connections at once | 360 µs for all 64 | 808 µs | 847 µs | 150,000 |
 
-- A handler that is a function allocates no memory per request; one that is a coroutine, four times.
+- A handler that is a function allocates no memory per request. One that is a coroutine allocates once, for itself,
+  and once or twice more if it has to wait.
 - macOS takes long to wake a thread. It is fine for development; serve from Linux.
 - io_uring is **not** faster here for HTTP/1. It is for HTTP/2 with many streams, below. Epoll is the default.
+
+`bench/bench_web` and `bench/bench_network`, 64 bytes there and back on Linux with epoll. The client is part of
+the time, and of the allocations where it is one of ours (marked with *):
+
+| | same CPU, p50 / p99 | two CPUs, p50 / p99 | two CPUs, busy, p50 / p99 | Allocations |
+| :-- | --: | --: | --: | --: |
+| `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 1 |
+| `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 1 |
+| `UdpSocket` * | 3.5 / 3.9 µs | 28 / 41 µs | 2.8 / 3.2 µs | 0 |
+| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 6 |
+| WebSocket | 3.0 / 3.8 µs | 25 / 33 µs | 8.7 / 57 µs | 0 |
+| HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
+| HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
+| gRPC, unary | 4.4 / 4.9 µs | 28 / 43 µs | 11–32 / 60 µs | 9 |
+| `FetchClient`, HTTP/1.1 * | 5.0 / 10 µs | 31 / 41 µs | 4.5 / 9.4 µs | 8 |
+| `SseStream`, 10 events, read with `FetchClient` * | 17 / 24 µs | 42 / 59 µs | 15 / 23 µs | 16 |
+
+Where only the server is busy, the sleeping client is what takes the time in the third column.
 
 HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 
@@ -38,7 +82,7 @@ HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 | gRPC, unary, 1 × 1 | 110,000 |
 | gRPC, unary, 8 × 32 | 366,000 |
 
-The client of the library: 29 µs for a request on a kept connection, 114 µs on a new one (macOS, loopback).
+`FetchClient` on macOS: 26 µs for a request on a kept connection, 114 µs on a new one.
 
 ## Between threads and processes
 
@@ -49,13 +93,38 @@ The client of the library: 29 µs for a request on a kept connection, 114 µs on
 | `SpscChannel`: two threads, per value | 37 ns | 48 ns |
 | `SHMChannel`: `try_send` and `try_recv`, one thread | 9.6 ns | 10.3 ns |
 | `SHMChannel`: two threads, per value | 11 ns | 3 ns |
-| `SHMChannel`: a waiting receiver is woken, p50 / p99 | 40 / 200–480 µs | 78 / 1000–2000 µs |
-| `SHMChannel`: values that follow closely, p50 / p99 | 3.3 / 4–7 µs | 8.6 / 23 µs |
 
-- A waiting thread is woken by the system, and that takes most of the time. If tens of microseconds are too many,
-  let the receiver call `try_recv()` in a loop, which occupies a CPU.
+There and back, between two reactors in threads of their own, on Linux on two CPUs:
+
+| p50 / p99 | Linux | Linux, busy | macOS | macOS, busy |
+| :-- | --: | --: | --: | --: |
+| `AsyncChannel`, one after the other | 20 / 36 µs | 0.8 / 1.3 µs | 2.9 / 8.5 µs | 1.2 / 6.3 µs |
+| `AsyncChannel`, after 2 ms without a message | 96 / 600 µs | 1.3 / 6.5 µs | 23 / 1100 µs | 2.5 / 27 µs |
+| `SHMChannel`, one after the other | 24 / 37 µs | 0.8 / 2.3 µs | 9.0 / 22 µs | 0.6 / 6.6 µs |
+| `SHMChannel`, after 2 ms without a message | 110 / 560 µs | 0.6 / 5.8 µs | 81 / 1100 µs | 2.0 / 17 µs |
+| `SHMChannel` with `set_spin(50 µs)` | | 0.17 / 0.21 µs | | 0.46 / 0.83 µs |
+
+One item through a `StaticPipeline` that is empty, Linux:
+
+| | p50 | p99 | Allocations |
+| :-- | --: | --: | --: |
+| 4 stages, coroutines, one thread | 0.54 µs | 0.71 µs | 4 |
+| 4 stages, plain functions, one thread | 0.33 µs | 0.54 µs | 0 |
+| `chain()` of 4 plain functions in one stage | 0.17 µs | 0.33 µs | 0 |
+| 4 stages, 4 threads on two CPUs | 45 µs | 61 µs | 4 |
+
+- **More threads do not make an item faster**, only more of them per second, and only if the steps have much to do.
+- Waking a thread takes most of the time. `set_busy_poll()` avoids it, at the price of a CPU.
 - `SpscChannel` is **not** faster than `AsyncChannel` when both sides spin without a pause: the two then take the
   same cache lines from each other.
+
+## Files
+
+| 4 KB, p50 | Linux | macOS |
+| :-- | --: | --: |
+| `AsyncFile::read_at()`, the system has it in memory | 0.33 µs (btrfs), 0.54 (container) | 1.1 µs |
+| the same if a thread has to do it | 19 µs | 4–5 µs |
+| `AsyncFile::write_at()`, always in a thread | 17–24 µs | 5 µs |
 
 ## Cryptography
 
@@ -90,6 +159,8 @@ OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 fo
 cmake -B build -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF
 cmake --build build -j --target run_bench
 build/bench/bench_server uring     # Linux: with io_uring
+QBUEM_BENCH_CPUS=0,1 build/bench/bench_latency     # Linux: the threads on these CPUs, in turn
+build/bench/bench_web busy         # with set_busy_poll()
 ```
 
 **Build with optimization.** With `-O0` the server handles less than half as many requests, and channels take seven
@@ -104,8 +175,9 @@ In this order:
 2. Nothing that blocks or computes for long in a handler: `OffloadPool`.
 3. Plain functions as handlers where nothing is awaited.
 4. `QBUEM_ENABLE_LTO`. Measure whether it helps you.
-5. Pin threads to CPUs (`pin_reactor_to_cpu()`) if the machine has nothing else to do.
-6. `ReactorKind::IoUring` for HTTP/2 with many streams.
+5. Few threads on the way of a request. `chain()` steps instead of giving each a stage of its own.
+6. `set_busy_poll()` with threads pinned to CPUs of their own (`pin_reactor_to_cpu()`), if there are CPUs to spare.
+7. `ReactorKind::IoUring` for HTTP/2 with many streams.
 
 ## Tried and not adopted
 

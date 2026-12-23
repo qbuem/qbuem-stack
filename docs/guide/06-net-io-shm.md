@@ -62,8 +62,8 @@ Task<Result<size_t>> head(std::string path) {
 }
 ```
 
-The system has no non-blocking files, so other threads do the work. That costs microseconds per call: read
-in large pieces. A plain `read()` is faster if the file is in memory, but the reactor stands still if it is not.
+Up to 256 KB that the system has in memory are read at once, in about a microsecond. For everything else, and
+for writing, another thread waits for the disk, which costs 5 to 25 µs more: read and write in large pieces.
 
 ## Shared memory
 
@@ -83,9 +83,8 @@ Task<void> receiver() { // in another process
 For values that can be copied byte by byte (`std::is_trivially_copyable`): no pointers, no `std::string`. Any number
 of senders and receivers; each value goes to one receiver.
 
-- A receiver that waits is woken in some 40 to 80 µs, because a thread has to be woken. If values follow each
-  other closely it takes 3 to 9 µs from one process to the other. `try_recv()` in a loop on a CPU of its
-  own is the fastest, some ten nanoseconds.
+- A receiver that sleeps has to be woken. There and back that takes 20 to 100 µs. With `set_busy_poll()` on both
+  reactors, or `set_spin()` of the channel, it is below 1 µs, but occupies a CPU on each side.
 - Everybody who may open the segment can write anything into it. Do not use it between programs that do not
   trust each other.
 - If a process is killed while it writes a value, that place is skipped after a while. See the header.

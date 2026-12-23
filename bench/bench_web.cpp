@@ -1,6 +1,6 @@
 /**
  * @file bench/bench_web.cpp
- * @brief `bench_web [uring]`: TCP and Unix sockets, `FetchClient`, HTTP/2, gRPC, server-sent events, there and back.
+ * @brief `bench_web [uring] [busy]`: TCP and Unix sockets, `FetchClient`, HTTP/2, gRPC, server-sent events, there and back.
  *
  * Client and server have a thread each, so half of the time and of the allocations may be the client's.
  */
@@ -23,6 +23,7 @@ using namespace qbuem;
 namespace {
 
 constexpr size_t kRounds = 20'000;
+std::chrono::nanoseconds g_busy{0}; // for all threads with a reactor
 
 /// `round` is called again and again on the dispatcher.
 template <typename F>
@@ -66,8 +67,8 @@ Task<void> ping(const char *name, Stream &s) {
 
 void sockets() {
   bench::section("Streams of bytes, 64 there and back");
-  Loop server;
-  Loop client;
+  Loop server(1, g_busy);
+  Loop client(1, g_busy);
   auto tcp = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
   const std::string path = "/tmp/qbuem_bench_web_" + std::to_string(getpid());
   auto local = UnixSocket::bind(path);
@@ -178,6 +179,7 @@ void http2(const char *name, uint16_t port, const std::string &head, std::string
 void web() {
   bench::section("HTTP");
   App app(1, g_kind);
+  app.set_busy_poll(g_busy);
   app.get("/hello", [](const Request &, Response &res) { res.body("hello"); });
   app.get("/later", [](const Request &, Response &res) -> Task<void> {
     res.body("hello");
@@ -190,16 +192,24 @@ void web() {
   });
   grpc::Service service(app, "bench.Echo");
   service.unary<std::string, std::string>("Say", [](const std::string &m, grpc::Call &) -> Task<grpc::Outcome<std::string>> { co_return m; });
-  std::thread server([&] { (void)app.listen(0); });
+  // It has one worker. A thread hands its CPUs down to those it starts.
+  std::thread server([&] {
+    take_next_cpu();
+    (void)app.listen(0);
+  });
   while (app.port() == 0) std::this_thread::yield();
   const std::string base = "http://127.0.0.1:" + std::to_string(app.port());
 
-  http2("HTTP/2, a function", app.port(), fields("GET", "/hello", ""), "");
-  http2("HTTP/2, a coroutine", app.port(), fields("GET", "/later", ""), "");
-  http2("gRPC, unary, 64 bytes", app.port(), fields("POST", "/bench.Echo/Say", "application/grpc"),
-        std::string("\0\0\0\0\x40", 5) + std::string(64, 'x'));
+  std::thread([&] {
+    take_next_cpu();
+    http2("HTTP/2, a function", app.port(), fields("GET", "/hello", ""), "");
+    http2("HTTP/2, a coroutine", app.port(), fields("GET", "/later", ""), "");
+    http2("gRPC, unary, 64 bytes", app.port(), fields("POST", "/bench.Echo/Say", "application/grpc"),
+          std::string("\0\0\0\0\x40", 5) + std::string(64, 'x'));
+  }).join();
   {
-    Loop client;
+    (void)next_cpu(); // that of the server
+    Loop client(1, g_busy);
     run_on(client.dispatcher, [](const std::string &url) -> Task<void> {
       FetchClient http;
       const auto get = [&](std::string path) {
@@ -220,7 +230,9 @@ void web() {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc > 1 && std::string_view(argv[1]) == "uring") g_kind = ReactorKind::IoUring;
+  const auto has = [&](std::string_view word) { return std::find(argv + 1, argv + argc, word) != argv + argc; };
+  if (has("uring")) g_kind = ReactorKind::IoUring;
+  if (has("busy")) g_busy = std::chrono::milliseconds(1);
   sockets();
   web();
 }

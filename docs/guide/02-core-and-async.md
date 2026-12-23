@@ -62,6 +62,35 @@ where the speed comes from: keep the data of a connection on its thread.
 
 The same tests run on all of them.
 
+### Low latency
+
+A thread that sleeps has to be woken, and on another CPU that takes ten times as long as everything else. If a CPU
+can be spared for it, let the thread look for work before it sleeps:
+
+```cpp
+Dispatcher threads(2);
+pin_reactor_to_cpu(threads, 0, 2); // Linux; <qbuem/core/numa.hpp>
+pin_reactor_to_cpu(threads, 1, 3);
+threads.set_busy_poll(std::chrono::milliseconds{1});
+```
+
+`App` and `Reactor` have `set_busy_poll()` as well. Never with more such threads than CPUs: they would keep each
+other waiting. [Numbers](../performance.md#first-where-the-threads-are).
+
+Functions that seldom wait, like `Response::flush()`, `Request::read()` or `push()` of a pipeline, return a
+`Step<T>`: the value if it is there, or a `Task`. `co_await` it like a task. Return one from your own functions, and
+no memory is allocated unless they do wait:
+
+```cpp
+Step<int> cached(int key, std::unordered_map<int, int> &cache) {
+  if (const auto it = cache.find(key); it != cache.end()) return it->second;
+  return [](int k) -> Task<int> {
+    co_await sleep(10); // ask somebody
+    co_return k * 2;
+  }(key);
+}
+```
+
 ## Several things at once
 
 ```cpp
@@ -97,7 +126,8 @@ Task<std::string> hash(OffloadPool &pool, std::string password) {
 }
 ```
 
-There and back takes some 10 to 20 µs, so it is not worth it for less than about 50 µs of work.
+There and back takes some 5 to 20 µs, so it is not worth it for less than about 50 µs of work. With
+`pool.set_busy_poll()` and a reactor that has it too it is below 1 µs, while the thread occupies a CPU.
 
 ## Regular work
 

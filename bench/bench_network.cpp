@@ -170,6 +170,8 @@ int main(int argc, char **argv) {
   udp("UDP, set_busy_poll(1 ms)", 1ms);
   rudp_echo("RUDP", 0ns);
   rudp_echo("RUDP, set_busy_poll(1 ms)", 1ms);
+  take_next_cpu(); // this thread is the client from here on
   websocket("WebSocket", 0ns);
+  (void)next_cpu(); // that of this thread
   websocket("WebSocket, set_busy_poll(1 ms) in the server", 1ms);
 }

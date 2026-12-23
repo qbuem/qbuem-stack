@@ -27,6 +27,7 @@
 - [ ] The orchestrator asks `readiness_endpoint()`, and waits longer than `stop()` before it kills.
 - [ ] `metrics_endpoint()` and `health_check_detailed()` cannot be reached from outside.
 - [ ] Nothing blocks a reactor: files, databases without an asynchronous driver, `password_hash()`. Use `OffloadPool`.
+- [ ] If `set_busy_poll()` is used: every such thread has a CPU of its own, also within the limits of the container.
 - [ ] WebSockets check `Origin` if they rely on cookies.
 - [ ] Tokens: issuer, audience and expiry are demanded. Secrets are not in the code.
 - [ ] The build type is `Release`, the version of the library is fixed.

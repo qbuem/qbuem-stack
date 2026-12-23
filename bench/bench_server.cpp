@@ -7,6 +7,8 @@
  * In a round the client sends a request on every connection and then reads all answers. With one
  * connection the time of a round is the latency of a request, both system calls of the client included.
  */
+#include "bench_loop.hpp"
+
 #include <qbuem/compat/print.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
@@ -23,18 +25,6 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-
-namespace {
-std::atomic<uint64_t> g_allocations{0};
-} // namespace
-
-void *operator new(size_t n) {
-  g_allocations.fetch_add(1, std::memory_order_relaxed);
-  if (void *p = std::malloc(n)) return p;
-  throw std::bad_alloc();
-}
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 using namespace qbuem;
 using Clock = std::chrono::steady_clock;
@@ -129,10 +119,12 @@ int main(int argc, char **argv) {
     co_return;
   });
   std::thread server([&] {
+    take_next_cpu();
     if (!app.listen(0)) std::exit(1);
   });
   while (app.port() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
+  take_next_cpu();
   std::println("HTTP/1.1, loopback, one server thread, one client thread");
   for (const char *path : {"/", "/u/42", "/co"}) {
     measure(app.port(), path, 1, 40'000);

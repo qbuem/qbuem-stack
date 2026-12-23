@@ -44,7 +44,9 @@ Task<void> consumer(AsyncChannel<int> &numbers) {
 
 ## Steps in a row
 
-A step is a function from `In` to `Task<Result<Out>>`. An error ends the way of this item, not the pipeline.
+A step is a function from `In` to `Out`, `Result<Out>` or, if it has to wait for something, `Task<Result<Out>>`. An
+error ends the way of this item, not the pipeline. Take a plain function where nothing is awaited: no memory is
+allocated for it. Steps that only compute are fastest in one stage, `.add<Out>(chain(parse, check, price))`.
 
 ```cpp
 Task<void> run(Dispatcher &threads) {

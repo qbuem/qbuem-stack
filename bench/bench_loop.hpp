@@ -5,10 +5,16 @@
  * @brief For the benchmarks that measure latency: a dispatcher in a thread, percentiles, and a count of allocations.
  *
  * Replaces `operator new`: include it in the one source file of a program.
+ *
+ * On Linux, where threads run decides what a message between them costs: on the same CPU it is a
+ * change of threads, on another one that sleeps it has to be woken first, which can take ten times
+ * as long, and the system chooses. So say it: `QBUEM_BENCH_CPUS=0,1 bench_latency` gives the
+ * threads these CPUs in turn. Compare only runs with the same ones.
  */
 #include "bench_common.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/core/numa.hpp>
 
 #include <atomic>
 #include <cstdlib>
@@ -39,10 +45,33 @@ inline void run_on(qbuem::Dispatcher &d, qbuem::Task<void> work) {
 
 inline qbuem::ReactorKind g_kind = qbuem::ReactorKind::Default;
 
+/// The CPU for the next thread, or -1 if the system is to choose.
+inline int next_cpu() {
+  static const std::vector<int> cpus = [] {
+    std::vector<int> all;
+    if (const char *s = std::getenv("QBUEM_BENCH_CPUS"))
+      for (char *end = nullptr; *s != '\0'; s = *end == ',' ? end + 1 : end) {
+        all.push_back(static_cast<int>(std::strtol(s, &end, 10)));
+        if (end == s) break;
+      }
+    std::println("  CPUs of the threads: {}", all.empty() ? "as the system likes" : std::getenv("QBUEM_BENCH_CPUS"));
+    return all;
+  }();
+  static std::atomic<size_t> next{0};
+  return cpus.empty() ? -1 : cpus[next++ % cpus.size()];
+}
+/// For a thread that is a client.
+inline void take_next_cpu() {
+  if (const int cpu = next_cpu(); cpu >= 0) (void)qbuem::pin_thread_to_cpu(cpu);
+}
+
 struct Loop {
   explicit Loop(size_t threads = 1, std::chrono::nanoseconds busy = {})
-      : dispatcher(threads, g_kind), thread([this, busy] {
+      : dispatcher(threads, g_kind), thread([this, busy, threads] {
           dispatcher.set_busy_poll(busy);
+          for (size_t i = 0; i < threads; ++i)
+            if (const int cpu = next_cpu(); cpu >= 0) // also one that the thread that made this may not use
+              dispatcher.post_to(i, [cpu] { (void)qbuem::pin_thread_to_cpu(cpu); });
           dispatcher.run();
         }) {}
   ~Loop() {
