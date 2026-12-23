@@ -79,7 +79,7 @@ public:
   UnixSocket &operator=(const UnixSocket &) = delete;
 
   /** @brief Move constructor. */
-  UnixSocket(UnixSocket &&other) noexcept : fd_(other.fd_) {
+  UnixSocket(UnixSocket &&other) noexcept : fd_(other.fd_), state_(other.state_) {
     other.fd_ = -1;
   }
 
@@ -88,6 +88,7 @@ public:
     if (this != &other) {
       if (fd_ >= 0) ::close(fd_);
       fd_ = other.fd_;
+      state_ = other.state_;
       other.fd_ = -1;
     }
     return *this;
@@ -205,10 +206,8 @@ public:
    * @param buf Buffer to store received data.
    * @returns Number of bytes read. 0 on EOF. error_code on failure.
    */
-  Task<Result<size_t>> read(std::span<std::byte> buf) {
-    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamRead read(std::span<std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -217,10 +216,8 @@ public:
    * @param buf Buffer containing data to send.
    * @returns Number of bytes sent. error_code on failure.
    */
-  Task<Result<size_t>> write(std::span<const std::byte> buf) {
-    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamWrite write(std::span<const std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   // ─── Accessors ──────────────────────────────────────────────────────────────
@@ -234,6 +231,7 @@ public:
 private:
   /** @brief The managed AF_UNIX socket file descriptor. */
   int fd_;
+  StreamState state_;
 };
 
 } // namespace qbuem

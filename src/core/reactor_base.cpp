@@ -18,6 +18,7 @@ struct SignalOwner {
 };
 std::array<SignalOwner, kMaxSignal> g_signals;
 std::atomic<int> g_in_handler{0};
+std::atomic<uint32_t> g_next_id{1};
 static_assert(std::atomic<ReactorBase *>::is_always_lock_free && std::atomic<uint64_t>::is_always_lock_free,
               "used in a signal handler");
 
@@ -29,7 +30,8 @@ std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std
 
 } // namespace
 
-ReactorBase::ReactorBase(bool keeps_interest) noexcept : keeps_interest_(keeps_interest) {}
+ReactorBase::ReactorBase(bool keeps_interest) noexcept
+    : keeps_interest_(keeps_interest), id_(g_next_id.fetch_add(1, std::memory_order_relaxed)) {}
 
 ReactorBase::~ReactorBase() {
   while (!signals_.empty()) (void)unregister_signal(signals_.back()->sig);
@@ -74,6 +76,7 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   if (ec == std::errc::operation_not_permitted) {
     // epoll does not take regular files: they are always ready.
     w.generation[i] = generation;
+    w.ticket[i] = 0;
     inject_event({.fd = fd, .generation = generation, .sides = side, .forced = true});
     return {};
   }
@@ -81,6 +84,7 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
     w.armed &= static_cast<uint8_t>(~side);
     return ec;
   }
+  w.ticket[i] = generation;
   if ((changed & 1U) != 0) w.generation[0] = generation;
   if ((changed & 2U) != 0) w.generation[1] = generation;
   // A backend that changes both sides at once has dropped the one nobody waits for.
@@ -117,6 +121,28 @@ Result<void> ReactorBase::register_event(int fd, EventType type, EventCallback c
   return {};
 }
 
+Result<void> ReactorBase::wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) {
+  const size_t i = index_of(type);
+  if (callback && is_watching(fd, type, ticket)) {
+    Watch &w = *find(fd);
+    w.changed[i] = true;
+    const EventCallback old = std::exchange(w.callback[i], std::move(callback));
+    return {};
+  }
+  ticket = 0;
+  auto r = register_event(fd, type, std::move(callback));
+  if (const Watch *w = find(fd); r && keeps_interest_ && w != nullptr && w->ticket[i] != 0)
+    ticket = uint64_t{id_} << 32 | w->ticket[i];
+  return r;
+}
+
+bool ReactorBase::is_watching(int fd, EventType type, uint64_t ticket) noexcept {
+  if (ticket == 0) return false;
+  const Watch *w = find(fd);
+  const size_t i = index_of(type);
+  return w != nullptr && (w->armed >> i & 1U) != 0 && (uint64_t{id_} << 32 | w->ticket[i]) == ticket;
+}
+
 Result<void> ReactorBase::unregister_event(int fd, EventType type) {
   Watch *w = find(fd);
   if (w == nullptr || type == EventType::Error) return {};
@@ -138,6 +164,7 @@ int ReactorBase::deliver(const Event &e, size_t i) {
     stop_watching(e.fd, *w, i);
     return 0;
   }
+  if (e.ended) w->ticket[i] = 0;
   if (e.rearm || e.forced) w->armed &= static_cast<uint8_t>(~side);
 
   // The callback runs from the stack, because it may remove or replace itself. If it did

@@ -76,9 +76,7 @@ public:
    */
   Task<Result<size_t>> read(std::span<std::byte> buf) override {
     if (buf.empty()) co_return size_t{0};
-    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+    co_return co_await StreamRead{fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -91,9 +89,7 @@ public:
    */
   Task<Result<size_t>> write(std::span<const std::byte> buf) override {
     if (buf.empty()) co_return size_t{0};
-    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+    co_return co_await StreamWrite{fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -148,6 +144,7 @@ public:
 private:
   /** @brief The managed TCP socket file descriptor. */
   int fd_;
+  StreamState state_;
 };
 
 } // namespace qbuem

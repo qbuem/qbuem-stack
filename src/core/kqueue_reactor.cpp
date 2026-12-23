@@ -54,7 +54,8 @@ void KqueueReactor::add(const struct kevent &e) noexcept {
   add_event({.fd = static_cast<int>(static_cast<uint32_t>(t)),
              .generation = static_cast<uint32_t>(t >> 32),
              .sides = e.filter == EVFILT_READ ? kRead : kWrite,
-             .forced = (e.flags & EV_ERROR) != 0});
+             .forced = (e.flags & EV_ERROR) != 0,
+             .ended = (e.flags & EV_EOF) != 0});
 }
 
 int KqueueReactor::wait(int64_t timeout_ns) {

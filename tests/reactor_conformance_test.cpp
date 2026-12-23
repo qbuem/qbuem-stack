@@ -5,6 +5,7 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/platform_reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/net/tcp_stream.hpp>
 
 #include <gtest/gtest.h>
 
@@ -570,6 +571,65 @@ TEST_P(ReactorTest, EchoThroughAwaiters) {
   EXPECT_TRUE(written);
   EXPECT_TRUE(intact);
   EXPECT_EQ(received, kBytes);
+}
+
+Task<void> read_to_end(TcpStream s, size_t buffer, std::string &got, int &open) {
+  std::vector<std::byte> buf(buffer);
+  for (;;) {
+    const auto n = co_await s.read(buf);
+    if (!n || *n == 0) break;
+    got.append(reinterpret_cast<const char *>(buf.data()), *n);
+  }
+  --open;
+}
+
+// A read that empties the socket lets the next one wait without asking. No byte and no end of
+// stream may be missed, however the writes, the close and the loop's rounds fall together.
+TEST_P(ReactorTest, StreamsMissNothing) {
+  std::mt19937 g(5);
+  for (int round = 0; round < 300; ++round) {
+    int open = 0;
+    std::vector<Pair> pairs(8);
+    std::vector<std::string> got(8);
+    std::vector<std::string> sent(8);
+    std::vector<Task<void>> readers;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      ++open;
+      readers.push_back(read_to_end(TcpStream(std::exchange(pairs[i].a, -1)), 1 + g() % 64, got[i], open));
+      (void)readers.back().resume();
+    }
+    for (int k = 0; k < 60; ++k) {
+      const size_t i = g() % pairs.size();
+      if (pairs[i].b < 0) continue;
+      if (const auto what = g() % 10; what < 6) {
+        const std::string data(1 + g() % 100, static_cast<char>('a' + k % 26));
+        put(pairs[i].b, data);
+        sent[i] += data;
+      } else if (what == 6) {
+        put(pairs[i].b, "last"); // data and end in one event
+        sent[i] += "last";
+        pairs[i].close_b();
+      } else {
+        ASSERT_TRUE(r->poll(0));
+      }
+    }
+    for (auto &p : pairs) p.close_b();
+    ASSERT_TRUE(pump([&] { return open == 0; })) << "round " << round;
+    ASSERT_EQ(got, sent);
+  }
+}
+
+Task<Result<size_t>> as_task(TcpStream &s, std::span<std::byte> buf) { return s.read(buf); }
+
+TEST_P(ReactorTest, StreamReadConvertsToATask) {
+  Pair p;
+  put(p.b, "abc");
+  TcpStream s(std::exchange(p.a, -1));
+  std::array<std::byte, 8> buf{};
+  auto t = as_task(s, buf);
+  (void)t.resume();
+  ASSERT_TRUE(pump([&] { return t.handle.done(); }));
+  EXPECT_EQ(t.await_resume().value(), 3U);
 }
 
 TEST_P(ReactorTest, AwaiterReportsABadFd) {

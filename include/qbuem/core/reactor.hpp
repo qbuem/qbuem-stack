@@ -118,6 +118,26 @@ public:
                                       EventCallback callback) = 0;
 
   /**
+   * @brief `register_event()` for the owner of an fd that waits for it again and again.
+   *
+   * The first call fills in `ticket`. A later one with the same ticket may find that the kernel
+   * still watches the fd, and then needs no system call. Correct only right after a call that
+   * failed with EAGAIN, or if `is_watching()` was true before a read that emptied the socket:
+   * what was ready earlier is not reported again.
+   *
+   * @param ticket 0 at first. Belongs to the open file: do not keep it when the fd is closed.
+   */
+  virtual Result<void> wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) {
+    ticket = 0;
+    return register_event(fd, type, std::move(callback));
+  }
+
+  /** @brief Whether everything that has happened to the fd since the last event will be reported. */
+  [[nodiscard]] virtual bool is_watching(int /*fd*/, EventType /*type*/, uint64_t /*ticket*/) noexcept {
+    return false;
+  }
+
+  /**
    * @brief Register a one-shot timer to call a callback after the specified delay.
    *
    * Timers are one-shot. For repeating timers, re-register inside the callback.

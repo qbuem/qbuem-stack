@@ -75,7 +75,7 @@ public:
   TcpStream &operator=(const TcpStream &) = delete;
 
   /** @brief Move constructor. */
-  TcpStream(TcpStream &&other) noexcept : fd_(other.fd_) {
+  TcpStream(TcpStream &&other) noexcept : fd_(other.fd_), state_(other.state_) {
     other.fd_ = -1;
   }
 
@@ -84,6 +84,7 @@ public:
     if (this != &other) {
       if (fd_ >= 0) ::close(fd_);
       fd_ = other.fd_;
+      state_ = other.state_;
       other.fd_ = -1;
     }
     return *this;
@@ -146,10 +147,8 @@ public:
    * @param buf Buffer to store received data.
    * @returns Number of bytes read. 0 on EOF. error_code on failure.
    */
-  Task<Result<size_t>> read(std::span<std::byte> buf) {
-    const IoResult r = co_await async_recv(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamRead read(std::span<std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -160,10 +159,8 @@ public:
    * @param buf Buffer containing data to send.
    * @returns Number of bytes sent. error_code on failure.
    */
-  Task<Result<size_t>> write(std::span<const std::byte> buf) {
-    const IoResult r = co_await async_send(fd_, buf.data(), buf.size());
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamWrite write(std::span<const std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -219,15 +216,9 @@ public:
    * @param bufs Array of iovec entries, each pointing to an independent buffer.
    * @returns Total bytes read. 0 on EOF. error_code on failure.
    */
-  Task<Result<size_t>> readv(std::span<iovec> bufs) {
-    const IoResult r = co_await async_try<EventType::Read>(fd_, [bufs](int fd) {
-      msghdr m{};
-      m.msg_iov = const_cast<iovec *>(bufs.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
-      m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(bufs.size());
-      return ::recvmsg(fd, &m, MSG_DONTWAIT);
-    });
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamReadv readv(std::span<iovec> bufs) noexcept {
+    const detail::MsgOp<EventType::Read> op{bufs};
+    return {fd_, op, op.size(), state_};
   }
 
   /**
@@ -238,15 +229,9 @@ public:
    * @param bufs Array of const iovec entries, each pointing to a buffer to send.
    * @returns Total bytes sent. error_code on failure.
    */
-  Task<Result<size_t>> writev(std::span<const iovec> bufs) {
-    const IoResult r = co_await async_try<EventType::Write>(fd_, [bufs](int fd) {
-      msghdr m{};
-      m.msg_iov = const_cast<iovec *>(bufs.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
-      m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(bufs.size());
-      return ::sendmsg(fd, &m, MSG_DONTWAIT | detail::kNoSignal);
-    });
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return static_cast<size_t>(r.value);
+  StreamWritev writev(std::span<const iovec> bufs) noexcept {
+    const detail::MsgOp<EventType::Write> op{bufs};
+    return {fd_, op, op.size(), state_};
   }
 
   // ─── Socket Options ──────────────────────────────────────────────────────
@@ -287,6 +272,7 @@ public:
 private:
   /** @brief The managed TCP socket file descriptor. */
   int fd_;
+  StreamState state_;
 };
 
 } // namespace qbuem

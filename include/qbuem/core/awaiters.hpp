@@ -22,7 +22,9 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <span>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <utility>
 
@@ -52,12 +54,14 @@ namespace detail {
 // Run `io.attempt()` whenever the fd is ready, until it returns true; then resume. An error is
 // returned if the reactor does not take the fd.
 template <EventType Type, typename Io>
-int wait_for(Reactor *reactor, int fd, Io *io, std::coroutine_handle<> handle) {
-  const auto r = reactor->register_event(fd, Type, [io, handle, reactor](int ready) {
+int wait_for(Reactor *reactor, int fd, Io *io, std::coroutine_handle<> handle, uint64_t *ticket = nullptr) {
+  auto callback = [io, handle, reactor](int ready) {
     if (!io->attempt()) return;
     reactor->unregister_event(ready, Type);
     handle.resume(); // last: it may destroy the awaiter
-  });
+  };
+  const auto r = ticket != nullptr ? reactor->wait_event(fd, Type, callback, *ticket)
+                                   : reactor->register_event(fd, Type, callback);
   return r ? 0 : r.error().value();
 }
 
@@ -187,6 +191,131 @@ inline auto async_accept(int fd) noexcept {
     return client;
   });
 }
+
+/** @brief What a stream socket remembers from one wait to the next. Lives and dies with the open fd. */
+struct StreamState {
+  uint64_t read_ticket = 0;
+  uint64_t write_ticket = 0;
+  bool drained = false; ///< The last read took everything there was.
+};
+
+/**
+ * @brief One read from or write to a stream socket: `Result<size_t>`, without an allocation.
+ *
+ * Tries first and waits if it must. The read is skipped if the last one emptied the socket and
+ * the reactor has watched it since. Converts to a `Task` where one is needed.
+ *
+ * @tparam Op `ssize_t(int fd)` that does not block.
+ */
+template <EventType Type, typename Op>
+class [[nodiscard]] StreamIo {
+public:
+  /// @param wanted Bytes asked for: a read of fewer has emptied the socket.
+  StreamIo(int fd, Op op, size_t wanted, StreamState &state) noexcept
+      : fd_(fd), op_(op), wanted_(wanted), state_(&state) {}
+
+  bool await_ready() {
+    if (detail::t_immediate_io >= detail::kMaxImmediateIo) {
+      yield_ = true;
+      return false;
+    }
+    if constexpr (Type == EventType::Read) {
+      if (state_->drained) {
+        Reactor *reactor = Reactor::current();
+        if (reactor != nullptr && reactor->is_watching(fd_, Type, state_->read_ticket)) return false;
+      }
+    }
+    ++detail::t_immediate_io;
+    return attempt();
+  }
+
+  bool await_suspend(std::coroutine_handle<> handle) {
+    Reactor *reactor = Reactor::current();
+    if (reactor == nullptr) {
+      if (yield_) attempt();
+      return false;
+    }
+    if (yield_) {
+      reactor->post([this, handle, reactor] {
+        if (attempt() || !wait(reactor, handle)) handle.resume();
+      });
+      return true;
+    }
+    return wait(reactor, handle);
+  }
+
+  Result<size_t> await_resume() const noexcept {
+    if (result_ < 0) return std::unexpected(std::error_code(error_, std::system_category()));
+    return static_cast<size_t>(result_);
+  }
+
+  operator Task<Result<size_t>>() && { // NOLINT(google-explicit-constructor)
+    return [](StreamIo io) -> Task<Result<size_t>> { co_return co_await io; }(std::move(*this));
+  }
+
+  bool attempt() {
+    do result_ = op_(fd_);
+    while (result_ < 0 && errno == EINTR);
+    error_ = result_ < 0 ? errno : 0;
+    if constexpr (Type == EventType::Read)
+      state_->drained = result_ > 0 ? static_cast<size_t>(result_) < wanted_ : detail::would_block(error_);
+    return !detail::would_block(error_);
+  }
+
+private:
+  bool wait(Reactor *reactor, std::coroutine_handle<> handle) {
+    uint64_t &ticket = Type == EventType::Read ? state_->read_ticket : state_->write_ticket;
+    const int error = detail::wait_for<Type>(reactor, fd_, this, handle, &ticket);
+    if (error == 0) return true;
+    result_ = -1;
+    error_ = error;
+    return false;
+  }
+
+  int fd_;
+  bool yield_ = false;
+  int error_ = EAGAIN;
+  Op op_;
+  size_t wanted_;
+  ssize_t result_ = -1;
+  StreamState *state_;
+};
+
+namespace detail {
+
+struct RecvOp {
+  void *buf;
+  size_t count;
+  ssize_t operator()(int fd) const noexcept { return ::recv(fd, buf, count, MSG_DONTWAIT); }
+};
+struct SendOp {
+  const void *buf;
+  size_t count;
+  ssize_t operator()(int fd) const noexcept { return ::send(fd, buf, count, MSG_DONTWAIT | kNoSignal); }
+};
+template <EventType Type>
+struct MsgOp {
+  std::span<const iovec> parts;
+  ssize_t operator()(int fd) const noexcept {
+    msghdr m{};
+    m.msg_iov = const_cast<iovec *>(parts.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
+    m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(parts.size());
+    if constexpr (Type == EventType::Read) return ::recvmsg(fd, &m, MSG_DONTWAIT);
+    else return ::sendmsg(fd, &m, MSG_DONTWAIT | kNoSignal);
+  }
+  [[nodiscard]] size_t size() const noexcept {
+    size_t n = 0;
+    for (const iovec &v : parts) n += v.iov_len;
+    return n;
+  }
+};
+
+} // namespace detail
+
+using StreamRead = StreamIo<EventType::Read, detail::RecvOp>;
+using StreamWrite = StreamIo<EventType::Write, detail::SendOp>;
+using StreamReadv = StreamIo<EventType::Read, detail::MsgOp<EventType::Read>>;
+using StreamWritev = StreamIo<EventType::Write, detail::MsgOp<EventType::Write>>;
 
 /** @brief Receive from a socket: at once if there is data, else when there is. */
 inline auto async_recv(int fd, void *buf, size_t count) noexcept {

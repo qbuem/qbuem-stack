@@ -37,6 +37,8 @@ public:
 
   Result<void> register_event(int fd, EventType type, EventCallback callback) final;
   Result<void> unregister_event(int fd, EventType type) final;
+  Result<void> wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) final;
+  [[nodiscard]] bool is_watching(int fd, EventType type, uint64_t ticket) noexcept final;
   Result<int> register_timer(int timeout_ms, EventCallback callback) final;
   Result<void> unregister_timer(int timer_id) final;
   Result<void> register_signal(int sig, EventCallback callback) final;
@@ -57,6 +59,7 @@ protected:
     uint32_t generation;
     uint8_t sides;
     bool forced = false; ///< Deliver although the kernel does not watch the fd (it refused to).
+    bool ended = false;  ///< The peer has closed: there will be no other event for that.
     bool rearm = false;  ///< The kernel has stopped watching: ask again if a callback remains.
   };
 
@@ -111,6 +114,7 @@ private:
   struct Watch {
     std::array<EventCallback, 2> callback;
     std::array<uint32_t, 2> generation{};
+    std::array<uint32_t, 2> ticket{}; // changes when the kernel is asked to watch, 0: none
     std::array<bool, 2> changed{}; // registered or removed while its callback ran
     uint8_t armed = 0;
   };
@@ -144,6 +148,7 @@ private:
   [[nodiscard]] int64_t wait_time(int timeout_ms) const noexcept;
 
   const bool keeps_interest_;
+  const uint32_t id_; // of the reactor, in tickets
   bool polling_ = false;
   std::atomic<bool> running_{true};
   std::atomic<bool> posted_{false};      // something is in posts_, and the loop knows

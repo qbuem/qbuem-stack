@@ -100,7 +100,8 @@ int EpollReactor::wait(int64_t timeout_ns) {
     if ((flags & EPOLLOUT) != 0 || failed) sides |= kWrite;
     add_event({.fd = static_cast<int>(static_cast<uint32_t>(data.u64)),
                .generation = static_cast<uint32_t>(data.u64 >> 32),
-               .sides = static_cast<uint8_t>(sides)});
+               .sides = static_cast<uint8_t>(sides),
+               .ended = failed || (flags & EPOLLRDHUP) != 0});
   }
   return 0;
 }
