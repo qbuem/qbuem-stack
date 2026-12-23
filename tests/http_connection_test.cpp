@@ -6,6 +6,7 @@
  * packet boundaries, header spelling and pipelining are under the test's control.
  */
 
+#include "elsewhere.hpp"
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/cancel.hpp>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <netinet/tcp.h>
 #include <random>
+#include <filesystem>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -585,7 +587,7 @@ namespace {
 struct InAnotherThread {
   bool await_ready() const noexcept { return false; }
   void await_suspend(std::coroutine_handle<> h) const {
-    std::thread([h] { h.resume(); }).detach();
+    resume_in_another_thread(h);
   }
   void await_resume() const noexcept {}
 };
@@ -1106,6 +1108,46 @@ TEST_P(Server, HeadersCannotBeInjected) {
   EXPECT_FALSE(has(all, "X-A:")); // replaced by x-a
   EXPECT_TRUE(has(all, "x-a: 1"));
   EXPECT_EQ(body_of(all), "ok");
+}
+
+TEST_P(Server, StaticFiles) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path("/tmp") / ("qbuem_static_" + std::to_string(::getpid()));
+  fs::create_directories(root / "public" / "css");
+  const auto write = [&](const char *name, std::string_view text) { std::ofstream(root / name) << text; };
+  write("secret", "SECRET");
+  write("public/index.html", "INDEX");
+  write("public/css/a.css", "CSS");
+  write("public/my file+1.txt", "SPACE");
+  write("public/\xED\x95\x9C\xEA\xB8\x80.txt", "HANGUL");
+  write("public/100%.txt", "PERCENT");
+  write("public/..data", "DOTS");
+  app.serve_static("/static", (root / "public").string());
+  app.get("/x/:name", [](const Request &req, Response &res) { res.body(req.param("name")); });
+  run();
+
+  EXPECT_EQ(body_of(ask("GET /static/")), "INDEX");
+  const std::string css = ask("GET /static/css/a.css");
+  EXPECT_EQ(body_of(css), "CSS");
+  EXPECT_TRUE(has(css, "Content-Type: text/css"));
+  EXPECT_EQ(body_of(ask("GET /static/my%20file+1.txt")), "SPACE");
+  EXPECT_EQ(body_of(ask("GET /static/%ED%95%9C%ea%b8%80.txt")), "HANGUL");
+  EXPECT_EQ(body_of(ask("GET /static/100%.txt")), "PERCENT") << "not a code, so it is itself";
+  EXPECT_EQ(body_of(ask("GET /static/100%25.txt")), "PERCENT");
+  EXPECT_EQ(body_of(ask("GET /static/..data")), "DOTS");
+  for (const std::string path : {"no", "css", "css/a.css%00.txt", "css/a.css/", "%2525"}) {
+    const std::string answer = ask("GET /static/" + path);
+    EXPECT_TRUE(has(answer, " 404 ")) << path << answer;
+  }
+  // Whoever decodes such a path would be somewhere else.
+  for (const std::string path : {"../secret", "%2e%2e/secret", ".%2E/secret", "..%2fsecret", "css/..%2F..%2Fsecret", "%2e%2e%2fsecret",
+                                 "css%2f..%2f../secret", "css/..", "css/%2e."}) {
+    const std::string answer = ask("GET /static/" + path);
+    EXPECT_TRUE(has(answer, " 400 ") && !has(answer, "SECRET")) << path << answer;
+  }
+  EXPECT_TRUE(has(ask("GET /x/..%2f..%2fsecret"), " 400 "));
+  EXPECT_EQ(body_of(ask("GET /x/a..b...c%2e")), "a..b...c%2e");
+  fs::remove_all(root);
 }
 
 TEST_P(Server, MethodsAndMalformedRequests) {

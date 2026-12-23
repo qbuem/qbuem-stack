@@ -23,7 +23,7 @@
 namespace qbuem {
 
 using Handler = std::function<void(const Request &, Response &)>;
-using AsyncHandler = std::function<Task<void>(const Request &, Response &)>;
+using AsyncHandler = std::function<Step<void>(const Request &, Response &)>;
 /** @brief A handler that starts before the body of the request is there, see `Request::read()`. */
 struct StreamHandler {
   AsyncHandler run;
@@ -32,6 +32,8 @@ using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler, Strea
 
 /**
  * @brief Any function as a handler: one that returns `void`, or a coroutine that returns `Task<void>`.
+ *
+ * One that returns `Step<void>` can be either, call by call: only coroutines take memory.
  *
  * `std::function<void(...)>` takes both, so the choice cannot be left to the variant.
  */

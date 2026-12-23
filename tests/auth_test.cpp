@@ -147,6 +147,22 @@ TEST(JwtClaims, IssuerAudienceAndOthers) {
   EXPECT_FALSE(read_jwt_claims("not json", rules, 0));
 }
 
+// Short payloads are decoded on the stack, long ones are not: the same at and around the limit.
+TEST(Hs256JwtVerifier, PayloadsOfAnySize) {
+  HmacJwtVerifier v("a secret of thirty-two characters");
+  v.pass_on({"x"});
+  for (const size_t n : {size_t{0}, size_t{1}, size_t{1000}, size_t{1010}, size_t{1011}, size_t{1012}, size_t{1013}, size_t{1014}, size_t{1015},
+                         size_t{1016}, size_t{1017}, size_t{1018}, size_t{1019}, size_t{1020}, size_t{5000}}) {
+    const std::string x(n, 'x');
+    const std::string token = qbuem::crypto::encode_jwt_hs256(R"({"sub":"u","x":")" + x + "\"}", "a secret of thirty-two characters");
+    const auto c = v.verify(token);
+    ASSERT_TRUE(c) << n;
+    EXPECT_EQ(c->subject, "u");
+    EXPECT_EQ(c->custom.at("x"), x);
+    EXPECT_FALSE(v.verify(token.substr(0, token.size() - 1))) << n;
+  }
+}
+
 TEST(Hs256JwtVerifier, SecretsCanBeChanged) {
   Hs256JwtVerifier v(kSecret);
   EXPECT_EQ(v.verify(token(R"({"sub":"a"})"))->subject, "a");

@@ -37,6 +37,7 @@ core_src() {
 # target name -> extra source files (http parser needs its .cpp implementation).
 extra_src() {
   case "$1" in
+    fields) echo "src/http/parser.cpp src/http/request.cpp" ;;
     http_framing) echo "src/http/parser.cpp" ;;
     http_parser) echo "src/http/parser.cpp src/http/request.cpp" ;;
     url) echo "src/http/url.cpp" ;;

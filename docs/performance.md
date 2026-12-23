@@ -61,11 +61,11 @@ the time, and of the allocations where it is one of ours (marked with *):
 | `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 1 |
 | `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 1 |
 | `UdpSocket` * | 3.5 / 3.9 µs | 28 / 41 µs | 2.8 / 3.2 µs | 0 |
-| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 4 |
+| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 2 |
 | WebSocket | 3.0 / 3.8 µs | 25 / 33 µs | 8.7 / 57 µs | 0 |
 | HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
 | HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
-| gRPC, unary | 4.4 / 4.9 µs | 28 / 43 µs | 11–32 / 60 µs | 9 |
+| gRPC, unary | 4.0 / 4.6 µs | 28 / 43 µs | 11–32 / 60 µs | 4 |
 | `FetchClient`, HTTP/1.1 * | 5.0 / 10 µs | 31 / 41 µs | 4.5 / 9.4 µs | 8 |
 | `SseStream`, 10 events, read with `FetchClient` * | 17 / 24 µs | 42 / 59 µs | 15 / 23 µs | 16 |
 
@@ -200,7 +200,8 @@ If something has to wait, a coroutine is allocated, and waking up costs what the
 | SHA-256, 64 KiB | 2.2 GB/s | 2.2 GB/s |
 | SHA-512, 64 KiB | 1.5 GB/s | 1.4 GB/s |
 | HMAC-SHA-256 of 64 bytes, prepared key | 91 ns | 95 ns |
-| RSA-2048, verify | 38 µs | 34 µs |
+| RS256 token, 2048 bits, `Rs256JwtVerifier::verify()` | 25 µs | 22 µs |
+| HS256 token, `verify_jwt_hs256()` | 0.17 µs | 0.19 µs |
 
 OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 for ChaCha20-Poly1305,
 2.4 for SHA-256, 14 µs for RSA. The code here exists so that no library is needed, not because it is faster.

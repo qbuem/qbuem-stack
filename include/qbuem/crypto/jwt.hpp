@@ -51,6 +51,22 @@ struct JwtParts {
                   token.substr(0, b)};
 }
 
+namespace detail {
+/// What the text decodes to as a string_view for @p use, or nullopt. Memory is taken only for long ones.
+template <typename Use>
+auto with_base64url(std::string_view text, Use use) -> decltype(use(std::string_view{})) {
+  std::array<uint8_t, 1024> small; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  if (text.size() <= base64_encoded_size_nopad(small.size())) {
+    const auto n = base64url_decode(text, small);
+    if (!n) return std::nullopt;
+    return use(std::string_view(reinterpret_cast<const char *>(small.data()), *n));
+  }
+  const auto large = base64url_decode(text);
+  if (!large) return std::nullopt;
+  return use(std::string_view(*large));
+}
+} // namespace detail
+
 /** @brief What the header of a token says. */
 struct JwtHeader {
   std::string alg;
@@ -63,23 +79,22 @@ struct JwtHeader {
  *          names twice, or has `crit`, which names things that one must understand (none here).
  */
 [[nodiscard]] inline std::optional<JwtHeader> read_jwt_header(std::string_view encoded) {
-  const auto json = base64url_decode(encoded);
-  if (!json)
-    return std::nullopt;
-  std::optional<std::string> alg;
-  std::optional<std::string> kid;
-  const bool ok = qbuem::detail::json_members(*json, [&](std::string_view n, std::string_view raw) {
-    auto *want = n == "alg" ? &alg : n == "kid" ? &kid : nullptr;
-    if (want == nullptr)
-      return n != "crit";
-    if (want->has_value())
-      return false;
-    *want = qbuem::detail::json_string(raw);
-    return want->has_value();
+  return detail::with_base64url(encoded, [](std::string_view json) -> std::optional<JwtHeader> {
+    std::optional<std::string> alg;
+    std::optional<std::string> kid;
+    const bool ok = qbuem::detail::json_members(json, [&](std::string_view n, std::string_view raw) {
+      auto *want = n == "alg" ? &alg : n == "kid" ? &kid : nullptr;
+      if (want == nullptr)
+        return n != "crit";
+      if (want->has_value())
+        return false;
+      *want = qbuem::detail::json_string(raw);
+      return want->has_value();
+    });
+    if (!ok || !alg)
+      return std::nullopt;
+    return JwtHeader{std::move(*alg), kid ? std::move(*kid) : std::string{}};
   });
-  if (!ok || !alg)
-    return std::nullopt;
-  return JwtHeader{std::move(*alg), kid ? std::move(*kid) : std::string{}};
 }
 
 /** @brief A signed token with @p payload_json, a JSON object. */
@@ -102,23 +117,30 @@ struct JwtHeader {
   return encode_jwt_hs256(payload_json, detail::bytes(key));
 }
 
+/** @brief Whether the token was signed with this key and HS256. Its payload may still be anything. */
+[[nodiscard]] inline bool is_signed_hs256(const JwtParts &parts, HmacSha256 mac) {
+  std::array<uint8_t, 32> signature; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  if (parts.signature.size() != base64_encoded_size_nopad(signature.size()) || !base64url_decode(parts.signature, signature))
+    return false;
+  const Sha256Digest right = mac.compute(parts.signing_input);
+  if (!detail::same_bytes(right.data(), signature.data(), right.size()))
+    return false;
+  // Whoever has the key also wrote the header, but a key can be used for more than one thing.
+  if (parts.header == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" || // {"alg":"HS256","typ":"JWT"}, as nearly all have it
+      parts.header == "eyJhbGciOiJIUzI1NiJ9")                    // {"alg":"HS256"}
+    return true;
+  const auto header = read_jwt_header(parts.header);
+  return header && header->alg == "HS256";
+}
+
 /**
  * @brief The payload of a token, if it was signed with this key and HS256.
  * @param mac A context made from the key; keep it if there are many tokens.
  * @returns `errc::bad_message` if anything is wrong with it.
  */
-[[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token, HmacSha256 mac) {
+[[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token, const HmacSha256 &mac) {
   const auto parts = split_jwt(token);
-  std::array<uint8_t, 32> signature;
-  if (!parts || parts->signature.size() != base64_encoded_size_nopad(signature.size()) ||
-      !base64url_decode(parts->signature, signature))
-    return detail::fail(std::errc::bad_message);
-  const Sha256Digest right = mac.compute(parts->signing_input);
-  if (!detail::same_bytes(right.data(), signature.data(), right.size()))
-    return detail::fail(std::errc::bad_message);
-  // Whoever has the key also wrote the header, but a key can be used for more than one thing.
-  const auto header = read_jwt_header(parts->header);
-  if (!header || header->alg != "HS256")
+  if (!parts || !is_signed_hs256(*parts, mac))
     return detail::fail(std::errc::bad_message);
   auto payload = base64url_decode(parts->payload);
   if (!payload)

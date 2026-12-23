@@ -185,9 +185,11 @@ public:
   }
 
   std::optional<TokenClaims> verify(std::string_view token) noexcept override {
-    for (const crypto::HmacSha256 &key : keys_)
-      if (const auto payload = crypto::verify_jwt_hs256(token, key))
-        return claims(*payload);
+    const auto parts = crypto::split_jwt(token);
+    if (parts)
+      for (const crypto::HmacSha256 &key : keys_)
+        if (crypto::is_signed_hs256(*parts, key))
+          return crypto::detail::with_base64url(parts->payload, [this](std::string_view json) { return claims(json); });
     return std::nullopt;
   }
 

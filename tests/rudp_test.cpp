@@ -327,6 +327,43 @@ TEST_P(RudpSockets, Echo) {
   });
 }
 
+// The memory goes round: from the reader's message to what arrives next.
+TEST_P(RudpSockets, ReceivesIntoAMessage) {
+  run([]() -> Task<void> {
+    auto listener = listen();
+    auto client = co_await RudpSocket::connect(*listener.local_address());
+    CO_ASSERT(client);
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    start([](RudpSocket s) -> Task<void> {
+      ++g_echoes;
+      RudpSocket::Message m;
+      while ((co_await s.recv(m)).value_or(false))
+        if (!co_await s.send(m)) break;
+      (void)co_await s.close();
+      --g_echoes;
+    }(std::move(*server)));
+    RudpSocket::Message back(5'000, std::byte{0xEE}); // what is in it before does not matter
+    for (const size_t size : {3UL, 1200UL, 0UL, 1UL, 5000UL, 2UL, 1201UL, 300'000UL, 7UL}) {
+      const uint32_t count = size <= 5000 ? 40 : 1; // more than both sides can hold would wait for a reader
+      for (uint32_t i = 0; i < count; ++i) EXPECT_TRUE((co_await client->send(numbered(i, size))).has_value());
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto r = co_await client->recv(back);
+        CO_ASSERT(r && *r);
+        EXPECT_EQ(back, numbered(i, size)) << size;
+      }
+    }
+    EXPECT_TRUE((co_await client->close()).has_value());
+    const auto kept = back;
+    const auto end = co_await client->recv(back);
+    CO_ASSERT(end);
+    EXPECT_FALSE(*end);
+    EXPECT_EQ(back, kept);
+    client->abort();
+    EXPECT_FALSE((co_await client->recv(back)).value_or(false));
+  });
+}
+
 // Something between client and server that counts what goes through it.
 Task<void> relay(UdpSocket &s, SocketAddr server, int &count, bool &stop) {
   ++g_echoes;

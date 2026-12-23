@@ -68,6 +68,12 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 300 -j2
+      # More of them at once than there are processors: threads then stop in places where they seldom do.
+      # How exact timers are cannot be measured that way.
+      - name: Test again, five times and overloaded
+        env:
+          GTEST_FILTER: "-*TimersAreExact*"
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j12 --repeat until-fail:5
       - name: The examples in the documentation compile
         run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
       - name: Install it and use it, static and shared

@@ -69,10 +69,11 @@ void rudp_echo(const char *name, std::chrono::nanoseconds busy) {
   std::latch ended(1);
   server.dispatcher.spawn([](RudpListener &l, std::latch &done) -> Task<void> {
     if (auto s = co_await l.accept()) {
+      RudpSocket::Message m;
       for (;;) {
-        const auto m = co_await s->recv();
-        if (!m || !*m) break;
-        (void)co_await s->send(**m);
+        const auto got = co_await s->recv(m);
+        if (!got || !*got) break;
+        (void)co_await s->send(m);
       }
       (void)co_await s->close();
     }
@@ -83,13 +84,14 @@ void rudp_echo(const char *name, std::chrono::nanoseconds busy) {
     auto s = co_await RudpSocket::connect(peer);
     if (!s) co_return;
     const std::array<std::byte, kSize> message{};
+    RudpSocket::Message answer;
     std::vector<uint64_t> ns;
     ns.reserve(kRounds);
     const uint64_t before = g_allocations;
     for (size_t i = 0; i < kRounds; ++i) {
       const uint64_t t = bench::now_ns();
       (void)co_await s->send(message);
-      (void)co_await s->recv();
+      (void)co_await s->recv(answer);
       ns.push_back(bench::now_ns() - t);
     }
     report(n, ns, g_allocations - before);

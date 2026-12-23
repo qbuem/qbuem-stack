@@ -8,6 +8,8 @@
 // the Request and Response objects belong to an Exchange, which a connection borrows from its
 // thread while there is something to do: an idle connection costs its coroutine and a timer.
 
+#include "fields.hpp"
+
 #include <qbuem/qbuem_stack.hpp>
 
 #include <qbuem/core/awaiters.hpp>
@@ -18,7 +20,6 @@
 #include <arpa/inet.h>
 #include <array>
 #include <cerrno>
-#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -43,6 +44,8 @@
 #endif
 
 namespace qbuem {
+
+using namespace http_fields;
 
 namespace {
 
@@ -165,68 +168,6 @@ struct Upload {
   bool failed = false;        ///< No more will come: a wrong body, a broken connection or a timeout.
   std::unique_ptr<char[]> buffer; // NOLINT(modernize-avoid-c-arrays)
 };
-
-// `Range: bytes=...` with one range (RFC 9110 §14). Several, or nonsense, mean the whole body.
-struct ByteRange {
-  enum class Kind : uint8_t { None, Part, Unsatisfiable } kind = Kind::None;
-  uint64_t first = 0;
-  uint64_t size = 0;
-};
-
-ByteRange parse_range(std::string_view header, uint64_t total) noexcept {
-  if (header.size() < 6 || !ascii_iequals(header.substr(0, 6), "bytes=")) return {};
-  const std::string_view spec = trim_ows(header.substr(6));
-  const size_t dash = spec.find('-');
-  if (dash == std::string_view::npos) return {};
-  const auto number = [](std::string_view s) -> std::optional<uint64_t> {
-    uint64_t n = 0;
-    const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
-    if (s.empty() || end != s.data() + s.size() || ec != std::errc{}) return std::nullopt;
-    return n;
-  };
-  const std::string_view from = spec.substr(0, dash);
-  const std::string_view to = spec.substr(dash + 1);
-  if (from.empty()) { // the last n bytes
-    const auto n = number(to);
-    if (!n) return {};
-    if (*n == 0 || total == 0) return {.kind = ByteRange::Kind::Unsatisfiable};
-    const uint64_t size = std::min(*n, total);
-    return {.kind = ByteRange::Kind::Part, .first = total - size, .size = size};
-  }
-  const auto first = number(from);
-  const auto last = to.empty() ? std::optional<uint64_t>(std::numeric_limits<uint64_t>::max()) : number(to);
-  if (!first || !last || *last < *first) return {};
-  if (*first >= total) return {.kind = ByteRange::Kind::Unsatisfiable};
-  return {.kind = ByteRange::Kind::Part, .first = *first, .size = std::min(*last, total - 1) - *first + 1};
-}
-
-// If-None-Match (RFC 9110 §13.1.2): a list, compared without regard to weakness.
-bool etag_matches(std::string_view list, std::string_view etag) noexcept {
-  const auto strip = [](std::string_view s) { return s.starts_with("W/") ? s.substr(2) : s; };
-  etag = strip(etag);
-  while (!list.empty()) {
-    const size_t comma = std::min(list.find(','), list.size());
-    const std::string_view one = trim_ows(list.substr(0, comma));
-    if (one == "*" || strip(one) == etag) return true;
-    list.remove_prefix(std::min(comma + 1, list.size()));
-  }
-  return false;
-}
-
-bool climbs_out(std::string_view path) noexcept {
-  if (path.find("..") == std::string_view::npos && path.find('%') == std::string_view::npos) return false;
-  if (path.find("/../") != std::string_view::npos || path.ends_with("/..")) return true;
-  // Percent-encoded dots, alone or next to a plain one.
-  for (size_t at = path.find("%2"); at != std::string_view::npos; at = path.find("%2", at + 1)) {
-    const std::string_view rest = path.substr(at + 2);
-    if (rest.empty() || (rest[0] != 'e' && rest[0] != 'E')) continue;
-    const std::string_view after = rest.substr(1);
-    if (after.starts_with('.') || (at > 0 && path[at - 1] == '.') || after.starts_with("%2e") ||
-        after.starts_with("%2E"))
-      return true;
-  }
-  return false;
-}
 
 /// Turn the exception being handled into a 500. Call from a catch block only.
 void fail_response(Response &res, const char *where) {
@@ -373,10 +314,10 @@ struct App::Worker {
   /// Everything that may suspend, begun. Nothing is thrown.
   Step<void> run_all(const HandlerVariant *handler, Message &x);
   Step<void> run_handler(const HandlerVariant *handler, Message &x);
-  Task<void> finish_handler(Task<void> handler, Message &x);
+  Task<void> finish_handler(Step<void> handler, Message &x);
   /// run_all(). True if there is an answer, false if `x.ahead` has to be awaited for it.
   bool run_ahead(const HandlerVariant *handler, Message &x);
-  static Task<void> start_handler(const HandlerVariant &handler, Message &x);
+  static Step<void> start_handler(const HandlerVariant &handler, Message &x);
   void handler_failed(Message &x) const;
   void no_handler(Message &x) const;
   void run_sync_handler(const Handler &handler, Message &x);
@@ -1090,6 +1031,7 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
   std::coroutine_handle<> writer;
   std::atomic<bool> gone = false;   // the stream is closed
   bool streaming = false;           // the handler reads the body itself
+  bool waiting = false;             // in Http2::to_start
   bool running = false;             // in a coroutine
   bool answered = false;            // the rest of the request is of no interest
   int64_t read_by = 0;
@@ -1124,6 +1066,7 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
   Task<std::string_view> read_later();
   std::string_view take_part();
   [[nodiscard]] bool is_complete() const noexcept override { return stream->complete && body.empty(); }
+  [[nodiscard]] bool has_arrived() const noexcept override;
   Step<bool> send(Part p) override;
   [[nodiscard]] bool is_open() const noexcept override { return !gone.load(std::memory_order_acquire); }
   Task<bool> send_elsewhere(Part p);
@@ -1173,6 +1116,7 @@ struct App::Worker::Http2 final : Http2Events {
   int64_t stuck_since = 0;
   uint64_t sent_at_tick = 0;
   std::coroutine_handle<> waiter; // the coroutine of the connection, in WaitUntil
+  std::vector<Call *> to_start;   // their handlers read the body; nullptr if the stream was closed first
 
   // ── The connection's coroutine ─────────────────────────────────────────────
 
@@ -1206,6 +1150,13 @@ struct App::Worker::Http2 final : Http2Events {
     if (std::exchange(asleep, false)) c.start_timer(period);
     const bool outer = std::exchange(busy, true);
     const bool ok = session.receive({reinterpret_cast<const uint8_t *>(input.data()), input.size()});
+    // Not at once with the header: often the body is right behind it, and then nobody has to wait for it.
+    for (size_t i = 0; ok && i < to_start.size(); ++i)
+      if (Call *const call = std::exchange(to_start[i], nullptr)) {
+        call->waiting = false;
+        run(*call);
+      }
+    if (ok) to_start.clear();
     busy = outer;
     in.consume(input.size());
     if (session.stream_count() == 0) idle_since = coarse_ms();
@@ -1354,7 +1305,9 @@ struct App::Worker::Http2 final : Http2Events {
     if (call.streaming) {
       req.set_stream(&call);
       if (!s.complete && ascii_iequals(req.header("Expect"), "100-continue")) session.send_continue(s);
-      return run(call);
+      to_start.push_back(&call);
+      call.waiting = true;
+      return;
     }
     if (s.complete) return run(call);
     if (s.content_length > 0 && static_cast<uint64_t>(s.content_length) > w.app.max_body_size_) return refuse(call, 413);
@@ -1407,6 +1360,7 @@ struct App::Worker::Http2 final : Http2Events {
   }
 
   void release(Call &call) {
+    if (std::exchange(call.waiting, false)) std::ranges::replace(to_start, &call, static_cast<Call *>(nullptr));
     buffered -= call.body.size();
     call.stream->user = nullptr;
     session.release(*call.stream);
@@ -1533,6 +1487,8 @@ struct App::Worker::Http2 final : Http2Events {
     return out;
   }
 };
+
+bool App::Worker::Call::has_arrived() const noexcept { return Reactor::current() == link->w.reactor && stream->complete; }
 
 Step<std::string_view> App::Worker::Call::read() {
   if (Reactor::current() != link->w.reactor || !WaitToRead{this}.await_ready()) return read_later();
@@ -1704,7 +1660,7 @@ bool App::Worker::run_ahead(const HandlerVariant *handler, Message &x) {
   return false;
 }
 
-Task<void> App::Worker::start_handler(const HandlerVariant &handler, Message &x) {
+Step<void> App::Worker::start_handler(const HandlerVariant &handler, Message &x) {
   const auto *stream = std::get_if<StreamHandler>(&handler);
   return (stream != nullptr ? stream->run : std::get<AsyncHandler>(handler))(x.req, x.res);
 }
@@ -1759,7 +1715,7 @@ Step<void> App::Worker::run_handler(const HandlerVariant *handler, Message &x) {
   return {};
 }
 
-Task<void> App::Worker::finish_handler(Task<void> handler, Message &x) {
+Task<void> App::Worker::finish_handler(Step<void> handler, Message &x) {
   try {
     co_await handler;
   } catch (...) {

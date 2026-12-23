@@ -3,6 +3,7 @@
  * @brief Whatever wraps something that seldom waits: at once and without memory if it does not have
  *        to wait, and right if it has to, also when it goes on in another thread, fails or throws.
  */
+#include "elsewhere.hpp"
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/db/connection_pool.hpp>
@@ -52,7 +53,7 @@ namespace {
 struct InAnotherThread {
   bool await_ready() const noexcept { return false; }
   void await_suspend(std::coroutine_handle<> h) const {
-    std::thread([h] { h.resume(); }).detach();
+    resume_in_another_thread(h);
   }
   void await_resume() const noexcept {}
 };

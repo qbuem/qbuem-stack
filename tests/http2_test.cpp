@@ -5,6 +5,7 @@
  * What a client may do wrong is covered by h2spec and by the fuzz target as well.
  */
 
+#include "elsewhere.hpp"
 #include "http2_client.hpp"
 
 #include <atomic>
@@ -410,7 +411,7 @@ namespace {
 struct InAnotherThread {
   bool await_ready() const noexcept { return false; }
   void await_suspend(std::coroutine_handle<> h) const {
-    std::thread([h] { h.resume(); }).detach();
+    resume_in_another_thread(h);
   }
   void await_resume() const noexcept {}
 };
@@ -460,6 +461,15 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kWanderi
     {"tbtbt", "b"}, {"cfc", "cc"}, {"tcfcft", "cc"}, {"cftcfhc", "ccc"}, {"cfcftcfcf", "cccc"}}};
 } // namespace
 
+// Handlers of streams that were taken back count until they end. With too many of them the server refuses.
+Answer ask_until_served(Client &c, const Fields &request) {
+  for (int i = 0;; ++i) {
+    Answer a = c.ask(request);
+    if (a.reset != code(Http2Error::RefusedStream) || i == 5000) return a;
+    std::this_thread::sleep_for(1ms);
+  }
+}
+
 TEST_P(Http2Server, HandlersMayEndInAnyThread) {
   add_wanderer(app);
   Client c(run());
@@ -476,7 +486,7 @@ TEST_P(Http2Server, HandlersMayEndInAnyThread) {
   for (int i = 0; i < 200; ++i) {
     const uint32_t id = c.send(get("/wander?how=" + std::string(kWanderings[static_cast<size_t>(i) % 12].first)));
     c.put(frame(kReset, 0, id, u32(8)));
-    if (i % 20 == 0) EXPECT_EQ(c.ask(get("/hello")).body, "hi");
+    if (i % 20 == 0) EXPECT_EQ(ask_until_served(c, get("/hello")).body, "hi");
   }
 }
 
@@ -497,7 +507,7 @@ TEST_P(Http2Server, HandlersAndMiddlewaresMayEndInAnyThread) {
   for (int i = 0; i < 200; ++i) {
     const uint32_t id = c.send(get("/wander?how=" + std::string(kWanderings[static_cast<size_t>(i) % 12].first)));
     c.put(frame(kReset, 0, id, u32(8)));
-    if (i % 20 == 0) EXPECT_EQ(c.ask(get("/hello")).body, "hi");
+    if (i % 20 == 0) EXPECT_EQ(ask_until_served(c, get("/hello")).body, "hi");
   }
 }
 

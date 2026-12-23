@@ -156,6 +156,7 @@ greeter.unary<HelloRequest, HelloReply>("SayHello",
     });
 ```
 
+A method that never waits needs no coroutine: return the `grpc::Outcome` itself, which saves memory for each call.
 Also `server_stream`, `client_stream` and `bidi`. Classes made by `protoc` work as they are; for other types
 write a `grpc::Codec`. There is no gRPC client, no reflection, and no compression of messages.
 

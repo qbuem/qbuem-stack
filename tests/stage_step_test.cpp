@@ -1,6 +1,7 @@
 // Functions that finish at once do without a coroutine, and wait like before if they have to:
 // push() of pipelines, publish(), streams, sagas, idempotency, checkpoints, groups, scatter/gather.
 
+#include "elsewhere.hpp"
 #include <gtest/gtest.h>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -52,7 +53,7 @@ protected:
 struct InAnotherThread {
   bool await_ready() const noexcept { return false; }
   void await_suspend(std::coroutine_handle<> h) const {
-    std::thread([h] { h.resume(); }).detach();
+    resume_in_another_thread(h);
   }
   void await_resume() const noexcept {}
 };

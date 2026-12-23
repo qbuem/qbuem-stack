@@ -628,6 +628,20 @@ public:
     }(endpoint_, connection_);
   }
 
+  /**
+   * @brief Receive a message into @p message, whose memory is then used for messages to come.
+   *
+   * Nothing is copied, and in a loop with the same `message` no memory is taken for small ones.
+   * @returns false if the other side has closed the connection, after all it has sent.
+   */
+  [[nodiscard]] Step<Result<bool>> recv(Message &message) {
+    if (can_receive(*connection_)) return receive_into(*endpoint_, *connection_, message);
+    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c, Message &m) -> Task<Result<bool>> {
+      while (!can_receive(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_receive);
+      co_return receive_into(*e, *c, m);
+    }(endpoint_, connection_, message);
+  }
+
   /** @brief Wait until everything that was sent has arrived. */
   [[nodiscard]] Step<Result<void>> flush() {
     if (is_flushed(*connection_)) return flushed(*connection_);
@@ -680,13 +694,19 @@ private:
     return {};
   }
   static Result<std::optional<Message>> receive_now(rudp::Endpoint &e, rudp::Connection &c) {
+    Message m;
+    const auto r = receive_into(e, c, m);
+    if (!r) return std::unexpected(r.error());
+    return *r ? std::optional<Message>(std::move(m)) : std::nullopt;
+  }
+  static Result<bool> receive_into(rudp::Endpoint &e, rudp::Connection &c, Message &m) {
     if (c.link.front() == nullptr) {
-      if (c.link.peer_closed() && !c.aborted) return std::optional<Message>{};
+      if (c.link.peer_closed() && !c.aborted) return false;
       return std::unexpected(reason(c));
     }
-    Message m = c.link.take_front();
+    c.link.take_front(m);
     if (c.link.has_news()) e.update(c); // there is room again
-    return std::optional<Message>(std::move(m));
+    return true;
   }
   static Result<void> flushed(const rudp::Connection &c) {
     if (over(c)) return std::unexpected(reason(c));

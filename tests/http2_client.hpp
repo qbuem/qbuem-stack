@@ -143,6 +143,11 @@ public:
       s.remove_prefix(static_cast<size_t>(n));
     }
   }
+  /// The header of a request whose body follows, not sent.
+  std::string request(const Fields &f, uint32_t &id) {
+    id = std::exchange(next_, next_ + 2);
+    return frame(kHeaders, kEndHeaders, id, block(f));
+  }
   uint32_t send(const Fields &f, bool end = true) {
     const uint32_t id = std::exchange(next_, next_ + 2);
     put(frame(kHeaders, kEndHeaders | (end ? kEnd : 0), id, block(f)));

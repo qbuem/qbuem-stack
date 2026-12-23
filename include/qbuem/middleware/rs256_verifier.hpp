@@ -146,8 +146,7 @@ public:
       if (!k.key.verify_sha256(crypto::detail::bytes(parts->signing_input),
                                std::span(signature).first(*length)))
         continue;
-      const auto payload = crypto::base64url_decode(parts->payload);
-      return payload ? claims(*payload) : std::nullopt;
+      return crypto::detail::with_base64url(parts->payload, [this](std::string_view json) { return claims(json); });
     }
     return std::nullopt;
   }

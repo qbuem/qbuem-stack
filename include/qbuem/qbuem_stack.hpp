@@ -235,8 +235,9 @@ public:
    *
    * Features:
    *   - MIME type auto-detection from file extension
-   *   - Weak ETag (size + mtime) + Last-Modified headers → 304 support
-   *   - Path traversal prevention (/../, %2e%2e, …)
+   *   - Strong ETag (size, time of the last change, inode) and Last-Modified → 304
+   *   - Names are decoded: /static/my%20file.txt is "my file.txt"
+   *   - Paths with a part "..", in any spelling, are refused. Symbolic links are followed.
    *
    * Example:
    *   app.serve_static("/static", "./public");

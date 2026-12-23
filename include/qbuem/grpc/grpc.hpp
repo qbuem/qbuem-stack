@@ -41,6 +41,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace qbuem::grpc {
@@ -193,18 +194,26 @@ public:
   /// Add a message to what is sent next.
   template <typename T>
   bool put(const T &message) {
-    out_.assign(kPrefix, '\0');
-    if (!Codec<T>::encode(message, out_)) {
+    static thread_local std::string spare;
+    struct Buffer { // comes back, unless it has become too large to keep
+      std::string bytes = std::exchange(spare, {});
+      ~Buffer() {
+        if (bytes.capacity() <= size_t{64} * 1024) spare = std::move(bytes);
+      }
+    } buffer;
+    std::string &out = buffer.bytes;
+    out.assign(kPrefix, '\0');
+    if (!Codec<T>::encode(message, out)) {
       (void)fail(Code::Internal, "message cannot be encoded");
       return false;
     }
-    const size_t size = out_.size() - kPrefix;
+    const size_t size = out.size() - kPrefix;
     if (size > limits_.max_message) {
       (void)fail(Code::ResourceExhausted, "message is too large");
       return false;
     }
-    for (size_t i = 0; i < 4; ++i) out_[1 + i] = static_cast<char>(size >> (24 - 8 * i));
-    res_.chunk(out_);
+    for (size_t i = 0; i < 4; ++i) out[1 + i] = static_cast<char>(size >> (24 - 8 * i));
+    res_.chunk(out);
     return true;
   }
 
@@ -311,7 +320,6 @@ private:
   Status error_;
   std::string_view part_;
   std::string partial_;
-  std::string out_;
 };
 
 /// The messages of the client, for methods that take a stream.
@@ -350,7 +358,9 @@ public:
   Service(App &app, std::string_view name, const Limits &limits = {})
       : app_(app), prefix_("/" + std::string(name) + "/"), limits_(limits) {}
 
-  /// `Task<Outcome<Res>>(const Req &, Call &)`
+  // The methods below return a Task, as coroutines do, or a Step, or just the result if they never wait.
+
+  /// `Task<Outcome<Res>>(const Req &, Call &)`. With one that never waits a call takes no memory of its own.
   template <typename Req, typename Res, typename Fn>
   Service &unary(std::string_view method, Fn fn) {
     return add<Req, Res, false, false>(method, std::move(fn));
@@ -382,19 +392,44 @@ private:
     return *this;
   }
 
-  /// All of a call in one coroutine, besides the method.
   template <typename Req, typename Res, bool kManyIn, bool kManyOut, typename Fn>
-  static Task<void> serve(const Fn &fn, const Request &req, Response &res, const Limits &limits) {
-    if (!req.header("Content-Type").starts_with("application/grpc") ||
-        req.header("Content-Type").starts_with("application/grpc-web")) {
+  static Step<void> serve(const Fn &fn, const Request &req, Response &res, const Limits &limits) {
+    const std::string_view type = req.header("Content-Type");
+    if (!type.starts_with("application/grpc") || type.starts_with("application/grpc-web")) {
       res.status(415).body("Unsupported Media Type");
-      co_return;
+      return {};
     }
     if (res.is_framed()) { // HTTP/1 clients cannot be relied on to see the trailers
       res.status(505).body("gRPC needs HTTP/2");
-      co_return;
+      return {};
     }
     res.header("Content-Type", "application/grpc").header("grpc-accept-encoding", "identity");
+    if constexpr (!kManyIn && !kManyOut) {
+      if constexpr (std::is_same_v<std::invoke_result_t<const Fn &, const Req &, Call &>, Outcome<Res>>) {
+        if (req.has_arrived()) { // so nothing waits from here to the end
+          Call call(req, res, limits);
+          Status status;
+          try {
+            const std::optional<Req> message = call.decode<Req>(call.read_bytes().await_resume());
+            status = only(call, message.has_value(), message && call.error().ok() && call.read_bytes().await_resume());
+            if (status.ok()) {
+              Outcome<Res> result = fn(*message, call);
+              status = give(call, result);
+            }
+          } catch (...) {
+            status = failed(req);
+          }
+          call.finish(std::move(status));
+          return {};
+        }
+      }
+    }
+    return wait<Req, Res, kManyIn, kManyOut>(fn, req, res, limits);
+  }
+
+  /// All of a call in one coroutine, besides the method.
+  template <typename Req, typename Res, bool kManyIn, bool kManyOut, typename Fn>
+  static Task<void> wait(const Fn &fn, const Request &req, Response &res, const Limits &limits) {
     Call call(req, res, limits);
     Status status;
     try {
@@ -402,33 +437,48 @@ private:
         Reader<Req> reader(call);
         if constexpr (kManyOut) {
           Writer<Res> writer(call);
-          status = co_await fn(reader, writer);
+          status = co_await Step<Status>(fn(reader, writer));
         } else {
-          Outcome<Res> result = co_await fn(reader);
+          Outcome<Res> result = co_await Step<Outcome<Res>>(fn(reader));
           status = give(call, result);
         }
       } else {
         const std::optional<Req> message = call.decode<Req>(co_await call.read_bytes());
-        const bool too_many = message && call.error().ok() && (co_await call.read_bytes());
-        if (too_many) {
-          status = Status(Code::Internal, "more than one request message");
-        } else if (!message || !call.error().ok()) {
-          status = call.error().ok() ? Status(Code::Internal, "no request message") : call.error();
-        } else if constexpr (kManyOut) {
-          Writer<Res> writer(call);
-          status = co_await fn(*message, writer);
-        } else {
-          Outcome<Res> result = co_await fn(*message, call);
-          status = give(call, result);
+        const bool more = message && call.error().ok() && (co_await call.read_bytes());
+        status = only(call, message.has_value(), more);
+        if (status.ok()) {
+          if constexpr (kManyOut) {
+            Writer<Res> writer(call);
+            status = co_await Step<Status>(fn(*message, writer));
+          } else {
+            Outcome<Res> result = co_await Step<Outcome<Res>>(fn(*message, call));
+            status = give(call, result);
+          }
         }
       }
-    } catch (const std::exception &e) {
-      std::cerr << "[ERROR] " << req.path() << ": " << e.what() << "\n";
-      status = Status(Code::Unknown, "the method has failed"); // no more: it may be confidential
     } catch (...) {
-      status = Status(Code::Unknown, "the method has failed");
+      status = failed(req);
     }
     call.finish(std::move(status));
+  }
+
+  /// There has to be one message.
+  static Status only(const Call &call, bool one, bool more) {
+    if (more) return {Code::Internal, "more than one request message"};
+    if (!call.error().ok()) return call.error();
+    return one ? Status() : Status(Code::Internal, "no request message");
+  }
+
+  /// To be called where the exception is caught.
+  static Status failed(const Request &req) {
+    try {
+      throw;
+    } catch (const std::exception &e) {
+      std::cerr << "[ERROR] " << req.path() << ": " << e.what() << "\n";
+    } catch (...) {
+      std::cerr << "[ERROR] " << req.path() << ": unknown exception\n";
+    }
+    return {Code::Unknown, "the method has failed"}; // no more: it may be confidential
   }
 
   template <typename Res>

@@ -91,6 +91,11 @@ Step<int> cached(int key, std::unordered_map<int, int> &cache) {
 }
 ```
 
+If you write an awaiter of your own whose coroutine another thread resumes: from that moment the coroutine, and the
+awaiter in it, may be gone, so `await_suspend()` must not touch them any more. With Clang 18 that goes for its local
+variables, too, if the awaiter has no members and is awaited in a loop: they are kept in the coroutine. Mark such an
+`await_suspend()` with `[[gnu::noinline]]`. GCC 14, Apple clang 21 and Clang 23 do not need it.
+
 ## Several things at once
 
 ```cpp

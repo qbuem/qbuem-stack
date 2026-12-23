@@ -98,6 +98,18 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   `FetchClient` 19.1 → 16.8 µs, 21 → 18 allocations; looking up "localhost" 12.4 → 0.17 µs.
 - `OtlpHttpExporter` keeps the memory of its queue. Handing over a span, macOS, medians of three runs: p99 1.7 → 0.17 µs,
   p99.9 18 → 4.6 µs.
+- `RudpSocket::recv(message)` receives into a message of yours and uses its memory again: 4 → 2 allocations for a message there
+  and one back.
+- Handlers that read the body themselves, `App::stream()` and gRPC, start when everything that has arrived was read, not
+  right after the header: with HTTP/2 the body is often there by then, and nobody waits for it. `AsyncHandler` returns a
+  `Step<void>`; coroutines that return `Task<void>` work as before. gRPC methods may return a `Step` or just the result.
+  A unary call, Linux, client and server on one CPU, medians of three runs: 4.4 → 4.0 µs, 9 → 4 allocations, 2 with a
+  method that is no coroutine.
+- Tokens are decoded on the stack: `verify_jwt_hs256()` 365 → 185 ns, 2 → 1 allocations; `bearer_auth()` with HS256
+  880 → 700 ns, 3 → 1; RS256 3 → 1 (Linux).
+- Paths with a part ".." are refused in all spellings. "/files/..%2fsecret" was let through: a handler that decoded a
+  parameter and used it as the name of a file could be led out of its directory.
+- `serve_static()` decodes names, so files with spaces or letters beyond ASCII are found.
 - `IIdempotencyStore::try_set_if_absent()` is gone: `set_if_absent()` can answer at once itself.
 - Fixed: with io_uring, a socket whose callback had been registered again from within a callback could stay open after
   `close()`: the other side never learned of the end. The kernel refuses to end a poll while something happens to its file,

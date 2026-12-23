@@ -122,6 +122,8 @@ public:
 
   virtual Step<std::string_view> read() = 0;
   [[nodiscard]] virtual bool is_complete() const noexcept = 0;
+  /// Whether read() will not wait from here on. May say no if it does not know.
+  [[nodiscard]] virtual bool has_arrived() const noexcept { return is_complete(); }
 };
 
 /**
@@ -162,6 +164,9 @@ public:
 
   /** @brief After `read()` gave nothing: whether that was the end, and not a broken connection. */
   [[nodiscard]] bool is_complete() const noexcept { return stream_ == nullptr || stream_->is_complete(); }
+
+  /** @brief All of the body is there: `read()` will not wait any more. */
+  [[nodiscard]] bool has_arrived() const noexcept { return stream_ == nullptr || stream_->has_arrived(); }
 
   /**
    * Return the client IP address as seen by the server's accept() call.

@@ -192,6 +192,7 @@ void web() {
   });
   grpc::Service service(app, "bench.Echo");
   service.unary<std::string, std::string>("Say", [](const std::string &m, grpc::Call &) -> Task<grpc::Outcome<std::string>> { co_return m; });
+  service.unary<std::string, std::string>("Now", [](const std::string &m, grpc::Call &) -> grpc::Outcome<std::string> { return m; });
   // It has one worker. A thread hands its CPUs down to those it starts.
   std::thread server([&] {
     take_next_cpu();
@@ -204,8 +205,9 @@ void web() {
     take_next_cpu();
     http2("HTTP/2, a function", app.port(), fields("GET", "/hello", ""), "");
     http2("HTTP/2, a coroutine", app.port(), fields("GET", "/later", ""), "");
-    http2("gRPC, unary, 64 bytes", app.port(), fields("POST", "/bench.Echo/Say", "application/grpc"),
-          std::string("\0\0\0\0\x40", 5) + std::string(64, 'x'));
+    const std::string message = std::string("\0\0\0\0\x40", 5) + std::string(64, 'x');
+    http2("gRPC, unary, 64 bytes", app.port(), fields("POST", "/bench.Echo/Say", "application/grpc"), message);
+    http2("gRPC, the same from a function", app.port(), fields("POST", "/bench.Echo/Now", "application/grpc"), message);
   }).join();
   {
     (void)next_cpu(); // that of the server

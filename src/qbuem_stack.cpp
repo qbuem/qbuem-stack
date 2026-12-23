@@ -1,3 +1,5 @@
+#include "http/fields.hpp"
+
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/core/async_logger.hpp>
 #include <qbuem/core/thread.hpp>
@@ -56,12 +58,20 @@ void App::serve_static(std::string_view url_prefix, std::string_view root_dir) {
         while (rel.starts_with('/')) rel.remove_prefix(1);
         if (rel.empty()) rel = "index.html";
         // The server has refused paths that climb out before; this does not rely on it.
-        if (("/" + std::string(rel) + "/").find("/../") != std::string::npos) {
+        if (http_fields::climbs_out(rel)) {
           res.status(400).body("Bad Request");
           return;
         }
-        const std::string fs_path = root + "/" + std::string(rel);
-        middleware::serve_file(fs_path, res);
+        std::string path;
+        path.reserve(root.size() + 1 + rel.size());
+        path.append(root) += '/';
+        for (size_t i = 0; i < rel.size(); ++i) { // not url_decode(): '+' is a character like others here
+          const int high = rel[i] == '%' && i + 2 < rel.size() ? detail::hex_digit(rel[i + 1]) : -1;
+          const int low = high >= 0 ? detail::hex_digit(rel[i + 2]) : -1;
+          if (low >= 0) i += 2;
+          path += low >= 0 ? static_cast<char>(high * 16 + low) : rel[i];
+        }
+        middleware::serve_file(path, res);
       }));
 }
 

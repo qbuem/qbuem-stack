@@ -192,6 +192,13 @@ public:
     pop();
     return m;
   }
+  /** @brief The same into @p m, whose memory is used for what arrives later. */
+  void take_front(std::vector<std::byte> &m) {
+    m.swap(ready_.front().bytes);
+    if (auto &old = ready_.front().bytes; old.capacity() != 0 && old.capacity() <= 2 * config_.max_payload && spare_in_.size() < kSpare)
+      spare_in_.push_back(std::move(old));
+    pop();
+  }
   /** @brief Whether `pop()` has made room that the other side waits for: send that at once. */
   [[nodiscard]] bool has_news() const noexcept { return room_due_; }
   /** @brief The other side has closed, and everything it sent has been delivered to `front()`. */
@@ -358,6 +365,10 @@ private:
     s.here = true;
     s.delivered = false;
     s.flags = h.flags;
+    if (s.payload.capacity() == 0 && !spare_in_.empty()) {
+      s.payload = std::move(spare_in_.back());
+      spare_in_.pop_back();
+    }
     s.payload.assign(payload.begin(), payload.end());
     ++ahead_;
     if (ahead != 0) {
@@ -528,6 +539,7 @@ private:
   bool closing_ = false;
 
   std::vector<In> in_;
+  std::vector<std::vector<std::byte>> spare_in_; ///< Memory for segments, from messages that were read.
   uint32_t next_in_ = kFirstSeq; ///< The first segment that is missing.
   uint32_t limit_ = 0;   ///< The other side may send up to here.
   size_t ahead_ = 0;     ///< Segments in `in_`.

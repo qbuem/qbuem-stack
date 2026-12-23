@@ -58,6 +58,22 @@ protected:
           call.add_trailer("x-end", "1");
           co_return Number{n.value * 2};
         })
+        .unary<Number, Number>("DoubleNow", [this](const Number &n, grpc::Call &call) -> Outcome<Number> {
+          ++calls;
+          if (n.value < 0) return std::unexpected(Status(Code::InvalidArgument, "negative"));
+          if (n.value == 13) throw std::runtime_error("secret");
+          if (n.value == 14) return std::unexpected(Status{});
+          if (n.value == 99) std::this_thread::sleep_for(60ms);
+          call.add_metadata("x-seen", call.metadata("x-sent"));
+          return Number{n.value * 2};
+        })
+        .server_stream<Number, Number>("First", [](const Number &n, grpc::Writer<Number> &out) -> Step<Status> {
+          if (n.value == 0) return Status(Code::NotFound);
+          return [](Number first, grpc::Writer<Number> &to) -> Task<Status> {
+            (void)co_await to.write(first);
+            co_return Status{};
+          }(n, out);
+        })
         .server_stream<Number, Number>("Count", [](const Number &n, grpc::Writer<Number> &out) -> Task<Status> {
           for (int i = 1; i <= n.value; ++i)
             if (!co_await out.write(Number{i})) co_return Status(Code::Cancelled);
@@ -104,6 +120,7 @@ protected:
   }
 
   std::atomic<int> cancelled{0};
+  std::atomic<int> calls{0};
   App app;
   std::thread thread;
 };
@@ -137,6 +154,49 @@ TEST_P(Grpc, BadMessages) {
   Client c(app.port());
   EXPECT_EQ(result(c.wait(c.send(head("Double")))), "13 no request message|");
   EXPECT_EQ(c.ask(get("/test.Maths/Double", "POST"), "{}")[":status"], "415");
+}
+
+// The same, whether the method can wait or not, and whether its message comes at once or in pieces.
+TEST_P(Grpc, MethodsThatNeverWait) {
+  Client c(app.port());
+  const Answer a = c.ask(head("DoubleNow", {{"x-sent", "me"}}), message("21"));
+  EXPECT_EQ(result(a), "0 |" + message("42"));
+  EXPECT_EQ(a["x-seen"], "me");
+  EXPECT_EQ(call("DoubleNow", message("-1")), "3 negative|");
+  EXPECT_EQ(call("DoubleNow", message("13")), "2 the method has failed|");
+  EXPECT_EQ(call("DoubleNow", message("14")), "2 the method has failed|");
+  EXPECT_EQ(call("DoubleNow", message("33333")), "13 message cannot be encoded|");
+  EXPECT_EQ(call("DoubleNow", message("99"), {{"grpc-timeout", "20m"}}), "4 the method took too long|");
+  const int before = calls;
+  EXPECT_EQ(call("DoubleNow", message("x")), "13 message cannot be decoded|");
+  EXPECT_EQ(call("DoubleNow", message("1") + message("2")), "13 more than one request message|");
+  EXPECT_EQ(call("DoubleNow", "abc"), "13 the last message is incomplete|");
+  EXPECT_EQ(call("DoubleNow", message("1", 1)), "12 compressed messages are not supported|");
+  EXPECT_EQ(result(c.wait(c.send(head("DoubleNow")))), "13 no request message|");
+  EXPECT_EQ(calls, before);
+
+  const std::string body = message("1234");
+  for (size_t at = 0; at <= body.size(); ++at) {
+    const uint32_t id = c.send(head("DoubleNow"), false);
+    c.put(frame(kData, 0, id, std::string_view(body).substr(0, at)));
+    std::this_thread::sleep_for(1ms);
+    c.put(frame(kData, kEnd, id, std::string_view(body).substr(at)));
+    EXPECT_EQ(result(c.wait(id)), "0 |" + message("2468")) << at;
+  }
+  EXPECT_EQ(call("First", message("5")), "0 |" + message("5"));
+  EXPECT_EQ(call("First", message("0")), "5 |");
+}
+
+// The stream is over before the method has begun.
+TEST_P(Grpc, TakenBackAtOnce) {
+  Client c(app.port());
+  for (int i = 0; i < 100; ++i) {
+    std::string all; // in one piece
+    uint32_t id = 0;
+    for (int k = 0; k < 10; ++k) all += c.request(head(k % 2 == 0 ? "DoubleNow" : "Echo"), id) + frame(kReset, 0, id, u32(8));
+    c.put(all);
+    ASSERT_EQ(result(c.ask(head("DoubleNow"), message("1"))), "0 |" + message("2"));
+  }
 }
 
 TEST_P(Grpc, Streams) {
