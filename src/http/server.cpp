@@ -83,11 +83,17 @@ public:
     if (begin_ == end_) begin_ = end_ = 0;
   }
 
+  void append(std::string_view s) {
+    reserve(s.size());
+    if (!s.empty()) std::memcpy(tail(), s.data(), s.size());
+    filled(s.size());
+  }
+
   /// Make room to read into. Moves the bytes: views into them end here.
-  void reserve() {
-    if (room() >= kFirstBuffer / 4) return;
+  void reserve(size_t wanted = kFirstBuffer / 4) {
+    if (room() >= wanted) return;
     const size_t used = end_ - begin_;
-    const size_t want = std::max(kFirstBuffer, used * 2);
+    const size_t want = std::max({kFirstBuffer, used * 2, used + wanted});
     if (want > capacity_) {
       auto larger = std::make_unique_for_overwrite<char[]>(want); // NOLINT(modernize-avoid-c-arrays)
       if (used != 0) std::memcpy(larger.get(), bytes_.get() + begin_, used);
@@ -139,12 +145,25 @@ struct FileBody {
 struct Message {
   Request req;
   Response res;
+  WsServer<> *ws = nullptr; ///< The request wants to become a WebSocket of this server.
+  bool accepted = false;    ///< The middlewares have let it.
 };
 
 struct Exchange : Message {
   InputBuffer in;
   std::string out;
   HttpParser parser;
+};
+
+/// The body of an HTTP/1 request whose handler reads it as it arrives.
+struct Upload {
+  static constexpr size_t kBuffer = 64 * 1024;
+
+  HttpBodyReader reader;
+  std::string_view rest;      ///< Received, but not looked at.
+  bool expects_100 = false;   ///< The client waits for a word before it sends.
+  bool failed = false;        ///< No more will come: a wrong body, a broken connection or a timeout.
+  std::unique_ptr<char[]> buffer; // NOLINT(modernize-avoid-c-arrays)
 };
 
 // `Range: bytes=...` with one range (RFC 9110 §14). Several, or nonsense, mean the whole body.
@@ -351,10 +370,11 @@ struct App::Worker {
   /// Middlewares and handler, as far as they cannot suspend. True if there is an answer, false if
   /// run_all() is needed.
   bool run_now(const HandlerVariant *handler, Message &x);
-  Task<void> run_all(const HandlerVariant &handler, Message &x);
-  Task<void> run_handler(const HandlerVariant &handler, Message &x);
+  Task<void> run_all(const HandlerVariant *handler, Message &x);
+  Task<void> run_handler(const HandlerVariant *handler, Message &x);
+  void no_handler(Message &x) const;
   void run_sync_handler(const Handler &handler, Message &x);
-  Task<bool> run_chain(size_t index, const HandlerVariant &handler, Message &x);
+  Task<bool> run_chain(size_t index, const HandlerVariant *handler, Message &x);
 
   struct Body {
     std::string_view text; ///< Nothing if it is a file.
@@ -376,8 +396,8 @@ private:
 
 // ─── A connection ────────────────────────────────────────────────────────────
 
-struct App::Worker::Connection : ResponseStream {
-  enum class Phase : uint8_t { Idle, Reading, Handling, Writing };
+struct App::Worker::Connection : ResponseStream, RequestStream {
+  enum class Phase : uint8_t { Idle, Reading, Handling, Body, Writing };
 
   Connection(Worker &worker, int socket) noexcept : w(worker), fd(socket), next(worker.connections) {
     if (next != nullptr) next->previous = this;
@@ -430,6 +450,7 @@ struct App::Worker::Connection : ResponseStream {
   Connection *previous = nullptr;
   std::unique_ptr<Exchange> x;
   Http2 *h2 = nullptr;
+  std::unique_ptr<Upload> upload;
 
 private:
   friend struct Http2;
@@ -452,6 +473,12 @@ private:
 
   /// What the next read asks for: a shorter one has emptied the socket.
   [[nodiscard]] size_t read_size() const noexcept { return x != nullptr ? x->in.room() : kFirstBuffer; }
+
+  struct ReadBodyOp {
+    char *to;
+    size_t room;
+    ssize_t operator()(int socket) const noexcept { return ::recv(socket, to, room, MSG_DONTWAIT); }
+  };
 
   /// Read and forget.
   struct DiscardOp {
@@ -492,6 +519,11 @@ private:
     }
     if (now < deadline) {
       start_timer(deadline - now + 1);
+      return;
+    }
+    if (phase == Phase::Body) { // the handler gets to know, and may still answer
+      upload->failed = true;
+      ::shutdown(fd, SHUT_RD);
       return;
     }
     if (phase == Phase::Reading && !refused) {
@@ -598,6 +630,39 @@ private:
     co_return r.value == 0;
   }
 
+  /// Request::read(), called by a handler that has not waited for the body.
+  Task<std::string_view> read() override {
+    if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+    Upload &u = *upload;
+    while (!u.failed) {
+      std::string_view part;
+      if (u.reader.next(u.rest, part) != 0) break;
+      if (!part.empty() || u.reader.is_complete()) co_return part;
+
+      if (std::exchange(u.expects_100, false) && u.rest.empty() && !x->res.is_streamed()) {
+        x->out += "HTTP/1.1 100 Continue\r\n\r\n";
+        bool ok = true;
+        if (!send_now({}, 0, ok)) ok = co_await send_rest(0);
+        if (!ok) break;
+      }
+      if (u.buffer == nullptr) u.buffer = std::make_unique_for_overwrite<char[]>(Upload::kBuffer); // NOLINT(modernize-avoid-c-arrays)
+      const size_t kept = u.rest.size(); // a line that is not complete
+      if (kept != 0) std::memmove(u.buffer.get(), u.rest.data(), kept);
+      u.rest = {u.buffer.get(), kept};
+      phase = Phase::Body;
+      set_deadline(w.app.timeouts_.idle);
+      const size_t room = Upload::kBuffer - kept;
+      const auto got = co_await StreamIo<EventType::Read, ReadBodyOp>(fd, ReadBodyOp{u.buffer.get() + kept, room}, room, io);
+      phase = Phase::Handling;
+      if (u.failed || !got || *got == 0) break;
+      u.rest = {u.buffer.get(), kept + *got};
+    }
+    u.failed = true;
+    co_return {};
+  }
+
+  [[nodiscard]] bool is_complete() const noexcept override { return upload == nullptr || upload->reader.is_complete(); }
+
   Task<bool> send_file(FileBody &file) {
     phase = Phase::Writing;
     sent_at_check = sent;
@@ -614,11 +679,13 @@ private:
   void refuse_request(int status);
   Task<bool> serve_http2(std::string_view peer_ip);
   void h2_tick();
-  bool upgrade(const Peer &peer, size_t size);
+  bool start_upload(bool answered_expect);
+  bool end_upload();
+  WsServer<> *wants_websocket() const;
+  void upgrade(const Peer &peer, size_t size);
 
   enum class Next : uint8_t { Respond, Run, Close };
-  Next start_request(const Peer &peer, std::string_view peer_ip, size_t size, bool &keep_alive,
-                     const HandlerVariant *&handler);
+  Next start_request(std::string_view peer_ip, bool &keep_alive, const HandlerVariant *&handler);
 
   std::string_view left_head_;
   std::string_view left_body_;
@@ -742,17 +809,50 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
   }
 }
 
-/// Hand the socket to the WebSocket server of the path. False if this is not such a request.
-bool App::Worker::Connection::upgrade(const Peer &peer, size_t size) {
-  if (w.ws.empty() || !header_has_token(x->req.header("Upgrade"), "websocket")) return false;
-  const auto it = w.ws.find(std::string(x->req.path()));
-  if (it == w.ws.end()) return false;
-  bool ok = true;
-  if (!x->out.empty() && (!send_now({}, 0, ok) || !ok)) return true; // cannot keep the order: close
-  (void)w.reactor->unregister_event(fd, EventType::Read);
-  (void)it->second->serve_connection(std::exchange(fd, -1), x->req, SocketAddr::from_sockaddr(peer.addr),
-                                     x->in.data().substr(size));
+/// Whether the request, which is not complete, is for a handler that does not wait for that.
+bool App::Worker::Connection::start_upload(bool answered_expect) {
+  const HttpParser &parser = x->parser;
+  RouteParams params;
+  const HandlerVariant *handler = w.app.router_.find(x->req.method(), x->req.path(), params);
+  if (handler == nullptr || !std::holds_alternative<StreamHandler>(*handler) || !x->req.header("Upgrade").empty())
+    return false;
+  upload = std::make_unique<Upload>();
+  upload->reader = parser.body_reader();
+  upload->rest = x->in.data().substr(parser.head_size());
+  upload->expects_100 = !answered_expect && ascii_iequals(x->req.header("Expect"), "100-continue");
+  x->req.set_stream(this);
   return true;
+}
+
+/// After the response. What follows the body goes to where requests are read. False if the body
+/// has not been received to its end: then no other request can follow.
+bool App::Worker::Connection::end_upload() {
+  const auto u = std::move(upload);
+  if (!u->reader.is_complete()) return false;
+  const std::string_view in = x->in.data();
+  if (u->buffer == nullptr) {
+    x->in.consume(in.size() - u->rest.size());
+  } else {
+    x->in.consume(in.size());
+    x->in.append(u->rest);
+  }
+  return true;
+}
+
+/// The WebSocket server the request is for, if it is for one.
+WsServer<> *App::Worker::Connection::wants_websocket() const {
+  if (w.ws.empty() || !header_has_token(x->req.header("Upgrade"), "websocket")) return nullptr;
+  const auto it = w.ws.find(std::string(x->req.path()));
+  return it != w.ws.end() ? it->second.get() : nullptr;
+}
+
+/// Hand the socket to that server. Afterwards the connection has none and ends.
+void App::Worker::Connection::upgrade(const Peer &peer, size_t size) {
+  bool ok = true;
+  if (!x->out.empty() && (!send_now({}, 0, ok) || !ok)) return; // cannot keep the order: close
+  (void)w.reactor->unregister_event(fd, EventType::Read);
+  (void)x->ws->serve_connection(std::exchange(fd, -1), x->req, SocketAddr::from_sockaddr(peer.addr),
+                                x->in.data().substr(size));
 }
 
 /// Middlewares and handler, if one of them may suspend. False if the connection is to be closed.
@@ -763,7 +863,7 @@ Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, boo
     x->res.header("Date", w.date().substr(6, 29)).set_stream(this);
     if (!keep_alive) x->res.header("Connection", "close");
   }
-  co_await w.run_all(*handler, *x);
+  co_await w.run_all(handler, *x);
   if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
 
   Response &res = x->res;
@@ -775,8 +875,7 @@ Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, boo
 
 /// Everything about a request that cannot suspend. After `Run`, `handler` is still to be run.
 App::Worker::Connection::Next
-App::Worker::Connection::start_request(const Peer &peer, std::string_view peer_ip, size_t size, bool &keep_alive,
-                                       const HandlerVariant *&handler) {
+App::Worker::Connection::start_request(std::string_view peer_ip, bool &keep_alive, const HandlerVariant *&handler) {
   Request &req = x->req;
   req.set_remote_addr(peer_ip);
   x->res.set_framed(!x->parser.is_http_1_0());
@@ -791,10 +890,8 @@ App::Worker::Connection::start_request(const Peer &peer, std::string_view peer_i
   const std::string_view connection = req.header("Connection");
   keep_alive = !w.draining && !header_has_token(connection, "close") &&
                (!x->parser.is_http_1_0() || header_has_token(connection, "keep-alive"));
-  if (!connection.empty() && upgrade(peer, size)) {
-    keep_alive = false;
-    return Next::Close;
-  }
+  x->ws = connection.empty() ? nullptr : wants_websocket();
+  x->accepted = false;
 
   handler = w.find_handler(req);
   return w.run_now(handler, *x) ? Next::Respond : Next::Run;
@@ -806,6 +903,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
   bool answered_expect = false;
   bool keep_alive = true;
   bool fresh = true; // nothing is known about the protocol yet
+  bool route_known = !w.app.router_.has_stream_handlers(); // or of no interest before the body is here
   const auto flush = [this](bool &ok, std::string_view body = {}, int flags = 0) {
     return send_now(body, flags, ok);
   };
@@ -840,12 +938,17 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     // ── Answer all requests that are complete ────────────────────────────────
     while (keep_alive && !x->in.empty()) {
       const auto size = x->parser.parse(x->in.data(), x->req);
-      if (!size) {
+      if (!route_known && (x->parser.headers_complete() || (!size && x->parser.error_status() == 413))) {
+        route_known = true;
+        if ((!size || *size == 0) && !start_upload(answered_expect)) upload.reset();
+      }
+      if (upload != nullptr) {
+        // Goes on below: the handler starts now.
+      } else if (!size) {
         refuse_request(x->parser.error_status());
         keep_alive = false;
         break;
-      }
-      if (*size == 0) {
+      } else if (*size == 0) {
         if (!answered_expect && x->parser.headers_complete() &&
             ascii_iequals(x->req.header("Expect"), "100-continue")) {
           x->out += "HTTP/1.1 100 Continue\r\n\r\n";
@@ -857,11 +960,8 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
       const auto start = w.log_start();
       answered_expect = false;
       const HandlerVariant *handler = nullptr;
-      const Next next_step = start_request(peer, peer_ip, *size, keep_alive, handler);
-      if (next_step == Next::Close) {
-        if (fd < 0) co_return; // it is a WebSocket now
-        break;
-      }
+      const Next next_step = start_request(peer_ip, keep_alive, handler);
+      if (next_step == Next::Close) break;
       if (next_step == Next::Run) {
         // It may take long: what is ready goes out first.
         if (!x->out.empty()) {
@@ -870,6 +970,18 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
           if (!ok) co_return;
         }
         if (!co_await run_async(handler, keep_alive)) co_return;
+      }
+      if (upload != nullptr) { // the handler may have stopped before the end, which may be here
+        std::string_view part;
+        while (!upload->failed && !upload->reader.is_complete())
+          if (upload->reader.next(upload->rest, part) != 0 || (part.empty() && !upload->reader.is_complete())) break;
+        if (!upload->reader.is_complete()) keep_alive = false;
+      }
+      if (x->accepted && x->res.status_code() == 101) {
+        if (x->res.is_streamed()) co_return; // a middleware has sent something else
+        w.log(*x, start);
+        upgrade(peer, *size);
+        co_return;
       }
 
       // ── Respond ────────────────────────────────────────────────────────────
@@ -895,7 +1007,9 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
       if (res.status_code() >= 400) w.errors.add(1);
       w.log(*x, start);
 
-      x->in.consume(*size);
+      route_known = !w.app.router_.has_stream_handlers();
+      if (upload == nullptr) x->in.consume(*size);
+      else if (!end_upload()) x->in.consume(x->in.data().size());
       x->parser.reset();
       res.clear();
       if (x->out.size() >= kFlushAt) {
@@ -1279,7 +1393,7 @@ struct App::Worker::Http2 final : Http2Events {
     try {
       if (call.req.method() != Method::Head) // the handler may send parts itself, with Response::flush()
         call.res.header("Date", w.date().substr(6, 29)).set_stream(&call);
-      auto task = w.run_all(*call.handler, call);
+      auto task = w.run_all(call.handler, call);
       task.capture_exceptions();
       co_await task;
       if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
@@ -1484,19 +1598,29 @@ bool App::Worker::run_now(const HandlerVariant *handler, Message &x) {
       return true;
     }
   }
-  if (handler == nullptr) {
-    if (const std::string allowed = router.allowed_methods(x.req.path()); allowed.empty())
-      x.res.status(404).body("Not Found");
-    else
-      x.res.status(405).header("Allow", allowed).body("Method Not Allowed");
+  if (async) return false; // also without a handler: middlewares see every request
+  if (x.ws != nullptr || handler == nullptr) {
+    no_handler(x);
     return true;
   }
-  if (async || !std::holds_alternative<Handler>(*handler)) return false;
+  if (!std::holds_alternative<Handler>(*handler)) return false;
   run_sync_handler(std::get<Handler>(*handler), x);
   return true;
 }
 
-Task<void> App::Worker::run_all(const HandlerVariant &handler, Message &x) {
+/// The end of the middlewares where there is no handler.
+void App::Worker::no_handler(Message &x) const {
+  if (x.ws != nullptr) {
+    x.accepted = true;
+    x.res.status(101); // a middleware may still change its mind
+  } else if (const std::string allowed = app.router_.allowed_methods(x.req.path()); allowed.empty()) {
+    x.res.status(404).body("Not Found");
+  } else {
+    x.res.status(405).header("Allow", allowed).body("Method Not Allowed");
+  }
+}
+
+Task<void> App::Worker::run_all(const HandlerVariant *handler, Message &x) {
   if (app.router_.has_async_middlewares()) (void)co_await run_chain(0, handler, x);
   else co_await run_handler(handler, x);
 }
@@ -1518,15 +1642,19 @@ void App::Worker::run_sync_handler(const Handler &handler, Message &x) {
   }
 }
 
-Task<void> App::Worker::run_handler(const HandlerVariant &handler, Message &x) {
-  if (const auto *sync = std::get_if<Handler>(&handler)) {
+Task<void> App::Worker::run_handler(const HandlerVariant *handler, Message &x) {
+  if (x.ws != nullptr || handler == nullptr) {
+    no_handler(x);
+    co_return;
+  }
+  if (const auto *sync = std::get_if<Handler>(handler)) {
     run_sync_handler(*sync, x);
     co_return;
   }
   std::exception_ptr error;
   try {
-    const auto *stream = std::get_if<StreamHandler>(&handler);
-    auto task = (stream != nullptr ? stream->run : std::get<AsyncHandler>(handler))(x.req, x.res);
+    const auto *stream = std::get_if<StreamHandler>(handler);
+    auto task = (stream != nullptr ? stream->run : std::get<AsyncHandler>(*handler))(x.req, x.res);
     task.capture_exceptions(); // foreign code: contain it here
     co_await task;
   } catch (...) {
@@ -1544,7 +1672,7 @@ Task<void> App::Worker::run_handler(const HandlerVariant &handler, Message &x) {
 }
 
 // Runs the middlewares from `index` on, then the handler. False if a middleware has stopped it.
-Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant &handler, Message &x) {
+Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant *handler, Message &x) {
   const auto &all = app.router_.middlewares();
   for (; index < all.size(); ++index) {
     if (const auto *sync = std::get_if<Middleware>(&all[index])) {
@@ -1562,11 +1690,11 @@ Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant &handler, M
       size_t index;
       const HandlerVariant *handler;
       Message *x;
-    } rest{this, index + 1, &handler, &x};
+    } rest{this, index + 1, handler, &x};
     try {
       auto task = std::get<AsyncMiddleware>(all[index])(x.req, x.res, [r = &rest]() -> Task<void> {
         return [](const Rest *left) -> Task<void> {
-          (void)co_await left->worker->run_chain(left->index, *left->handler, *left->x);
+          (void)co_await left->worker->run_chain(left->index, left->handler, *left->x);
         }(r);
       });
       task.capture_exceptions(); // foreign code: contain it here

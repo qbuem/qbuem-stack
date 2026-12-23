@@ -11,6 +11,44 @@
 namespace qbuem {
 
 /**
+ * @brief Finds the body of a message in the bytes that follow the header, part by part.
+ *
+ * It keeps none of them. The size of a body is not limited, that of what surrounds it is.
+ */
+class HttpBodyReader {
+public:
+  /** @brief A body of known length. */
+  explicit HttpBodyReader(uint64_t length = 0) noexcept : left_(length), complete_(length == 0) {}
+  /** @brief A body with `Transfer-Encoding: chunked`. */
+  [[nodiscard]] static HttpBodyReader chunked() noexcept;
+
+  /**
+   * @brief Take the next part of the body from the front of `data`.
+   *
+   * Without a part, either the body `is_complete()` and the rest of `data` is not part of it, or
+   * more bytes are needed: then call again with the rest, at most 1 KiB, and the new ones after it.
+   *
+   * @return 0, or the HTTP status to answer with if the bytes are wrong.
+   */
+  [[nodiscard]] int next(std::string_view &data, std::string_view &part);
+
+  /** @brief True once the end has been read, trailers included. */
+  [[nodiscard]] bool is_complete() const noexcept { return complete_; }
+  /** @brief Bytes that are known to follow: of the body, or of the current chunk. */
+  [[nodiscard]] uint64_t left() const noexcept { return left_; }
+
+private:
+  uint64_t left_ = 0;
+  uint64_t body_ = 0;        // announced so far, in chunks
+  uint64_t around_ = 0;      // bytes of the lines between chunks
+  size_t trailer_size_ = 0;
+  bool chunked_ = false;
+  bool in_chunk_ = false;    // the CRLF after a chunk is still to come
+  bool last_chunk_ = false;  // in the trailer section
+  bool complete_ = false;
+};
+
+/**
  * @brief Parser of HTTP/1.x requests.
  *
  * - Bodies with `Content-Length` and with `Transfer-Encoding: chunked`.
@@ -66,6 +104,17 @@ public:
   /** @brief True when the body arrives with Transfer-Encoding: chunked. */
   [[nodiscard]] bool is_chunked() const noexcept { return chunked_; }
 
+  /**
+   * @brief To read the body as it arrives, instead of going on with `parse()`.
+   *
+   * Only right after the call of `parse()` that has read the header, which may have failed with
+   * 413. The body begins `head_size()` bytes behind the start of the data.
+   */
+  [[nodiscard]] HttpBodyReader body_reader() const noexcept {
+    return chunked_ ? HttpBodyReader::chunked() : HttpBodyReader(body_length_);
+  }
+  [[nodiscard]] size_t head_size() const noexcept { return head_size_; }
+
   /** @brief Take the body of a chunked request, for a Request that outlives the parser. */
   [[nodiscard]] std::string take_chunked_body() noexcept { return std::move(chunk_body_); }
 
@@ -82,18 +131,15 @@ private:
   State       state_        = State::Head;
   bool        chunked_      = false;
   bool        http_1_0_     = false;
-  bool        in_chunk_     = false; // the CRLF after a chunk is still to come
-  bool        last_chunk_   = false; // in the trailer section
   int         error_status_ = 0;
   size_t      max_body_     = MAX_BODY_SIZE;
   size_t      seen_         = 0;     // bytes looked at for the end of the header
   const char *base_         = nullptr; // where the header was when it was read
   size_t      head_size_    = 0;
-  size_t      body_length_  = 0;
+  uint64_t    body_length_  = 0;
   size_t      total_        = 0;
   size_t      at_           = 0;     // next byte of a chunked body
-  size_t      chunk_left_   = 0;
-  size_t      trailer_size_ = 0;
+  HttpBodyReader chunks_;
   std::string chunk_body_;
 };
 

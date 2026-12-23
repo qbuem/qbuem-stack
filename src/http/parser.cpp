@@ -94,8 +94,8 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
     if (length.empty()) return 400;
     for (const char c : length) {
       if (c < '0' || c > '9') return 400;
-      body_length_ = body_length_ * 10 + static_cast<size_t>(c - '0');
-      if (body_length_ > max_body_) return 413;
+      if (body_length_ > UINT64_MAX / 100) return 400;
+      body_length_ = body_length_ * 10 + static_cast<uint64_t>(c - '0');
     }
   }
   head_size_ = at;
@@ -103,54 +103,83 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
   return 0;
 }
 
-// Take in what has arrived of a chunked body. Same results as parse_head().
-int HttpParser::parse_chunks(std::string_view data) {
-  for (;;) {
-    if (chunk_left_ > 0) {
-      const size_t n = std::min(chunk_left_, data.size() - at_);
-      chunk_body_.append(data, at_, n);
-      at_ += n;
-      chunk_left_ -= n;
-      if (chunk_left_ > 0) return -1;
-      in_chunk_ = true;
+HttpBodyReader HttpBodyReader::chunked() noexcept {
+  HttpBodyReader r;
+  r.chunked_ = true;
+  r.complete_ = false;
+  return r;
+}
+
+int HttpBodyReader::next(std::string_view &data, std::string_view &part) {
+  part = {};
+  while (!complete_) {
+    if (left_ > 0) {
+      part = data.substr(0, static_cast<size_t>(std::min<uint64_t>(left_, data.size())));
+      data.remove_prefix(part.size());
+      left_ -= part.size();
+      if (left_ == 0) {
+        complete_ = !chunked_;
+        in_chunk_ = chunked_;
+      }
+      return 0;
     }
     if (in_chunk_) {
-      if (data.size() - at_ < 2) return -1;
-      if (data[at_] != '\r' || data[at_ + 1] != '\n') return 400;
-      at_ += 2;
+      if (!data.empty() && data[0] != '\r') return 400;
+      if (data.size() < 2) return 0;
+      if (data[1] != '\n') return 400;
+      data.remove_prefix(2);
       in_chunk_ = false;
     }
 
-    const size_t end = data.find('\n', at_);
-    if (end == std::string_view::npos) return data.size() - at_ > kMaxChunkLine ? 400 : -1;
-    if (end == at_ || data[end - 1] != '\r' || end - at_ > kMaxChunkLine) return 400;
-    const std::string_view line = data.substr(at_, end - 1 - at_);
+    const size_t end = data.find('\n');
+    if (end == std::string_view::npos) return data.size() > kMaxChunkLine ? 400 : 0;
+    if (end == 0 || data[end - 1] != '\r' || end > kMaxChunkLine) return 400;
+    const std::string_view line = data.substr(0, end - 1);
     if (!all(line, kText)) return 400;
+    data.remove_prefix(end + 1);
 
     if (last_chunk_) { // the trailer section: skipped, but to its very end
       trailer_size_ += line.size() + 2;
-      if (trailer_size_ > MAX_HEADER_SIZE) return 431;
-      at_ = end + 1;
-      if (line.empty()) return 0;
+      if (trailer_size_ > HttpParser::MAX_HEADER_SIZE) return 431;
+      complete_ = line.empty();
       continue;
     }
 
-    size_t size = 0;
+    uint64_t size = 0;
     size_t digits = 0;
     for (; digits < line.size(); ++digits) {
       const int d = hex_digit(line[digits]);
       if (d < 0) break;
-      size = size * 16 + static_cast<size_t>(d);
-      if (size > max_body_) return 413;
+      if (size >> 56U != 0) return 413;
+      size = size * 16 + static_cast<uint64_t>(d);
     }
     const std::string_view extension = trim_ows(line.substr(digits));
     if (digits == 0 || (!extension.empty() && extension.front() != ';')) return 400;
-    at_ = end + 1;
-    if (chunk_body_.size() + size > max_body_) return 413;
-    // Tiny chunks with long extensions would have us buffer far more than the body.
-    if (at_ - head_size_ > 16 * 1024 + 16 * (chunk_body_.size() + size)) return 400;
-    chunk_left_ = size;
+    // Tiny chunks with long extensions would have us read far more than the body.
+    if (body_ > UINT64_MAX / 32 - size) return 413;
+    body_ += size;
+    around_ += end + 3;
+    if (around_ > 16 * 1024 + 16 * body_) return 400;
+    left_ = size;
     last_chunk_ = size == 0;
+  }
+  return 0;
+}
+
+// Take in what has arrived of a chunked body. Same results as parse_head().
+int HttpParser::parse_chunks(std::string_view data) {
+  data.remove_prefix(at_);
+  for (;;) {
+    const size_t before = data.size();
+    std::string_view part;
+    const int r = chunks_.next(data, part);
+    at_ += before - data.size();
+    if (r != 0) return r;
+    // Refuse what is too large when it is announced.
+    if (part.size() + chunks_.left() > max_body_ - chunk_body_.size()) return 413;
+    chunk_body_ += part;
+    if (chunks_.is_complete()) return 0;
+    if (part.empty() && (chunks_.left() == 0 || data.empty())) return -1;
   }
 }
 
@@ -167,8 +196,10 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
     r = worth_it ? parse_head(data, req) : -1;
     if (r < 0) return data.size() > MAX_HEADER_SIZE ? fail(431) : std::optional<size_t>(0);
     if (r > 0) return fail(r);
+    if (body_length_ > max_body_) return fail(413);
     state_ = State::Body;
     at_ = head_size_;
+    chunks_ = HttpBodyReader::chunked();
   }
 
   if (chunked_) {
@@ -178,12 +209,12 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
     total_ = at_;
   } else {
     if (data.size() - head_size_ < body_length_) return 0;
-    total_ = head_size_ + body_length_;
+    total_ = head_size_ + static_cast<size_t>(body_length_);
   }
 
   // The buffer has grown and moved since the header was read: so must the views into it.
   if (data.data() != base_) (void)parse_head(data, req);
-  req.set_body(chunked_ ? std::string_view(chunk_body_) : data.substr(head_size_, body_length_));
+  req.set_body(chunked_ ? std::string_view(chunk_body_) : data.substr(head_size_, static_cast<size_t>(body_length_)));
   state_ = State::Complete;
   return total_;
 }

@@ -387,18 +387,27 @@ protected:
     while (app.port() == 0) std::this_thread::sleep_for(1ms);
   }
   int connect(int receive_buffer = 0) const {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (receive_buffer > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
-    const int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    const timeval tv{10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(app.port());
-    EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
-    return fd;
+    for (int attempt = 0;; ++attempt) {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (receive_buffer > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
+      const int one = 1;
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      const timeval tv{10, 0};
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(app.port());
+      if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0) return fd;
+      // macOS resets connections when 128 (kern.ipc.somaxconn) wait to be accepted.
+      const int error = errno;
+      if (error != ECONNRESET || attempt == 200) {
+        ADD_FAILURE() << "connect: " << error;
+        return fd;
+      }
+      ::close(fd);
+      std::this_thread::sleep_for(5ms);
+    }
   }
   static void put(int fd, std::string_view s) {
     while (!s.empty()) {
@@ -581,6 +590,214 @@ TEST_P(Server, Streaming) {
   for (int i = 0; i < 300 && ended < 2; ++i) std::this_thread::sleep_for(10ms);
   EXPECT_EQ(ended, 2);
   ::close(stalled);
+}
+
+// A handler of App::stream() starts with the header and takes the body as it comes, of any size.
+TEST_P(Server, UploadsAreReadAsTheyArrive) {
+  std::atomic<int> cut{0};
+  app.stream(Method::Post, "/up", AsyncHandler([&](const Request &req, Response &res) -> Task<void> {
+    uint64_t size = 0;
+    uint64_t sum = 0;
+    for (std::string_view part; !(part = co_await req.read()).empty(); size += part.size())
+      for (const char c : part) sum = sum * 31 + static_cast<uint8_t>(c);
+    if (!req.is_complete()) {
+      cut.fetch_add(1);
+      res.status(400).body("cut");
+      co_return;
+    }
+    res.body(std::string(req.header("X-Tag")) + "|" + std::to_string(size) + "|" + std::to_string(sum));
+  }));
+  app.stream(Method::Post, "/echo-parts", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    for (std::string_view part; !(part = co_await req.read()).empty();) {
+      res.chunk(part);
+      co_await res.flush();
+    }
+  }));
+  app.stream(Method::Post, "/first", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    const std::string_view part = co_await req.read();
+    res.body(std::string(part.substr(0, 4)));
+  }));
+  app.use([](const Request &req, Response &res) {
+    if (req.header("X-Deny").empty()) return true;
+    res.status(403).body("no");
+    return false;
+  });
+  app.set_max_body_size(1000);
+  app.set_timeouts({.idle = 300, .read = 10'000, .write = 10'000});
+  run();
+
+  const auto expected = [](const std::string &tag, const std::string &body) {
+    uint64_t sum = 0;
+    for (const char c : body) sum = sum * 31 + static_cast<uint8_t>(c);
+    return tag + "|" + std::to_string(body.size()) + "|" + std::to_string(sum);
+  };
+  std::string big(5'000'000, '\0');
+  for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>(i * 7 + i / 251);
+
+  // Far more than the limit for bodies that are collected.
+  EXPECT_EQ(body_of(ask("POST /up", "X-Tag: long\r\nContent-Length: " + std::to_string(big.size()) + "\r\n", big)),
+            expected("long", big));
+  EXPECT_TRUE(has(ask("POST /echo", "Content-Length: 1001\r\n", big.substr(0, 1001)), " 413 "));
+
+  // In chunks of all sizes, sent in pieces of all sizes, with requests before and behind them.
+  std::string chunks;
+  for (size_t at = 0, n = 1; at < 300'000; n = n * 5 % 7919 + 1) {
+    std::array<char, 16> line{};
+    const size_t size = std::min(n, 300'000 - at);
+    (void)std::snprintf(line.data(), line.size(), "%zx\r\n", size);
+    chunks.append(line.data()).append(big, at, size).append("\r\n");
+    at += size;
+  }
+  const std::string all = "GET /hello HTTP/1.1\r\n\r\nPOST /up HTTP/1.1\r\nX-Tag: a\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks +
+                          "0\r\nX-Trailer: 1\r\n\r\nPOST /up HTTP/1.1\r\nX-Tag: b\r\nContent-Length: 3\r\n\r\nabc"
+                          "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n";
+  for (const size_t piece : {size_t{977}, size_t{70'001}, all.size()}) {
+    const int fd = connect();
+    std::thread writer([&] {
+      for (size_t at = 0; at < all.size(); at += piece) {
+        put(fd, std::string_view(all).substr(at, piece));
+        if (at < 5 * piece) std::this_thread::sleep_for(1ms);
+      }
+    });
+    const std::string in = read_to_end(fd);
+    writer.join();
+    ::close(fd);
+    EXPECT_TRUE(has(in, expected("a", big.substr(0, 300'000)))) << in;
+    EXPECT_TRUE(has(in, expected("b", "abc"))) << in;
+    EXPECT_TRUE(in.ends_with("\r\n\r\nhi")) << in;
+  }
+
+  { // Both directions in turns; the server asks for the body only when the handler does.
+    const int fd = connect();
+    const auto until = [&](std::string &in, std::string_view end) {
+      std::array<char, 512> buf{};
+      while (!has(in, end)) {
+        const ssize_t n = read_some(fd, buf.data(), buf.size());
+        if (n <= 0) return false;
+        in.append(buf.data(), static_cast<size_t>(n));
+      }
+      return true;
+    };
+    put(fd, "POST /echo-parts HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n");
+    std::string in;
+    ASSERT_TRUE(until(in, "100 Continue\r\n\r\n"));
+    for (const std::string word : {"one", "two", "six"}) {
+      put(fd, "3\r\n" + word + "\r\n");
+      ASSERT_TRUE(until(in, "3\r\n" + word + "\r\n")) << in;
+    }
+    put(fd, "0\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+    ASSERT_TRUE(until(in, "\r\n\r\nhi")) << in;
+    ::close(fd);
+  }
+  { // Refused by a middleware: the client is not asked for the body.
+    const std::string in = ask("POST /up", "X-Deny: 1\r\nExpect: 100-continue\r\nContent-Length: 9000000\r\n");
+    EXPECT_TRUE(has(in, " 403 ")) << in;
+    EXPECT_FALSE(has(in, "100 Continue"));
+  }
+  { // The handler has seen enough. The rest cannot be told from a request, so this was the last.
+    const int fd = connect();
+    put(fd, "POST /first HTTP/1.1\r\nContent-Length: 100000\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+    const std::string in = read_to_end(fd);
+    ::close(fd);
+    EXPECT_TRUE(has(in, "Connection: close\r\n"));
+    EXPECT_EQ(body_of(in), "GET ");
+  }
+  // Wrong, broken off, and silent for too long: the handler hears of each, and can answer.
+  {
+    const int fd = connect();
+    put(fd, "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    std::this_thread::sleep_for(20ms); // all at once it would be refused without the handler
+    put(fd, "3\r\nabcd\r\n");
+    EXPECT_EQ(body_of(read_to_end(fd)), "cut");
+    ::close(fd);
+  }
+  {
+    const int fd = connect();
+    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+    ::shutdown(fd, SHUT_WR);
+    EXPECT_EQ(body_of(read_to_end(fd)), "cut");
+    ::close(fd);
+  }
+  EXPECT_EQ(body_of(ask("POST /up", "Content-Length: 10\r\n", "abc")), "cut");
+  for (int i = 0; i < 20; ++i) {
+    const int fd = connect();
+    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+    ::close(fd);
+  }
+  for (int i = 0; i < 300 && cut < 23; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(cut, 23);
+}
+
+// Whoever checks who is asking in a middleware must be asked before a WebSocket is opened, too.
+TEST_P(Server, MiddlewaresSeeEveryRequest) {
+  for (const bool async : {false, true}) {
+    App guarded(1, GetParam().second);
+    guarded.set_signal_handling(false);
+    std::atomic<int> seen{0};
+    guarded.use([&](const Request &req, Response &res) {
+      seen.fetch_add(1);
+      if (req.header("Authorization") == "ok") return true;
+      res.status(401).body("who?");
+      return false;
+    });
+    if (async)
+      guarded.use_async([](const Request &req, Response &res, NextFn next) -> Task<bool> {
+        co_await sleep(1);
+        co_await next();
+        res.header("X-Status", std::to_string(res.status_code()));
+        if (!req.header("X-Late").empty()) res.status(409).body("changed");
+        co_return true;
+      });
+    std::atomic<int> opened{0};
+    guarded.get("/hello", Handler([](const Request &, Response &res) { res.body("hi"); }));
+    guarded.ws("/ws", {.on_open = [&](auto) { opened.fetch_add(1); },
+                       .on_message = [](auto conn, WsMessage m) { conn->send_text(m.text()); }});
+    std::thread t([&] { EXPECT_TRUE(guarded.listen(0)); });
+    while (guarded.port() == 0) std::this_thread::sleep_for(1ms);
+
+    const auto talk = [&](const std::string &request, std::string_view until) {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      const timeval tv{5, 0};
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(guarded.port());
+      EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+      put(fd, request);
+      std::string in;
+      std::array<char, 1024> buf{};
+      for (ssize_t n = 0; !has(in, until) && (n = read_some(fd, buf.data(), buf.size())) > 0;)
+        in.append(buf.data(), static_cast<size_t>(n));
+      ::close(fd);
+      return in;
+    };
+    const std::string upgrade = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    // The connection stays usable after the refusal.
+    const std::string refused = talk(upgrade + "\r\nGET /hello HTTP/1.1\r\nAuthorization: ok\r\n\r\n", "\r\n\r\nhi");
+    EXPECT_TRUE(refused.starts_with("HTTP/1.1 401 ")) << refused;
+    EXPECT_TRUE(refused.ends_with("hi")) << refused;
+    EXPECT_EQ(opened, 0);
+    // A masked frame right behind the request: "hey"
+    const std::string frame("\x81\x83\0\0\0\0hey", 9);
+    const std::string open = talk(upgrade + "Authorization: ok\r\n\r\n" + frame, "\x81\x03hey");
+    EXPECT_TRUE(open.starts_with("HTTP/1.1 101 ")) << open;
+    EXPECT_TRUE(open.ends_with("\x81\x03hey"));
+    EXPECT_EQ(opened, 1);
+    // A path without a route.
+    const std::string missing = talk("GET /nowhere HTTP/1.1\r\nAuthorization: ok\r\nConnection: close\r\n\r\n", "\1");
+    EXPECT_TRUE(missing.starts_with("HTTP/1.1 404 ")) << missing;
+    EXPECT_EQ(has(missing, "X-Status: 404\r\n"), async) << missing;
+    if (async) {
+      const std::string late = talk(upgrade + "Authorization: ok\r\nX-Late: 1\r\n\r\n", "changed");
+      EXPECT_TRUE(late.starts_with("HTTP/1.1 409 ")) << late;
+      EXPECT_EQ(opened, 1);
+    }
+    EXPECT_EQ(seen, async ? 5 : 4);
+    guarded.stop();
+    t.join();
+  }
 }
 
 TEST_P(Server, Timeouts) {
@@ -837,5 +1054,10 @@ TEST_P(Server, Chaos) {
       }
     });
   for (auto &c : clients) c.join();
-  EXPECT_TRUE(has(ask("GET /hello"), "hi"));
+  std::string last;
+  for (int i = 0; i < 100 && last.empty(); ++i) { // as in connect(): the queue may still be full
+    last = ask("GET /hello");
+    if (last.empty()) std::this_thread::sleep_for(20ms);
+  }
+  EXPECT_TRUE(has(last, "hi")) << last;
 }

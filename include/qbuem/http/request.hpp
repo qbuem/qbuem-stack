@@ -151,9 +151,9 @@ public:
   /**
    * @brief The next part of the body, valid until the next call. Empty at the end.
    *
-   * For handlers registered with `App::stream()`: with HTTP/2 they start before the body has
-   * arrived, `body()` is empty, and the client may send only as much as is read. Everywhere else
-   * this gives the whole body at once.
+   * For handlers registered with `App::stream()`: they start when the header is there, `body()`
+   * is empty unless everything has come at once, and the client can send only as much as is read.
+   * The size is not limited, count it yourself. Everywhere else this gives the whole body at once.
    */
   Task<std::string_view> read() const {
     if (stream_ != nullptr) co_return co_await stream_->read();

@@ -58,5 +58,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   } else {
     require(rb.has_value() && !pieces.is_complete());
   }
+
+  // Reading the body part by part gives the same bytes and the same end.
+  if (whole.is_complete()) {
+    qbuem::HttpBodyReader reader = whole.body_reader();
+    std::string body;
+    size_t from = whole.head_size();
+    for (size_t end = from; !reader.is_complete();) {
+      require(end <= *ra);
+      std::string_view rest = in.substr(from, end - from);
+      for (;;) {
+        std::string_view part;
+        require(reader.next(rest, part) == 0);
+        if (part.empty()) break;
+        body += part;
+      }
+      from = end - rest.size();
+      seed = seed * 1103515245U + 12345U;
+      if (!reader.is_complete()) end = end == *ra ? end + 1 : std::min(*ra, end + 1 + (seed >> 16) % 50);
+    }
+    require(from == *ra && body == a.body());
+  }
   return 0;
 }

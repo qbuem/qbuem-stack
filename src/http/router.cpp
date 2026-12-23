@@ -89,6 +89,7 @@ HandlerVariant RadixTree::search(std::string_view path,
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 void Router::add_route(Method method, std::string_view path, HandlerVariant handler) {
+  has_stream_handlers_ |= std::holds_alternative<StreamHandler>(handler);
   routes_[static_cast<size_t>(method)].insert(path, std::move(handler));
 }
 

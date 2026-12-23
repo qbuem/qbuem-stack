@@ -196,6 +196,9 @@ public:
   /** @brief Returns true if at least one async middleware is registered. */
   [[nodiscard]] bool has_async_middlewares() const { return has_async_mw_; }
 
+  /** @brief Returns true if there is a handler that reads the body itself. */
+  [[nodiscard]] bool has_stream_handlers() const { return has_stream_handlers_; }
+
 private:
   struct PrefixRoute {
     Method        method;
@@ -209,6 +212,7 @@ private:
   std::vector<AnyMiddleware>            middlewares_;
   std::vector<PrefixRoute>             prefix_routes_; // longest prefix first
   bool                                  has_async_mw_ = false;
+  bool                                  has_stream_handlers_ = false;
 };
 
 } // namespace qbuem

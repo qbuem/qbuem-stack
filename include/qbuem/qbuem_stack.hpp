@@ -193,7 +193,9 @@ public:
   /**
    * @brief Register a handler that reads the body with `co_await req.read()` while it arrives.
    *
-   * For uploads and streams of messages. With HTTP/1 the body is still collected first.
+   * For uploads of any size and streams of messages: `set_max_body_size()` does not apply. The
+   * client may be silent for as long as the idle timeout. If the handler returns without having
+   * read everything, an HTTP/1 connection is closed after the response.
    */
   void stream(Method method, std::string_view path, AsyncHandler handler);
 
