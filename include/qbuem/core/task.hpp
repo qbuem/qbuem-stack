@@ -72,7 +72,8 @@ struct TaskPromise {
   enum class Meet : uint8_t { Nobody, First, Nested };
   std::atomic<Meet> meet{Meet::Nobody};
   bool started = false; ///< By resume(), start() or an await: must not happen twice.
-  bool ahead = false;   ///< By start(), and not awaited so far.
+  bool split = false;   ///< By start(): whoever awaits it may be anywhere. Not changed afterwards.
+  bool ahead = false;   ///< The same, and not awaited so far. Of no concern to the coroutine.
   bool detached = false;
   bool capture = false; ///< See Task::capture_exceptions().
 
@@ -92,9 +93,10 @@ struct TaskPromise {
         if (p.detached) h.destroy();
         return std::noop_coroutine();
       }
-      if (p.starter == this_thread()) {
+      if (p.starter == this_thread() && !p.split) {
         // Either it has never been away from the thread, which is still in await_suspend() ...
-        if (p.meet.load(std::memory_order_relaxed) == Meet::Nobody) {
+        // (Acquire: that one may have ended, and this be a new thread with the same address.)
+        if (p.meet.load(std::memory_order_acquire) == Meet::Nobody) {
           p.meet.store(Meet::Nested, std::memory_order_relaxed);
           return std::noop_coroutine();
         }
@@ -175,15 +177,15 @@ struct [[nodiscard]] Task {
 
   /**
    * Run it up to the point where it has to wait. For callers that need no coroutine of their own if
-   * it does not. @returns True if it has finished; else `co_await` it next, before this thread does
-   * anything else. It may be running in another thread by then. An exception is kept until then.
+   * it does not. @returns True if it has finished; else `co_await` it, now or later. It may be
+   * running in another thread by then. An exception is kept until then.
    */
   bool start() const { // NOLINT(modernize-use-nodiscard)
     using Meet = detail::TaskPromise::Meet;
     if (!handle) return true;
     auto &p = handle.promise();
     if (std::exchange(p.started, true)) return handle.done();
-    p.capture = p.ahead = true;
+    p.capture = p.split = p.ahead = true;
     p.starter = detail::this_thread();
     handle.resume();
     return p.meet.load(std::memory_order_acquire) != Meet::Nobody;

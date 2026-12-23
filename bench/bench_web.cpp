@@ -227,6 +227,34 @@ void web() {
   server.join();
 }
 
+void middlewares() {
+  bench::section("HTTP/2 through two asynchronous middlewares");
+  App app(1, g_kind);
+  app.set_busy_poll(g_busy);
+  for (int i = 0; i < 2; ++i)
+    app.use_async([](const Request &, Response &res, NextFn next) -> Task<bool> {
+      co_await next();
+      co_return res.status_code() == 200;
+    });
+  app.get("/hello", [](const Request &, Response &res) { res.body("hello"); });
+  app.get("/later", [](const Request &, Response &res) -> Task<void> {
+    res.body("hello");
+    co_return;
+  });
+  std::thread server([&] {
+    take_next_cpu();
+    (void)app.listen(0);
+  });
+  while (app.port() == 0) std::this_thread::yield();
+  std::thread([&] {
+    take_next_cpu();
+    http2("a function", app.port(), fields("GET", "/hello", ""), "");
+    http2("a coroutine", app.port(), fields("GET", "/later", ""), "");
+  }).join();
+  app.stop();
+  server.join();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -235,4 +263,5 @@ int main(int argc, char **argv) {
   if (has("busy")) g_busy = std::chrono::milliseconds(1);
   sockets();
   web();
+  middlewares();
 }

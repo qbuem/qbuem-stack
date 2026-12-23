@@ -146,7 +146,7 @@ struct Message {
   Response res;
   WsServer<> *ws = nullptr; ///< The request wants to become a WebSocket of this server.
   bool accepted = false;    ///< The middlewares have let it.
-  std::optional<Task<void>> ahead; ///< The handler, if it was started and is waiting.
+  std::optional<Step<void>> ahead; ///< What is left of middlewares and handler, after run_ahead().
 };
 
 struct Exchange : Message {
@@ -370,16 +370,17 @@ struct App::Worker {
   /// Middlewares and handler, as far as they cannot suspend. True if there is an answer, false if
   /// run_all() is needed.
   bool run_now(const HandlerVariant *handler, Message &x);
-  Task<void> run_all(const HandlerVariant *handler, Message &x);
-  Task<void> run_handler(const HandlerVariant *handler, Message &x);
-  /// The same, but without another coroutine: true if there is an answer, false if run_all() is
-  /// needed for the rest.
+  /// Everything that may suspend, begun. Nothing is thrown.
+  Step<void> run_all(const HandlerVariant *handler, Message &x);
+  Step<void> run_handler(const HandlerVariant *handler, Message &x);
+  Task<void> finish_handler(Task<void> handler, Message &x);
+  /// run_all(). True if there is an answer, false if `x.ahead` has to be awaited for it.
   bool run_ahead(const HandlerVariant *handler, Message &x);
   static Task<void> start_handler(const HandlerVariant &handler, Message &x);
   void handler_failed(Message &x) const;
   void no_handler(Message &x) const;
   void run_sync_handler(const Handler &handler, Message &x);
-  Task<bool> run_chain(size_t index, const HandlerVariant *handler, Message &x);
+  Step<bool> run_chain(size_t index, const HandlerVariant *handler, Message &x);
 
   struct Body {
     std::string_view text; ///< Nothing if it is a file.
@@ -697,7 +698,7 @@ private:
 
   Task<void> loop(const Peer &peer);
   void begin_async(bool keep_alive);
-  Task<bool> run_async(const HandlerVariant *handler, bool done);
+  Task<bool> finish_async();
   void respond(std::string_view &body, FileBody &file, bool &keep_alive, bool http_1_0);
   void refuse_request(int status);
   Task<bool> serve_http2(std::string_view peer_ip);
@@ -887,8 +888,12 @@ void App::Worker::Connection::begin_async(bool keep_alive) {
 }
 
 /// Middlewares and handler, unless they are done, and the end of the response. False if the connection is to be closed.
-Task<bool> App::Worker::Connection::run_async(const HandlerVariant *handler, bool done) {
-  if (!done) co_await w.run_all(handler, *x);
+Task<bool> App::Worker::Connection::finish_async() {
+  if (x->ahead) {
+    Step<void> rest = std::move(*x->ahead);
+    x->ahead.reset();
+    co_await rest;
+  }
   if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
 
   Response &res = x->res;
@@ -993,7 +998,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
         }
         begin_async(keep_alive);
         const bool done = w.run_ahead(handler, *x);
-        if ((!done || x->res.is_streamed()) && !co_await run_async(handler, done)) co_return;
+        if ((!done || x->res.is_streamed()) && !co_await finish_async()) co_return;
       }
       if (upload != nullptr) { // the handler may have stopped before the end, which may be here
         std::string_view part;
@@ -1419,19 +1424,19 @@ struct App::Worker::Http2 final : Http2Events {
       return respond(call);
     }
     ++running;
-    auto task = run_async(call, done);
+    auto task = finish_async(call);
     const auto handle = task.handle;
     task.detach();
     handle.resume();
   }
 
-  Task<void> run_async(Call &call, bool done) {
+  Task<void> finish_async(Call &call) {
     bool failed = false;
     try {
-      if (!done) {
-        auto task = w.run_all(call.handler, call);
-        task.capture_exceptions();
-        co_await task;
+      if (call.ahead) {
+        Step<void> rest = std::move(*call.ahead);
+        call.ahead.reset();
+        co_await rest;
       }
       if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
       if (call.res.is_streamed() && !call.res.is_stream_ended() && call.res.is_stream_open())
@@ -1678,23 +1683,23 @@ void App::Worker::no_handler(Message &x) const {
   }
 }
 
-Task<void> App::Worker::run_all(const HandlerVariant *handler, Message &x) {
-  if (!app.router_.has_async_middlewares()) return run_handler(handler, x);
-  return [](Task<bool> chain) -> Task<void> { (void)co_await chain; }(run_chain(0, handler, x));
+namespace {
+/// For whom it does not matter whether a middleware has stopped the others.
+Step<void> without_result(Step<bool> chain) {
+  if (chain.await_ready()) return (void)chain.await_resume(), Step<void>();
+  return [](Step<bool> c) -> Task<void> { (void)co_await c; }(std::move(chain));
+}
+} // namespace
+
+Step<void> App::Worker::run_all(const HandlerVariant *handler, Message &x) {
+  return app.router_.has_async_middlewares() ? without_result(run_chain(0, handler, x)) : run_handler(handler, x);
 }
 
 bool App::Worker::run_ahead(const HandlerVariant *handler, Message &x) {
-  if (app.router_.has_async_middlewares()) return false;
-  try {
-    x.ahead.emplace(start_handler(*handler, x)); // run_now() has seen to it that there is one
-    if (!x.ahead->start()) return false;
-    const Task<void> done = std::move(*x.ahead);
-    x.ahead.reset();
-    done.await_resume();
-  } catch (...) {
-    handler_failed(x);
-  }
-  return true;
+  auto rest = run_all(handler, x);
+  if (rest.await_ready()) return true;
+  x.ahead.emplace(std::move(rest));
+  return false;
 }
 
 Task<void> App::Worker::start_handler(const HandlerVariant &handler, Message &x) {
@@ -1733,65 +1738,70 @@ void App::Worker::run_sync_handler(const Handler &handler, Message &x) {
   }
 }
 
-Task<void> App::Worker::run_handler(const HandlerVariant *handler, Message &x) {
+Step<void> App::Worker::run_handler(const HandlerVariant *handler, Message &x) {
   if (x.ws != nullptr || handler == nullptr) {
     no_handler(x);
-    co_return;
+    return {};
   }
   if (const auto *sync = std::get_if<Handler>(handler)) {
     run_sync_handler(*sync, x);
-    co_return;
+    return {};
   }
   try {
-    if (x.ahead) {
-      const Task<void> task = std::move(*x.ahead);
-      x.ahead.reset();
-      co_await task;
-    } else {
-      auto task = start_handler(*handler, x);
-      task.capture_exceptions(); // foreign code: contain it here
-      co_await task;
-    }
+    auto task = start_handler(*handler, x);
+    if (!task.start()) return finish_handler(std::move(task), x);
+    task.await_resume();
+  } catch (...) {
+    handler_failed(x);
+  }
+  return {};
+}
+
+Task<void> App::Worker::finish_handler(Task<void> handler, Message &x) {
+  try {
+    co_await handler;
   } catch (...) {
     handler_failed(x);
   }
 }
 
 // Runs the middlewares from `index` on, then the handler. False if a middleware has stopped it.
-Task<bool> App::Worker::run_chain(size_t index, const HandlerVariant *handler, Message &x) {
+Step<bool> App::Worker::run_chain(size_t index, const HandlerVariant *handler, Message &x) {
   const auto &all = app.router_.middlewares();
   for (; index < all.size(); ++index) {
     if (const auto *sync = std::get_if<Middleware>(&all[index])) {
       try {
-        if (!(*sync)(x.req, x.res)) co_return false;
+        if (!(*sync)(x.req, x.res)) return false;
       } catch (...) {
         fail_response(x.res, "middleware");
-        co_return false;
+        return false;
       }
       continue;
     }
-    // next() runs what is left. It is only valid while this middleware runs.
-    struct Rest {
-      Worker *worker;
-      size_t index;
-      const HandlerVariant *handler;
-      Message *x;
-    } rest{this, index + 1, handler, &x};
-    try {
-      auto task = std::get<AsyncMiddleware>(all[index])(x.req, x.res, [r = &rest]() -> Task<void> {
-        return [](const Rest *left) -> Task<void> {
-          (void)co_await left->worker->run_chain(left->index, left->handler, *left->x);
-        }(r);
+    try { // foreign code: contain it here
+      auto task = std::get<AsyncMiddleware>(all[index])(x.req, x.res, [this, handler, &x, next = index + 1] {
+        return without_result(run_chain(next, handler, x));
       });
-      task.capture_exceptions(); // foreign code: contain it here
-      co_return co_await task;
+      if (task.start()) return task.await_resume();
+      return [](Task<bool> mw, Message &m) -> Task<bool> {
+        try {
+          co_return co_await mw;
+        } catch (...) {
+          fail_response(m.res, "async middleware");
+        }
+        co_return false;
+      }(std::move(task), x);
     } catch (...) {
       fail_response(x.res, "async middleware");
     }
-    co_return false;
+    return false;
   }
-  co_await run_handler(handler, x);
-  co_return true;
+  auto last = run_handler(handler, x);
+  if (last.await_ready()) return true;
+  return [](Step<void> h) -> Task<bool> {
+    co_await h;
+    co_return true;
+  }(std::move(last));
 }
 
 // ─── Accepting ───────────────────────────────────────────────────────────────

@@ -277,7 +277,7 @@ struct Served {
       : raw("GET /a?b HTTP/1.1\r\nHost: x\r\n" + fields + "\r\n") {
     HttpParser().parse(raw, req);
     const AsyncMiddleware m = http::make_trace_middleware(cfg);
-    const NextFn next = [&]() -> Task<void> {
+    const auto next = [&]() -> Task<void> {
       handler(*this);
       co_return;
     };

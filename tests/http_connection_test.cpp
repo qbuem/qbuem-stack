@@ -609,40 +609,74 @@ void add_wanderer(App &app) {
     }
   }));
 }
+// One that waits, or not, in this thread or another, before and after the handler.
+void add_wandering_middlewares(App &app) {
+  const auto wander = [](const Request &, Response &, NextFn next) -> Task<bool> {
+    static std::atomic<unsigned> turn{0};
+    const unsigned t = turn++;
+    if (t % 2 == 1) co_await InAnotherThread{};
+    if (t % 3 == 1) {
+      auto rest = next(); // begins now
+      co_await InAnotherThread{};
+      co_await rest;
+    } else {
+      co_await next();
+    }
+    if (t % 5 == 1) co_await sleep(1);
+    if (t % 5 == 2) co_await InAnotherThread{};
+    co_return true;
+  };
+  app.use_async(wander);
+  app.use([](const Request &, Response &) { return true; });
+  app.use_async(wander);
+}
 constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kWanderings{{
     {"b", "b"}, {"x", "thrown"}, {"hb", "b"}, {"hx", "thrown"}, {"tb", "b"}, {"tx", "thrown"}, {"bt", "b"},
     {"tbtbt", "b"}, {"cfc", "cc"}, {"tcfcft", "cc"}, {"cftcfhc", "ccc"}, {"cfcftcfcf", "cccc"}}};
 } // namespace
 
-TEST_P(Server, HandlersMayEndInAnyThread) {
-  add_wanderer(app);
-  run();
-  std::vector<std::thread> clients;
-  for (int c = 0; c < 4; ++c)
-    clients.emplace_back([&] {
-      const int fd = connect();
-      std::string in;
-      std::vector<char> buf(65536);
-      for (int i = 0; i < 40; ++i)
-        for (const auto &[how, answer] : kWanderings) {
-          put(fd, "GET /wander?how=" + std::string(how) + " HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
-          in.clear(); // both answers, in order
-          while (!in.ends_with("\r\n\r\nhi")) {
-            const ssize_t n = read_some(fd, buf.data(), buf.size());
-            ASSERT_GT(n, 0) << how << in;
-            in.append(buf.data(), static_cast<size_t>(n));
+class Wandering : public Server {
+protected:
+  void wander() {
+    add_wanderer(app);
+    run();
+    std::vector<std::thread> clients;
+    for (int c = 0; c < 4; ++c)
+      clients.emplace_back([&] {
+        const int fd = connect();
+        std::string in;
+        std::vector<char> buf(65536);
+        for (int i = 0; i < 40; ++i)
+          for (const auto &[how, answer] : kWanderings) {
+            put(fd, "GET /wander?how=" + std::string(how) + " HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+            in.clear(); // both answers, in order
+            while (!in.ends_with("\r\n\r\nhi")) {
+              const ssize_t n = read_some(fd, buf.data(), buf.size());
+              ASSERT_GT(n, 0) << how << in;
+              in.append(buf.data(), static_cast<size_t>(n));
+            }
+            std::string body = body_of(in.substr(0, in.rfind("HTTP/1.1")));
+            if (how.contains('f')) {
+              EXPECT_TRUE(body.ends_with("0\r\n\r\n")) << how;
+              body = std::string(static_cast<size_t>(std::ranges::count(body, 'c')), 'c');
+            }
+            EXPECT_EQ(body, answer) << how;
+            EXPECT_EQ(has(in, "HTTP/1.1 503"), answer == "thrown") << how;
           }
-          std::string body = body_of(in.substr(0, in.rfind("HTTP/1.1")));
-          if (how.contains('f')) {
-            EXPECT_TRUE(body.ends_with("0\r\n\r\n")) << how;
-            body = std::string(static_cast<size_t>(std::ranges::count(body, 'c')), 'c');
-          }
-          EXPECT_EQ(body, answer) << how;
-          EXPECT_EQ(has(in, "HTTP/1.1 503"), answer == "thrown") << how;
-        }
-      ::close(fd);
-    });
-  for (auto &t : clients) t.join();
+        ::close(fd);
+      });
+    for (auto &t : clients) t.join();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(Reactors, Wandering, ::testing::ValuesIn(kinds()),
+                         [](const auto &info) { return info.param.first; });
+
+TEST_P(Wandering, HandlersMayEndInAnyThread) { wander(); }
+
+TEST_P(Wandering, AndMiddlewares) {
+  add_wandering_middlewares(app);
+  wander();
 }
 
 // Several coroutines of a handler may flush, whether the client is slow or not. Nothing is lost.

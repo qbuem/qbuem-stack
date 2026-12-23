@@ -50,10 +50,15 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - Coroutine handlers that do not wait need no other coroutine around them. Allocations for a request, with the client's
   where it is one of ours: HTTP/2 with a plain function 1 → 0, with a coroutine 5 → 1; gRPC, unary 18 → 9;
   `FetchClient` 11 → 5; ten events of an `SseStream`, read with `FetchClient`, 66 → 13. Numbers from macOS.
+- Asynchronous middlewares cost one allocation each, that of their own coroutine: an HTTP/2 request through two of them
+  has 2 instead of 10, and takes 3.4 µs instead of 3.6 (Linux, client and server on one CPU).
+- Handlers can return `Step<void>` too.
 - `AsyncFile::read_at()` does not need another thread for what the system has in memory, on any file system: 4 KB in
   0.54 µs instead of 19 in a container (overlayfs), 1.1 instead of 4 to 5 on macOS. Reads of more than 256 KB always go
   to a thread.
 - `TcpListener::local_address()`: which port the system has chosen.
+- Fixed: a task that ended in a new thread, with the address of an ended one, did not synchronise with that. Found by
+  TSan; no wrong result is known.
 - Fixed: a reactor could be destroyed while the thread whose `post()` had led to its end was still in `post()`.
 - Fixed: the server crashed if an HTTP/2 client took a request back while its handler called `flush()` in another
   thread. `ParsedUrl` accepted an IPv6 address with a zero byte and anything after it.
@@ -63,8 +68,10 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 **HTTP and server**
 - `Http1Handler`, `Http2Handler` and `GrpcHandler` are gone. `App` serves HTTP/2 on the same port and routes;
   gRPC services are made with `grpc::Service`.
-- `App::get()` and the others take any function that returns `void` or `Task<void>`; `Handler(...)` and
+- `App::get()` and the others take any function that returns `void`, `Task<void>` or `Step<void>`; `Handler(...)` and
   `AsyncHandler(...)` around it still work.
+- `NextFn` returns a `Step<void>` and can be moved, but not copied. The rest of the chain begins with the call of
+  `next()`; `co_await` it as before.
 - Middlewares also run before WebSockets are opened and for paths without a route (404, 405).
 - `compress()` is an asynchronous middleware: `app.use_async(compress(...))`.
 - Claims of a token are attributes of the request, `req.attribute("X-Auth-Sub")`, and no longer headers.

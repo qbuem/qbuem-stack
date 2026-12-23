@@ -2,6 +2,7 @@
 #define QBUEM_HTTP_ROUTER_HPP
 
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/unique_function.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 
@@ -38,8 +39,8 @@ template <typename Fn>
 requires std::invocable<Fn &, const Request &, Response &>
 [[nodiscard]] HandlerVariant make_handler(Fn &&fn) {
   using Returned = std::invoke_result_t<Fn &, const Request &, Response &>;
-  static_assert(std::is_void_v<Returned> || std::is_same_v<Returned, Task<void>>,
-                "a handler returns void or Task<void>: anything else would be lost");
+  static_assert(std::is_void_v<Returned> || std::is_same_v<Returned, Task<void>> || std::is_same_v<Returned, Step<void>>,
+                "a handler returns void, Task<void> or Step<void>: anything else would be lost");
   if constexpr (std::is_void_v<Returned>) return Handler(std::forward<Fn>(fn));
   else return AsyncHandler(std::forward<Fn>(fn));
 }
@@ -64,7 +65,7 @@ using Middleware = std::function<bool(const Request &, Response &)>;
  * });
  * @endcode
  */
-using NextFn = std::function<Task<void>()>;
+using NextFn = UniqueFunction<Step<void>(), 32>;
 using AsyncMiddleware = std::function<Task<bool>(const Request &, Response &, NextFn)>;
 
 /** @brief Variant that stores either a synchronous or asynchronous middleware. */
