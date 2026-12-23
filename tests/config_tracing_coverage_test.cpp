@@ -9,7 +9,7 @@
 //   - include/qbuem/tracing/sampler.hpp     (all built-in samplers)
 //   - include/qbuem/tracing/exporter.hpp    (NoopSpanExporter, LoggingSpanExporter,
 //                                            Tracer, PipelineTracer, PrometheusTextExporter)
-//   - include/qbuem/tracing/trace_logger.hpp (TraceLogRecord, TraceLogRing, level_str)
+//   - include/qbuem/tracing/trace_logger.hpp (level_str)
 //   - include/qbuem/tracing/lifecycle_tracer.hpp (SpanRecord, ShmSpanRing,
 //                                                  ActiveSpan, LifecycleTracer)
 //
@@ -768,7 +768,7 @@ TEST(PrometheusTextExporter, EmptyLabelsRenderBraces) {
 }
 
 // ============================================================================
-// trace_logger.hpp — level_str, TraceLogRecord, TraceLogRing
+// trace_logger.hpp — level_str. The rest is in logger_test.cpp
 // ============================================================================
 
 TEST(LogLevel, LevelStr) {
@@ -778,59 +778,6 @@ TEST(LogLevel, LevelStr) {
     EXPECT_EQ(tr::level_str(tr::LogLevel::Warn),  "WARN ");
     EXPECT_EQ(tr::level_str(tr::LogLevel::Error), "ERROR");
     EXPECT_EQ(tr::level_str(tr::LogLevel::Fatal), "FATAL");
-}
-
-TEST(TraceLogRecord, SetMessageTruncates) {
-    tr::TraceLogRecord rec;
-    std::string big(500, 'z');
-    rec.set_message(big);
-    // Stored as NUL-terminated within kMsgLen-1.
-    std::string_view stored{rec.msg.data()};
-    EXPECT_LE(stored.size(), tr::TraceLogRecord::kMsgLen - 1);
-    EXPECT_EQ(stored.size(), tr::TraceLogRecord::kMsgLen - 1);
-}
-
-TEST(TraceLogRecord, SetShortMessage) {
-    tr::TraceLogRecord rec;
-    rec.set_message("hello");
-    EXPECT_STREQ(rec.msg.data(), "hello");
-}
-
-TEST(TraceLogRing, PushPopFifo) {
-    tr::TraceLogRing<4> ring;
-    EXPECT_EQ(ring.size(), 0u);
-
-    tr::TraceLogRecord a;
-    a.set_message("first");
-    a.trace_id = 1;
-    tr::TraceLogRecord b;
-    b.set_message("second");
-    b.trace_id = 2;
-
-    EXPECT_TRUE(ring.try_push(a));
-    EXPECT_TRUE(ring.try_push(b));
-    EXPECT_EQ(ring.size(), 2u);
-
-    tr::TraceLogRecord out;
-    ASSERT_TRUE(ring.try_pop(out));
-    EXPECT_EQ(out.trace_id, 1u);
-    ASSERT_TRUE(ring.try_pop(out));
-    EXPECT_EQ(out.trace_id, 2u);
-    EXPECT_FALSE(ring.try_pop(out));  // empty
-}
-
-TEST(TraceLogRing, FullReturnsFalse) {
-    tr::TraceLogRing<2> ring;  // capacity 2
-    tr::TraceLogRecord rec;
-    EXPECT_TRUE(ring.try_push(rec));
-    EXPECT_TRUE(ring.try_push(rec));
-    EXPECT_FALSE(ring.try_push(rec));  // full
-}
-
-TEST(TraceLogRing, PopEmptyReturnsFalse) {
-    tr::TraceLogRing<4> ring;
-    tr::TraceLogRecord out;
-    EXPECT_FALSE(ring.try_pop(out));
 }
 
 // ============================================================================

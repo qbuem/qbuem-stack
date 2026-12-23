@@ -1,12 +1,12 @@
 #include <qbuem/qbuem_stack.hpp>
+#include <qbuem/core/async_logger.hpp>
 #include <qbuem/core/thread.hpp>
 #include <qbuem/middleware/static_files.hpp>
 
 #include <chrono>
 #include <cstdio>
-#include <ctime>
 #include <format>
-#include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -153,52 +153,26 @@ void App::set_structured_logger(
   structured_logger_ = std::move(fn);
 }
 
+// The logs that are built in are written by a thread, which ends with the last copy of the callback.
+static std::shared_ptr<AsyncLogger> stderr_log(LogFormat format) {
+  auto log = std::make_shared<AsyncLogger>(4096, stderr, format);
+  log->start();
+  return log;
+}
+
 void App::enable_structured_log() {
-  structured_logger_ = [](const StructuredLogRecord &r) {
-    std::time_t now = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&now, &tm);
-    char ts[32]; // NOLINT(modernize-avoid-c-arrays)
-    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    auto line = std::format(
-        "{{\"ts\":\"{}\",\"method\":\"{}\",\"path\":\"{}\","
-        "\"status\":{},\"duration_us\":{},"
-        "\"remote_addr\":\"{}\",\"request_id\":\"{}\","
-        "\"trace_id\":\"{}\"}}\n",
-        ts, r.method, r.path, r.status, r.duration_us,
-        r.remote_addr, r.request_id, r.trace_id);
-    std::fputs(line.c_str(), stderr);
-  };
+  structured_logger_ = [log = stderr_log(LogFormat::Json)](const StructuredLogRecord &r) { log->log(r); };
 }
 
 void App::enable_access_log() {
-  logger_ = [](std::string_view method, std::string_view path, int status,
-               long duration_us) {
-    // Format: [YYYY-MM-DDTHH:MM:SSZ] METHOD /path STATUS Xµs
-    std::time_t now = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&now, &tm);
-    char ts[32]; // NOLINT(modernize-avoid-c-arrays)
-    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    auto line = std::format("[{}] {} {} {} {}µs\n",
-                            ts, method, path, status, duration_us);
-    std::fputs(line.c_str(), stderr);
+  logger_ = [log = stderr_log(LogFormat::Text)](std::string_view m, std::string_view p, int s, long us) {
+    log->log(m, p, s, us);
   };
 }
 
 void App::enable_json_log() {
-  logger_ = [](std::string_view method, std::string_view path, int status,
-               long duration_us) {
-    std::time_t now = std::time(nullptr);
-    std::tm tm{};
-    gmtime_r(&now, &tm);
-    char ts[32]; // NOLINT(modernize-avoid-c-arrays)
-    std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    auto line = std::format(
-        "{{\"ts\":\"{}\",\"method\":\"{}\","
-        "\"path\":\"{}\",\"status\":{},\"duration_us\":{}}}\n",
-        ts, method, path, status, duration_us);
-    std::fputs(line.c_str(), stderr);
+  logger_ = [log = stderr_log(LogFormat::Json)](std::string_view m, std::string_view p, int s, long us) {
+    log->log(m, p, s, us);
   };
 }
 
@@ -233,8 +207,7 @@ void StackController::run() {
   for (auto &e : entries_) {
     threads.emplace_back([&e]() {
       if (auto r = e.app->listen(e.port, e.ipv6); !r) {
-        std::cerr << "[StackController] listen(" << e.port
-                  << ") failed: " << r.error().message() << "\n";
+        std::fprintf(stderr, "qbuem: listening on port %d failed: %s\n", e.port, r.error().message().c_str());
       }
     });
   }

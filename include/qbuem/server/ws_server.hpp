@@ -38,6 +38,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/text.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
@@ -90,45 +91,7 @@ inline constexpr uint16_t kWsNoStatus = 1005;
 inline constexpr uint16_t kWsAbnormalClosure = 1006;
 
 /** @brief Is this well-formed UTF-8 (no overlong forms, no surrogates)? */
-[[nodiscard]] inline bool ws_is_valid_utf8(const uint8_t* s, size_t len) noexcept {
-  size_t i = 0;
-  while (i < len) {
-    if (len - i >= 8) {
-      uint64_t w = 0;
-      std::memcpy(&w, s + i, 8);
-      if ((w & 0x8080808080808080ULL) == 0) {
-        i += 8;
-        continue;
-      }
-    }
-    const uint8_t c = s[i];
-    if (c < 0x80) {
-      ++i;
-      continue;
-    }
-    size_t extra = 0;
-    uint8_t low = 0x80; // range of the second byte
-    uint8_t high = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF) {
-      extra = 1;
-    } else if (c >= 0xE0 && c <= 0xEF) {
-      extra = 2;
-      if (c == 0xE0) low = 0xA0;
-      if (c == 0xED) high = 0x9F;
-    } else if (c >= 0xF0 && c <= 0xF4) {
-      extra = 3;
-      if (c == 0xF0) low = 0x90;
-      if (c == 0xF4) high = 0x8F;
-    } else {
-      return false;
-    }
-    if (len - i <= extra || s[i + 1] < low || s[i + 1] > high) return false;
-    for (size_t k = 2; k <= extra; ++k)
-      if ((s[i + k] & 0xC0U) != 0x80U) return false;
-    i += extra + 1;
-  }
-  return true;
-}
+[[nodiscard]] inline bool ws_is_valid_utf8(const uint8_t* s, size_t len) noexcept { return detail::valid_utf8(s, len); }
 
 /** @brief A whole message. The bytes are valid during `on_message` only. */
 struct WsMessage {

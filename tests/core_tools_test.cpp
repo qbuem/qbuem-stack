@@ -1,0 +1,251 @@
+// CPUs and NUMA nodes, performance counters, ticker, Slab, FreeList, UniqueFunction.
+
+#include <gtest/gtest.h>
+#include <qbuem/core/free_list.hpp>
+#include <qbuem/core/micro_ticker.hpp>
+#include <qbuem/core/numa.hpp>
+#include <qbuem/core/perf_counters.hpp>
+#include <qbuem/core/slab.hpp>
+#include <qbuem/core/tick_loop.hpp>
+#include <qbuem/core/unique_function.hpp>
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <random>
+#include <thread>
+#include <vector>
+
+using namespace qbuem;
+using namespace std::chrono_literals;
+
+namespace {
+
+TEST(Cpus, Lists) {
+  using V = std::vector<int>;
+  EXPECT_EQ(detail::parse_cpu_list("0"), V{0});
+  EXPECT_EQ(detail::parse_cpu_list("0-3,8,10-11\n"), (V{0, 1, 2, 3, 8, 10, 11}));
+  EXPECT_EQ(detail::parse_cpu_list(""), V{});
+  EXPECT_EQ(detail::parse_cpu_list(",,x,-1,3-1,5-,99999999999,0-99999999,7"), V{7});
+}
+
+TEST(Cpus, Pinning) {
+  EXPECT_GE(numa_node_count(), 1);
+  const auto map = cpu_to_numa_map();
+  EXPECT_GE(map.size(), std::thread::hardware_concurrency());
+  for (const int node : map) EXPECT_LT(node, numa_node_count());
+  EXPECT_FALSE(pin_thread_to_cpu(-1));
+  EXPECT_FALSE(pin_thread_to_cpu(1 << 20));
+  const auto cpus = allowed_cpus();
+#ifdef __linux__
+  ASSERT_FALSE(cpus.empty());
+  std::jthread([&] {
+    EXPECT_TRUE(pin_thread_to_cpu(cpus.back()));
+    EXPECT_EQ(allowed_cpus(), std::vector<int>{cpus.back()});
+  }).join();
+#else
+  EXPECT_TRUE(cpus.empty());
+  EXPECT_EQ(pin_thread_to_cpu(0).error(), std::errc::not_supported);
+#endif
+
+  const size_t workers = cpus.size() + 1; // one more than there are
+  Dispatcher d(workers);
+  EXPECT_FALSE(pin_reactor_to_cpu(d, workers, 0));
+  EXPECT_FALSE(pin_reactor_to_cpu(d, 0, 1 << 20));
+  EXPECT_EQ(auto_numa_bind(d), cpus.size());
+  std::vector<std::vector<int>> seen(workers);
+  std::atomic<size_t> done{0};
+  for (size_t i = 0; i < workers; ++i)
+    d.post_to(i, [&, i] {
+      seen[i] = allowed_cpus();
+      ++done;
+    });
+  std::jthread t([&] { d.run(); });
+  while (done < workers) std::this_thread::sleep_for(1ms);
+  d.stop();
+  t.join();
+  std::vector<int> used;
+  for (size_t i = 0; i < cpus.size(); ++i) {
+    ASSERT_EQ(seen[i].size(), 1U);
+    used.push_back(seen[i][0]);
+  }
+  std::ranges::sort(used);
+  EXPECT_EQ(used, cpus) << "each a CPU of its own";
+  EXPECT_EQ(seen.back(), cpus) << "not pinned";
+}
+
+TEST(PerfCounters, Count) {
+  PerfCounters p;
+  uint64_t first = 0;
+  for (int round = 1; round <= 2; ++round) {
+    p.start();
+    std::atomic<uint64_t> sum{0};
+    for (int i = 0; i < 3'000'000 * round; ++i) sum.fetch_add(1, std::memory_order_relaxed);
+    const auto s = p.stop();
+    if (p.available()) {
+      EXPECT_GT(s.instructions, 6'000'000U * static_cast<unsigned>(round));
+      EXPECT_GT(s.ipc(), 0.01);
+      EXPECT_LT(s.ipc(), 20);
+    } else {
+      EXPECT_EQ(s.ipc(), s.cycles == 0 ? 0 : s.ipc());
+    }
+    if (round == 1) first = s.cpu_time_ns;
+    else if (first != 0) EXPECT_GT(s.cpu_time_ns, 100'000U);
+  }
+  RecordProperty("cpu_time_ns", static_cast<int>(first));
+  RecordProperty("hardware", p.available() ? "yes" : "no");
+}
+
+TEST(Ticks, StopBeforeRun) {
+  MicroTicker t(1h);
+  t.stop();
+  EXPECT_FALSE(t.running());
+  t.run([](uint64_t) { ADD_FAILURE(); });
+  TickLoop l({.interval = 1h});
+  l.stop();
+  l.run_pinned([](TickInfo) { ADD_FAILURE(); });
+  // It counts once.
+  MicroTicker again(1ms);
+  again.stop();
+  again.run([](uint64_t) { ADD_FAILURE(); });
+  uint64_t last = 0;
+  again.run([&](uint64_t i) {
+    last = i;
+    EXPECT_TRUE(again.running());
+    if (i == 3) again.stop();
+  });
+  EXPECT_EQ(last, 3U);
+}
+
+TEST(Ticks, StopWhileWaiting) {
+  MicroTicker t(1h);
+  TickLoop l({.interval = 1h});
+  std::jthread a([&] { t.run([](uint64_t) { ADD_FAILURE(); }); });
+  std::jthread b([&] { l.run_pinned([](TickInfo) { ADD_FAILURE(); }); });
+  std::this_thread::sleep_for(20ms);
+  const auto begin = std::chrono::steady_clock::now();
+  t.stop();
+  l.stop();
+  a.join();
+  b.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - begin, 5s);
+}
+
+TEST(Ticks, NeverEarlyAndMissedOnesAreLeftOut) {
+  MicroTicker t(2ms);
+  const auto begin = std::chrono::steady_clock::now();
+  t.run([&](uint64_t i) {
+    EXPECT_GE(std::chrono::steady_clock::now() - begin, 2ms * static_cast<int64_t>(i + 1));
+    if (i == 5) std::this_thread::sleep_for(20ms);
+    if (i == 10) t.stop();
+  });
+  EXPECT_GE(std::chrono::steady_clock::now() - begin, 6 * 2ms + 20ms + 5 * 2ms) << "it does not hurry afterwards";
+}
+
+TEST(Ticks, PercentilesAreNotAboveTheLargest) {
+  TickLoop l({.interval = 10ms});
+  const auto t0 = TickLoop::Clock::now();
+  l.advance(t0, [](TickInfo) {});
+  l.advance(t0 + 10ms + 1234ns, [](TickInfo) {});
+  EXPECT_EQ(l.stats().max_lateness_ns, 1234U);
+  EXPECT_EQ(l.stats().jitter_p999_ns, 1234U);
+}
+
+TEST(Slab, AgainstAMap) {
+  std::mt19937 rng(4);
+  detail::Slab<std::shared_ptr<int>, 8> slab;
+  std::map<uint32_t, int> model;
+  std::map<uint32_t, uint32_t> generations;
+  for (int i = 0; i < 50'000; ++i) {
+    if (rng() % 100 < (i / 5000 % 2 == 0 ? 60U : 40U)) {
+      const uint32_t at = slab.allocate(400);
+      if (at == slab.kNone) {
+        EXPECT_EQ(model.size(), 400U);
+        continue;
+      }
+      EXPECT_FALSE(model.contains(at));
+      EXPECT_EQ(slab[at], nullptr) << "a new object";
+      if (generations.contains(at)) { EXPECT_GT(slab.generation(at), generations[at]); }
+      generations[at] = slab.generation(at);
+      slab[at] = std::make_shared<int>(i);
+      model[at] = i;
+    } else if (!model.empty()) {
+      const auto it = std::next(model.begin(), static_cast<long>(rng() % model.size()));
+      EXPECT_EQ(*slab[it->first], it->second);
+      const std::weak_ptr<int> gone = slab[it->first];
+      slab.free(it->first);
+      EXPECT_TRUE(gone.expired());
+      EXPECT_FALSE(slab.used(it->first));
+      model.erase(it);
+    }
+    ASSERT_EQ(slab.size(), model.size());
+  }
+  EXPECT_FALSE(slab.used(1'000'000));
+}
+
+TEST(FreeList, EverySlotHasOneOwner) {
+  constexpr uint32_t kSlots = 16;
+  detail::FreeList list;
+  std::vector<std::atomic<uint32_t>> next(kSlots);
+  std::vector<std::atomic<int>> owners(kSlots);
+  const auto next_of = [&](uint32_t i) -> std::atomic<uint32_t> & { return next[i]; };
+  EXPECT_EQ(list.pop(next_of), list.kNone);
+  for (uint32_t i = 0; i < kSlots; ++i) list.push(i, next_of);
+  {
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < 4; ++t)
+      threads.emplace_back([&] {
+        for (int i = 0; i < 50'000; ++i) {
+          const uint32_t a = list.pop(next_of);
+          const uint32_t b = list.pop(next_of);
+          for (const uint32_t s : {a, b})
+            if (s != list.kNone) EXPECT_EQ(owners[s].fetch_add(1), 0);
+          for (const uint32_t s : {a, b})
+            if (s != list.kNone) {
+              owners[s].fetch_sub(1);
+              list.push(s, next_of);
+            }
+        }
+      });
+  }
+  std::vector<bool> seen(kSlots);
+  for (uint32_t i = 0; i < kSlots; ++i) {
+    const uint32_t s = list.pop(next_of);
+    ASSERT_NE(s, list.kNone);
+    EXPECT_FALSE(seen[s]);
+    seen[s] = true;
+  }
+  EXPECT_EQ(list.pop(next_of), list.kNone);
+}
+
+TEST(UniqueFunction, OwnsWhatItCalls) {
+  const auto counter = std::make_shared<int>(0);
+  using F = UniqueFunction<int(int)>;
+  {
+    F small = [counter](int x) { return ++*counter + x; };
+    F large = [counter, big = std::array<int, 100>{1, 2, 3}](int x) mutable { return big[1] += x; };
+    F only = [p = std::make_unique<int>(9)](int x) { return *p + x; };
+    EXPECT_EQ(counter.use_count(), 3);
+    EXPECT_EQ(small(10), 11);
+    EXPECT_EQ(large(5), 7);
+    F moved = std::move(large);
+    EXPECT_FALSE(large); // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(moved(5), 12) << "with its state";
+    moved = std::move(only);
+    EXPECT_EQ(counter.use_count(), 2);
+    EXPECT_EQ(moved(1), 10);
+    F &self = moved;
+    moved = std::move(self);
+    EXPECT_EQ(moved(1), 10);
+    small.reset();
+    EXPECT_EQ(counter.use_count(), 1);
+    EXPECT_FALSE(small);
+  }
+  EXPECT_FALSE(F(nullptr));
+  EXPECT_FALSE(F(std::function<int(int)>{}));
+  EXPECT_FALSE(F(static_cast<int (*)(int)>(nullptr)));
+  UniqueFunction<void(std::unique_ptr<int>)> takes = [](const std::unique_ptr<int> &p) { EXPECT_EQ(*p, 3); };
+  takes(std::make_unique<int>(3));
+}
+
+} // namespace

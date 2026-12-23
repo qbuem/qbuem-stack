@@ -67,7 +67,7 @@ namespace qbuem::zero_copy {
  */
 inline Task<Result<size_t>> sendfile(int out_fd, int in_fd,
                                      off_t offset, size_t count) {
-  const IoResult r = co_await async_when_ready<EventType::Write>(out_fd, [=](int fd) -> ssize_t {
+  const IoResult r = co_await async_try<EventType::Write>(out_fd, [=](int fd) -> ssize_t {
 #if defined(__linux__)
     off_t off = offset;
     return ::sendfile(fd, in_fd, &off, count);
@@ -120,7 +120,7 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
   if (::pipe2(pipe.fds, O_NONBLOCK | O_CLOEXEC) != 0)
     co_return std::unexpected(std::error_code(errno, std::system_category()));
 
-  const IoResult r = co_await async_when_ready<EventType::Read>(in_fd, [&](int fd) -> ssize_t {
+  const IoResult r = co_await async_try<EventType::Read>(in_fd, [&](int fd) -> ssize_t {
     return ::splice(fd, nullptr, pipe.fds[1], nullptr, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
   });
   if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
@@ -128,7 +128,7 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
   // What is in the pipe has left in_fd for good, so all of it must reach out_fd.
   size_t left = static_cast<size_t>(r.value);
   while (left > 0) {
-    const IoResult w = co_await async_when_ready<EventType::Write>(out_fd, [&](int fd) -> ssize_t {
+    const IoResult w = co_await async_try<EventType::Write>(out_fd, [&](int fd) -> ssize_t {
       return ::splice(pipe.fds[0], nullptr, fd, nullptr, left, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
     });
     if (w.error != 0) co_return std::unexpected(std::error_code(w.error, std::system_category()));

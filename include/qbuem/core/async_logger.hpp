@@ -2,212 +2,184 @@
 
 /**
  * @file qbuem/core/async_logger.hpp
- * @brief Lock-free single-producer / single-consumer ring-buffer async logger.
+ * @brief Access log that is formatted and written by a thread of its own.
+ * @ingroup qbuem_core
  *
- * The reactor thread enqueues log entries without blocking (enqueue is O(1),
- * no mutex, no allocation).  A background flush thread drains the ring buffer
- * and writes to an output stream (default: stderr) in bulk.
- *
- * Usage:
- *   AsyncLogger logger(4096);          // 4096-entry ring buffer
- *   logger.start();                    // spawn background thread
- *
- *   // From reactor thread (hot path):
- *   logger.log("GET", "/path", 200, 123);
- *
- *   // On shutdown:
- *   logger.stop();                     // flush remaining entries and join
- *
- * The AsyncLogger is also compatible with App::set_access_logger():
- *   app.set_access_logger(logger.make_callback());
+ * @code
+ * AsyncLogger logger;                             // to stderr
+ * logger.start();
+ * app.set_access_logger(logger.make_callback());
+ * @endcode
  */
 
-#include <atomic>
+#include <qbuem/core/background_queue.hpp>
+#include <qbuem/core/text.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <ctime>
-#include <format>
 #include <functional>
-#include <memory>
+#include <initializer_list>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <qbuem/core/thread.hpp>
-#include <vector>
 
 namespace qbuem {
 
-/**
- * @brief Single log entry — fixed-size to avoid heap allocation on the hot path.
- */
-struct LogEntry {
-  static constexpr size_t kMaxMethod = 8;
-  static constexpr size_t kMaxPath   = 256;
-
-  std::array<char, kMaxMethod> method;
-  std::array<char, kMaxPath>   path;
-  int    status;
-  long   duration_us;
-  long   timestamp_sec;   // seconds since epoch
-
-  void fill(std::string_view m, std::string_view p, int s, long dur) noexcept {
-    size_t ml = std::min(m.size(), kMaxMethod - 1);
-    std::memcpy(method.data(), m.data(), ml);
-    method[ml] = '\0';
-
-    size_t pl = std::min(p.size(), kMaxPath - 1);
-    std::memcpy(path.data(), p.data(), pl);
-    path[pl] = '\0';
-
-    status       = s;
-    duration_us  = dur;
-    timestamp_sec = static_cast<long>(std::time(nullptr));
-  }
-};
-
-/**
- * @brief Lock-free SPSC ring buffer for log entries.
- *
- * Producer (reactor thread) calls enqueue(); consumer (flush thread) calls
- * dequeue().  Only safe for a single producer and a single consumer.
- * For multi-reactor use, create one AsyncLogger per reactor thread.
- */
-/**
- * @brief Output format for AsyncLogger entries.
- */
 enum class LogFormat {
-  Text, ///< [ISO8601] METHOD /path STATUS Xµs  (default)
-  Json, ///< {"ts":"…","method":"…","path":"…","status":N,"duration_us":N}
+  Text, ///< `[2026-01-31T23:59:59.123Z] GET /path 200 57µs`
+  Json, ///< `{"ts":"…","method":"GET","path":"/path","status":200,"duration_us":57}`
 };
 
-class AsyncLogger { // NOLINT(clang-analyzer-optin.performance.Padding)
+/** @brief One finished request. Empty fields are not written. */
+struct AccessRecord {
+  std::string_view method;
+  std::string_view path;
+  int status = 0;
+  long duration_us = 0;
+  std::string_view remote_addr = {};
+  std::string_view request_id = {};
+  std::string_view trace_id = {};
+};
+
+/**
+ * @brief Takes records from any thread and never makes it wait: if the ring is full, records are
+ *        dropped and counted, and the log says how many.
+ *
+ * All texts of a record together may have 448 bytes; what is more is cut off at the end of the
+ * longest. Whatever a client puts in there, a record stays one line, and in JSON one valid object.
+ */
+class AsyncLogger {
 public:
   /**
-   * @param capacity  Ring buffer size (must be a power of two).
-   *                  Excess entries are silently dropped if the buffer is full.
-   * @param out       Output file (default: stderr).
-   * @param fmt       Output format (Text or Json).
+   * @param capacity Records that may wait, 512 bytes each. Rounded up to a power of two.
+   * @param out Stays open and has to outlive the logger.
    */
-  explicit AsyncLogger(size_t capacity = 4096, FILE *out = stderr,
-                       LogFormat fmt = LogFormat::Text)
-      : mask_(capacity - 1), out_(out), fmt_(fmt), buf_(capacity) {
-    // Capacity must be a power of two.
-  }
-
+  explicit AsyncLogger(size_t capacity = 4096, std::FILE *out = stderr, LogFormat format = LogFormat::Text)
+      : queue_(capacity), out_(out), format_(format) {}
   ~AsyncLogger() { stop(); }
-
   AsyncLogger(const AsyncLogger &) = delete;
   AsyncLogger &operator=(const AsyncLogger &) = delete;
 
-  /** @brief Spawn the background flush thread. */
+  /** @brief Start the thread. Records before that wait in the ring. */
   void start() {
-    thread_ = qbuem::Thread([this](const std::stop_token& st) { flush_loop(st); });
+    queue_.start([this](const Entry &e) { format(e); }, [this] { write(); });
   }
-
-  /** @brief Flush remaining entries and join the background thread. */
+  /** @brief Write everything and end the thread. No other thread may log any more. */
   void stop() {
-    if (thread_.joinable()) {
-      thread_.request_stop();
-      thread_.join();
-    }
-    // Final drain (called from joining thread).
-    drain();
+    queue_.stop([this] {
+      auto each = [this](const Entry &e) { format(e); };
+      auto after = [this] { write(); };
+      queue_.drain(each, after);
+    });
   }
 
-  /**
-   * @brief Enqueue a log entry (O(1), no allocation).
-   *
-   * Safe for concurrent producers (MPSC).  Drops silently if the buffer is
-   * full — this is intentional to never block the hot path.
-   */
-  void log(std::string_view method, std::string_view path,
-           int status, long duration_us) noexcept {
-    // Spinlock: claim a slot exclusively among concurrent producers.
-    while (producer_lock_.test_and_set(std::memory_order_acquire)) {}
-
-    size_t head = head_.load(std::memory_order_relaxed);
-    size_t next = (head + 1) & mask_; // wraps at capacity
-    if (next == tail_.load(std::memory_order_acquire)) {
-      producer_lock_.clear(std::memory_order_release);
-      return; // buffer full — drop
-    }
-
-    buf_[head & mask_].fill(method, path, status, duration_us);
-    head_.store(next, std::memory_order_release);
-    producer_lock_.clear(std::memory_order_release);
+  void log(const AccessRecord &r) noexcept {
+    const auto now = std::chrono::system_clock::now();
+    queue_.push([&](Entry &e) {
+      e.time = now;
+      e.status = r.status;
+      e.duration_us = r.duration_us;
+      const std::array<std::string_view, kTexts> texts{r.method, r.path, r.remote_addr, r.request_id, r.trace_id};
+      size_t total = 0;
+      for (size_t i = 0; i < kTexts; ++i) total += e.sizes[i] = static_cast<uint16_t>(std::min(texts[i].size(), e.text.size()));
+      while (total > e.text.size()) {
+        auto &longest = *std::ranges::max_element(e.sizes);
+        const auto second = std::ranges::max(e.sizes, {}, [&](const uint16_t &s) { return &s == &longest ? uint16_t{0} : s; });
+        const auto cut = static_cast<uint16_t>(std::min<size_t>(total - e.text.size(), std::max<size_t>((total - e.text.size()) / kTexts + 1, static_cast<size_t>(longest - second))));
+        longest = static_cast<uint16_t>(longest - cut);
+        total -= cut;
+      }
+      char *to = e.text.data();
+      for (size_t i = 0; i < kTexts; ++i) {
+        if (e.sizes[i] != 0) std::memcpy(to, texts[i].data(), e.sizes[i]);
+        to += e.sizes[i];
+      }
+    });
+  }
+  void log(std::string_view method, std::string_view path, int status, long duration_us) noexcept {
+    log({.method = method, .path = path, .status = status, .duration_us = duration_us});
   }
 
-  /**
-   * @brief Return a callback suitable for App::set_access_logger().
-   *
-   * The returned lambda captures a pointer to this AsyncLogger.
-   * The AsyncLogger must outlive the App.
-   */
-  std::function<void(std::string_view, std::string_view, int, long)>
-  make_callback() {
-    return [this](std::string_view m, std::string_view p, int s, long us) {
-      log(m, p, s, us);
-    };
+  /** @brief For `App::set_access_logger()`. The logger has to outlive the app. */
+  [[nodiscard]] std::function<void(std::string_view, std::string_view, int, long)> make_callback() {
+    return [this](std::string_view m, std::string_view p, int s, long us) { log(m, p, s, us); };
   }
+
+  /** @brief Records for which there was no room. */
+  [[nodiscard]] uint64_t dropped() const noexcept { return queue_.dropped(); }
 
 private:
-  void flush_loop(const std::stop_token& st) {
-    while (!st.stop_requested()) {
-      drain();
-      // Sleep briefly to yield CPU — 1 ms is a good balance between
-      // throughput and latency.
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  static constexpr size_t kTexts = 5;
+  struct Entry {
+    std::chrono::system_clock::time_point time;
+    int64_t duration_us;
+    int32_t status;
+    std::array<uint16_t, kTexts> sizes;
+    std::array<char, 448> text;
+  };
+
+  void format(const Entry &e) {
+    std::array<std::string_view, kTexts> texts;
+    const char *from = e.text.data();
+    for (size_t i = 0; i < kTexts; ++i) {
+      texts[i] = {from, e.sizes[i]};
+      from += e.sizes[i];
     }
-  }
-
-  // Drain all pending entries and write them to out_.
-  void drain() noexcept {
-    size_t tail = tail_.load(std::memory_order_relaxed);
-    size_t head = head_.load(std::memory_order_acquire);
-
-    while (tail != head) {
-      const LogEntry &e = buf_[tail & mask_];
-      write_entry(e);
-      tail = (tail + 1) & mask_;
-    }
-    tail_.store(tail, std::memory_order_release);
-  }
-
-  // Format and write a single entry.
-  void write_entry(const LogEntry &e) {
-    std::tm tm{};
-    std::time_t ts = static_cast<std::time_t>(e.timestamp_sec);
-    gmtime_r(&ts, &tm);
-
-    char ts_buf[24]; // NOLINT(modernize-avoid-c-arrays)
-    std::strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
-
-    std::string line;
-    if (fmt_ == LogFormat::Json) {
-      // {"ts":"2024-…","method":"GET","path":"/…","status":200,"duration_us":123}
-      line = std::format(
-          "{{\"ts\":\"{}\",\"method\":\"{}\","
-          "\"path\":\"{}\",\"status\":{},\"duration_us\":{}}}\n",
-          ts_buf, e.method.data(), e.path.data(), e.status, e.duration_us);
+    if (format_ == LogFormat::Json) {
+      buffer_ += R"({"ts":")";
+      times_.append(buffer_, e.time, 3);
+      json("\",\"method\":\"", texts[0]);
+      json("\",\"path\":\"", texts[1]);
+      buffer_ += "\",\"status\":" + std::to_string(e.status) + ",\"duration_us\":" + std::to_string(e.duration_us);
+      static constexpr std::array<std::string_view, kTexts> kNames{"", "", ",\"remote_addr\":\"", ",\"request_id\":\"", ",\"trace_id\":\""};
+      for (size_t i = 2; i < kTexts; ++i) {
+        if (texts[i].empty()) continue;
+        json(kNames[i], texts[i]);
+        buffer_ += '"';
+      }
+      buffer_ += "}\n";
     } else {
-      // [YYYY-MM-DDTHH:MM:SSZ] METHOD /path STATUS Xµs
-      line = std::format("[{}] {} {} {} {}µs\n",
-                         ts_buf, e.method.data(), e.path.data(), e.status, e.duration_us);
+      buffer_ += '[';
+      times_.append(buffer_, e.time, 3);
+      buffer_ += "] ";
+      detail::append_line(buffer_, texts[0]);
+      buffer_ += ' ';
+      detail::append_line(buffer_, texts[1]);
+      buffer_ += ' ' + std::to_string(e.status) + ' ' + std::to_string(e.duration_us) + "µs";
+      for (size_t i = 2; i < kTexts; ++i) {
+        if (texts[i].empty()) continue;
+        buffer_ += ' ';
+        detail::append_line(buffer_, texts[i]);
+      }
+      buffer_ += '\n';
     }
-    std::fwrite(line.data(), 1, line.size(), out_);
+    if (buffer_.size() >= size_t{64} * 1024) write();
+  }
+  void json(std::string_view before, std::string_view text) {
+    buffer_ += before;
+    detail::append_json(buffer_, text);
+  }
+  void write() {
+    if (const uint64_t all = queue_.dropped(); all != reported_) {
+      const std::string n = std::to_string(all - std::exchange(reported_, all));
+      buffer_ += format_ == LogFormat::Json ? R"({"dropped":)" + n + "}\n" : "(" + n + " records dropped)\n";
+    }
+    std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
+    std::fflush(out_);
+    buffer_.clear();
   }
 
-  size_t    mask_;                       // capacity - 1
-  FILE     *out_;
-  LogFormat fmt_;
-  std::vector<LogEntry> buf_;
-
-  alignas(64) std::atomic<size_t> head_{0};        // producer writes
-  alignas(64) std::atomic_flag   producer_lock_ = ATOMIC_FLAG_INIT; // MPSC guard
-  alignas(64) std::atomic<size_t> tail_{0};        // consumer reads
-
-  qbuem::Thread      thread_;
+  detail::BackgroundQueue<Entry> queue_;
+  std::FILE *out_;
+  LogFormat format_;
+  // Of the thread:
+  detail::Timestamps times_;
+  std::string buffer_;
+  uint64_t reported_ = 0;
 };
 
 } // namespace qbuem

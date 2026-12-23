@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/async_logger.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/router.hpp>
@@ -299,9 +300,9 @@ public:
    * Parameters: method, path, HTTP status code, duration in microseconds.
    *
    * Example:
-   *   app.set_access_logger([](std::string_view m, std::string_view p,
-   *                            int s, long us) {
-   *     fprintf(stderr, "%s %s %d %ld µs\n", m.data(), p.data(), s, us);
+   *   app.set_access_logger([](std::string_view method, std::string_view path,
+   *                            int status, long us) {
+   *     if (status >= 500) failures.add(method, path, us);
    *   });
    */
   void set_access_logger(
@@ -309,39 +310,18 @@ public:
                          int status, long duration_us)> fn);
 
   /**
-   * @brief Enable the built-in access log (Apache Combined-Log-like format).
+   * @brief Write a line for every request to stderr:
+   *        `[2026-01-31T23:59:59.123Z] GET /path 200 57µs`
    *
-   * Writes one line per request to stderr:
-   *   [ISO8601] METHOD /path STATUS Xµs
+   * A thread of its own does that, see `AsyncLogger`: the reactors never wait for stderr.
    */
   void enable_access_log();
 
-  /**
-   * @brief Enable JSON-structured access log.
-   *
-   * Writes one JSON object per line to stderr (logfmt / ECS-compatible):
-   *   {"ts":"2024-…","method":"GET","path":"/…","status":200,"duration_us":N}
-   *
-   * Suitable for log aggregation pipelines (Loki, Elasticsearch, etc.).
-   */
+  /** @brief The same with a JSON object per line: `ts`, `method`, `path`, `status`, `duration_us`. */
   void enable_json_log();
 
-  /**
-   * @brief Structured log record — passed to the structured logger callback.
-   *
-   * Contains all fields needed for structured observability including
-   * remote_addr, request_id (X-Request-Id), and trace_id (X-B3-TraceId /
-   * traceparent).
-   */
-  struct StructuredLogRecord {
-    std::string_view method;       ///< HTTP method ("GET", "POST", …)
-    std::string_view path;         ///< Request path (without query string)
-    int              status  = 0;  ///< HTTP response status code
-    long             duration_us = 0; ///< Request duration in microseconds
-    std::string_view remote_addr;  ///< Client IP address
-    std::string_view request_id;   ///< X-Request-Id header value (may be empty)
-    std::string_view trace_id;     ///< X-B3-TraceId / traceparent (may be empty)
-  };
+  /** @brief What a structured logger receives: a request, the client's address and the ids it has sent. */
+  using StructuredLogRecord = AccessRecord;
 
   /**
    * @brief Set a structured access logger.
@@ -351,21 +331,15 @@ public:
    *
    * Example:
    *   app.set_structured_logger([](const qbuem::App::StructuredLogRecord& r) {
-   *     fprintf(stderr, "method=%s path=%s status=%d dur=%ldµs ip=%s rid=%s\n",
-   *             r.method.data(), r.path.data(), r.status, r.duration_us,
-   *             r.remote_addr.data(), r.request_id.data());
+   *     if (r.duration_us > 10'000) slow.add(r.path, r.trace_id);
    *   });
    */
   void set_structured_logger(
       std::function<void(const StructuredLogRecord &)> fn);
 
   /**
-   * @brief Enable built-in JSON structured log (includes remote_addr, request_id,
-   * trace_id).
-   *
-   * Writes one JSON object per line to stderr:
-   *   {"ts":"…","method":"…","path":"…","status":N,"duration_us":N,
-   *    "remote_addr":"…","request_id":"…","trace_id":"…"}
+   * @brief Like enable_json_log(), and with `remote_addr`, `request_id` and `trace_id` where there
+   *        are any.
    */
   void enable_structured_log();
 

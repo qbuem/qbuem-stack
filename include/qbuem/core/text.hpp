@@ -1,0 +1,127 @@
+#pragma once
+
+/**
+ * @file qbuem/core/text.hpp
+ * @brief Writing foreign text into logs without it being able to look like something else.
+ * @ingroup qbuem_core
+ */
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <string_view>
+
+namespace qbuem::detail {
+
+/** @brief Is this well-formed UTF-8 (no overlong forms, no surrogates)? */
+[[nodiscard]] inline bool valid_utf8(const uint8_t* s, size_t len) noexcept {
+  size_t i = 0;
+  while (i < len) {
+    if (len - i >= 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, s + i, 8);
+      if ((w & 0x8080808080808080ULL) == 0) {
+        i += 8;
+        continue;
+      }
+    }
+    const uint8_t c = s[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    size_t extra = 0;
+    uint8_t low = 0x80; // range of the second byte
+    uint8_t high = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+      extra = 1;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      extra = 2;
+      if (c == 0xE0) low = 0xA0;
+      if (c == 0xED) high = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      extra = 3;
+      if (c == 0xF0) low = 0x90;
+      if (c == 0xF4) high = 0x8F;
+    } else {
+      return false;
+    }
+    if (len - i <= extra || s[i + 1] < low || s[i + 1] > high) return false;
+    for (size_t k = 2; k <= extra; ++k)
+      if ((s[i + k] & 0xC0U) != 0x80U) return false;
+    i += extra + 1;
+  }
+  return true;
+}
+[[nodiscard]] inline bool valid_utf8(std::string_view s) noexcept {
+  return valid_utf8(reinterpret_cast<const uint8_t *>(s.data()), s.size());
+}
+
+/** @brief Append `s` as the inside of a JSON string. Bytes that are not UTF-8 become U+FFFD. */
+inline void append_json(std::string &out, std::string_view s) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  const bool utf8 = valid_utf8(s);
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += ch;
+    } else if (c < 0x20 || c == 0x7F) {
+      out += "\\u00";
+      out += kHex[c >> 4];
+      out += kHex[c & 15];
+    } else if (c >= 0x80 && !utf8) {
+      out += "\xEF\xBF\xBD";
+    } else {
+      out += ch;
+    }
+  }
+}
+
+/** @brief Append `s` with control characters and bytes that are not UTF-8 as `\xNN`, so that it stays one line. */
+inline void append_line(std::string &out, std::string_view s) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  const bool utf8 = valid_utf8(s);
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c < 0x20 || c == 0x7F || (c >= 0x80 && !utf8)) {
+      out += "\\x";
+      out += kHex[c >> 4];
+      out += kHex[c & 15];
+    } else {
+      out += ch;
+    }
+  }
+}
+
+/** @brief Times as "2026-01-31T23:59:59.123456Z". Converts the part up to the second only when it changes. */
+class Timestamps {
+public:
+  void append(std::string &out, std::chrono::system_clock::time_point t, int digits) {
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    const auto second = static_cast<std::time_t>(ns / 1'000'000'000);
+    if (second != second_ || text_.empty()) {
+      second_ = second;
+      std::tm tm{};
+      ::gmtime_r(&second, &tm);
+      text_.resize(32);
+      text_.resize(std::strftime(text_.data(), text_.size(), "%Y-%m-%dT%H:%M:%S.", &tm));
+    }
+    out += text_;
+    auto rest = static_cast<uint32_t>(ns % 1'000'000'000);
+    for (uint32_t unit = 100'000'000; digits-- > 0 && unit > 0; unit /= 10) {
+      out += static_cast<char>('0' + rest / unit);
+      rest %= unit;
+    }
+    out += 'Z';
+  }
+
+private:
+  std::time_t second_ = 0;
+  std::string text_;
+};
+
+} // namespace qbuem::detail

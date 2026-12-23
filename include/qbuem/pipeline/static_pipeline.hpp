@@ -170,6 +170,15 @@ private:
       }
       if (error && st->on_error) st->on_error(error, item->ctx);
     }
+    if constexpr (requires(Sink &s) { s.finish(); }) {
+      std::error_code error;
+      try {
+        if (auto r = co_await st->sink.finish(); !r) error = r.error();
+      } catch (...) {
+        error = error_of(std::current_exception());
+      }
+      if (error && st->on_error) st->on_error(error, {});
+    }
     st->running.leave();
   }
   static Task<void> wait(std::shared_ptr<State> st) {
@@ -310,7 +319,8 @@ public:
   /**
    * @brief End with a sink instead of output().
    *
-   * It has `Result<void> init()` and `Task<Result<void>> sink(const T &)`.
+   * It has `Result<void> init()` and `Task<Result<void>> sink(const T &)`, and may have
+   * `Task<Result<void>> finish()` for after the last item.
    */
   template <typename Sink>
   PipelineBuilder with_sink(Sink sink, ItemErrorFn on_error = {}) && {

@@ -24,6 +24,7 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/huge_pages.hpp>
 #include <qbuem/core/numa.hpp>
+#include <qbuem/core/perf_counters.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/io/buffer_pool.hpp>
 #include <qbuem/io/io_slice.hpp>
@@ -152,7 +153,7 @@ static void demo_numa(Dispatcher& disp) {
     println("\n── §3b  PerfCounters ──");
     PerfCounters perf;
     println("  PMU counters available: {}",
-                perf.available() ? "yes (requires CAP_PERFMON)" : "no (no permission/hardware)");
+                perf.available() ? "yes" : "no (not permitted, or a virtual machine)");
 
     perf.start();
     // Workload to measure

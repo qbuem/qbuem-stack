@@ -168,8 +168,8 @@ public:
   void pause() noexcept { paused_ = true; }
   void resume() noexcept { paused_ = false; }
   [[nodiscard]] bool paused() const noexcept { return paused_; }
-  /** @brief Sim ticks per base tick: 1.0 normal, 0.5 slow-mo, 2.0 fast (<0 ⇒ 0). */
-  void set_time_scale(double s) noexcept { time_scale_ = s < 0.0 ? 0.0 : s; }
+  /** @brief Sim ticks per base tick: 1.0 normal, 0.5 slow-mo, 2.0 fast. Not more than 0: nothing runs. */
+  void set_time_scale(double s) noexcept { time_scale_ = s > 0.0 ? s : 0.0; }
   [[nodiscard]] double time_scale() const noexcept { return time_scale_; }
   /** @brief Queue `n` sim ticks to run even while paused (single-stepping). */
   void step(uint32_t n = 1) noexcept { step_credits_ += n; }
@@ -226,10 +226,10 @@ public:
     if (id >= systems_.size()) return s;
     const System& sy = *systems_[id];
     s.ticks = sy.runs.load(std::memory_order_relaxed);
-    s.work_p50_ns = sy.work.percentile(0.50);
-    s.work_p99_ns = sy.work.percentile(0.99);
-    s.work_p999_ns = sy.work.percentile(0.999);
     s.max_work_ns = sy.max_work_ns.load(std::memory_order_relaxed);
+    s.work_p50_ns = std::min(sy.work.percentile(0.50), s.max_work_ns);
+    s.work_p99_ns = std::min(sy.work.percentile(0.99), s.max_work_ns);
+    s.work_p999_ns = std::min(sy.work.percentile(0.999), s.max_work_ns);
     return s;
   }
   /** @brief Times a system overran its budget (if a handler/threshold is set). */

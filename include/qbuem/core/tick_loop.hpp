@@ -59,16 +59,8 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
-#include <time.h>  // nanosleep (POSIX)
 
-#if defined(__x86_64__) || defined(__i386__)
-#  include <immintrin.h>
-#  define QBUEM_TICK_PAUSE() _mm_pause()
-#elif defined(__aarch64__) || defined(__arm__)
-#  define QBUEM_TICK_PAUSE() __asm__ volatile("yield")
-#else
-#  define QBUEM_TICK_PAUSE() ((void)0)
-#endif
+#include <qbuem/core/micro_ticker.hpp>
 
 namespace qbuem {
 
@@ -314,22 +306,16 @@ public:
    */
   template <std::invocable<TickInfo> F>
   void run_pinned(F&& fn) {
-    running_.store(true, std::memory_order_relaxed);
+    const detail::LoopSwitch::Run running(switch_);
     next_deadline_ = Clock::now() + interval_;
     started_ = true;
-
-    while (running_.load(std::memory_order_relaxed)) {
-      precise_wait_until(next_deadline_);
-      if (!running_.load(std::memory_order_relaxed)) break;
-      advance(Clock::now(), fn);
-    }
+    while (switch_.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
   }
 
-  /** @brief Ask `run_pinned()` to exit. Thread-safe / signal-safe. */
-  void stop() noexcept { running_.store(false, std::memory_order_relaxed); }
-  [[nodiscard]] bool running() const noexcept {
-    return running_.load(std::memory_order_relaxed);
-  }
+  /** @brief End `run_pinned()`, from any thread or signal handler. If it has not begun yet, it will
+   *  return at once. */
+  void stop() noexcept { switch_.stop(); }
+  [[nodiscard]] bool running() const noexcept { return switch_.running(); }
 
   /**
    * @brief Take a metrics snapshot.
@@ -348,12 +334,13 @@ public:
     s.backlog_events = backlog_events_.load(std::memory_order_relaxed);
     s.max_lateness_ns = max_lateness_ns_.load(std::memory_order_relaxed);
     s.max_work_ns = max_work_ns_.load(std::memory_order_relaxed);
-    s.jitter_p50_ns = hist_jitter_.percentile(0.50);
-    s.jitter_p99_ns = hist_jitter_.percentile(0.99);
-    s.jitter_p999_ns = hist_jitter_.percentile(0.999);
-    s.work_p50_ns = hist_work_.percentile(0.50);
-    s.work_p99_ns = hist_work_.percentile(0.99);
-    s.work_p999_ns = hist_work_.percentile(0.999);
+    // A percentile is the upper end of its bucket, which may be more than there ever was.
+    s.jitter_p50_ns = std::min(hist_jitter_.percentile(0.50), s.max_lateness_ns);
+    s.jitter_p99_ns = std::min(hist_jitter_.percentile(0.99), s.max_lateness_ns);
+    s.jitter_p999_ns = std::min(hist_jitter_.percentile(0.999), s.max_lateness_ns);
+    s.work_p50_ns = std::min(hist_work_.percentile(0.50), s.max_work_ns);
+    s.work_p99_ns = std::min(hist_work_.percentile(0.99), s.max_work_ns);
+    s.work_p999_ns = std::min(hist_work_.percentile(0.999), s.max_work_ns);
     s.load = load_.load(std::memory_order_relaxed);
     return s;
   }
@@ -379,27 +366,12 @@ private:
     return ms < 1 ? 1 : static_cast<int>(ms);
   }
 
-  void precise_wait_until(Clock::time_point deadline) noexcept {
-    const auto now = Clock::now();
-    const auto sleep_ns = (deadline - now) - cfg_.spin_window;
-    if (sleep_ns > std::chrono::nanoseconds::zero()) {
-      ::timespec ts{};
-      ts.tv_sec = static_cast<time_t>(
-          std::chrono::duration_cast<std::chrono::seconds>(sleep_ns).count());
-      ts.tv_nsec = static_cast<long>(
-          (sleep_ns - std::chrono::seconds(ts.tv_sec)).count());
-      ::nanosleep(&ts, nullptr);
-    }
-    while (running_.load(std::memory_order_relaxed) && Clock::now() < deadline)
-      QBUEM_TICK_PAUSE();
-  }
-
   TickConfig               cfg_;
   std::chrono::nanoseconds interval_;
   Clock::time_point        next_deadline_{};
   uint64_t                 tick_ = 0;
   bool                     started_ = false;
-  std::atomic<bool>        running_{false};
+  detail::LoopSwitch       switch_;
 
   // Metrics (atomic → readable from a monitoring thread; relaxed = monitoring).
   std::atomic<uint64_t> ticks_{0};

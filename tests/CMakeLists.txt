@@ -70,6 +70,18 @@ add_executable(qbuem_fetch_tests fetch_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_fetch_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_fetch_tests COMMAND qbuem_fetch_tests)
 
+add_executable(qbuem_logger_tests logger_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_logger_tests COMMAND qbuem_logger_tests)
+
+add_executable(qbuem_core_tools_tests core_tools_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_core_tools_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_core_tools_tests COMMAND qbuem_core_tools_tests)
+
+add_executable(qbuem_file_tests file_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_file_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_file_tests COMMAND qbuem_file_tests)
+
 add_executable(qbuem_rudp_tests rudp_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_rudp_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_rudp_tests COMMAND qbuem_rudp_tests)
@@ -264,7 +276,6 @@ add_executable(qbuem_infra_tests
     tracing_test.cpp
     timer_wheel_test.cpp
     arena_test.cpp
-    async_logger_test.cpp
     socket_addr_test.cpp
     ${QBUEM_TLS_FIX}
 )
