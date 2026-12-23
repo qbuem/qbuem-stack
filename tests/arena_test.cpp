@@ -47,7 +47,7 @@ TEST(ArenaTest, AlignmentIsRespected) {
     Arena arena(4096);
 
     // Allocate a 1-byte object to misalign the bump pointer
-    arena.allocate(1);
+    (void)arena.allocate(1);
 
     // Now request 8-byte aligned allocation
     void* p = arena.allocate(8, 8);

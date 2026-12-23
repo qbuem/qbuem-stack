@@ -332,10 +332,7 @@ add_executable(backpressure_monitor_example
     05-pipeline/backpressure_monitor/backpressure_monitor_example.cpp)
 target_link_libraries(backpressure_monitor_example PRIVATE qbuem-stack::qbuem)
 
-# ── Gap-filling examples (2026-06-14): previously-uncovered features.
-#    smart_cache + grpc are header-only; http2_server is experimental but runs
-#    (demonstrates the parts that work); transport_plain links the lib (its
-#    awaiters need reactor symbols → define the guard to skip inlined sources).
+# transport_plain_example links the library, so it must not include the sources as well.
 add_executable(smart_cache_example
     09-database/smart_cache/smart_cache_example.cpp)
 target_link_libraries(smart_cache_example PRIVATE qbuem-stack::qbuem)

@@ -70,6 +70,7 @@
 
 #include <qbuem/common.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <functional>

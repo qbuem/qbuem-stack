@@ -29,6 +29,7 @@
 #include <chrono>
 #include <format>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>

@@ -28,7 +28,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <new>  // std::hardware_destructive_interference_size (must be at file scope)
 
 namespace qbuem {
 
@@ -37,14 +36,13 @@ namespace qbuem {
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Typical x86-64 / ARM64 cache line size (64 bytes).
+ * @brief How far apart data must be so that two threads do not slow each other down.
  *
- * Uses `std::hardware_destructive_interference_size` if available,
- * otherwise defaults to 64.
+ * Fixed for each platform, and not `std::hardware_destructive_interference_size`: that one depends
+ * on compiler flags, and so could differ between a library and the program that uses it.
  */
-#ifdef __cpp_lib_hardware_interference_size
-inline constexpr size_t kCacheLineSize =
-    std::hardware_destructive_interference_size;
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr size_t kCacheLineSize = 128;
 #else
 inline constexpr size_t kCacheLineSize = 64;
 #endif

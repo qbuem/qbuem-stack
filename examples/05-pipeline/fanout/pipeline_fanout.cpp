@@ -80,7 +80,7 @@ int main() {
     Dispatcher dispatcher(2);
     auto output = graph.output();
 
-    graph.start(dispatcher);
+    if (!graph.start(dispatcher)) return 1;
     std::jthread run_th([&] { dispatcher.run(); });
 
     // Push messages
