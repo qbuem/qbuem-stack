@@ -561,7 +561,8 @@ TEST(Watching, AlertsOfStages) {
   }
   monitor.check_alerts(alert);
   EXPECT_EQ(told.size(), 3U) << "slow";
-  EXPECT_LT(StageMetrics::now_ns(), StageMetrics::now_ns() + 1);
+  const auto first = StageMetrics::now_ns();
+  EXPECT_LE(first, StageMetrics::now_ns());
 }
 
 TEST(Watching, OneRegistryForTheProcess) {
