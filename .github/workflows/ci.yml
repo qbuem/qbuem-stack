@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: include/ and src/ use the standard library and the system only
         run: |
-          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|qbuem_json|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|absl/|google/|grpc|gtest|benchmark/|eigen|tbb/)' include/ src/; then
+          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|absl/|google/|grpc|gtest|benchmark/|eigen|tbb/)' include/ src/; then
             echo "::error::Third-party header in include/ or src/."
             exit 1
           fi

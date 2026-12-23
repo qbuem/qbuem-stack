@@ -16,4 +16,8 @@ check() {
 export -f check
 # kqueue is not there on Linux.
 find include -name '*.hpp' | { [ "$(uname)" = Linux ] && grep -v kqueue_reactor || cat; } | sort | xargs -P "${JOBS:-4}" -I{} bash -c 'check {}'
+# And all of them together: names must not clash.
+(cd include && find qbuem -name '*.hpp' | grep -v '_reactor\.hpp' | sort | sed 's/.*/#include <&>/') > "$OUT/all.cpp"
+# shellcheck disable=SC2086
+$CXX $FLAGS -fsyntax-only "$OUT/all.cpp" || { echo "✗ all headers together"; touch "$OUT/failed"; }
 [ ! -e "$OUT/failed" ] && echo "All headers compile on their own."

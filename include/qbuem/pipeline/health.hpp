@@ -41,7 +41,7 @@ namespace qbuem {
 
 namespace detail {
 /// With quotes.
-inline std::string json_string(std::string_view s) {
+inline std::string quoted_json(std::string_view s) {
   std::string out = "\"";
   for (const char c : s) {
     if (c == '"' || c == '\\') (out += '\\') += c;
@@ -110,7 +110,7 @@ struct ActionHealth {
         "{{\"name\":{},\"circuit_state\":{},"
         "\"error_rate_1m\":{},\"p99_us\":{},\"queue_depth\":{},"
         "\"items_processed\":{}}}",
-        detail::json_string(name), detail::json_string(circuit_state), error_rate_1m, p99_us, queue_depth, items_processed);
+        detail::quoted_json(name), detail::quoted_json(circuit_state), error_rate_1m, p99_us, queue_depth, items_processed);
   }
 };
 
@@ -162,7 +162,7 @@ struct PipelineHealth {
       actions_json += actions[i].to_json();
     }
     return std::format("{{\"name\":{},\"status\":\"{}\",\"actions\":[{}]}}",
-                       detail::json_string(name), to_string(status), actions_json);
+                       detail::quoted_json(name), to_string(status), actions_json);
   }
 };
 
@@ -268,10 +268,10 @@ struct GraphTopologyExporter {
     std::string nodes;
     std::string edges;
     graph.for_each_node([&](std::string_view name, bool, bool) {
-      nodes += (nodes.empty() ? "" : ",") + detail::json_string(name);
+      nodes += (nodes.empty() ? "" : ",") + detail::quoted_json(name);
     });
     graph.for_each_edge([&](std::string_view from, std::string_view to, bool) {
-      edges += (edges.empty() ? "[" : ",[") + detail::json_string(from) + "," + detail::json_string(to) + "]";
+      edges += (edges.empty() ? "[" : ",[") + detail::quoted_json(from) + "," + detail::quoted_json(to) + "]";
     });
     return "{\"nodes\":[" + nodes + "],\"edges\":[" + edges + "]}";
   }
