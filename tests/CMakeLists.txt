@@ -411,3 +411,5 @@ target_link_libraries(qbuem_grid_spatial_tests
 )
 add_test(NAME qbuem_grid_spatial_tests COMMAND qbuem_grid_spatial_tests)
 
+
+add_subdirectory(conformance)
