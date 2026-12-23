@@ -74,7 +74,8 @@ uint32_t ReactorBase::next_generation() noexcept {
 std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   const auto side = static_cast<Side>(1U << i);
   const uint32_t generation = next_generation();
-  const uint8_t others = w.callback[1 - i] ? static_cast<uint8_t>(w.armed & ~side) : uint8_t{0};
+  // Also if it has no callback at the moment: whoever holds its ticket relies on it.
+  const auto others = static_cast<uint8_t>(w.armed & ~side);
   uint8_t changed = side;
   const std::error_code ec = arm(
       {.fd = fd, .side = side, .others = others, .known = w.armed != 0, .repeated = repeated, .generation = generation},
@@ -93,13 +94,12 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   w.ticket[i] = generation;
   if ((changed & 1U) != 0) w.generation[0] = generation;
   if ((changed & 2U) != 0) w.generation[1] = generation;
-  // A backend that changes both sides at once has dropped the one nobody waits for.
   if ((changed & kReplaced) != 0) {
     w.armed = side;
     w.changed[1 - i] = true;
     w.callback[1 - i].reset(); // it belongs to the file that is gone
   } else {
-    w.armed = static_cast<uint8_t>(changed == side ? (w.armed | side) : changed);
+    w.armed |= side;
   }
   return {};
 }

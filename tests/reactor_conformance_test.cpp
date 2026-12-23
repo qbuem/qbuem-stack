@@ -619,6 +619,41 @@ TEST_P(ReactorTest, StreamsMissNothing) {
   }
 }
 
+// A reader that relies on its ticket must be told of data also after the other side was used.
+TEST_P(ReactorTest, WaitingToWriteDoesNotEndTheWatchForReading) {
+  Pair p;
+  uint64_t ticket = 0;
+  for (int round = 0; round < 50; ++round) {
+    int reads = 0;
+    const auto on_read = [&](int fd) {
+      ++reads;
+      (void)r->unregister_event(fd, EventType::Read);
+    };
+    ASSERT_TRUE(r->wait_event(p.a, EventType::Read, on_read, ticket));
+    put(p.b);
+    ASSERT_TRUE(pump([&] { return reads == 1; })) << round;
+    const bool watched = r->is_watching(p.a, EventType::Read, ticket);
+    EXPECT_EQ(drain(p.a), 1U); // empty now
+
+    int writes = 0;
+    ASSERT_TRUE(r->register_event(p.a, EventType::Write, [&](int fd) {
+      ++writes;
+      (void)r->unregister_event(fd, EventType::Write);
+    }));
+    if (round % 2 == 0) {
+      ASSERT_TRUE(pump([&] { return writes == 1; })) << round;
+    }
+
+    // As StreamIo does: wait without a look at the socket if it is still watched.
+    if (!watched || !r->is_watching(p.a, EventType::Read, ticket)) EXPECT_EQ(drain(p.a), 0U);
+    ASSERT_TRUE(r->wait_event(p.a, EventType::Read, on_read, ticket));
+    put(p.b);
+    ASSERT_TRUE(pump([&] { return reads == 2; }, 500)) << round;
+    EXPECT_EQ(drain(p.a), 1U);
+    ASSERT_TRUE(pump([&] { return writes == 1; })) << round;
+  }
+}
+
 Task<Result<size_t>> as_task(TcpStream &s, std::span<std::byte> buf) { return s.read(buf); }
 
 TEST_P(ReactorTest, StreamReadConvertsToATask) {
