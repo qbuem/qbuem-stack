@@ -68,7 +68,7 @@ def check(job):
     ran, second = compiles(head + f"{kind} example() {{\n{before}\n{{\n{code}\n}}{end}\n}}\n", directory, name + "_s")
     if ran or declared:
         return None
-    return f"{file}:{line}", second if len(second) <= len(first) else first
+    return f"{file}:{line}", ["as declarations: " + e for e in first[:2]] + ["as statements: " + e for e in second[:2]]
 
 
 files = [pathlib.Path(f) for f in opt.files] or [
@@ -107,7 +107,7 @@ with tempfile.TemporaryDirectory() as directory:
             if result:
                 failed += 1
                 print(f"✗ {result[0]}")
-                for e in result[1][:3]:
-                    print("    " + re.sub(r"^.*?error: ", "", e))
+                for e in result[1][:4]:
+                    print("    " + re.sub(r"(: )?/\S*?error: |^\S*?error: ", ": ", e))
 print(f"{len(jobs)} examples, {failed} do not compile, {skipped} skipped")
 sys.exit(1 if failed else 0)
