@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <functional>
 
+#include "syntax.hpp"
+
 namespace qbuem {
 
 Response &Response::status(int code) {
@@ -16,14 +18,7 @@ Response &Response::status(int code) {
 namespace {
 
 // tchar of RFC 9110 §5.6.2
-constexpr bool is_token(std::string_view s) noexcept {
-  for (const char c : s) {
-    const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                    std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
-    if (!ok) return false;
-  }
-  return !s.empty();
-}
+bool is_token(std::string_view s) noexcept { return !s.empty() && syntax::all(s, syntax::kToken); }
 
 // Position of the line of `key` in a block of "Name: value\r\n" lines, or npos. `end` is where it ends.
 size_t find_field(std::string_view fields, std::string_view key, size_t &end) noexcept {
@@ -40,6 +35,10 @@ size_t find_field(std::string_view fields, std::string_view key, size_t &end) no
 void append_text(std::string &out, std::string_view text) {
   const size_t at = out.size();
   out += text;
+  unsigned bad = 0; // nearly always 0, and this loop looks at many characters at a time
+  for (const char c : std::string_view(out).substr(at)) // `text` may have been a part of it
+    bad |= static_cast<unsigned>(c == '\r') | static_cast<unsigned>(c == '\n') | static_cast<unsigned>(c == '\0');
+  if (bad == 0) return;
   for (size_t i = at; i < out.size(); ++i)
     if (out[i] == '\r' || out[i] == '\n' || out[i] == '\0') out[i] = ' ';
 }

@@ -44,7 +44,7 @@ template <typename T>
 class IPipelineInput {
 public:
   virtual ~IPipelineInput() = default;
-  virtual Task<Result<void>> push(T item, Context ctx = {}) = 0;
+  virtual StageStep<void> push(T item, Context ctx = {}) = 0;
   virtual bool try_push(T item, Context ctx = {}) = 0;
 };
 
@@ -249,15 +249,17 @@ public:
   }
 
   /// Waits while the input is full. An error after drain() or stop().
-  Task<Result<void>> push(In item, Context ctx = {}) override {
-    return shared_->head->send(ContextualItem<In>{std::move(item), std::move(ctx)});
+  StageStep<void> push(In item, Context ctx = {}) override {
+    ContextualItem<In> it{std::move(item), std::move(ctx)};
+    if (shared_->head->send_batch({&it, 1}) == 1) return Result<void>{};
+    return Task<Result<void>>(shared_->head->send(std::move(it)));
   }
   /// False if the input is full or closed.
   bool try_push(In item, Context ctx = {}) override {
     return shared_->head->try_send(ContextualItem<In>{std::move(item), std::move(ctx)});
   }
 
-  /// The channel into which push() writes. Sending to it directly saves an allocation per item.
+  /// The channel into which push() writes.
   [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<In>>> input() const { return shared_->head; }
   /// The results. It is closed after the last one.
   [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const { return shared_->tail; }

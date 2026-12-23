@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -46,8 +47,10 @@ public:
     size_t place = 0;
     if constexpr (!std::is_void_v<T>) {
       const std::lock_guard lock(state_->mu);
-      place = state_->results.size();
-      state_->results.emplace_back();
+      place = state_->places++;
+      if (!state_->values) state_->values = std::make_unique<ValuesOf<T>>();
+      if (state_->values->type != typeid(T)) state_->is_mixed = true;
+      else if (!state_->is_mixed) static_cast<ValuesOf<T> &>(*state_->values).all.resize(place + 1);
     }
     state_->running.enter();
     detail::start_here(run(std::move(task), state_, place));
@@ -67,12 +70,26 @@ public:
   [[nodiscard]] std::stop_token stop_token() const noexcept { return state_->stop.get_token(); }
 
 private:
+  struct Values {
+    explicit Values(const std::type_info &t) : type(t) {}
+    Values(const Values &) = delete;
+    Values &operator=(const Values &) = delete;
+    virtual ~Values() = default;
+    const std::type_info &type;
+  };
+  template <typename T>
+  struct ValuesOf final : Values {
+    ValuesOf() : Values(typeid(T)) {}
+    std::vector<std::optional<T>> all; ///< In the order of spawn().
+  };
   struct State {
     detail::WorkerCount running;
     std::stop_source stop;
     std::mutex mu;
     std::error_code error;
-    std::vector<std::any> results; ///< `std::shared_ptr<T>`, so that a `T` need not be copied.
+    std::unique_ptr<Values> values; ///< Of the type of the first task that has one.
+    size_t places = 0;
+    bool is_mixed = false; ///< There were other types as well: only join() is possible.
 
     void failed(std::error_code e) {
       {
@@ -90,9 +107,8 @@ private:
       if (!r) {
         st->failed(r.error());
       } else if constexpr (!std::is_void_v<T>) {
-        auto value = std::make_shared<T>(std::move(*r));
         const std::lock_guard lock(st->mu);
-        st->results[place] = std::move(value);
+        if (!st->is_mixed) static_cast<ValuesOf<T> &>(*st->values).all[place].emplace(std::move(*r));
       }
     } catch (...) {
       st->failed(detail::error_of(std::current_exception()));
@@ -112,9 +128,13 @@ private:
     if (auto r = co_await join(st); !r) co_return unexpected(r.error());
     std::vector<T> values;
     const std::lock_guard lock(st->mu);
-    values.reserve(st->results.size());
-    for (auto &r : st->results) values.push_back(std::move(*std::any_cast<std::shared_ptr<T> &>(r)));
-    st->results.clear();
+    if (!st->values) co_return values;
+    if (st->is_mixed || st->values->type != typeid(T)) throw std::bad_any_cast();
+    auto &all = static_cast<ValuesOf<T> &>(*st->values).all;
+    values.reserve(all.size());
+    for (auto &v : all) values.push_back(std::move(*v));
+    st->values.reset();
+    st->places = 0;
     co_return values;
   }
 

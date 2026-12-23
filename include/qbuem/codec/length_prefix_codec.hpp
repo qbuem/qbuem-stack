@@ -87,7 +87,7 @@ public:
     if (body_.size() < length_) return DecodeStatus::Incomplete;
 
     out.length = length_;
-    out.payload = std::move(body_);
+    std::swap(out.payload, body_); // the memory of the last frame is used for the next
     reset(); // the next frame begins, whether or not the caller says so
     return DecodeStatus::Complete;
   }

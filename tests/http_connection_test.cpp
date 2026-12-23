@@ -98,7 +98,7 @@ TEST(HttpFraming, TokenLists) {
 
 namespace {
 
-constexpr uint16_t kPort = 48377;
+uint16_t g_port = 0; // of the server that the suite shares
 
 // read(), also when a signal or the end of an io_uring interrupts it
 ssize_t read_some(int fd, void *buf, size_t size) {
@@ -125,7 +125,7 @@ public:
       sockaddr_in sa{};
       sa.sin_family = AF_INET;
       sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      sa.sin_port = htons(kPort);
+      sa.sin_port = htons(g_port);
       ok_ = ::connect(fd_, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0;
     }
   }
@@ -196,8 +196,9 @@ protected:
     app->ws("/ws", {.on_message = [](auto conn, WsMessage m) {
       conn->send_text(std::to_string(m.text().size()));
     }});
-    thread = new std::thread([] { (void)app->listen(kPort); });
-    for (int i = 0; i < 100 && !Client{}.ok(); ++i) std::this_thread::sleep_for(20ms);
+    thread = new std::thread([] { EXPECT_TRUE(app->listen(0)); });
+    for (int i = 0; i < 5000 && app->port() == 0; ++i) std::this_thread::sleep_for(1ms);
+    g_port = app->port();
   }
   static void TearDownTestSuite() {
     app->stop();

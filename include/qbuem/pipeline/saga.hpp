@@ -29,6 +29,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
 #include <exception>
@@ -59,12 +60,12 @@ struct SagaStep {
     /**
      * @brief Step execution function.
      *
-     * On success, returns a value wrapped in `Result<Out>`.
-     * On failure, returns an error wrapped in `Result<Out>`.
+     * Anything that can be the function of a pipeline stage: `Task<Result<Out>>(In)`, or
+     * `Out(In)` if it does not wait, and it can take an `ActionEnv` as well.
      *
      * @param input Step input value.
      */
-    std::function<Task<Result<Out>>(In)> execute;
+    StageFn<In, Out> execute;
 
     /**
      * @brief Compensation (rollback) function.
@@ -121,25 +122,31 @@ public:
      * @param ctx   Saga execution context (may include a `SagaId` slot).
      * @returns `Task<Result<T>>` with the final output on success, or an error on failure.
      */
-    Task<Result<T>> run(T input, [[maybe_unused]] Context ctx = {}) {
-        std::vector<T> inputs; // of the steps done, for compensation
-        inputs.reserve(steps_.size());
+    Task<Result<T>> run(T input, Context ctx = {}) {
+        std::vector<Done> done;
+        done.reserve(steps_.size());
+        ActionEnv env{.ctx = std::move(ctx), .stop = {}, .worker_idx = 0, .registry = &global_registry()};
         T current = std::move(input);
-        for (const auto& step : steps_) {
-            inputs.push_back(current);
+        for (size_t i = 0; i < steps_.size(); ++i) {
+            const auto& step = steps_[i];
+            // Kept only for steps that can be undone, and not for the last: nothing fails after it.
+            const bool keep = step.compensate && i + 1 < steps_.size();
+            std::optional<T> before;
+            if (keep) before.emplace(current);
             std::optional<Result<T>> result;
             std::exception_ptr thrown;
             try {
-                result.emplace(co_await step.execute(std::move(current)));
+                result.emplace(co_await step.execute(std::move(current), env));
             } catch (...) {
                 thrown = std::current_exception();
             }
             if (thrown || !*result) {
-                co_await compensate(inputs);
+                co_await compensate(done);
                 if (thrown) std::rethrow_exception(thrown);
                 co_return std::move(*result);
             }
             current = std::move(**result);
+            if (keep) done.push_back({i, std::move(*before)});
         }
         co_return current;
     }
@@ -151,15 +158,20 @@ public:
     }
 
 private:
-    /// Undo the steps before the last one in `inputs`, the latest first.
-    Task<void> compensate(const std::vector<T>& inputs) {
-        for (size_t i = inputs.size() - 1; i-- > 0;) {
-            if (!steps_[i].compensate) continue;
+    struct Done {
+        size_t step;
+        T input;
+    };
+
+    /// The latest first.
+    Task<void> compensate(std::vector<Done>& done) {
+        for (; !done.empty(); done.pop_back()) {
+            const SagaStep<T, T>& step = steps_[done.back().step];
             try {
-                co_await steps_[i].compensate(inputs[i]);
+                co_await step.compensate(std::move(done.back().input));
             } catch (...) {
                 const std::lock_guard lock(failures_->mu);
-                failures_->names.push_back(steps_[i].name);
+                failures_->names.push_back(step.name);
             }
         }
     }

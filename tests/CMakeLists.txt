@@ -46,6 +46,7 @@ target_link_libraries(qbuem_ext_tests
 # ── v1.4.0: DB Abstraction tests ─────────────────────────────
 add_executable(qbuem_v14_tests
     db_value_test.cpp
+    db_coverage_test.cpp
     ${QBUEM_TLS_FIX}
 )
 target_link_libraries(qbuem_v14_tests
@@ -61,6 +62,10 @@ add_test(NAME qbuem_connection_pool_tests COMMAND qbuem_connection_pool_tests)
 add_executable(qbuem_stage_fn_tests stage_fn_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_stage_fn_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_stage_fn_tests COMMAND qbuem_stage_fn_tests)
+
+add_executable(qbuem_stage_step_tests stage_step_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_stage_step_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_stage_step_tests COMMAND qbuem_stage_step_tests)
 
 add_executable(qbuem_cancel_tests cancel_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_cancel_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)

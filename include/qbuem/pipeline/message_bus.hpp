@@ -55,7 +55,8 @@ class MessageBus {
 
 public:
   using Msg = std::any;
-  using Handler = std::function<Task<Result<void>>(Msg, Context)>;
+  /// A coroutine that gives `Task<Result<void>>`, or a function that gives `Result<void>`.
+  using Handler = std::function<StageStep<void>(Msg, Context)>;
 
   /// Ends the subscription when it is destroyed. May outlive the bus.
   class Subscription {
@@ -152,8 +153,34 @@ public:
    *          after close_topic().
    */
   template <typename T>
-  Task<Result<void>> publish(std::string_view topic, T msg, Context ctx = {}) {
-    return publish_to(find(topic), std::move(msg), std::move(ctx));
+  StageStep<void> publish(std::string_view topic, T msg, Context ctx = {}) {
+    auto t = find(topic);
+    if (!t) return Result<void>{};
+    if (t->closed.load(std::memory_order_acquire)) return Result<void>(unexpected(std::make_error_code(std::errc::broken_pipe)));
+    auto subscribers = t->list(); // keeps it while others change the topic
+    Result<void> result;
+    for (size_t i = 0; i < subscribers->size(); ++i) {
+      const auto &s = (*subscribers)[i];
+      if (s->stream) {
+        const auto r = s->stream->try_send(typeid(T), &msg);
+        if (r == AnyStream::Sent::Gone) t->remove(s->id);
+        if (r != AnyStream::Sent::Full) continue;
+        return publish_rest(std::move(t), std::move(subscribers), i, std::nullopt, result, std::move(msg), std::move(ctx));
+      }
+      std::optional<StageStep<void>> step;
+      try {
+        step.emplace(s->handler(Msg(msg), ctx));
+        if (step->await_ready()) {
+          if (auto r = step->await_resume(); !r && result) result = std::move(r);
+          continue;
+        }
+      } catch (...) {
+        if (result) result = unexpected(detail::error_of(std::current_exception()));
+        continue;
+      }
+      return publish_rest(std::move(t), std::move(subscribers), i, std::move(step), result, std::move(msg), std::move(ctx));
+    }
+    return result;
   }
 
   /**
@@ -320,13 +347,12 @@ private:
     return it != topics_.end() ? it->second : nullptr;
   }
 
+  /// From subscriber `i` on, which made publish() wait: with a full stream, or with a handler that has been called.
   template <typename T>
-  static Task<Result<void>> publish_to(std::shared_ptr<Topic> t, T msg, Context ctx) {
-    if (!t) co_return Result<void>{};
-    if (t->closed.load(std::memory_order_acquire)) co_return unexpected(std::make_error_code(std::errc::broken_pipe));
-    Result<void> result;
-    const auto subscribers = t->list();
-    for (const auto &s : *subscribers) {
+  static Task<Result<void>> publish_rest(std::shared_ptr<Topic> t, std::shared_ptr<const typename Topic::List> subscribers,
+                                         size_t i, std::optional<StageStep<void>> called, Result<void> result, T msg, Context ctx) {
+    for (; i < subscribers->size(); ++i) {
+      const auto &s = (*subscribers)[i];
       if (s->stream) {
         const auto r = s->stream->try_send(typeid(T), &msg);
         if (r == AnyStream::Sent::Full) co_await s->stream->send(&msg);
@@ -334,10 +360,12 @@ private:
         continue;
       }
       try {
-        if (auto r = co_await s->handler(Msg(msg), ctx); !r && result) result = std::move(r);
+        if (!called) called.emplace(s->handler(Msg(msg), ctx));
+        if (auto r = co_await *called; !r && result) result = std::move(r);
       } catch (...) {
         if (result) result = unexpected(detail::error_of(std::current_exception()));
       }
+      called.reset();
     }
     co_return result;
   }
@@ -376,7 +404,7 @@ class SubpipelineAction {
 public:
   explicit SubpipelineAction(StaticPipeline<In, Out> pipeline) : pipeline_(std::move(pipeline)) {}
 
-  Task<Result<void>> push(In item, Context ctx = {}) { return pipeline_.push(std::move(item), std::move(ctx)); }
+  StageStep<void> push(In item, Context ctx = {}) { return pipeline_.push(std::move(item), std::move(ctx)); }
   bool try_push(In item, Context ctx = {}) { return pipeline_.try_push(std::move(item), std::move(ctx)); }
 
   /// With `out` the results go there, and it is closed after the last one.

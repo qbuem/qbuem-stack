@@ -155,6 +155,10 @@ public:
     do {
       const Bytes part = message.subspan(at, std::min(config_.max_payload, message.size() - at));
       Out o;
+      if (!spare_.empty()) {
+        o.payload = std::move(spare_.back());
+        spare_.pop_back();
+      }
       o.flags = static_cast<uint8_t>(Data | (at == 0 ? First : 0) | (at + part.size() == message.size() ? Last : 0));
       o.payload.assign(part.begin(), part.end());
       out_.push_back(std::move(o));
@@ -181,15 +185,15 @@ public:
     waiting_ -= ready_.front().segments;
     ready_.pop_front();
     // Tell the other side when there is a good amount of room again.
-    if (told_window_ < config_.window / 2 && window() >= config_.window / 2) ack_due_ = true;
+    if (told_window_ < config_.window / 2 && window() >= config_.window / 2) ack_due_ = room_due_ = true;
   }
   [[nodiscard]] std::vector<std::byte> take_front() {
     auto m = std::move(ready_.front().bytes);
     pop();
     return m;
   }
-  /** @brief Whether the other side should be told something. */
-  [[nodiscard]] bool has_news() const noexcept { return ack_due_; }
+  /** @brief Whether `pop()` has made room that the other side waits for: send that at once. */
+  [[nodiscard]] bool has_news() const noexcept { return room_due_; }
   /** @brief The other side has closed, and everything it sent has been delivered to `front()`. */
   [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
   /** @brief Why the connection is over, if it is. */
@@ -242,7 +246,7 @@ public:
       return 0;
     }
     if (greeting_) h.flags |= Syn;
-    ping_due_ = ack_due_ = false;
+    ping_due_ = ack_due_ = room_due_ = false;
     fill_ack(h);
     said_ = now;
     const size_t n = h.encode(out);
@@ -449,6 +453,8 @@ private:
     for (size_t i = 0; i < confirmed; ++i) confirm(out_[i]);
     for (size_t i = 0; i < size_t{h.sack_size} * 8 && confirmed + 1 + i < out_.size(); ++i)
       if ((h.sack[i / 8] >> (i % 8) & 1U) != 0) confirm(out_[confirmed + 1 + i]);
+    for (size_t i = 0; i < confirmed && spare_.size() < kSpare; ++i)
+      if (out_[i].payload.capacity() != 0) spare_.push_back(std::move(out_[i].payload));
     out_.erase(out_.begin(), out_.begin() + static_cast<std::ptrdiff_t>(confirmed));
     first_ += static_cast<uint32_t>(confirmed);
     const bool opened = std::exchange(peer_window_, h.window) == 0 && h.window != 0;
@@ -499,8 +505,11 @@ private:
   bool greeting_; ///< The other side has not been heard since the connection was opened.
   bool ack_due_ = false;
   bool ping_due_ = false;
+  bool room_due_ = false;
 
+  static constexpr size_t kSpare = 16;
   std::deque<Out> out_; ///< From segment `first_` on.
+  std::vector<std::vector<std::byte>> spare_; ///< Buffers of confirmed segments, to be used again.
   uint32_t first_ = kFirstSeq;
   uint32_t seq_of_last_pick_ = 0;
   size_t pick_ = 0; ///< Nothing to send before this one.

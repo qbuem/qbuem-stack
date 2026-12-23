@@ -28,6 +28,7 @@
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -125,17 +126,21 @@ template <typename Fn>
 struct StreamMapOp {
   Fn fn;
 };
-/// Transform every item with `Task<Result<U>> fn(T)`. The first error ends the stream.
+/**
+ * Transform every item with `fn(T)`, which gives `U`, `Result<U>` or `Task<Result<U>>`. The first
+ * error ends the stream. A function that does not wait should be no coroutine: that saves an
+ * allocation for every item.
+ */
 template <typename Fn>
 auto stream_map(Fn fn) {
   return StreamMapOp<Fn>{std::move(fn)};
 }
 template <typename T, typename Fn>
 auto operator|(Stream<T> stream, StreamMapOp<Fn> op) {
-  using U = unwrap_result_t<typename std::invoke_result_t<Fn &, T>::value_type>;
+  using U = typename detail::StageOut<std::invoke_result_t<Fn &, T>>::type;
   return detail::transformed<U>(std::move(stream), [fn = std::move(op.fn)](Stream<T> &in, AsyncChannel<U> &out) mutable -> Task<void> {
     while (auto item = co_await in.next()) {
-      auto result = co_await fn(std::move(*item));
+      auto result = co_await detail::step_of<U>(fn, std::move(*item));
       if (!result || !co_await out.send(std::move(*result))) co_return;
     }
   });
@@ -226,11 +231,11 @@ auto stream_map_filter(MapFn map_fn, FilterFn pred) {
 }
 template <typename T, typename MapFn, typename FilterFn>
 auto operator|(Stream<T> stream, StreamMapFilterOp<MapFn, FilterFn> op) {
-  using U = unwrap_result_t<typename std::invoke_result_t<MapFn &, T>::value_type>;
+  using U = typename detail::StageOut<std::invoke_result_t<MapFn &, T>>::type;
   return detail::transformed<U>(std::move(stream), [map = std::move(op.map_fn), pred = std::move(op.pred)](
                                                        Stream<T> &in, AsyncChannel<U> &out) mutable -> Task<void> {
     while (auto item = co_await in.next()) {
-      auto result = co_await map(std::move(*item));
+      auto result = co_await detail::step_of<U>(map, std::move(*item));
       if (!result) co_return;
       if (pred(std::as_const(*result)) && !co_await out.send(std::move(*result))) co_return;
     }

@@ -10,7 +10,8 @@
 #include <qbuem/http/response.hpp>
 
 #include <array>
-#include <cstdio>
+#include <charconv>
+#include <cstdint>
 #include <ctime>
 #include <string>
 #include <string_view>
@@ -89,10 +90,18 @@ inline std::string_view file_extension(std::string_view path) {
  *                links are followed. `App::serve_static()` refuses `..`.
  */
 inline void serve_file(std::string_view fs_path, Response &res) {
-  const std::string path(fs_path);
+  std::array<char, 1024> path; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  std::string long_path;
+  const char *name = path.data();
+  if (fs_path.size() < path.size()) {
+    fs_path.copy(path.data(), fs_path.size());
+    path[fs_path.size()] = '\0';
+  } else {
+    long_path = fs_path;
+    name = long_path.c_str();
+  }
   struct ::stat st{};
-  if (fs_path.find('\0') != std::string_view::npos || ::stat(path.c_str(), &st) != 0 ||
-      !S_ISREG(st.st_mode)) {
+  if (fs_path.find('\0') != std::string_view::npos || ::stat(name, &st) != 0 || !S_ISREG(st.st_mode)) {
     res.status(404).body("Not Found");
     return;
   }
@@ -104,17 +113,22 @@ inline void serve_file(std::string_view fs_path, Response &res) {
   const struct ::timespec changed = st.st_mtim;
 #endif
   std::array<char, 80> tag; // NOLINT(cppcoreguidelines-pro-type-member-init)
-  const int n = std::snprintf(tag.data(), tag.size(), "\"%llx-%llx.%lx-%llx\"",
-                              static_cast<unsigned long long>(st.st_size),
-                              static_cast<unsigned long long>(changed.tv_sec),
-                              static_cast<unsigned long>(changed.tv_nsec),
-                              static_cast<unsigned long long>(st.st_ino));
+  char *end = tag.data();
+  const auto put = [&](char before, uint64_t v) {
+    *end++ = before;
+    end = std::to_chars(end, tag.data() + tag.size(), v, 16).ptr;
+  };
+  put('"', static_cast<uint64_t>(st.st_size));
+  put('-', static_cast<uint64_t>(changed.tv_sec));
+  put('.', static_cast<uint64_t>(changed.tv_nsec));
+  put('-', static_cast<uint64_t>(st.st_ino));
+  *end++ = '"';
 
   res.status(200)
       .header("Content-Type", mime_type(file_extension(fs_path)))
-      .header("ETag", std::string_view(tag.data(), static_cast<size_t>(n)))
+      .header("ETag", std::string_view(tag.data(), end))
       .last_modified(changed.tv_sec);
-  res.sendfile_path(path, static_cast<size_t>(st.st_size));
+  res.sendfile_path(fs_path, static_cast<size_t>(st.st_size));
 }
 
 } // namespace qbuem::middleware

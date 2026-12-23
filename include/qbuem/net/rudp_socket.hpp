@@ -338,12 +338,18 @@ private:
       reactor_->post([weak = weak_from_this()] {
         if (const auto e = weak.lock(); e && e->fd_ >= 0) e->on_readable();
       });
-    for (const auto &c : std::exchange(touched_, {})) {
-      c->touched = false;
-      pump(*c);
-    }
     if (opening_ != nullptr && refused) return opening_->finish(std::unexpected(refused));
+    // First those who wait for a message: if they answer at once, the confirmation goes with that.
+    std::vector<ConnectionPtr> touched = std::exchange(touched_, {});
+    for (const auto &c : touched) {
+      c->touched = false;
+      wake(*c);
+    }
     finish();
+    for (const auto &c : touched) pump(*c);
+    finish();
+    touched.clear();
+    if (touched_.empty()) touched_ = std::move(touched); // keep the memory
   }
 
   void take(Bytes datagram, const sockaddr_storage &from, socklen_t size) {

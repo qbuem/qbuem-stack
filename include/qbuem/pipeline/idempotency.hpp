@@ -30,6 +30,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
 #include <algorithm>
@@ -70,6 +71,16 @@ public:
     virtual Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) = 0;
 
     /**
+     * @brief The same, for stores that can answer at once. Others need not have it.
+     * @returns Nothing if the answer takes time: then set_if_absent() is called.
+     */
+    virtual std::optional<bool> try_set_if_absent(std::string_view key, std::chrono::seconds ttl) {
+        (void)key;
+        (void)ttl;
+        return std::nullopt;
+    }
+
+    /**
      * @brief Checks whether a key exists.
      *
      * Keys whose TTL has expired are treated as non-existent.
@@ -92,12 +103,16 @@ public:
         : max_entries_(std::max<size_t>(max_entries, 1)) {}
 
     Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
+        co_return *try_set_if_absent(key, ttl);
+    }
+
+    std::optional<bool> try_set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
         const std::lock_guard lock(mutex_);
         const auto now = Clock::now();
         // Two at most, so that no call has to clear up after many others.
         for (int i = 0; i < 2 && !order_.empty() && order_.front()->second.until <= now; ++i) forget_oldest();
         if (const auto it = map_.find(key); it != map_.end()) {
-            if (it->second.until > now) co_return false;
+            if (it->second.until > now) return false;
             order_.erase(it->second.place);
             map_.erase(it);
         }
@@ -105,7 +120,7 @@ public:
         const auto it = map_.try_emplace(std::string(key)).first;
         it->second.until = now + ttl;
         it->second.place = order_.insert(order_.end(), &*it);
-        co_return true;
+        return true;
     }
 
     Task<bool> get(std::string_view key) override {
@@ -182,25 +197,26 @@ public:
      * @returns `Result<optional<T>>` containing the item if not a duplicate,
      *          or `Result<optional<T>>` containing `nullopt` if it is a duplicate.
      */
-    Task<Result<std::optional<T>>> process(T item, ActionEnv env) {
+    StageStep<std::optional<T>> process(T item, const ActionEnv &env) {
         const auto* key_slot = env.ctx.get_ptr<IdempotencyKey>();
 
         // If no IdempotencyKey slot is present, skip the idempotency check.
         if (!key_slot || key_slot->value.empty()) {
-            co_return std::optional<T>{std::move(item)};
+            return Result<std::optional<T>>(std::move(item));
         }
-
-        const bool is_new = co_await store_->set_if_absent(key_slot->value, ttl_);
-
-        if (!is_new) {
-            // Duplicate key — skip item processing.
-            co_return std::optional<T>{std::nullopt};
+        if (const auto is_new = store_->try_set_if_absent(key_slot->value, ttl_)) {
+            return Result<std::optional<T>>(*is_new ? std::optional<T>(std::move(item)) : std::nullopt);
         }
-
-        co_return std::optional<T>{std::move(item)};
+        return ask(store_, ttl_, std::move(item), key_slot->value);
     }
 
 private:
+    static Task<Result<std::optional<T>>> ask(std::shared_ptr<IIdempotencyStore> store, std::chrono::seconds ttl, T item,
+                                              std::string key) {
+        const bool is_new = co_await store->set_if_absent(key, ttl);
+        co_return is_new ? std::optional<T>(std::move(item)) : std::nullopt;
+    }
+
     /** @brief Idempotency key store. */
     std::shared_ptr<IIdempotencyStore> store_;
 

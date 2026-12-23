@@ -39,6 +39,38 @@
 namespace qbuem {
 
 // ---------------------------------------------------------------------------
+// StageStep
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief A `Result<Out>` that is there already, or a `Task` that will give it. `co_await` it for the result.
+ *
+ * What functions return that seldom have to wait: only then is there a coroutine. The work begins
+ * with the call and not with the `co_await`.
+ */
+template <typename Out>
+class [[nodiscard]] StageStep {
+public:
+  StageStep(Result<Out> r) : state_(std::in_place_index<0>, std::move(r)) {} // NOLINT(google-explicit-constructor)
+  StageStep(Task<Result<Out>> t) : state_(std::in_place_index<1>, std::move(t)) {} // NOLINT(google-explicit-constructor)
+
+  bool await_ready() { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
+  auto await_suspend(std::coroutine_handle<> h) { return std::get<1>(state_).await_suspend(h); }
+  Result<Out> await_resume() {
+    return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
+  }
+
+  /** @brief For code that wants a Task. This allocates if the result is there already. */
+  operator Task<Result<Out>>() && { // NOLINT(google-explicit-constructor)
+    if (state_.index() == 1) return std::move(std::get<1>(state_));
+    return [](Result<Out> r) -> Task<Result<Out>> { co_return r; }(std::move(std::get<0>(state_)));
+  }
+
+private:
+  std::variant<Result<Out>, Task<Result<Out>>> state_;
+};
+
+// ---------------------------------------------------------------------------
 // Action function concepts
 // ---------------------------------------------------------------------------
 
@@ -93,6 +125,11 @@ struct StageOut<Task<Result<T>>> {
   static constexpr bool is_task = true;
 };
 template <typename T>
+struct StageOut<StageStep<T>> {
+  using type = T;
+  static constexpr bool is_task = true;
+};
+template <typename T>
 struct StageOut<Task<T>> {}; // a task that cannot tell of an error is a mistake
 
 /// Call a stage's function with as much as it wants to know.
@@ -126,11 +163,16 @@ concept SyncActionFn = detail::StageCallable<Fn, In> && !detail::StageOut<detail
                        (std::same_as<detail::stage_result_t<Fn, In>, Result<Out>> ||
                         std::convertible_to<detail::stage_result_t<Fn, In>, Out>);
 
+/** @brief A function that seldom waits: it gives a `StageStep<Out>`. */
+template <typename Fn, typename In, typename Out>
+concept SteppedActionFn = detail::StageCallable<Fn, In> && std::same_as<detail::stage_result_t<Fn, In>, StageStep<Out>>;
+
 /** @brief Whatever can be the function of a stage: one of the forms above. */
 template <typename Fn, typename In, typename Out>
 concept ActionFn = FullActionFn<Fn, In, Out> ||
                    SimpleActionFn<Fn, In, Out> ||
                    PlainActionFn<Fn, In, Out> ||
+                   SteppedActionFn<Fn, In, Out> ||
                    SyncActionFn<Fn, In, Out>;
 
 /**
@@ -167,22 +209,15 @@ concept PipelineInputFor =
 // StageFn
 // ---------------------------------------------------------------------------
 
-/** @brief `co_await` it for the `Result<Out>` of a stage's function. If that is no coroutine it is there already. */
-template <typename Out>
-class [[nodiscard]] StageStep {
-public:
-  StageStep(Result<Out> r) : state_(std::in_place_index<0>, std::move(r)) {} // NOLINT(google-explicit-constructor)
-  StageStep(Task<Result<Out>> t) : state_(std::in_place_index<1>, std::move(t)) {} // NOLINT(google-explicit-constructor)
-
-  bool await_ready() { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
-  auto await_suspend(std::coroutine_handle<> h) { return std::get<1>(state_).await_suspend(h); }
-  Result<Out> await_resume() {
-    return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
-  }
-
-private:
-  std::variant<Result<Out>, Task<Result<Out>>> state_;
-};
+namespace detail {
+/// Call a function that needs nothing but its input; whether it is a coroutine or not, `co_await` the step.
+template <typename Out, typename Fn, typename... In>
+StageStep<Out> step_of(Fn &fn, In &&...in) {
+  using R = std::remove_cvref_t<std::invoke_result_t<Fn &, In...>>;
+  if constexpr (StageOut<R>::is_task || std::same_as<R, Result<Out>>) return fn(std::forward<In>(in)...);
+  else return Result<Out>(std::in_place, fn(std::forward<In>(in)...));
+}
+} // namespace detail
 
 /**
  * @brief Any function that can be a stage, behind one type.
@@ -308,6 +343,10 @@ template <typename Fn, typename In, typename Out>
 auto to_full_action_fn(Fn fn) {
   if constexpr (FullActionFn<Fn, In, Out>) {
     return fn;
+  } else if constexpr (SteppedActionFn<Fn, In, Out>) {
+    return [fn = std::move(fn)](In in, ActionEnv env) mutable -> Task<Result<Out>> {
+      co_return co_await detail::call_stage(fn, std::move(in), env);
+    };
   } else if constexpr (SyncActionFn<Fn, In, Out>) {
     return [fn = std::move(fn)](In in, ActionEnv env) mutable -> Task<Result<Out>> {
       co_return detail::call_stage(fn, std::move(in), env);

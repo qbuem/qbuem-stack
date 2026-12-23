@@ -130,8 +130,12 @@ public:
   }
 
   /// Waits while the first stage's input is full. An error if there is no stage or it has ended.
-  Task<Result<void>> push(T item, Context ctx = {}) {
-    return push(shared_->entrance(), ContextualItem<T>{std::move(item), std::move(ctx)});
+  StageStep<void> push(T item, Context ctx = {}) {
+    auto first = shared_->entrance();
+    if (!first) return Result<void>(unexpected(std::make_error_code(std::errc::broken_pipe)));
+    ContextualItem<T> it{std::move(item), std::move(ctx)};
+    if (first->channel->send_batch({&it, 1}) == 1) return Result<void>{};
+    return push(std::move(first), std::move(it));
   }
   /// False if the first stage's input is full or closed, or there is no stage.
   bool try_push(T item, Context ctx = {}) {
@@ -267,7 +271,6 @@ private:
   }
 
   static Task<Result<void>> push(std::shared_ptr<Sender> to, ContextualItem<T> item) {
-    if (!to) co_return unexpected(std::make_error_code(std::errc::broken_pipe));
     co_return co_await to->channel->send(std::move(item));
   }
 
@@ -336,10 +339,13 @@ private:
 /// A stage function that gives a copy of every item to `action` and passes the item on.
 template <typename In, typename Out>
   requires std::same_as<In, Out>
-auto make_dynamic_action(std::shared_ptr<Action<In, Out>> action) -> std::function<Task<Result<In>>(In, ActionEnv)> {
-  return [action = std::move(action)](In value, ActionEnv env) -> Task<Result<In>> {
-    if (auto r = co_await action->push(value, env.ctx); !r) co_return unexpected(r.error());
-    co_return value;
+auto make_dynamic_action(std::shared_ptr<Action<In, Out>> action) -> StageFn<In, In> {
+  return [action = std::move(action)](In value, const ActionEnv &env) -> StageStep<In> {
+    if (action->try_push(value, env.ctx)) return Result<In>(std::move(value));
+    return [](std::shared_ptr<Action<In, Out>> to, In v, Context ctx) -> Task<Result<In>> {
+      if (auto r = co_await to->push(v, std::move(ctx)); !r) co_return unexpected(r.error());
+      co_return v;
+    }(action, std::move(value), env.ctx);
   };
 }
 

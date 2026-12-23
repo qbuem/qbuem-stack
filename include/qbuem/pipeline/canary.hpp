@@ -165,7 +165,7 @@ public:
    */
   bool push(T item) {
     uint32_t pct = canary_pct_.load(std::memory_order_relaxed);
-    bool send_to_canary = (pct > 0) && (crypto::pooled_random_u64() % 100 < pct);
+    bool send_to_canary = (pct > 0) && (pct >= 100 || crypto::pooled_random_u64() % 100 < pct);
 
     if (send_to_canary && canary_push_) {
       auto t0 = std::chrono::steady_clock::now();

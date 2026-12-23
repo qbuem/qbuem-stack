@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <csignal>
 #include <limits>
+#include <thread>
 #include <utility>
 
 namespace qbuem {
@@ -417,6 +418,9 @@ int ReactorBase::busy_poll(int64_t ns) {
   const uint64_t end = now_ns() + static_cast<uint64_t>(left);
   do {
     if (const int failed = wait(0); failed != 0 || event_count_ != 0 || !injected_.empty()) return failed;
+    // Whoever is to be served next may be waiting for this very CPU: Linux likes to wake the peer
+    // of a socket where the message was sent. Without this it would wait until the limit is over.
+    std::this_thread::yield();
     // Asking the kernel takes some hundred nanoseconds, looking at memory almost nothing.
     for (int i = 0; i < 32; ++i) {
       look_around();

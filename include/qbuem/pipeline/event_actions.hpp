@@ -200,19 +200,25 @@ private:
 
   static Task<void> run(std::shared_ptr<State> st) {
     ServiceRegistry *registry = st->cfg.registry != nullptr ? st->cfg.registry : &global_registry();
+    const auto job = std::make_shared<Job>(); // one after the other uses it
     while (auto item = co_await st->in->recv()) {
       if (st->stop.stop_requested()) break;
       std::optional<Out> out;
       std::error_code error;
       try {
-        auto job = std::make_shared<Job>();
         job->parts = st->scatter(item->value);
+        job->results.clear();
         job->results.resize(job->parts.size());
-        const size_t n = std::min(job->parts.size(), st->cfg.max_parallel);
-        job->running.enter(n);
-        for (size_t i = 0; i < n; ++i)
-          detail::start_here(part_worker(
-              st, job, {.ctx = item->ctx, .stop = st->stop.get_token(), .worker_idx = i, .registry = registry}));
+        job->next = 0;
+        // Each runs until it has to wait. If nothing waits the first does all the work.
+        for (size_t i = 0; i < st->cfg.max_parallel && job->next < job->parts.size(); ++i) {
+          if (st->stop.stop_requested()) break;
+          job->running.enter();
+          auto w = part_worker(st, job, {.ctx = item->ctx, .stop = st->stop.get_token(), .worker_idx = i, .registry = registry});
+          const auto h = w.handle;
+          w.detach();
+          h.resume();
+        }
         co_await job->running.idle();
         std::vector<SubOut> results;
         results.reserve(job->results.size());

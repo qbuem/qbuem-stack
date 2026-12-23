@@ -284,15 +284,17 @@ private:
     ctx.tick = sim_tick_;
     ctx.rng = deterministic_ ? &rng_ : nullptr;
 
+    auto t0 = Clock::now(); // the end of one system is the start of the next
     for (uint32_t idx : order_) {
       System& s = *systems_[idx];
       if ((sim_tick_ % s.cfg.every) != (s.cfg.phase % s.cfg.every)) continue;
       ctx.system_runs = s.runs.load(std::memory_order_relaxed);
       ctx.dt = base_interval_s_ * static_cast<double>(s.cfg.every);
 
-      const auto t0 = Clock::now();
       s.fn(ctx);
-      const uint64_t work = static_cast<uint64_t>((Clock::now() - t0).count());
+      const auto t1 = Clock::now();
+      const uint64_t work = static_cast<uint64_t>((t1 - t0).count());
+      t0 = t1;
 
       s.work.record(work);
       if (work > s.max_work_ns.load(std::memory_order_relaxed))
@@ -300,7 +302,10 @@ private:
       s.runs.fetch_add(1, std::memory_order_relaxed);
       if (overrun_threshold_ns_ != 0 && work > overrun_threshold_ns_) {
         s.overruns.fetch_add(1, std::memory_order_relaxed);
-        if (on_overrun_) on_overrun_(idx, work);
+        if (on_overrun_) {
+          on_overrun_(idx, work);
+          t0 = Clock::now(); // the next one is not to blame for that
+        }
       }
     }
     ++sim_tick_;

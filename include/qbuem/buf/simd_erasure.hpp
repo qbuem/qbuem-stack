@@ -141,6 +141,7 @@ public:
     parity_.reserve(at(m, 0));
     for (int row = 0; row < m; ++row)
       for (int col = 0; col < k; ++col) parity_.emplace_back(coefficient(k + row, col));
+    for (int i = 0; i < n(); ++i) (i < k ? data_shards_ : parity_shards_).push_back(i);
   }
 
   [[nodiscard]] int k() const noexcept { return k_; }
@@ -153,11 +154,7 @@ public:
    */
   [[nodiscard]] Result<void> encode(std::span<const std::span<std::byte>> shards) const {
     if (!fits(shards)) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    std::vector<int> from(static_cast<size_t>(k_));
-    std::vector<int> to(static_cast<size_t>(m_));
-    for (int i = 0; i < k_; ++i) from[static_cast<size_t>(i)] = i;
-    for (int i = 0; i < m_; ++i) to[static_cast<size_t>(i)] = k_ + i;
-    combine(shards, from, to, parity_);
+    combine(shards, data_shards_, parity_shards_, parity_);
     return {};
   }
 
@@ -260,6 +257,8 @@ private:
   int k_;
   int m_;
   std::vector<detail::GfTable> parity_;
+  std::vector<int> data_shards_; ///< 0 to k - 1
+  std::vector<int> parity_shards_;
 };
 
 } // namespace qbuem

@@ -244,7 +244,11 @@ public:
    * To wake a sleeping thread takes the system several to some hundred microseconds. A reactor that
    * is still looking finds a post(), a message or a packet within about one. The price is a CPU
    * that is busy for this long each time there is nothing to do, or always, if the limit is
-   * longer than the pauses between the work. With more such threads than CPUs all get slower.
+   * longer than the pauses between the work. Other threads that want the CPU get it, but with more
+   * busy threads than CPUs all get slower.
+   *
+   * On macOS this helps with post(), channels and shared memory. Sockets do not get faster there,
+   * and may get slower: measure.
    *
    * @note Thread-safe, also while the loop runs.
    */

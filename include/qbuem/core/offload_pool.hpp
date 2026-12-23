@@ -17,20 +17,25 @@
  * }
  * @endcode
  *
- * Going there and back costs two wake-ups of a thread, some 10 to 20 µs: not worth it for less
- * than about 50 µs of work.
+ * Going there and back costs two wake-ups of a thread, some 5 to 50 µs: not worth it for less
+ * than about 50 µs of work. `set_busy_poll()` here and at the dispatcher saves both, for the
+ * price of processors that are never idle.
  *
  * The coroutine may be destroyed while it waits. The function cannot be interrupted and runs to
  * its end; so it must not refer to variables of the coroutine then. Let it own what it needs.
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/thread.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -61,6 +66,14 @@ public:
 
   static std::size_t default_threads() noexcept { return std::max(1U, std::thread::hardware_concurrency()); }
 
+  /**
+   * @brief Let a thread look for the next function for so long before it sleeps. 0, the default: not at all.
+   *
+   * Going there then costs well below a microsecond instead of a wake-up. For pools that have a
+   * processor to spare for each of their threads.
+   */
+  void set_busy_poll(std::chrono::nanoseconds t) noexcept { busy_ns_.store(t.count(), std::memory_order_relaxed); }
+
   /** @brief How many threads there can be. */
   [[nodiscard]] std::size_t thread_count() const noexcept { return limit_; }
 
@@ -80,16 +93,19 @@ public:
       const std::scoped_lock lock(mutex_);
       if (stopping_) return false;
       queue_.push_back(std::move(job));
+      waiting_.store(queue_.size(), std::memory_order_release);
       if (queue_.size() > idle_ && workers_.size() < limit_) {
         try {
           workers_.emplace_back([this] { work(); });
         } catch (const std::system_error &) { // no more threads: go on with those there are
           if (workers_.empty()) {
             queue_.pop_back();
+            waiting_.store(queue_.size(), std::memory_order_release);
             throw;
           }
         }
       }
+      if (looking_ >= queue_.size()) return true; // enough are awake and will find it
     }
     wake_.notify_one();
     return true;
@@ -112,6 +128,7 @@ public:
     {
       const std::scoped_lock lock(mutex_);
       stopping_ = true;
+      waiting_.store(queue_.size() + 1, std::memory_order_release); // for those that look
     }
     wake_.notify_all();
     workers_.clear(); // joins
@@ -183,17 +200,37 @@ private:
     std::shared_ptr<State> state_;
   };
 
+  void look_around(std::chrono::nanoseconds time) const noexcept {
+    const auto until = std::chrono::steady_clock::now() + time;
+    do {
+      std::this_thread::yield(); // to those that have something to do
+      for (int i = 0; i < 32; ++i) {
+        if (waiting_.load(std::memory_order_acquire) != 0) return;
+        cpu_pause();
+      }
+    } while (std::chrono::steady_clock::now() < until);
+  }
+
   void work() {
     while (true) {
       Job job;
       {
         std::unique_lock lock(mutex_);
         ++idle_;
-        wake_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        const auto is_over = [this] { return stopping_ || !queue_.empty(); };
+        if (const auto busy = busy_ns_.load(std::memory_order_relaxed); busy > 0 && !is_over()) {
+          ++looking_;
+          lock.unlock();
+          look_around(std::chrono::nanoseconds(busy));
+          lock.lock();
+          --looking_; // with the lock: who submits after this wakes somebody up
+        }
+        wake_.wait(lock, is_over);
         --idle_;
         if (queue_.empty()) return;
         job = std::move(queue_.front());
         queue_.pop_front();
+        waiting_.store(queue_.size() + (stopping_ ? 1 : 0), std::memory_order_release);
       }
       job();
     }
@@ -204,7 +241,10 @@ private:
   std::deque<Job> queue_;
   bool stopping_ = false;
   std::size_t limit_;
-  std::size_t idle_ = 0;
+  std::size_t idle_ = 0;    ///< Without work, asleep or not.
+  std::size_t looking_ = 0; ///< Of these, those in look_around().
+  std::atomic<std::size_t> waiting_{0}; ///< Size of the queue, for them. Not 0 after shutdown().
+  std::atomic<std::int64_t> busy_ns_{0};
   std::vector<Thread> workers_;
 };
 

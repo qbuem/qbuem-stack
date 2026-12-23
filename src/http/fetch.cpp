@@ -92,6 +92,7 @@ std::error_code ResponseParser::read_head() {
     const std::string_view name = one.substr(0, colon);
     const std::string_view value = trim_ows(one.substr(colon + 1));
     if (name.empty() || !all(name, kToken) || !all(value, kText)) return wrong();
+    if (out_->fields_.empty()) out_->fields_.reserve(16);
     out_->fields_.push_back({static_cast<uint32_t>(at), static_cast<uint32_t>(name.size()),
                              static_cast<uint32_t>(value.data() - h.data()), static_cast<uint32_t>(value.size())});
     at = end + 1;

@@ -327,6 +327,55 @@ TEST_P(RudpSockets, Echo) {
   });
 }
 
+// Something between client and server that counts what goes through it.
+Task<void> relay(UdpSocket &s, SocketAddr server, int &count, bool &stop) {
+  ++g_echoes;
+  std::array<std::byte, 2048> buffer;
+  std::optional<SocketAddr> client;
+  while (!stop) {
+    const auto r = co_await s.recv_from(buffer);
+    if (!r) break;
+    if (r->from.port() != server.port()) client = r->from;
+    ++count;
+    (void)co_await s.send_to(std::span(buffer).first(r->size), r->from.port() == server.port() ? *client : server);
+  }
+  --g_echoes;
+}
+
+TEST_P(RudpSockets, AnAnswerCarriesTheConfirmation) {
+  run([]() -> Task<void> {
+    auto listener = listen();
+    auto between = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+    CO_ASSERT(between);
+    int count = 0;
+    bool stop = false;
+    start(relay(*between, *listener.local_address(), count, stop));
+    auto client = co_await RudpSocket::connect(*between->local_address());
+    CO_ASSERT(client);
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    start(echo(std::move(*server)));
+    const auto m = numbered(7, 100);
+    for (int i = 0; i < 10; ++i) {
+      (void)co_await client->send(m);
+      (void)co_await client->recv();
+    }
+    count = 0;
+    for (int i = 0; i < 100; ++i) {
+      (void)co_await client->send(m);
+      auto back = co_await client->recv();
+      CO_ASSERT(back && *back && **back == m);
+    }
+    EXPECT_LE(count, 220) << "one datagram there and one back for each message";
+    (void)co_await client->close();
+    while (g_echoes > 1) co_await sleep(1); // the other side closes through the relay as well
+    stop = true;
+    const std::byte last{};
+    (void)co_await between->send_to(std::span(&last, 1), *between->local_address());
+    while (g_echoes != 0) co_await sleep(1); // it still uses the socket
+  });
+}
+
 TEST_P(RudpSockets, ManyConnectionsOnOnePort) {
   run([]() -> Task<void> {
     auto listener = listen({}, 4);

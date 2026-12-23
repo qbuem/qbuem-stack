@@ -2,7 +2,7 @@
  * @file bench/bench_server.cpp
  * @brief HTTP/1.1 over the loopback device: an App with one thread, and one thread with plain sockets.
  *
- *   bench_server [uring]
+ *   bench_server [uring] [busy]      busy: the server looks for work for 1 ms before it sleeps
  *
  * In a round the client sends a request on every connection and then reads all answers. With one
  * connection the time of a round is the latency of a request, both system calls of the client included.
@@ -119,8 +119,9 @@ void measure(uint16_t port, std::string_view path, size_t connections, int round
 } // namespace
 
 int main(int argc, char **argv) {
-  const bool uring = argc > 1 && std::string_view(argv[1]) == "uring";
-  App app(1, uring ? ReactorKind::IoUring : ReactorKind::Default);
+  const auto has = [&](std::string_view word) { return std::find(argv + 1, argv + argc, word) != argv + argc; };
+  App app(1, has("uring") ? ReactorKind::IoUring : ReactorKind::Default);
+  if (has("busy")) app.set_busy_poll(std::chrono::milliseconds(1));
   app.get("/", [](const Request &, Response &res) { res.header("Content-Type", "text/plain").body("hello"); });
   app.get("/u/:id", [](const Request &req, Response &res) { res.body("user " + std::string(req.param("id"))); });
   app.get("/co", [](const Request &, Response &res) -> Task<void> {

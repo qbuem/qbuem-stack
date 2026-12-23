@@ -154,6 +154,8 @@ private:
   if (raw.size() < 2 || raw.front() != '"')
     return std::nullopt;
   raw = raw.substr(1, raw.size() - 2);
+  if (raw.find('\\') == std::string_view::npos)
+    return std::string(raw);
   std::string out;
   out.reserve(raw.size());
   const auto unit = [&raw](size_t at) -> uint32_t {

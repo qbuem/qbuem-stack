@@ -32,17 +32,17 @@ namespace qbuem::middleware {
 namespace detail {
 
 /** A random UUID (RFC 9562, version 4). It cannot be guessed. */
-[[nodiscard]] inline std::string uuid_v4() {
+[[nodiscard]] inline std::array<char, 36> uuid_v4() {
   std::array<uint8_t, 16> b; // NOLINT(cppcoreguidelines-pro-type-member-init)
   crypto::pooled_random(b);
   b[6] = static_cast<uint8_t>((b[6] & 0x0F) | 0x40);
   b[8] = static_cast<uint8_t>((b[8] & 0x3F) | 0x80);
 
-  std::string out(36, '-');
+  std::array<char, 36> out; // NOLINT(cppcoreguidelines-pro-type-member-init)
   size_t at = 0;
   for (size_t i = 0; i < 16; ++i) {
     if (i == 4 || i == 6 || i == 8 || i == 10)
-      ++at;
+      out[at++] = '-';
     out[at++] = "0123456789abcdef"[b[i] >> 4];
     out[at++] = "0123456789abcdef"[b[i] & 15];
   }
@@ -62,10 +62,12 @@ namespace detail {
 /** @brief Middleware that names requests. @param header_name Where to read and write the name. */
 [[nodiscard]] inline Middleware request_id(std::string_view header_name = "X-Request-ID") {
   return [name = std::string(header_name)](const Request &req, Response &res) -> bool {
-    std::string made;
+    std::array<char, 36> made; // NOLINT(cppcoreguidelines-pro-type-member-init)
     std::string_view id = req.header(name);
-    if (!detail::good_request_id(id))
-      id = made = detail::uuid_v4();
+    if (!detail::good_request_id(id)) {
+      made = detail::uuid_v4();
+      id = {made.data(), made.size()};
+    }
     res.header(name, id);
     req.set_attribute(name, id);
     return true;

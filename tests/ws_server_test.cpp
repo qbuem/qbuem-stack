@@ -12,7 +12,7 @@
  *      the Close handshake, and a strict-protocol rejection (unmasked frame).
  *
  *   C) WsServer::listen() end-to-end over loopback: accept → HTTP upgrade
- *      parse → handshake → echo (smoke test; skipped if the port is busy).
+ *      parse → handshake → echo (smoke test).
  *
  * The server lives on the reactor thread; the client uses blocking I/O on a
  * separate OS thread with SO_RCVTIMEO so a missing reply fails fast instead of
@@ -445,41 +445,25 @@ TEST(WsServer, BroadcastAndRooms) {
 // ─── C) listen() end-to-end (loopback) ───────────────────────────────────────
 
 TEST(WsServer, ListenAcceptUpgradeEcho) {
-  constexpr uint16_t kPort = 47913;
-
   std::atomic<bool> echoed{false};
   Dispatcher disp(1);
   WsServer<> server({
       .on_message = [&](auto conn, WsMessage m) { conn->send_text(m.text()); },
   });
 
-  // Pre-flight bind check: skip if the port is busy on this machine.
-  {
-    int probe = ::socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(probe, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in pa{};
-    pa.sin_family = AF_INET;
-    pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    pa.sin_port = htons(kPort);
-    int br = ::bind(probe, reinterpret_cast<sockaddr*>(&pa), sizeof(pa));
-    ::close(probe);
-    if (br != 0) GTEST_SKIP() << "port " << kPort << " busy";
-  }
-
   disp.spawn([](WsServer<>* s) -> Task<void> {
-    (void)co_await s->listen(kPort);
+    (void)co_await s->listen(0);
     co_return;
   }(&server));
 
   std::string client_log;
   std::jthread client([&] {
-    std::this_thread::sleep_for(60ms); // let listen() bind
+    for (int i = 0; i < 5000 && server.port() == 0; ++i) std::this_thread::sleep_for(1ms);
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = htons(kPort);
+    sa.sin_port = htons(server.port());
     if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
       client_log = "connect-fail";
       ::close(fd);

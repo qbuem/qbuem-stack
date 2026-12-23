@@ -29,7 +29,6 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr uint16_t kPort = 48231;
 
 // Connect a blocking TCP socket to the loopback port (with a recv timeout).
 int connect_loopback(uint16_t port) {
@@ -94,7 +93,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     .on_close   = [&](auto, uint16_t) { closed.store(true); },
   });
 
-  std::jthread server([&] { (void)app.listen(kPort); });
+  std::jthread server([&] { EXPECT_TRUE(app.listen(0)); });
 
   // Hang-proofing: app.listen() blocks until app.stop() and does NOT observe the
   // jthread stop_token. If any assertion below returns early (or throws), ~jthread
@@ -107,11 +106,13 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     ~StopOnExit() { stop(); }
   } stop_guard{app};
 
-  std::this_thread::sleep_for(150ms); // let listen() bind
+  for (int i = 0; i < 5000 && app.port() == 0; ++i) std::this_thread::sleep_for(1ms);
+  const uint16_t port = app.port();
+  ASSERT_NE(port, 0);
 
   // ── 1. Plain HTTP on the same port still works ────────────────────────────
   {
-    int fd = connect_loopback(kPort);
+    int fd = connect_loopback(port);
     ASSERT_GE(fd, 0) << "HTTP connect failed";
     ASSERT_TRUE(write_all_fd(fd,
         "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
@@ -124,7 +125,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
   // ── 2. WebSocket upgrade + welcome + echo + close on the same port ────────
   std::string client_log = "init";
   {
-    int fd = connect_loopback(kPort);
+    int fd = connect_loopback(port);
     ASSERT_GE(fd, 0) << "WS connect failed";
     ASSERT_TRUE(write_all_fd(fd,
         "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"

@@ -30,7 +30,20 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - `PipelineBuilder::add(f)` finds out the type of the results by itself.
 - `Reactor` has new pure virtual functions: `set_busy_poll()`, `add_poller()` and `remove_poller()`. Own reactors should
   derive from `ReactorBase`.
-- `bench/bench_latency` measures all of this.
+- `IPipelineInput::push()` returns a `StageStep<void>`. Own implementations can return a `Task<Result<void>>` of a lambda
+  in it.
+- What seldom has to wait does without a coroutine, and so without an allocation, unless it does wait: `push()` of
+  pipelines, `MessageBus::publish()`, `IdempotencyFilter::process()`, `CheckpointedPipeline::push_counted()`. They return
+  a `StageStep`, which can be awaited, and becomes a `Task` where one is needed. They begin with the call, not with the
+  `co_await`.
+- `stream_map()`, the steps of a `SagaOrchestrator` and the handlers of a `MessageBus` can be plain functions as well.
+- `ScatterGatherAction` starts another worker only when a part waits: 122 ns instead of 398 for an item with four parts
+  that only compute.
+- RUDP puts the confirmation into the answer instead of sending it alone: one datagram each way instead of two. There
+  and back 5.7 → 3.9 µs (Linux, loopback), 10 → 6 allocations.
+- `OffloadPool::set_busy_poll()`: there and back 0.7 µs instead of 3 if the dispatcher does the same (macOS).
+- Header fields of responses, `request_id()`, erasure coding and `TickScheduler` cost less.
+- `bench/bench_latency`, `bench_stages`, `bench_parts`, `bench_network` and `bench_request` measure all of this.
 
 ### Upgrading from 2.x
 
