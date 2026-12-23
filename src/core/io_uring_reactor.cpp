@@ -1,5 +1,6 @@
 #include <qbuem/core/io_uring_reactor.hpp>
 
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <liburing.h>
@@ -24,6 +25,13 @@ constexpr uint64_t poll_tag(int fd, bool read, uint32_t generation) noexcept {
   return uint64_t{generation} << 32 | (read ? 0U : kWriteBit) | static_cast<uint32_t>(fd);
 }
 constexpr uint64_t other_tag(uint32_t index) noexcept { return uint64_t{kOther} << 32 | index; }
+
+// Unlike std::thread::id this is not used again for a later thread.
+uint64_t this_thread_number() noexcept {
+  static std::atomic<uint64_t> last{0};
+  thread_local const uint64_t number = ++last;
+  return number;
+}
 
 std::unexpected<std::error_code> failure(int e) { return std::unexpected(std::error_code(e, std::system_category())); }
 
@@ -55,12 +63,14 @@ struct IOUringReactor::Impl {
   io_uring ring{};
   bool created = false;
   bool enabled = true;
+  bool one_thread = false; // the kernel takes calls only from the thread that enabled the ring
+  uint64_t owner = 0;
   int wake_fd = -1;
   bool wake_armed = false;
   std::vector<Poll> polls; // asked for since the last wait
   detail::Slab<Transfer> transfers;
   std::unordered_map<uint16_t, BufferRing> buffers;
-  size_t fixed_buffers = 0;
+  std::vector<iovec> fixed_buffers;
 
   io_uring_sqe *sqe() noexcept {
     io_uring_sqe *e = io_uring_get_sqe(&ring);
@@ -135,26 +145,65 @@ struct IOUringReactor::Impl {
     b.ring = nullptr;
   }
 
-  ~Impl() {
+  int create() noexcept {
+    int rc = -EINVAL;
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+    // Completions are handled when we ask for them and not by interrupting the thread (6.1).
+    // R_DISABLED: the ring belongs to the thread that enables it, which may not be this one.
+    rc = io_uring_queue_init(QUEUE_DEPTH, &ring,
+                             IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED);
+    enabled = rc != 0;
+    one_thread = rc == 0;
+#endif
+    if (rc == -EINVAL) rc = io_uring_queue_init(QUEUE_DEPTH, &ring, 0);
+    created = rc == 0;
+    return -rc;
+  }
+
+  void destroy() noexcept {
     for (auto &[group, b] : buffers) release(group, b);
     if (created) io_uring_queue_exit(&ring);
+    created = false;
+    wake_armed = false;
+    polls.clear();
+  }
+
+  int provide(uint16_t group, BufferRing &b) noexcept {
+    int rc = 0;
+    b.ring = io_uring_setup_buf_ring(&ring, static_cast<unsigned>(b.count), group, 0, &rc);
+    if (b.ring == nullptr) return -rc;
+    const int mask = io_uring_buf_ring_mask(static_cast<uint32_t>(b.count));
+    for (size_t i = 0; i < b.count; ++i)
+      io_uring_buf_ring_add(b.ring, b.memory.get() + i * b.size, static_cast<unsigned>(b.size),
+                            static_cast<uint16_t>(i), mask, static_cast<int>(i));
+    io_uring_buf_ring_advance(b.ring, static_cast<int>(b.count));
+    return 0;
+  }
+
+  int register_fixed() noexcept {
+    return fixed_buffers.empty()
+               ? 0
+               : -io_uring_register_buffers(&ring, fixed_buffers.data(), static_cast<unsigned>(fixed_buffers.size()));
+  }
+
+  /// Another thread runs the loop now. It needs a ring of its own.
+  int move_here() {
+    destroy();
+    if (const int e = create(); e != 0) return e;
+    for (auto &[group, b] : buffers)
+      if (const int e = provide(group, b); e != 0) return e;
+    return register_fixed();
+  }
+
+  ~Impl() {
+    destroy();
     if (wake_fd != -1) close(wake_fd);
   }
 };
 
 IOUringReactor::IOUringReactor() : ReactorBase(/*keeps_interest=*/false) {
   auto impl = std::make_unique<Impl>();
-  int rc = -EINVAL;
-#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
-  // Completions are handled when we ask for them and not by interrupting the thread (6.1).
-  // R_DISABLED: the ring belongs to the thread that enables it, which may not be this one.
-  rc = io_uring_queue_init(QUEUE_DEPTH, &impl->ring,
-                           IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_R_DISABLED);
-  impl->enabled = rc != 0;
-#endif
-  if (rc == -EINVAL) rc = io_uring_queue_init(QUEUE_DEPTH, &impl->ring, 0);
-  if (rc < 0) throw std::system_error(-rc, std::system_category(), "io_uring_queue_init");
-  impl->created = true;
+  if (const int e = impl->create(); e != 0) throw std::system_error(e, std::system_category(), "io_uring_queue_init");
   impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (impl->wake_fd == -1) throw std::system_error(errno, std::system_category(), "eventfd");
   impl_ = std::move(impl);
@@ -177,6 +226,16 @@ void IOUringReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t gene
 
 int IOUringReactor::wait(int64_t timeout_ns) {
   io_uring *ring = &impl_->ring;
+  if (const uint64_t self = this_thread_number(); impl_->owner != self) {
+    if (impl_->one_thread && impl_->owner != 0) {
+      if (const int e = impl_->move_here(); e != 0) return e;
+      arm_all_again();
+      // Reads and writes that were under way went with the old ring.
+      for (uint32_t i = 0; i < impl_->transfers.capacity(); ++i)
+        if (impl_->transfers.used(i)) impl_->finish({.index = i, .result = -ECANCELED, .flags = 0});
+    }
+    impl_->owner = self;
+  }
   if (const int e = impl_->enable(); e != 0) return e;
   if (!impl_->flush_polls()) timeout_ns = 0;
 
@@ -230,16 +289,16 @@ void IOUringReactor::wake() noexcept {
 Result<void> IOUringReactor::register_fixed_buffers(std::span<const iovec> iovecs) {
   const int rc = io_uring_register_buffers(&impl_->ring, iovecs.data(), static_cast<unsigned>(iovecs.size()));
   if (rc < 0) return failure(-rc);
-  impl_->fixed_buffers = iovecs.size();
+  impl_->fixed_buffers.assign(iovecs.begin(), iovecs.end());
   return {};
 }
 
 void IOUringReactor::unregister_fixed_buffers() noexcept {
-  if (impl_->fixed_buffers != 0) io_uring_unregister_buffers(&impl_->ring);
-  impl_->fixed_buffers = 0;
+  if (!impl_->fixed_buffers.empty()) io_uring_unregister_buffers(&impl_->ring);
+  impl_->fixed_buffers.clear();
 }
 
-size_t IOUringReactor::fixed_buffer_count() const noexcept { return impl_->fixed_buffers; }
+size_t IOUringReactor::fixed_buffer_count() const noexcept { return impl_->fixed_buffers.size(); }
 
 Result<void> IOUringReactor::read_fixed(int fd, int buf_idx, std::span<std::byte> buf, int64_t file_offset,
                                         EventCallback callback) {
@@ -270,14 +329,7 @@ Result<void> IOUringReactor::register_buf_ring(uint16_t bgid, size_t buf_size, s
   b.size = buf_size;
   b.count = buf_count;
   b.memory = std::make_unique_for_overwrite<std::byte[]>(buf_size * buf_count); // NOLINT(modernize-avoid-c-arrays)
-  int rc = 0;
-  b.ring = io_uring_setup_buf_ring(&impl_->ring, static_cast<unsigned>(buf_count), bgid, 0, &rc);
-  if (b.ring == nullptr) return failure(-rc);
-  const int mask = io_uring_buf_ring_mask(static_cast<uint32_t>(buf_count));
-  for (size_t i = 0; i < buf_count; ++i)
-    io_uring_buf_ring_add(b.ring, b.memory.get() + i * buf_size, static_cast<unsigned>(buf_size),
-                          static_cast<uint16_t>(i), mask, static_cast<int>(i));
-  io_uring_buf_ring_advance(b.ring, static_cast<int>(buf_count));
+  if (const int e = impl_->provide(bgid, b); e != 0) return failure(e);
   impl_->buffers.emplace(bgid, std::move(b));
   return {};
 }

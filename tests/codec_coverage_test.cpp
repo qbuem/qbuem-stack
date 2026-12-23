@@ -427,16 +427,19 @@ TEST(Http1CodecCoverage, PayloadTooLargeRejectedWith413) {
     EXPECT_EQ(codec.error_status(), 413);
 }
 
-TEST(Http1CodecCoverage, HeadersIncompleteWithoutTerminator) {
+TEST(Http1CodecCoverage, IncompleteRequestKeepsItsBytes) {
     Http1Codec codec;
     qbuem::Request req;
-    // No blank-line terminator yet → Incomplete; codec consumes all bytes.
     std::string raw = "GET / HTTP/1.1\r\nHost: h\r\n";
     BufferView buf = view_of(raw);
-
     EXPECT_EQ(codec.decode(buf, req), DecodeStatus::Incomplete);
     EXPECT_FALSE(codec.headers_complete());
-    EXPECT_EQ(buf.size(), 0u); // codec drains the buffer on Incomplete
+    EXPECT_EQ(buf.size(), raw.size()); // they are needed again: `req` refers to them
+
+    raw += "\r\n";
+    buf = view_of(raw);
+    EXPECT_EQ(codec.decode(buf, req), DecodeStatus::Complete);
+    EXPECT_EQ(req.header("Host"), "h");
 }
 
 TEST(Http1CodecCoverage, EncodeAlwaysReturnsZero) {

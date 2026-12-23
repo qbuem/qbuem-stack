@@ -102,6 +102,9 @@ protected:
   /// End a `wait()`, the current or the next. From any thread and from signal handlers.
   virtual void wake() noexcept = 0;
 
+  /// The kernel has forgotten everything: `arm()` again whatever is waited for.
+  void arm_all_again();
+
   void add_event(const Event &e) noexcept { events_[event_count_++] = e; }
   /// Deliver an event in the next round without the kernel's help.
   void inject_event(const Event &e) { injected_.push_back(e); }

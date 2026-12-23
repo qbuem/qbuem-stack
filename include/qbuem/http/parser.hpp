@@ -1,6 +1,8 @@
 #pragma once
 
 #include <qbuem/http/request.hpp>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -9,99 +11,90 @@
 namespace qbuem {
 
 /**
- * @brief State-machine HTTP/1.1 parser.
+ * @brief Parser of HTTP/1.x requests.
  *
- * Supports:
- *   - Fixed-length bodies (Content-Length)
- *   - Chunked Transfer Encoding (Transfer-Encoding: chunked)
- *   - max_body_size enforcement (default 1 MiB → 413)
- *   - Expect: 100-continue detection via headers_complete()
+ * - Bodies with `Content-Length` and with `Transfer-Encoding: chunked`.
+ * - Limits: 8 KiB of header, 64 fields, and a body size that can be set.
+ * - Whatever another implementation might read as a different message is an error: bare LF,
+ *   folded lines, spaces before a colon, repeated or contradicting lengths, control characters.
  *
- * Usage:
- *   The parser is persistent across multiple parse() calls on the same
- *   accumulation buffer.  Re-create for each new request.
+ * Bytes are collected by the caller. Call `parse()` each time more have arrived, always with all
+ * bytes of the request so far; the buffer may have moved. Nothing is read twice but the header
+ * of a request that did not arrive in one piece. Use `reset()` before the next request.
  */
 class HttpParser {
 public:
-  enum class State {
-    Method,
-    Path,
-    Version,
-    HeaderKey,
-    HeaderValue,
-    Body,         // fixed-length body (Content-Length)
-    ChunkSize,    // reading hex chunk-size line
-    ChunkData,    // reading chunk_remaining_ bytes of chunk data
-    ChunkDataEnd, // consuming \r\n that follows chunk data
-    Complete,
-    Error
-  };
+  enum class State : uint8_t { Head, Body, Complete, Error };
 
-  // Default max body size: 1 MiB
+  /// Default limit of the body size: 1 MiB.
   static constexpr size_t MAX_BODY_SIZE   = 1u * 1024u * 1024u;
-  // Default max total header section size: 8 KiB
+  /// Limit of request line and header together, and of a trailer section: 8 KiB.
   static constexpr size_t MAX_HEADER_SIZE = 8u * 1024u;
 
   HttpParser() = default;
+  explicit HttpParser(size_t max_body_size) noexcept : max_body_(max_body_size) {}
 
   /**
-   * Parse bytes from @p data into @p req.
+   * @brief Look at the request in `data`.
    *
-   * @return Number of bytes consumed on success (even if not yet complete),
-   *         std::nullopt on a hard parse error (bad syntax, payload too large).
+   * @return The size of the request once it is complete, 0 as long as it is not, and nullopt if
+   *         it is wrong: see `error_status()`. `req` refers to `data` and, for a chunked body, to
+   *         this parser.
    */
   std::optional<size_t> parse(std::string_view data, Request &req);
 
-  [[nodiscard]] bool is_complete()      const { return state_ == State::Complete; }
-  [[nodiscard]] State state()           const { return state_; }
+  /** @brief Get ready for another request, keeping memory for its body. */
+  void reset() noexcept;
+
+  [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
+  [[nodiscard]] State state()      const noexcept { return state_; }
+
+  /** @brief True once the header has been read. Time to answer `Expect: 100-continue`. */
+  [[nodiscard]] bool headers_complete() const noexcept { return state_ == State::Body || is_complete(); }
 
   /**
-   * True once all headers have been read (body may still be pending).
-   * Useful for sending 100 Continue before the body arrives.
+   * @brief HTTP status to answer with after an error.
+   *
+   * 400 bad syntax, 413 body too large, 431 header too large, 501 unknown transfer encoding,
+   * 505 unknown version.
    */
-  [[nodiscard]] bool headers_complete() const { return headers_complete_; }
+  [[nodiscard]] int error_status() const noexcept { return error_status_; }
 
-  /**
-   * HTTP status code to send when the parser returns nullopt:
-   *   400 — bad syntax / header injection
-   *   413 — Payload Too Large
-   *   431 — too many header fields
-   *   501 — unsupported Transfer-Encoding
-   */
-  [[nodiscard]] int error_status() const { return error_status_; }
+  /** @brief True when the request line declared HTTP/1.0 (no implicit keep-alive). */
+  [[nodiscard]] bool is_http_1_0() const noexcept { return http_1_0_; }
 
-  /** True when the request line declared HTTP/1.0 (no implicit keep-alive). */
-  [[nodiscard]] bool is_http_1_0() const { return http_1_0_; }
+  /** @brief True when the body arrives with Transfer-Encoding: chunked. */
+  [[nodiscard]] bool is_chunked() const noexcept { return chunked_; }
 
-  /** True when the body arrived with Transfer-Encoding: chunked. */
-  [[nodiscard]] bool is_chunked() const { return chunked_; }
-
-  /**
-   * Move the de-chunked body out of the parser. Request::body() points into the
-   * parser for chunked requests, so a caller whose Request outlives the parser
-   * must take the storage and re-point the request at it.
-   */
-  [[nodiscard]] std::string take_chunked_body() { return std::move(chunk_body_); }
+  /** @brief Take the body of a chunked request, for a Request that outlives the parser. */
+  [[nodiscard]] std::string take_chunked_body() noexcept { return std::move(chunk_body_); }
 
 private:
-  std::optional<size_t> fail(int status) {
+  int parse_head(std::string_view data, Request &req);
+  int parse_chunks(std::string_view data);
+
+  std::optional<size_t> fail(int status) noexcept {
     error_status_ = status;
     state_        = State::Error;
     return std::nullopt;
   }
 
-  State       state_              = State::Method;
-  bool        headers_complete_   = false;
-  bool        chunked_            = false;
-  bool        http_1_0_           = false;
-  bool        conflicting_length_ = false; // repeated CL / TE header
-
-  std::string_view current_header_key_;
-  size_t      body_length_        = 0;  // Content-Length value
-  size_t      chunk_remaining_    = 0;  // bytes remaining in current chunk
-  std::string chunk_body_;              // dechunked body accumulator
-  int         error_status_       = 0;
-  size_t      header_bytes_       = 0; // total bytes consumed by headers so far
+  State       state_        = State::Head;
+  bool        chunked_      = false;
+  bool        http_1_0_     = false;
+  bool        in_chunk_     = false; // the CRLF after a chunk is still to come
+  bool        last_chunk_   = false; // in the trailer section
+  int         error_status_ = 0;
+  size_t      max_body_     = MAX_BODY_SIZE;
+  size_t      seen_         = 0;     // bytes looked at for the end of the header
+  const char *base_         = nullptr; // where the header was when it was read
+  size_t      head_size_    = 0;
+  size_t      body_length_  = 0;
+  size_t      total_        = 0;
+  size_t      at_           = 0;     // next byte of a chunked body
+  size_t      chunk_left_   = 0;
+  size_t      trailer_size_ = 0;
+  std::string chunk_body_;
 };
 
 } // namespace qbuem

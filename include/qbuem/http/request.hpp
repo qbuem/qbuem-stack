@@ -151,9 +151,16 @@ public:
    * Values are returned percent-encoded; decode if needed.
    */
   std::string_view query(std::string_view key) const {
-    ensure_query_cache();
-    auto it = query_cache_->find(key);
-    return (it != query_cache_->end()) ? it->second : std::string_view{};
+    // The last one wins. The parser limits the length, so a scan is enough.
+    std::string_view found;
+    for (std::string_view rest = query_string_; !rest.empty();) {
+      const size_t end = std::min(rest.find('&'), rest.size());
+      const std::string_view pair = rest.substr(0, end);
+      const size_t eq = pair.find('=');
+      if (eq != std::string_view::npos && pair.substr(0, eq) == key) found = pair.substr(eq + 1);
+      rest.remove_prefix(std::min(end + 1, rest.size()));
+    }
+    return found;
   }
 
   /**
@@ -175,6 +182,14 @@ public:
     return scan_kv(body_, '&', key);
   }
 
+  /** @brief Forget the request, for the next one to be parsed into this object. */
+  void clear() noexcept {
+    method_ = Method::Unknown;
+    path_ = query_string_ = body_ = {};
+    remote_addr_.clear();
+    header_count_ = param_count_ = 0;
+  }
+
   // ── Setters used by the parser / router ────────────────────────────────────
 
   void set_method(Method m) noexcept { method_ = m; }
@@ -189,7 +204,6 @@ public:
       path_         = raw.substr(0, q);
       query_string_ = raw.substr(q + 1);
     }
-    query_cache_.reset(); // invalidate lazy cache on path change
   }
 
   void set_body(std::string_view b) noexcept { body_ = b; }
@@ -252,34 +266,6 @@ private:
     return {};
   }
 
-  // Lazy-populate query_cache_ from query_string_ on first query() call.
-  void ensure_query_cache() const {
-    if (query_cache_) return;
-    query_cache_.emplace();
-
-    // DoS guard: ignore query strings that are unreasonably large.
-    // Legitimate query strings are rarely > 8 KiB; a 64 KiB limit stops
-    // a single request from triggering a multi-megabyte parse.
-    static constexpr size_t kMaxQueryStringBytes = 65536;
-    if (query_string_.size() > kMaxQueryStringBytes) return;
-
-    // DoS guard: limit the number of key-value pairs we will parse.
-    static constexpr size_t kMaxQueryParams = 128;
-
-    std::string_view src = query_string_;
-    while (!src.empty()) {
-      if (query_cache_->size() >= kMaxQueryParams) break;
-      size_t delim = src.find('&');
-      std::string_view pair = (delim == std::string_view::npos) ? src : src.substr(0, delim);
-      size_t eq = pair.find('=');
-      if (eq != std::string_view::npos) {
-        (*query_cache_)[std::string(pair.substr(0, eq))] = std::string(pair.substr(eq + 1));
-      }
-      if (delim == std::string_view::npos) break;
-      src = src.substr(delim + 1);
-    }
-  }
-
   // Maximum number of headers stored inline (zero allocation).
   // Typical HTTP requests have 5-15 headers; browsers behind a CDN / proxy chain
   // can exceed 32, so leave headroom. Beyond this the parser answers 431.
@@ -307,8 +293,6 @@ private:
   std::array<std::pair<std::string_view, std::string_view>, kMaxInlineParams>
       params_flat_{};
   uint8_t param_count_ = 0;
-
-  mutable std::optional<StringMap> query_cache_; // lazy-parsed query string
 };
 
 } // namespace qbuem

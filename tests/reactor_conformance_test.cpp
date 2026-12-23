@@ -632,6 +632,23 @@ TEST_P(ReactorTest, StreamReadConvertsToATask) {
   EXPECT_EQ(t.await_resume().value(), 3U);
 }
 
+// A loop may be continued by another thread: a server that listens a second time does that.
+TEST_P(ReactorTest, AnotherThreadCanTakeOver) {
+  Pair p;
+  size_t got = 0;
+  int timers = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Read, [&](int fd) { got += drain(fd); }));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(r->register_timer(1, [&](int) { ++timers; }));
+    std::thread([&] {
+      Reactor::set_current(r.get());
+      put(p.b, std::to_string(i));
+      EXPECT_TRUE(pump([&] { return got == static_cast<size_t>(i) + 1 && timers == i + 1; }));
+      Reactor::set_current(nullptr);
+    }).join();
+  }
+}
+
 TEST_P(ReactorTest, AwaiterReportsABadFd) {
   Pair p;
   const int fd = p.a;

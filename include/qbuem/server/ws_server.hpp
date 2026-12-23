@@ -325,6 +325,12 @@ private:
     arm_ping(self);
   }
 
+  void receive_early(std::string_view bytes, const Self& self) {
+    if (closing_ || finished_) return;
+    rbuf_.insert(rbuf_.end(), bytes.begin(), bytes.end());
+    drain_frames(self);
+  }
+
   // ── Read path ───────────────────────────────────────────────────────────────
 
   void arm_read(const Self& self) {
@@ -832,9 +838,11 @@ public:
    * @param fd      Connected, soon-to-be-non-blocking socket.
    * @param req     The HTTP request carrying the WebSocket upgrade headers.
    * @param remote  Optional remote address (default-constructed if omitted).
+   * @param early   Bytes that were received after the request.
    */
   [[nodiscard]] Result<void> serve_connection(int fd, const Request& req,
-                                              SocketAddr remote = {}) {
+                                              SocketAddr remote = {},
+                                              std::string_view early = {}) {
     Reactor* r = Reactor::current();
     if (r == nullptr) {
       ::close(fd);
@@ -875,6 +883,7 @@ public:
     conn->queue_handshake(response, conn);
     conn->start(conn);
     dispatch_open(conn);
+    if (!early.empty()) conn->receive_early(early, conn);
     return {};
   }
 

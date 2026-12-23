@@ -79,11 +79,8 @@ public:
       return DecodeStatus::Error;
     }
 
-    if (!parser_.is_complete()) {
-      // All bytes consumed but not yet complete
-      buf = buf.subspan(buf.size());
-      return DecodeStatus::Incomplete;
-    }
+    // Nothing is consumed before the request is complete: `out` refers to the bytes.
+    if (!parser_.is_complete()) return DecodeStatus::Incomplete;
 
     buf = buf.subspan(*consumed);
     return DecodeStatus::Complete;

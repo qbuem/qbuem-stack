@@ -7,6 +7,7 @@
  */
 
 #include <qbuem/http/parser.hpp>
+#include <qbuem/middleware/sse.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
 #include <arpa/inet.h>
@@ -14,7 +15,11 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <fcntl.h>
+#include <fstream>
+#include <functional>
 #include <netinet/tcp.h>
+#include <random>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -93,6 +98,14 @@ namespace {
 
 constexpr uint16_t kPort = 48377;
 
+// read(), also when a signal or the end of an io_uring interrupts it
+ssize_t read_some(int fd, void *buf, size_t size) {
+  ssize_t n = 0;
+  do n = ::read(fd, buf, size);
+  while (n < 0 && errno == EINTR);
+  return n;
+}
+
 class Client {
 public:
   explicit Client(const char *unix_path = nullptr) {
@@ -146,7 +159,7 @@ public:
 private:
   std::string fill() {
     char tmp[4096];
-    const ssize_t n = ::read(fd_, tmp, sizeof(tmp));
+    const ssize_t n = read_some(fd_, tmp, sizeof(tmp));
     if (n == 0) return "EOF";
     if (n < 0) return errno == ECONNRESET ? "EOF" : "TIMEOUT";
     in_.append(tmp, static_cast<size_t>(n));
@@ -185,7 +198,7 @@ protected:
     for (int i = 0; i < 100 && !Client{}.ok(); ++i) std::this_thread::sleep_for(20ms);
   }
   static void TearDownTestSuite() {
-    app->stop(0);
+    app->stop();
     thread->join();
     delete thread;
     delete app;
@@ -347,6 +360,407 @@ TEST(HttpConnectionMw, AsyncChainRejectionIsAnswered) {
     c.send("POST /slow/3 HTTP/1.1\r\nauthorization: ok\r\nContent-Length: 1\r\n\r\nz");
     EXPECT_EQ(c.recv(), "200 3||z");
   }
-  app.stop(0);
+  app.stop();
   th.join();
+}
+
+// ─── The server under strain, on every reactor ───────────────────────────────
+
+namespace {
+
+std::vector<std::pair<std::string, ReactorKind>> kinds() {
+  std::vector<std::pair<std::string, ReactorKind>> k{{"Default", ReactorKind::Default}};
+  if (make_reactor(ReactorKind::IoUring)->name() == "io_uring") k.emplace_back("IoUring", ReactorKind::IoUring);
+  return k;
+}
+
+class Server : public ::testing::TestWithParam<std::pair<std::string, ReactorKind>> {
+protected:
+  explicit Server(size_t threads = 1) : app(threads, GetParam().second) {
+    app.set_signal_handling(false);
+    add_routes(app);
+  }
+  ~Server() override {
+    if (!thread.joinable()) return;
+    app.stop();
+    thread.join();
+    EXPECT_EQ(app.snapshot_metrics().active_connections, 0U);
+  }
+  void run() {
+    thread = std::thread([this] { EXPECT_TRUE(app.listen(0)); });
+    while (app.port() == 0) std::this_thread::sleep_for(1ms);
+  }
+  int connect(int receive_buffer = 0) const {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (receive_buffer > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
+    const int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    const timeval tv{10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(app.port());
+    EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+    return fd;
+  }
+  static void put(int fd, std::string_view s) {
+    while (!s.empty()) {
+      const ssize_t n = ::write(fd, s.data(), s.size());
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return;
+      s.remove_prefix(static_cast<size_t>(n));
+    }
+  }
+  static std::string read_to_end(int fd) {
+    std::string all;
+    std::vector<char> buf(65536);
+    for (ssize_t n = 0; (n = read_some(fd, buf.data(), buf.size())) > 0;) all.append(buf.data(), static_cast<size_t>(n));
+    return all;
+  }
+  // The whole answer to a request that is the last of its connection.
+  std::string ask(const std::string &line, const std::string &header = {}, const std::string &body = {}) const {
+    const int fd = connect();
+    put(fd, line + " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" + header + "\r\n" + body);
+    std::string all = read_to_end(fd);
+    ::close(fd);
+    return all;
+  }
+  static bool has(const std::string &all, std::string_view part) { return all.find(part) != std::string::npos; }
+  static std::string body_of(const std::string &all) { return all.substr(all.find("\r\n\r\n") + 4); }
+
+  App app;
+  std::thread thread;
+};
+
+} // namespace
+
+INSTANTIATE_TEST_SUITE_P(Reactors, Server, ::testing::ValuesIn(kinds()),
+                         [](const auto &info) { return info.param.first; });
+
+// However the bytes are cut, the answers are the same.
+TEST_P(Server, AnyFragmentationGivesTheSameAnswers) {
+  run();
+  const std::string big(100'000, 'b');
+  const std::string wire = "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n"
+                           "POST /echo HTTP/1.1\r\nContent-Length: 100000\r\n\r\n" + big +
+                           "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           "5;x=\"y\"\r\nhello\r\nA\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"
+                           "POST /slow/7 HTTP/1.1\r\nX-Tag: t\r\nContent-Length: 3\r\n\r\nabc"
+                           "GET /x HTTP/1.1\r\nConnection: close\r\n\r\n";
+  std::mt19937 g(1);
+  for (int round = 0; round < 25; ++round) {
+    const int fd = connect();
+    std::thread writer([&, seed = g()] {
+      std::mt19937 h(seed);
+      for (size_t at = 0; at < wire.size();) {
+        const size_t most = round % 3 == 0 ? 7 : round % 3 == 1 ? 1500 : 60'000;
+        const size_t n = std::min(wire.size() - at, at > 300 && at < 90'000 ? 9000 + h() % 9000 : 1 + h() % most);
+        put(fd, std::string_view(wire).substr(at, n));
+        at += n;
+        if (h() % 8 == 0) std::this_thread::yield();
+      }
+    });
+    std::string all = read_to_end(fd);
+    writer.join();
+    ::close(fd);
+    std::string bodies;
+    for (size_t at = 0; at < all.size();) {
+      const size_t end = all.find("\r\n\r\n", at);
+      const size_t len = all.find("Content-Length: ", at);
+      ASSERT_LT(len, end);
+      const size_t n = std::stoul(all.substr(len + 16));
+      bodies += all.substr(at + 9, 3) + ":" + (n == big.size() ? "big" : all.substr(end + 4, n)) + " ";
+      at = end + 4 + n;
+    }
+    ASSERT_EQ(bodies, "200:hi 200:big 200:hello0123456789 200:7|t|abc 200:x ");
+  }
+}
+
+// A client that does not read must not cost the others anything. It used to stop the thread for 5 s.
+TEST_P(Server, SlowReaderDoesNotHoldUpOthers) {
+  const std::string big(8 << 20, 'z');
+  app.get("/big", [&](const Request &, Response &res) { res.body(big); });
+  app.set_timeouts({.idle = 30'000, .read = 10'000, .write = 400});
+  run();
+  const int slow = connect(4096);
+  put(slow, "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n");
+  std::this_thread::sleep_for(20ms);
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 50; ++i) ASSERT_TRUE(has(ask("GET /hello"), "hi"));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+
+  // Slow but alive is fine: this takes longer than the timeout and arrives completely.
+  const int steady = connect(4096);
+  put(steady, "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n");
+  size_t got = 0;
+  std::vector<char> buf(1 << 18);
+  for (ssize_t n = 0; (n = read_some(steady, buf.data(), buf.size())) > 0;) {
+    if (got / 1'000'000 != (got + static_cast<size_t>(n)) / 1'000'000) std::this_thread::sleep_for(80ms);
+    got += static_cast<size_t>(n);
+  }
+  EXPECT_GT(got, big.size());
+  ::close(steady);
+
+  // The other one has been given up by now.
+  for (int i = 0; i < 300 && app.snapshot_metrics().active_connections > 0; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(app.snapshot_metrics().active_connections, 0U);
+  ::close(slow);
+}
+
+TEST_P(Server, Timeouts) {
+  app.set_timeouts({.idle = 150, .read = 150, .write = 150});
+  run();
+  const int idle = connect();
+  put(idle, "GET /x HTTP/1.1\r\n\r\n");
+  const int half = connect();
+  put(half, "GET /x HTTP/1.1\r\nHo");
+  const int drip = connect();
+  std::thread dripping([&] { // a byte now and then must not extend the time
+    for (int i = 0; i < 12; ++i) {
+      put(drip, "a");
+      std::this_thread::sleep_for(30ms);
+    }
+  });
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_TRUE(has(read_to_end(half), "408"));
+  EXPECT_TRUE(has(read_to_end(idle), "200"));
+  EXPECT_TRUE(has(read_to_end(drip), "408"));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+  dripping.join();
+  // A handler may take longer than any of them.
+  app.set_timeouts({.idle = 20, .read = 20, .write = 20});
+  EXPECT_TRUE(has(ask("POST /slow/1", "Content-Length: 1\r\n", "z"), "1||z"));
+  for (const int fd : {idle, half, drip}) ::close(fd);
+}
+
+TEST_P(Server, Ranges) {
+  const std::string file = "/tmp/qbuem_range_" + std::to_string(::getpid());
+  std::ofstream(file) << "0123456789";
+  app.get("/file", [&](const Request &, Response &res) {
+    res.header("ETag", "\"v1\"").sendfile_path(file, 10);
+  });
+  app.get("/mem", [](const Request &, Response &res) { res.etag("v1").body("0123456789"); });
+  app.get("/gone", [](const Request &, Response &res) { res.sendfile_path("/nonexistent/file", 5); });
+  run();
+  for (const std::string path : {"/file", "/mem"}) {
+    const std::string get = "GET " + path;
+    EXPECT_EQ(body_of(ask(get)), "0123456789");
+    const std::string part = ask(get, "Range: bytes=2-4\r\n");
+    EXPECT_TRUE(has(part, "206 Partial Content") && has(part, "Content-Range: bytes 2-4/10") &&
+                has(part, "Content-Length: 3\r\n"));
+    EXPECT_EQ(body_of(part), "234");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=-3\r\n")), "789");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=8-\r\n")), "89");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=8-99999999999999999999\r\n")), "0123456789"); // not a number
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=8-999\r\n")), "89");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=5-2\r\n")), "0123456789");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=1-2,4-5\r\n")), "0123456789");
+    EXPECT_TRUE(has(ask(get, "Range: bytes=10-\r\n"), "416 Range Not Satisfiable"));
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=0-1\r\nIf-Range: \"v0\"\r\n")), "0123456789");
+    EXPECT_EQ(body_of(ask(get, "Range: bytes=0-1\r\nIf-Range: \"v1\"\r\n")), "01");
+    const std::string same = ask(get, "If-None-Match: \"v0\", W/\"v1\"\r\n");
+    EXPECT_TRUE(has(same, "304 Not Modified") && has(same, "ETag: \"v1\"") && !has(same, "Content-Length"));
+    EXPECT_EQ(body_of(same), "");
+    const std::string head = ask("HEAD " + path);
+    EXPECT_TRUE(has(head, "Content-Length: 10\r\n"));
+    EXPECT_EQ(body_of(head), "");
+  }
+  EXPECT_TRUE(has(ask("GET /gone"), "404"));
+  ::unlink(file.c_str());
+}
+
+TEST_P(Server, LargeFileArrivesWhole) {
+  const std::string file = "/tmp/qbuem_large_" + std::to_string(::getpid());
+  std::string content(20 << 20, '\0');
+  std::mt19937 g(3);
+  for (size_t i = 0; i + 4 <= content.size(); i += 4) *reinterpret_cast<uint32_t *>(content.data() + i) = g();
+  std::ofstream(file, std::ios::binary) << content;
+  app.get("/file", [&](const Request &, Response &res) { res.sendfile_path(file, content.size()); });
+  run();
+  std::vector<std::thread> clients;
+  std::atomic<int> good{0};
+  for (int i = 0; i < 4; ++i) clients.emplace_back([&] { good += body_of(ask("GET /file")) == content ? 1 : 0; });
+  for (auto &c : clients) c.join();
+  EXPECT_EQ(good.load(), 4);
+  ::unlink(file.c_str());
+}
+
+TEST_P(Server, ChunkedResponsesEnd) {
+  app.get("/chunks", [](const Request &, Response &res) { res.chunk("ab").chunk("cde").end_chunks(); });
+  app.get("/open", [](const Request &, Response &res) { res.chunk("ab"); });
+  app.get("/trailer", [](const Request &, Response &res) { res.chunk("ab").end_chunks().trailer("X-Sum", "1"); });
+  app.get("/sse", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    SseStream sse(res);
+    for (int i = 0; i < 3; ++i) {
+      co_await sse.send_async(std::to_string(i));
+      co_await sleep(2);
+    }
+  }));
+  run();
+  EXPECT_EQ(body_of(ask("GET /chunks")), "2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n");
+  EXPECT_EQ(body_of(ask("GET /open")), "2\r\nab\r\n0\r\n\r\n");
+  EXPECT_EQ(body_of(ask("GET /trailer")), "2\r\nab\r\n0\r\nX-Sum: 1\r\n\r\n");
+  const std::string sse = ask("GET /sse");
+  EXPECT_TRUE(has(sse, "data: 0\n") && has(sse, "data: 2\n") && sse.ends_with("\r\n0\r\n\r\n"));
+  EXPECT_EQ(body_of(ask("HEAD /chunks")), "");
+}
+
+TEST_P(Server, HeadersCannotBeInjected) {
+  app.get("/set", [](const Request &, Response &res) {
+    res.header("X-A", "1\r\nX-Evil: 1\r\n\r\n<html>").header("Bad Name", "x").header("Content-Length", "99");
+    res.set_cookie("a", "b\r\nX-Evil: 1").header("x-a", std::string(res.get_header("X-A")) + "!").body("ok");
+  });
+  run();
+  const std::string all = ask("GET /set");
+  EXPECT_FALSE(has(all, "\nX-Evil"));
+  EXPECT_FALSE(has(all, "Bad Name"));
+  EXPECT_FALSE(has(all, "99"));
+  EXPECT_FALSE(has(all, "X-A:")); // replaced by x-a
+  EXPECT_TRUE(has(all, "x-a: 1"));
+  EXPECT_EQ(body_of(all), "ok");
+}
+
+TEST_P(Server, MethodsAndMalformedRequests) {
+  run();
+  const std::string wrong = ask("DELETE /hello");
+  EXPECT_TRUE(has(wrong, "405") && has(wrong, "Allow: GET\r\n"));
+  EXPECT_TRUE(has(ask("GET http://example.com/hello"), "\r\n\r\nhi"));
+  for (const std::string bad : {"GET /hello HTTP/2.0\r\n\r\n", "GET  HTTP/1.1\r\n\r\n", "\x16\x03\x01\r\n\r\n",
+                                "GET /hello HTTP/1.1\r\nA\x01: b\r\n\r\n", "GET /%2e%2e/x HTTP/1.1\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5;\n\r\nhello\r\n0\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nContent-Length: 18446744073709551617\r\n\r\na",
+                                "POST /echo HTTP/1.1\r\nContent-Length: +1\r\n\r\na"}) {
+    const int fd = connect();
+    put(fd, bad + "GET /x HTTP/1.1\r\n\r\n"); // must not be answered
+    const std::string all = read_to_end(fd);
+    EXPECT_TRUE(has(all, "HTTP/1.1 4") || has(all, "HTTP/1.1 505")) << bad << all;
+    EXPECT_FALSE(has(all, "200 OK")) << bad;
+    ::close(fd);
+  }
+  EXPECT_TRUE(has(ask("GET /hello", "X: " + std::string(9000, 'a') + "\r\n"), "431"));
+}
+
+TEST_P(Server, ConnectionLimit) {
+  app.set_max_connections(3);
+  run();
+  std::vector<int> open;
+  for (int i = 0; i < 3; ++i) {
+    open.push_back(connect());
+    put(open.back(), "GET /x HTTP/1.1\r\n\r\n");
+    char c = 0;
+    ASSERT_EQ(read_some(open.back(), &c, 1), 1);
+  }
+  const std::string refused = ask("GET /x");
+  EXPECT_TRUE(has(refused, "503") && refused.ends_with("connections\"}"));
+  for (const int fd : open) ::close(fd);
+}
+
+// Thousands of answers without the client reading one: neither side may lock up.
+TEST_P(Server, PipeliningFlood) {
+  run();
+  const int fd = connect();
+  constexpr int kRequests = 50'000;
+  std::thread writer([&] {
+    std::string some;
+    for (int i = 0; i < 100; ++i) some += "GET /x HTTP/1.1\r\n\r\n";
+    for (int i = 0; i < kRequests / 100; ++i) put(fd, some);
+    put(fd, "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  });
+  const std::string all = read_to_end(fd);
+  writer.join();
+  ::close(fd);
+  size_t answers = 0;
+  for (size_t at = all.find("200 OK"); at != std::string::npos; at = all.find("200 OK", at + 1)) ++answers;
+  EXPECT_EQ(answers, static_cast<size_t>(kRequests) + 1);
+  EXPECT_TRUE(all.ends_with("hi"));
+}
+
+TEST_P(Server, StopLetsRequestsFinish) {
+  run();
+  const int busy = connect();
+  put(busy, slow("5", "work"));
+  const int idle = connect();
+  put(idle, "GET /x HTTP/1.1\r\n\r\n");
+  std::this_thread::sleep_for(20ms);
+  const auto start = std::chrono::steady_clock::now();
+  app.stop();
+  app.stop();
+  EXPECT_TRUE(has(read_to_end(busy), "5|t5|work"));
+  EXPECT_TRUE(has(read_to_end(idle), "200 OK"));
+  thread.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  ::close(busy);
+  ::close(idle);
+}
+
+TEST_P(Server, CanBeStoppedByAHandlerAndListenAgain) {
+  app.get("/stop", [&](const Request &, Response &res) {
+    app.stop();
+    res.body("bye");
+  });
+  for (int i = 0; i < 3; ++i) {
+    std::atomic<bool> done{false};
+    std::thread t([&] {
+      EXPECT_TRUE(app.listen(0));
+      done = true;
+    });
+    std::string answer;
+    for (int k = 0; k < 200 && !has(answer, "bye"); ++k) {
+      std::this_thread::sleep_for(5ms);
+      if (app.port() == 0) continue;
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(app.port());
+      if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0) {
+        put(fd, "GET /stop HTTP/1.1\r\nConnection: close\r\n\r\n");
+        answer = read_to_end(fd);
+      }
+      ::close(fd);
+    }
+    EXPECT_TRUE(has(answer, "bye"));
+    t.join();
+    EXPECT_TRUE(done);
+  }
+}
+
+// Clients that do everything at any time, on several threads.
+TEST_P(Server, Chaos) {
+  app.get("/later", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    static std::atomic<unsigned> n{0};
+    co_await sleep(static_cast<int>(n++ % 7));
+    res.body(std::string(n % 3 == 0 ? 200'000 : 10, 'q'));
+  }));
+  run();
+  std::vector<std::thread> clients;
+  for (unsigned t = 0; t < 8; ++t)
+    clients.emplace_back([&, t] {
+      std::mt19937 g(t);
+      for (int i = 0; i < 120; ++i) {
+        const int fd = connect();
+        for (unsigned k = g() % 5; k > 0; --k) {
+          switch (g() % 6) {
+          case 0: put(fd, "GET /hello HTTP/1.1\r\n\r\n"); break;
+          case 1: put(fd, "GET /later HTTP/1.1\r\n\r\nGET /later HTTP/1.1\r\n\r\n"); break;
+          case 2: put(fd, "POST /echo HTTP/1.1\r\nContent-Length: 50\r\n\r\nabc"); break;
+          case 3: put(fd, "nonsense\r\n\r\n"); break;
+          case 4: put(fd, "GET /boom?late=1 HTTP/1.1\r\n\r\n"); break;
+          default: {
+            char buf[512];
+            (void)::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+          }
+          }
+        }
+        if (g() % 4 == 0) {
+          const linger l{1, 0}; // reset instead of a normal close
+          setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
+        }
+        ::close(fd);
+      }
+    });
+  for (auto &c : clients) c.join();
+  EXPECT_TRUE(has(ask("GET /hello"), "hi"));
 }

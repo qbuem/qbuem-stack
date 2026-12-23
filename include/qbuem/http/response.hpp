@@ -16,12 +16,13 @@
 #include <qbuem/core/task.hpp>   // Task<void> for the streaming flush API
 
 #include <array>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <ctime>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <vector>
+#include <utility>
 
 namespace qbuem {
 
@@ -51,8 +52,28 @@ public:
   Response() = default;
 
   Response &status(int code);
+
+  /**
+   * @brief Set a header field, replacing an earlier one of that name in any case.
+   *
+   * CR, LF and NUL in the value become spaces, so that data from a request cannot add fields or
+   * end the header. A name that is not an HTTP token is ignored, and so are `Content-Length` and
+   * `Transfer-Encoding`, which follow from the body. `Set-Cookie` is added, never replaced.
+   */
   Response &header(std::string_view key, std::string_view value);
+
+  /** @brief Add a header field, keeping earlier ones of the same name (`Link`, `Vary`). */
+  Response &add_header(std::string_view key, std::string_view value);
+
   Response &body(std::string_view b);
+
+  /** @brief Take over a string as the body, without copying it. */
+  template <typename S>
+    requires std::same_as<S, std::string>
+  Response &body(S &&b) noexcept {
+    body_ = std::move(b);
+    return *this;
+  }
 
   /**
    * @brief Append a chunk to a chunked-encoding response.
@@ -141,11 +162,12 @@ public:
     return header("Last-Modified", buf.data());
   }
 
-  /** @brief Return the value of a response header (empty string_view if not set). */
-  std::string_view get_header(std::string_view key) const {
-    auto it = headers_.find(std::string(key));
-    return (it != headers_.end()) ? std::string_view(it->second) : std::string_view{};
-  }
+  /**
+   * @brief Return the value of a response header (empty string_view if not set).
+   *
+   * Names are compared without regard to case. The view is valid until the header is changed.
+   */
+  [[nodiscard]] std::string_view get_header(std::string_view key) const noexcept;
 
   /** @brief Return the response body. */
   std::string_view get_body() const { return body_; }
@@ -154,6 +176,22 @@ public:
   int status_code() const { return status_code_; }
 
   std::string serialize() const;
+
+  /**
+   * @brief Append status line, header and empty line to `out`.
+   *
+   * @param length Value of `Content-Length`; negative for none.
+   * @param extra  More complete header lines, each with its CRLF.
+   */
+  void append_header(std::string &out, int64_t length, std::string_view extra = {}) const;
+
+  /** @brief Whether this status can have a body at all: not 1xx, 204 and 304. */
+  [[nodiscard]] bool may_have_body() const noexcept {
+    return status_code_ >= 200 && status_code_ != 204 && status_code_ != 304;
+  }
+
+  /** @brief Make it as new, but keep the memory of its buffers for the next use. */
+  void clear() noexcept;
 
   /**
    * @brief Build only the HTTP response header (status line + headers).
@@ -201,6 +239,8 @@ public:
   void set_stream_fd(int fd) noexcept { stream_fd_ = fd; }
   /** @brief True once flush() has written part of the response to the socket. */
   bool is_streamed() const noexcept { return streamed_; }
+  /** @brief True once flush_end() has written the end of the response. */
+  bool is_stream_ended() const noexcept { return stream_ended_; }
   /** @brief True while the stream fd is live; becomes false after a failed flush
    *  (client disconnect) — a streaming loop should stop when this goes false. */
   bool is_stream_open() const noexcept { return stream_fd_ >= 0; }
@@ -222,11 +262,10 @@ public:
   qbuem::Task<void> flush_end();
 
 private:
-  std::string_view status_to_string(int code) const;
+  void append_field(std::string_view key, std::string_view value);
 
   int         status_code_ = 200;
-  std::unordered_map<std::string, std::string> headers_;
-  std::vector<std::string> cookies_; // raw Set-Cookie values
+  std::string fields_; // header fields as they are sent: "Name: value\r\n" each
   std::string body_;
 
   // Zero-copy sendfile path (empty = not set)
@@ -235,17 +274,21 @@ private:
 
   // Chunked transfer encoding accumulator
   bool        chunked_      = false;
+  bool        ended_        = false; // end_chunks() was called
   std::string chunk_buf_;   // encoded chunked body (framing included)
 
   // Streaming (flush-on-suspend) state — see set_stream_fd()/flush().
   int         stream_fd_     = -1;     // socket fd injected by the connection (-1 = buffered)
   bool        header_sent_   = false;  // HTTP header already written to the socket
   bool        streamed_      = false;  // some bytes already streamed → skip post-handler send
+  bool        stream_ended_  = false;  // the terminal chunk is written
   std::size_t streamed_bytes_ = 0;     // bytes written by flush()/flush_end()
 
-  // HTTP Trailers (RFC 7230 §4.1.2) — sent after last chunk
-  std::vector<std::pair<std::string, std::string>> trailers_;
+  std::string trailers_; // fields sent after the last chunk (RFC 9110 §6.5), like fields_
 };
+
+/** @brief Reason phrase of a status code, "Unknown" if it has none. */
+[[nodiscard]] std::string_view reason_phrase(int status) noexcept;
 
 } // namespace qbuem
 

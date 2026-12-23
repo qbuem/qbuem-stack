@@ -2,6 +2,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/http/parser.hpp>
 #include <qbuem/http/router.hpp>
 #include <qbuem/server/ws_server.hpp>
 #include <qbuem/version.hpp>
@@ -74,6 +75,13 @@
 
 namespace qbuem {
 
+/** @brief After how long `App` gives up on a client, in milliseconds. */
+struct HttpTimeouts {
+  int idle  = 30'000; ///< Without a request.
+  int read  = 10'000; ///< For a whole request, from its first byte. The answer is 408.
+  int write = 10'000; ///< Without taking any byte of a response.
+};
+
 /**
  * @brief Snapshot of application metrics.
  *
@@ -102,8 +110,15 @@ public:
    * @brief Construct a new App object.
    * @param thread_count Number of reactor threads. Defaults to hardware
    * concurrency.
+   * @param kind What to wait with, see `make_reactor()`.
    */
-  explicit App(size_t thread_count = std::thread::hardware_concurrency());
+  explicit App(size_t thread_count = std::thread::hardware_concurrency(),
+               ReactorKind kind = ReactorKind::Default);
+
+  /** @brief `listen()` must have returned. */
+  ~App();
+  App(const App &) = delete;
+  App &operator=(const App &) = delete;
 
   /** @brief Register a global synchronous middleware. */
   void use(Middleware mw);
@@ -362,6 +377,22 @@ public:
    */
   void set_max_connections(uint64_t max);
 
+  /** @brief Largest request body; beyond it the answer is 413. Default: 1 MiB. Set before `listen()`. */
+  void set_max_body_size(size_t bytes) noexcept { max_body_size_ = bytes; }
+
+  /** @brief Change the timeouts. Before `listen()`. */
+  void set_timeouts(const HttpTimeouts &t) noexcept { timeouts_ = t; }
+
+  /**
+   * @brief Whether `listen()` takes over SIGTERM and SIGINT while it runs. Default: yes.
+   *
+   * The first signal calls `stop()`, the second ends the server without waiting.
+   */
+  void set_signal_handling(bool on) noexcept { handle_signals_ = on; }
+
+  /** @brief The TCP port `listen()` is bound to, 0 before. Of interest after `listen(0)`. */
+  [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
+
   /**
    * @brief Register a GET /metrics endpoint returning a text snapshot.
    *
@@ -381,11 +412,10 @@ public:
   /**
    * @brief Start listening on a port (blocks until stop() is called).
    *
-   * SIGTERM and SIGINT are handled automatically: they trigger a graceful
-   * drain — no new connections are accepted, and the server exits after the
-   * current poll cycle finishes (≤100 ms).
+   * Every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections.
+   * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
-   * @param port   TCP port to bind.
+   * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
    * @param ipv6   If true, listen on IPv6 (dual-stack when IPV6_V6ONLY=0).
    *               Default: false (IPv4 only).
    */
@@ -407,19 +437,18 @@ public:
   /**
    * @brief Request graceful shutdown (drain mode).
    *
-   * Safe to call from a signal handler (async-signal-safe: sets an atomic).
+   * Returns at once; `listen()` returns when it is done. From any thread, also from a handler,
+   * but not from a signal handler: `listen()` has its own.
    *
-   * Behaviour:
-   *   1. Sets the drain flag — readiness probe immediately returns 503 so that
-   *      load balancers stop routing new traffic.
-   *   2. Unregisters all listen sockets so no new TCP connections are accepted.
-   *   3. Waits up to @p drain_timeout_ms for active connections to finish
-   *      naturally (idle-timeout will close keep-alive connections within 30 s).
-   *   4. Calls dispatcher_.stop() to terminate the reactor threads.
+   *   1. The readiness probe answers 503, and no more connections are accepted.
+   *   2. Connections without a request are closed, the others after their response. WebSockets
+   *      get a Close frame.
+   *   3. When all are closed, or after @p drain_timeout_ms, the threads end.
    *
-   * @param drain_timeout_ms Maximum time to wait for active connections to close
-   *                         before forcing shutdown. 0 = stop immediately (old
-   *                         behaviour). Default: 5000 ms.
+   * A handler that is still suspended then is abandoned: it never goes on, and its memory is
+   * not freed, because what it waits for may refer to it.
+   *
+   * @param drain_timeout_ms Longest time to wait. 0: do not wait at all.
    */
   void stop(int drain_timeout_ms = 5000);
 
@@ -432,22 +461,19 @@ public:
   alignas(kCacheLine) std::atomic<uint64_t> cnt_bytes_sent_{0};
 
 private:
-  using WsRouteServers =
-      std::unordered_map<std::string, std::unique_ptr<WsServer<>>>;
+  friend class StackController;
+  struct Worker; // what one thread has, see src/http/server.cpp
 
-  /** Take ownership of an accepted, non-blocking fd and serve HTTP/1.x on it. */
-  void serve_connection(Reactor *reactor, int client_fd, std::string_view peer_ip,
-                        WsRouteServers *ws_map);
+  Result<void> serve(const std::vector<int> &listen_fds);
+  void one_less_alive();
 
+  // The dispatcher runs what is still posted when it is destroyed, so it goes first.
+  std::vector<std::unique_ptr<Worker>> workers_;
   Dispatcher dispatcher_;
   Router     router_;
 
-  // WebSocket routes registered via ws() (path → handlers). Read-only once
-  // listen() starts. ws_servers_[reactor_idx][path] holds one WsServer per
-  // reactor per route (shared-nothing: each reactor touches only its own slot),
-  // built in listen() and used by the per-reactor accept/read callbacks.
+  // Registered with ws(). Each thread has its own WsServer for each of them.
   std::unordered_map<std::string, WsHandlers<>> ws_routes_;
-  std::vector<WsRouteServers> ws_servers_;
 
   // Access logger callback (null = disabled).
   std::function<void(std::string_view, std::string_view, int, long)> logger_;
@@ -464,11 +490,13 @@ private:
   // Max concurrent connections (0 = unlimited).
   std::atomic<uint64_t> max_connections_{0};
 
-  // Listen socket fds — stored so stop() can close them to halt new accepts.
-  // Written once by listen() before reactors start; read by stop() from any
-  // thread.  Atomic vector not needed: stop() is called at most once after
-  // listen() returns from setup (protected by draining_ CAS).
-  std::vector<int> listen_fds_;
+  size_t max_body_size_ = HttpParser::MAX_BODY_SIZE;
+  HttpTimeouts timeouts_;
+  bool handle_signals_ = true;
+  std::function<void()> on_signal_; // instead of stop(), for StackController
+  std::atomic<uint16_t> port_{0};
+  std::atomic<uint64_t> alive_{0}; // connections, and threads that still accept
+  int stop_timer_ = -1;            // of the first thread
 
   // Server start time (set on listen()/listen_unix()).
   std::chrono::steady_clock::time_point start_time_{std::chrono::steady_clock::now()};

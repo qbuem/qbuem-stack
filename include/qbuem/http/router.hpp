@@ -6,11 +6,15 @@
 #include <qbuem/http/response.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
-#include <variant> // Added for std::variant and std::monostate
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace qbuem {
@@ -63,71 +67,51 @@ using ErrorHandler =
     std::function<void(std::exception_ptr, const Request &, Response &)>;
 
 /**
- * @brief Radix Tree for high-performance route matching.
+ * @brief Path parameters of a match, as views into the path and into the routes.
+ *
+ * Valid as long as both of them are.
+ */
+struct RouteParams {
+  /// Routes with more parameters are refused by `Router::add_route()`.
+  static constexpr size_t kMax = 16;
+
+  std::array<std::pair<std::string_view, std::string_view>, kMax> items;
+  size_t count = 0;
+
+  [[nodiscard]] auto begin() const noexcept { return items.begin(); }
+  [[nodiscard]] auto end() const noexcept { return items.begin() + static_cast<std::ptrdiff_t>(count); }
+};
+
+/**
+ * @brief Path-compressed radix tree of routes.
+ *
+ * A `:name` stands for one or more characters up to the next `/`. Literal text wins over a
+ * parameter at the same place. A lookup does not allocate, and visits every node at most once.
  */
 class RadixTree {
 public:
-  RadixTree();
-  ~RadixTree();
+  /// @throws std::invalid_argument if the path has more than `RouteParams::kMax` parameters.
   void insert(std::string_view path, HandlerVariant handler);
-  HandlerVariant
-  search(std::string_view path,
-         std::unordered_map<std::string, std::string> &params) const;
+
+  /// The handler of the path, or nullptr. `params` is only meaningful with a handler.
+  [[nodiscard]] const HandlerVariant *find(std::string_view path, RouteParams &params) const noexcept;
+
+  HandlerVariant search(std::string_view path,
+                        std::unordered_map<std::string, std::string> &params) const;
 
 private:
   struct Node {
-    // Compact sorted children: key=first-char, value=child node.
-    // Children are kept sorted by key so binary search can be used when
-    // branching factor exceeds kBinarySearchThreshold (default: 4).
-    std::vector<std::pair<char, std::unique_ptr<Node>>> children;
-    std::unique_ptr<Node> param_child; // ':' wildcard child
-    std::string           param_name;  // param name if param_child is set
-    HandlerVariant        handler;
-
-    static constexpr size_t kBinarySearchThreshold = 4;
-
-    [[nodiscard]] const Node *find_child(char c) const noexcept {
-      if (children.size() > kBinarySearchThreshold) {
-        // Binary search on sorted children.
-        auto it = std::lower_bound(children.begin(), children.end(), c,
-            [](const auto &p, char ch) { return p.first < ch; });
-        if (it != children.end() && it->first == c) return it->second.get();
-        return nullptr;
-      }
-      for (auto &[k, v] : children)
-        if (k == c) return v.get();
-      return nullptr;
-    }
-    Node *find_child(char c) noexcept {
-      if (children.size() > kBinarySearchThreshold) {
-        auto it = std::lower_bound(children.begin(), children.end(), c,
-            [](const auto &p, char ch) { return p.first < ch; });
-        if (it != children.end() && it->first == c) return it->second.get();
-        return nullptr;
-      }
-      for (auto &[k, v] : children)
-        if (k == c) return v.get();
-      return nullptr;
-    }
-
-    // Insert a child in sorted order (maintains sorted invariant for binary search).
-    // Safety: std::vector::emplace() returns a valid iterator to the inserted
-    // element even when the vector reallocates.  ins->second.get() is a pointer
-    // into the unique_ptr-owned Node (heap-allocated), NOT into the vector
-    // storage, so it remains valid regardless of subsequent vector reallocations.
-    Node *add_child(char c) {
-      auto it = std::lower_bound(children.begin(), children.end(), c,
-          [](const auto &p, char ch) { return p.first < ch; });
-      auto ins = children.emplace(it, c, std::make_unique<Node>());
-      return ins->second.get();
-    }
+    std::string text;                             // literal text from the parent to here
+    std::string first;                            // first character of each child's text
+    std::vector<std::unique_ptr<Node>> children;  // in the order of `first`
+    std::unique_ptr<Node> param;                  // what follows a parameter at this place
+    std::vector<std::string> names;               // of the parameters of the route ending here
+    HandlerVariant handler;
   };
 
-  HandlerVariant
-  search_recursive(const Node *node, std::string_view path, size_t pos,
-                   std::unordered_map<std::string, std::string> &params) const;
+  static const Node *find(const Node &node, std::string_view path, size_t at, RouteParams &params) noexcept;
 
-  std::unique_ptr<Node> root_;
+  Node root_;
 };
 
 /**
@@ -136,6 +120,18 @@ private:
 class Router {
 public:
   void add_route(Method method, std::string_view path, HandlerVariant handler);
+
+  /**
+   * @brief Find the handler of a request without copying anything.
+   *
+   * @param params Receives the path parameters; the rest of the path after a prefix route is "**".
+   * @returns nullptr if there is none. Valid until a route is added.
+   */
+  [[nodiscard]] const HandlerVariant *find(Method method, std::string_view path,
+                                           RouteParams &params) const noexcept;
+
+  /** @brief Methods that have a handler for the path, as the value of `Allow`. Empty for none. */
+  [[nodiscard]] std::string allowed_methods(std::string_view path) const;
 
   /** @brief Callable overload — deduces Handler vs AsyncHandler from the callable's return type.
    *
@@ -205,7 +201,7 @@ private:
   static constexpr size_t kMethodCount = 8;
   std::array<RadixTree, kMethodCount> routes_;
   std::vector<AnyMiddleware>            middlewares_;
-  std::vector<PrefixRoute>             prefix_routes_;
+  std::vector<PrefixRoute>             prefix_routes_; // longest prefix first
   bool                                  has_async_mw_ = false;
 };
 

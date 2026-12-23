@@ -98,6 +98,19 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   return {};
 }
 
+void ReactorBase::arm_all_again() {
+  for (size_t c = 0; c < watches_.size(); ++c) {
+    if (!watches_[c]) continue;
+    for (size_t k = 0; k < kChunk; ++k) {
+      Watch &w = (*watches_[c])[k];
+      if (w.armed == 0) continue;
+      w.armed = 0;
+      for (const size_t i : {size_t{0}, size_t{1}})
+        if (w.callback[i]) (void)start(static_cast<int>(c * kChunk + k), w, i);
+    }
+  }
+}
+
 void ReactorBase::stop_watching(int fd, Watch &w, size_t i) {
   const auto side = static_cast<Side>(1U << i);
   if ((w.armed & side) == 0) return;

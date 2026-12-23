@@ -464,7 +464,7 @@ target_link_libraries(qbuem_grpc INTERFACE qbuem_http2 qbuem_pipeline qbuem_chan
 # ============================================================================
 
 # Full-stack App + StackController (qbuem_stack.cpp)
-add_library(qbuem src/qbuem_stack.cpp)
+add_library(qbuem src/qbuem_stack.cpp src/http/server.cpp)
 add_library(qbuem-stack::qbuem ALIAS qbuem)
 target_link_libraries(qbuem PUBLIC
     qbuem_reactor
