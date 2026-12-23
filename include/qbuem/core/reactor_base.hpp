@@ -26,6 +26,7 @@ namespace qbuem {
 
 class ReactorBase : public Reactor {
 public:
+  size_t run_leftovers() noexcept final;
   /** @brief Timers that can wait at the same time in one reactor. */
   static constexpr uint32_t kMaxTimers = (1U << 20) - 1;
 

@@ -37,11 +37,17 @@ ReactorBase::~ReactorBase() {
   while (!signals_.empty()) (void)unregister_signal(signals_.back()->sig);
 }
 
-void ReactorBase::shutdown() noexcept {
+size_t ReactorBase::run_leftovers() noexcept {
   Reactor *const previous = Reactor::current();
   Reactor::set_current(this);
-  for (int round = 0; round < 64 && run_posted() > 0; ++round) {}
-  Reactor::set_current(previous == this ? nullptr : previous);
+  const auto n = static_cast<size_t>(run_posted());
+  Reactor::set_current(previous);
+  return n;
+}
+
+void ReactorBase::shutdown() noexcept {
+  for (int round = 0; round < 64 && run_leftovers() > 0; ++round) {}
+  if (Reactor::current() == this) Reactor::set_current(nullptr);
 }
 
 // ─── File descriptors ────────────────────────────────────────────────────────

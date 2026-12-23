@@ -42,6 +42,15 @@ Dispatcher::Dispatcher(size_t thread_count, ReactorKind kind) {
   for (size_t i = 0; i < thread_count; ++i) reactors_.push_back(make_reactor(kind));
 }
 
+Dispatcher::~Dispatcher() {
+  // What is left on one reactor may post to another, so all of them have to be there still.
+  for (int round = 0; round < 64; ++round) {
+    size_t n = 0;
+    for (auto &r : reactors_) n += r->run_leftovers();
+    if (n == 0) break;
+  }
+}
+
 void Dispatcher::run() {
   std::vector<qbuem::Thread> threads;
   threads.reserve(reactors_.size());

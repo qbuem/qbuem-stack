@@ -92,6 +92,12 @@ public:
   /** @brief Virtual destructor. Allows derived classes to release resources safely. */
   virtual ~Reactor() = default;
 
+  /**
+   * @brief Run what has been posted, and nothing else. For the time after the loop has ended.
+   * @returns How much it was.
+   */
+  virtual size_t run_leftovers() noexcept { return 0; }
+
   /** @brief "kqueue", "epoll" or "io_uring". */
   [[nodiscard]] virtual std::string_view name() const noexcept { return "custom"; }
 

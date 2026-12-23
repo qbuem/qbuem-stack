@@ -2,21 +2,21 @@
 
 /**
  * @file qbuem/core/task.hpp
- * @brief C++20 coroutine Task type — symmetric transfer support
+ * @brief Task<T>, the coroutine type of everything here.
  * @defgroup qbuem_task Task Coroutine
  * @ingroup qbuem_core
- *
- * Task<T> is a single-continuation coroutine type.
- * Supports suspend/resume via co_await, and fire-and-forget via detach().
- * Lifetime rules: the Task destructor destroys the frame; after detach() the
- * frame is self-managing.
  * @{
  */
 
+#include <atomic>
 #include <coroutine>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
+#include <new>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace qbuem {
@@ -54,262 +54,170 @@ inline void set_unhandled_exception_handler(
   g_unhandled_exception_handler = std::move(handler);
 }
 
-/**
- * @brief A Coroutine Task type with symmetric transfer support.
- *
- * Lifecycle rules:
- *  - When owned by a Task object, the Task destructor destroys the frame.
- *  - When detach() is called the Task releases ownership. The coroutine frame
- *    is then responsible for destroying itself when it completes (no
- *    continuation). This avoids leaking fire-and-forget coroutines.
- *
- * @warning **Thread safety**: Task is NOT thread-safe.
- *  - `detach()` writes `promise.detached` from the owning thread.
- *  - `final_suspend()` reads `promise.detached` / `promise.continuation` from
- *    the coroutine frame's execution context.
- *  - `await_suspend()` writes `promise.continuation` from the awaiting
- *    coroutine's thread.
- *
- *  All of the above MUST happen on the same thread (the Reactor event loop).
- *  If coroutines are dispatched across multiple threads, callers are
- *  responsible for external synchronization.  A TSan data race will be
- *  reported if `detach()` races with `final_suspend()` on different threads.
- */
-template <typename T = void> struct Task {
-  using value_type = T;
+namespace detail {
 
-  struct promise_type {
-    std::optional<T> value; // optional allows non-default-constructible T
-    std::coroutine_handle<> continuation;
-    bool detached = false;
-    bool capture  = false;       // see Task::capture_exceptions()
-    std::exception_ptr captured; // set only when capture is true
+/// An address that is different in every thread. Not inline: a coroutine may be in another thread
+/// after a co_await, and the compiler must not use the address it had before.
+[[gnu::noinline]] inline const void *this_thread() noexcept {
+  static constinit thread_local char mark = 0;
+  return &mark;
+}
 
-    // Prevent GCC HALO (Heap Allocation Elision Optimization) from placing
-    // coroutine frames on the C stack, which causes stack-use-after-return
-    // under ASan when the coroutine suspends and the C stack frame is freed.
-    static void* operator new(std::size_t n) { return ::operator new(n); }
-    static void  operator delete(void* p) noexcept { ::operator delete(p); }
+/// What the promises of all tasks have in common.
+struct TaskPromise {
+  std::coroutine_handle<> continuation;
+  std::exception_ptr captured;    ///< For whoever awaits the task.
+  const void *starter = nullptr;  ///< The thread in Task::await_suspend(), if that calls resume().
+  enum class Meet : uint8_t { Nobody, First, Nested };
+  std::atomic<Meet> meet{Meet::Nobody};
+  bool detached = false;
+  bool capture = false; ///< See Task::capture_exceptions().
 
-    Task get_return_object() {
-      return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
-    }
-    std::suspend_always initial_suspend() { return {}; }
+  // Not left to the compiler: GCC would put frames on the stack that are used after it is gone.
+  static void *operator new(std::size_t n) { return ::operator new(n); }
+  static void operator delete(void *p) noexcept { ::operator delete(p); }
 
-    auto final_suspend() noexcept {
-      struct final_awaiter {
-        bool await_ready() noexcept { return false; }
-        std::coroutine_handle<>
-        await_suspend(std::coroutine_handle<promise_type> h) noexcept {
-          if (h.promise().continuation)
-            return h.promise().continuation;
-          if (h.promise().detached) {
-            h.destroy();
-            return std::noop_coroutine();
-          }
+  std::suspend_always initial_suspend() noexcept { return {}; }
+
+  struct Final {
+    bool await_ready() noexcept { return false; }
+    template <typename Promise>
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> h) noexcept {
+      TaskPromise &p = h.promise();
+      if (!p.continuation) {
+        if (p.detached) h.destroy();
+        return std::noop_coroutine();
+      }
+      if (p.starter == nullptr) return p.continuation;
+      if (p.starter == this_thread()) {
+        // Either it has never been away from the thread, which is still in await_suspend() ...
+        if (p.meet.load(std::memory_order_relaxed) == Meet::Nobody) {
+          p.meet.store(Meet::Nested, std::memory_order_relaxed);
           return std::noop_coroutine();
         }
-        void await_resume() noexcept {}
-      };
-      return final_awaiter{};
+        return p.continuation;
+      }
+      // ... or another thread may be there right now. Who comes second goes on.
+      if (p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody) return std::noop_coroutine();
+      return p.continuation;
     }
-
-    void unhandled_exception() {
-      if (capture || continuation) // whoever awaits the task gets it
-        captured = std::current_exception();
-      else if (g_unhandled_exception_handler)
-        g_unhandled_exception_handler(std::current_exception());
-      else
-        std::terminate();
-    }
-    void return_value(T v) { value.emplace(std::move(v)); }
+    void await_resume() noexcept {}
   };
+  Final final_suspend() noexcept { return {}; }
 
-  std::coroutine_handle<promise_type> handle;
-
-  explicit Task(std::coroutine_handle<promise_type> h) : handle(h) {}
-  ~Task() {
-    if (handle && !handle.promise().detached)
-      handle.destroy();
-  }
-
-  Task(const Task &) = delete;
-  Task &operator=(const Task &) = delete;
-
-  Task(Task &&other) noexcept : handle(other.handle) { other.handle = nullptr; }
-  Task &operator=(Task &&other) noexcept {
-    if (this != &other) {
-      if (handle && !handle.promise().detached)
-        handle.destroy();
-      handle = other.handle;
-      other.handle = nullptr;
-    }
-    return *this;
-  }
-
-  bool resume() {
-    if (!handle || handle.done())
-      return false;
-    handle.resume();
-    return handle && !handle.done();
-  }
-
-  /**
-   * @brief Release ownership of the coroutine frame.
-   *
-   * After detach() the frame is self-managed: it destroys itself when the
-   * coroutine completes with no continuation.
-   */
-  void detach() {
-    if (handle) {
-      if (handle.done()) handle.destroy(); // nothing will run that could do it later
-      else handle.promise().detached = true;
-      handle = nullptr;
-    }
-  }
-
-  /**
-   * @brief Opt this one coroutine out of the terminate-on-exception policy.
-   *
-   * For boundaries that run foreign code (e.g. App invoking a route handler): an
-   * exception leaving this coroutine is rethrown from `co_await` in the awaiting
-   * coroutine, which must catch it. Applies to this frame only — tasks it awaits
-   * keep the default policy. Call before the task is first resumed.
-   */
-  void capture_exceptions() {
-    if (handle) handle.promise().capture = true;
-  }
-
-  // Awaiter interface
-  [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
-  std::coroutine_handle<>
-  await_suspend(std::coroutine_handle<> awaiting) noexcept {
-    handle.promise().continuation = awaiting;
-    return handle;
-  }
-  T await_resume() {
-    if (handle.promise().captured) std::rethrow_exception(handle.promise().captured);
-    // If the awaited coroutine completed without producing a value, it took the
-    // exception path (an unhandled-exception handler is installed and returned).
-    // There is no T to hand back — reading the empty optional would be UB, and
-    // the no-exception contract is already broken, so terminate deterministically.
-    if (!handle.promise().value.has_value()) std::terminate();
-    return std::move(*handle.promise().value);
+  void unhandled_exception() {
+    if (capture || continuation) captured = std::current_exception();
+    else if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+    else std::terminate();
   }
 };
 
-template <> struct Task<void> {
-  struct promise_type {
-    std::coroutine_handle<> continuation;
-    bool detached = false;
-    bool capture  = false;       // see Task::capture_exceptions()
-    std::exception_ptr captured; // set only when capture is true
+template <typename T>
+struct TaskValue : TaskPromise {
+  std::optional<T> value;
+  void return_value(T v) { value.emplace(std::move(v)); }
+};
+template <>
+struct TaskValue<void> : TaskPromise {
+  void return_void() noexcept {}
+};
 
-    // Prevent GCC HALO (Heap Allocation Elision Optimization) from placing
-    // coroutine frames on the C stack, which causes stack-use-after-return
-    // under ASan when the coroutine suspends and the C stack frame is freed.
-    static void* operator new(std::size_t n) { return ::operator new(n); }
-    static void  operator delete(void* p) noexcept { ::operator delete(p); }
+} // namespace detail
 
-    Task get_return_object() {
-      return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
-    }
-    std::suspend_always initial_suspend() { return {}; }
+/**
+ * @brief A coroutine that gives a `T`. It starts when it is awaited, or with resume().
+ *
+ * The object owns the coroutine and destroys it, unless detach() was called: then the coroutine
+ * destroys itself at its end.
+ *
+ * Any number of tasks that finish at once can be awaited in a loop, whatever the compiler and its
+ * options: the stack does not grow.
+ *
+ * An exception goes to whoever awaits the task. Without anybody it goes to the handler of
+ * set_unhandled_exception_handler(), and without that it ends the program.
+ *
+ * A coroutine may continue in another thread than the one it started in. But a Task object is not
+ * thread-safe: do not call its functions while the coroutine is running elsewhere.
+ */
+template <typename T = void>
+struct [[nodiscard]] Task {
+  using value_type = T;
 
-    auto final_suspend() noexcept {
-      struct final_awaiter {
-        bool await_ready() noexcept { return false; }
-        std::coroutine_handle<>
-        await_suspend(std::coroutine_handle<promise_type> h) noexcept {
-          if (h.promise().continuation)
-            return h.promise().continuation;
-          if (h.promise().detached) {
-            h.destroy();
-            return std::noop_coroutine();
-          }
-          return std::noop_coroutine();
-        }
-        void await_resume() noexcept {}
-      };
-      return final_awaiter{};
-    }
-
-    void unhandled_exception() {
-      if (capture || continuation) // whoever awaits the task gets it
-        captured = std::current_exception();
-      else if (g_unhandled_exception_handler)
-        g_unhandled_exception_handler(std::current_exception());
-      else
-        std::terminate();
-    }
-    void return_void() {}
+  struct promise_type : detail::TaskValue<T> {
+    Task get_return_object() noexcept { return Task{std::coroutine_handle<promise_type>::from_promise(*this)}; }
   };
 
   std::coroutine_handle<promise_type> handle;
 
-  explicit Task(std::coroutine_handle<promise_type> h) : handle(h) {}
-  ~Task() {
-    if (handle && !handle.promise().detached)
-      handle.destroy();
-  }
-
+  explicit Task(std::coroutine_handle<promise_type> h) noexcept : handle(h) {}
+  ~Task() { reset(); }
   Task(const Task &) = delete;
   Task &operator=(const Task &) = delete;
-
-  Task(Task &&other) noexcept : handle(other.handle) { other.handle = nullptr; }
+  Task(Task &&other) noexcept : handle(std::exchange(other.handle, nullptr)) {}
   Task &operator=(Task &&other) noexcept {
     if (this != &other) {
-      if (handle && !handle.promise().detached)
-        handle.destroy();
-      handle = other.handle;
-      other.handle = nullptr;
+      reset();
+      handle = std::exchange(other.handle, nullptr);
     }
     return *this;
   }
 
-  [[nodiscard]] bool resume() const {
-    if (!handle || handle.done())
-      return false;
+  /// Start it, without anybody who waits for it. @returns False when it has finished.
+  bool resume() const { // NOLINT(modernize-use-nodiscard)
+    if (!handle || handle.done()) return false;
     handle.resume();
-    return handle && !handle.done();
+    return !handle.done();
   }
 
-  /**
-   * @brief Release ownership of the coroutine frame.
-   *
-   * After detach() the frame is self-managed: it destroys itself when the
-   * coroutine completes with no continuation.
-   */
-  void detach() {
-    if (handle) {
-      if (handle.done()) handle.destroy(); // nothing will run that could do it later
-      else handle.promise().detached = true;
-      handle = nullptr;
-    }
+  /// Give up the ownership. The coroutine destroys itself when it ends.
+  void detach() noexcept {
+    if (!handle) return;
+    if (handle.done()) handle.destroy(); // nothing will run that could do it later
+    else handle.promise().detached = true;
+    handle = nullptr;
   }
 
-  /**
-   * @brief Opt this one coroutine out of the terminate-on-exception policy.
-   *
-   * For boundaries that run foreign code (e.g. App invoking a route handler): an
-   * exception leaving this coroutine is rethrown from `co_await` in the awaiting
-   * coroutine, which must catch it. Applies to this frame only — tasks it awaits
-   * keep the default policy. Call before the task is first resumed.
-   */
-  void capture_exceptions() {
+  /// Keep an exception for whoever awaits the task later, although nobody does now.
+  void capture_exceptions() noexcept {
     if (handle) handle.promise().capture = true;
   }
 
-  // Awaiter interface
   [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
-  [[nodiscard]] std::coroutine_handle<>
-  await_suspend(std::coroutine_handle<> awaiting) const noexcept {
+
+#if defined(__clang__)
+  [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) const noexcept {
     handle.promise().continuation = awaiting;
     return handle;
   }
-  void await_resume() {
-    if (handle && handle.promise().captured)
-      std::rethrow_exception(handle.promise().captured);
+#else
+  // Returning the handle needs a tail call, or every task that finishes at once leaves its frames
+  // on the stack. GCC only does that from -O2, and never with a sanitizer. So call the task from
+  // here, and see whether it has finished.
+  [[nodiscard]] bool await_suspend(std::coroutine_handle<> awaiting) const noexcept {
+    using Meet = detail::TaskPromise::Meet;
+    auto &p = handle.promise();
+    p.continuation = awaiting;
+    p.starter = detail::this_thread();
+    handle.resume();
+    if (p.meet.load(std::memory_order_relaxed) == Meet::Nested) return false;
+    return p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody;
+  }
+#endif
+
+  T await_resume() const {
+    if constexpr (std::is_void_v<T>) {
+      if (handle && handle.promise().captured) std::rethrow_exception(handle.promise().captured);
+    } else {
+      auto &p = handle.promise();
+      if (p.captured) std::rethrow_exception(p.captured);
+      if (!p.value) std::terminate(); // it threw before anybody awaited it: there is no value
+      return std::move(*p.value);
+    }
+  }
+
+private:
+  void reset() noexcept {
+    if (handle && !handle.promise().detached) handle.destroy();
   }
 };
 
