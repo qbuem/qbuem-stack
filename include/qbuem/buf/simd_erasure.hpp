@@ -9,7 +9,7 @@
  * @code
  * ErasureCoder coder(10, 4);
  * std::vector<std::span<std::byte>> shards = ...;   // 10 with data, 4 to be filled, all equally long
- * coder.encode(shards);
+ * if (auto r = coder.encode(shards); !r) return r;
  * // ... later, some are gone:
  * auto r = coder.reconstruct(shards, present);      // restores all of them, or says it cannot
  * @endcode
@@ -113,7 +113,7 @@ inline void gf_mul_add(const GfTable &t, const std::byte *from, std::byte *to, s
   auto *out = reinterpret_cast<uint8_t *>(to);
   size_t i = 0;
 #if defined(__x86_64__)
-  static const bool avx2 = __builtin_cpu_supports("avx2") != 0;
+  static const bool avx2 = static_cast<bool>(__builtin_cpu_supports("avx2"));
   if (avx2) i = gf_mul_add_avx2(t, in, out, n);
 #elif defined(__aarch64__)
   const uint8x16_t low = vld1q_u8(t.low.data());

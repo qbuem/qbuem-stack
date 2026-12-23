@@ -360,7 +360,7 @@ TEST(ErasureGF256Test, FastMulMatchesSlowMulAndInverseIsCorrect) {
 TEST(ErasureCoderTest, EncodeIsDeterministicAndNonTrivial) {
     ErasureFixture f(4, 2, 64);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     // Parity shards must have been written (at least one non-zero byte across
     // the parity region, given non-zero data).
@@ -380,7 +380,7 @@ TEST(ErasureCoderTest, EncodeIsDeterministicAndNonTrivial) {
 TEST(ErasureCoderTest, ReconstructSingleDataShard) {
     ErasureFixture f(4, 2, 128);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     // std::vector<bool> is bit-packed and has no .data(); use a contiguous
     // bool buffer so we can form a std::span<const bool>.
@@ -415,7 +415,7 @@ TEST(ErasureCoderTest, ReconstructEveryTwoErasurePattern) {
     for (int i = 0; i < k + m; ++i) {
         for (int j = i + 1; j < k + m; ++j) {
             ErasureFixture f(k, m, len);
-            ec.encode(std::span<std::span<std::byte>>(f.shards));
+            ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
             std::array<bool, 16> present;
             present.fill(true);
@@ -478,7 +478,7 @@ TEST(ErasureCoderTest, ReconstructRS8x4MultiplePatterns) {
 
     for (auto& pat : patterns) {
         ErasureFixture f(k, m, len);
-        ec.encode(std::span<std::span<std::byte>>(f.shards));
+        ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
         std::array<bool, 16> present;
         present.fill(true);
@@ -518,7 +518,7 @@ TEST(ErasureCoderTest, ReconstructRS8x4MultiplePatterns) {
 TEST(ErasureCoderTest, ReconstructFailsWhenTooManyLost) {
     ErasureFixture f(4, 2, 64);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     std::array<bool, 16> present;
     present.fill(true);

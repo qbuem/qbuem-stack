@@ -1,9 +1,6 @@
 /**
  * @file tests/pipeline_guide_test.cpp
- * @brief Pipeline Master Guide pattern validation tests.
- *
- * This test file validates each pattern and recipe introduced in
- * `docs/pipeline-master-guide.md`.
+ * @brief The patterns of pipelines: graphs, hot swap, dead letters, sensor fusion.
  *
  * ## Coverage
  * §3-2  DynamicPipeline basic operation / hot_swap
