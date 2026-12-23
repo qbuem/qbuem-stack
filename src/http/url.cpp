@@ -97,8 +97,8 @@ Result<ParsedUrl> ParsedUrl::parse(std::string_view url) {
   return out;
 }
 
-Result<ParsedUrl> ParsedUrl::resolve(std::string_view to) const {
-  to = to.substr(0, to.find('#'));
+Result<ParsedUrl> ParsedUrl::resolve(std::string_view reference) const {
+  const std::string_view to = reference.substr(0, reference.find('#'));
   const size_t special = to.find_first_of(":/?");
   if (special != std::string_view::npos && to[special] == ':') return parse(to); // it has a scheme
   const std::string origin = scheme + "://" + authority();

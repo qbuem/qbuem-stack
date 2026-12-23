@@ -160,7 +160,7 @@ public:
     Clock::time_point until;
     Result<ConnectionPtr> result = std::unexpected(std::make_error_code(std::errc::operation_canceled));
 
-    bool await_ready() const noexcept { return false; }
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) {
       handle = h;
       endpoint->opening_ = this;
@@ -411,8 +411,7 @@ private:
     do {
       r = ::sendto(fd_, data, n, MSG_DONTWAIT | detail::kNoSignal, reinterpret_cast<const sockaddr *>(to), to == nullptr ? 0 : size);
     } while (r < 0 && errno == EINTR);
-    if (r >= 0 || !detail::would_block(errno)) return true; // other errors: as if it had been lost on the way
-    return false;
+    return r >= 0 || !detail::would_block(errno); // other errors: as if it had been lost on the way
   }
   void say(const Header &h, const sockaddr_storage *to, socklen_t size) {
     std::array<std::byte, kMaxHeader> text; // NOLINT(cppcoreguidelines-pro-type-member-init)

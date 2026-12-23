@@ -202,7 +202,7 @@ private:
   template <typename T>
   static AsyncChannel<T> &local(const Topic &t) noexcept { return *static_cast<AsyncChannel<T> *>(t.channel.get()); }
 
-  const Topic *find(std::string_view name) const noexcept {
+  [[nodiscard]] const Topic *find(std::string_view name) const noexcept {
     const size_t n = count_.load(std::memory_order_acquire);
     for (size_t i = 0; i < n; ++i)
       if (topics_[i].name == name) return &topics_[i];

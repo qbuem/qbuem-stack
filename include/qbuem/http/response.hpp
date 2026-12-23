@@ -136,10 +136,10 @@ public:
   Response &trailer(std::string_view key, std::string_view value);
 
   /** @brief True when at least one trailer has been added. */
-  bool has_trailers() const noexcept { return !trailers_.empty(); }
+  [[nodiscard]] bool has_trailers() const noexcept { return !trailers_.empty(); }
 
   /** @brief Return the encoded trailer block (including terminal CRLF). */
-  std::string encode_trailers() const;
+  [[nodiscard]] std::string encode_trailers() const;
 
   /**
    * @brief Append a Set-Cookie response header.
@@ -195,12 +195,12 @@ public:
   void for_each_trailer(F &&f) const { for_each_line(trailers_, f); }
 
   /** @brief Return the response body. */
-  std::string_view get_body() const { return body_; }
+  [[nodiscard]] std::string_view get_body() const { return body_; }
 
   /** @brief Return the HTTP status code. */
-  int status_code() const { return status_code_; }
+  [[nodiscard]] int status_code() const { return status_code_; }
 
-  std::string serialize() const;
+  [[nodiscard]] std::string serialize() const;
 
   /**
    * @brief Append status line, header and empty line to `out`.
@@ -224,7 +224,7 @@ public:
    * Used with writev() scatter-gather to send header + body in one syscall
    * without concatenating them into a single allocation.
    */
-  std::string serialize_header() const;
+  [[nodiscard]] std::string serialize_header() const;
 
   /**
    * @brief Opt-in zero-copy file serving via sendfile(2) on Linux.
@@ -243,14 +243,14 @@ public:
   Response &sendfile_path(std::string_view path, size_t size);
 
   /** @brief True when send should use sendfile() rather than write(). */
-  bool has_sendfile() const noexcept { return !sendfile_path_.empty(); }
-  const std::string &get_sendfile_path() const noexcept { return sendfile_path_; }
-  size_t sendfile_size() const noexcept { return sendfile_size_; }
+  [[nodiscard]] bool has_sendfile() const noexcept { return !sendfile_path_.empty(); }
+  [[nodiscard]] const std::string &get_sendfile_path() const noexcept { return sendfile_path_; }
+  [[nodiscard]] size_t sendfile_size() const noexcept { return sendfile_size_; }
 
   /** @brief True when response uses chunked transfer encoding. */
-  bool is_chunked() const noexcept { return chunked_; }
+  [[nodiscard]] bool is_chunked() const noexcept { return chunked_; }
   /** @brief Returns the pre-encoded chunked body (framing included). */
-  std::string_view chunk_buf() const noexcept { return chunk_buf_; }
+  [[nodiscard]] std::string_view chunk_buf() const noexcept { return chunk_buf_; }
 
   // ── Streaming ──────────────────────────────────────────────────────────────
   // Without flush() a response is sent when the handler has returned. An AsyncHandler can send
@@ -268,11 +268,11 @@ public:
   Task<void> flush_end();
 
   /// Part of the response has been sent: status and header cannot be changed any more.
-  bool is_streamed() const noexcept { return streamed_; }
-  bool is_stream_ended() const noexcept { return stream_ended_; }
+  [[nodiscard]] bool is_streamed() const noexcept { return streamed_; }
+  [[nodiscard]] bool is_stream_ended() const noexcept { return stream_ended_; }
   /// flush() can send something. A loop that streams should end when this is false: the client is gone.
-  bool is_stream_open() const noexcept { return stream_ != nullptr; }
-  std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
+  [[nodiscard]] bool is_stream_open() const noexcept { return stream_ != nullptr; }
+  [[nodiscard]] std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
 
   /// For connections: false if the protocol has no chunks (HTTP/1.0) or its own framing. chunk()
   /// then adds to the body. Not changed by clear().

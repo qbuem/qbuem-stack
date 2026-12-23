@@ -208,7 +208,7 @@ struct [[nodiscard]] Task {
   }
 #endif
 
-  T await_resume() const {
+  T await_resume() const { // NOLINT(modernize-use-nodiscard)
     if constexpr (std::is_void_v<T>) {
       if (handle && handle.promise().captured) std::rethrow_exception(handle.promise().captured);
     } else {

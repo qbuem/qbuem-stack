@@ -448,7 +448,7 @@ TEST_P(Server, AnyFragmentationGivesTheSameAnswers) {
   run();
   const std::string big(100'000, 'b');
   const std::string wire = "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n"
-                           "POST /echo HTTP/1.1\r\nContent-Length: 100000\r\n\r\n" + big +
+                           "POST /echo HTTP/1.1\r\nAccept: */*\r\nContent-Length: 100000\r\n\r\n" + big +
                            "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
                            "5;x=\"y\"\r\nhello\r\nA\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"
                            "POST /slow/7 HTTP/1.1\r\nX-Tag: t\r\nContent-Length: 3\r\n\r\nabc"

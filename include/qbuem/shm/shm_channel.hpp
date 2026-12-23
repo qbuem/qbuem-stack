@@ -504,7 +504,7 @@ private:
     return c;
   }
 
-  Slot &at(uint64_t pos) const noexcept { return ring_[pos & mask_]; }
+  [[nodiscard]] Slot &at(uint64_t pos) const noexcept { return ring_[pos & mask_]; }
 
   void release(uint64_t pos) noexcept {
     at(pos).seq.store(2 * (pos + mask_ + 1));

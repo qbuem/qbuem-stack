@@ -118,7 +118,7 @@ struct RateShape {
     const uint64_t wait = owed + shape.cost - shape.debt;
     detail::number_header(res, "Retry-After",
                           static_cast<int64_t>(std::clamp<uint64_t>(
-                              wait / 1'000'000'000 + (wait % 1'000'000'000 != 0), 1, 86'400)));
+                              wait / 1'000'000'000 + (wait % 1'000'000'000 != 0 ? 1 : 0), 1, 86'400)));
     res.status(429).body("Too Many Requests");
     return false;
   };

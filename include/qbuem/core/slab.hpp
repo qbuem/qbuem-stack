@@ -68,7 +68,7 @@ private:
   };
 
   Entry &entry(uint32_t i) noexcept { return chunks_[i / ChunkSize][i % ChunkSize]; }
-  const Entry &entry(uint32_t i) const noexcept { return chunks_[i / ChunkSize][i % ChunkSize]; }
+  [[nodiscard]] const Entry &entry(uint32_t i) const noexcept { return chunks_[i / ChunkSize][i % ChunkSize]; }
 
   bool grow(uint32_t limit) noexcept {
     const size_t first = capacity();

@@ -162,7 +162,7 @@ public:
     return wait(reactor, handle);
   }
 
-  IoResult await_resume() const noexcept { return result_; }
+  IoResult await_resume() const noexcept { return result_; } // NOLINT(modernize-use-nodiscard)
   /// What else the call has left.
   Op &op() noexcept { return op_; }
 
@@ -289,7 +289,7 @@ public:
     return wait(reactor, handle);
   }
 
-  Result<size_t> await_resume() const noexcept {
+  Result<size_t> await_resume() const noexcept { // NOLINT(modernize-use-nodiscard)
     if (result_ < 0) return std::unexpected(std::error_code(error_, std::system_category()));
     return static_cast<size_t>(result_);
   }

@@ -161,8 +161,10 @@ private:
 
   static std::string legal(std::string_view name) {
     std::string out(name.empty() ? "_" : name);
-    for (char &c : out)
-      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':')) c = '_';
+    for (char &c : out) {
+      const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':';
+      if (!letter && (c < '0' || c > '9')) c = '_';
+    }
     if (out[0] >= '0' && out[0] <= '9') out.insert(0, 1, '_');
     return out;
   }

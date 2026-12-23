@@ -303,7 +303,7 @@ private:
     return s;
   }
   template <typename T>
-  Result<void> set(int level, int name, const T &value) const noexcept {
+  [[nodiscard]] Result<void> set(int level, int name, const T &value) const noexcept {
     if (::setsockopt(fd_, level, name, &value, sizeof(value)) != 0) return std::unexpected(detail::last_error());
     return {};
   }

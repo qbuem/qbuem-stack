@@ -326,7 +326,7 @@ public:
   SendAwaiter(Channel &c, T item) : channel_(&c), item_(std::move(item)) {}
   ~SendAwaiter() { this->cancel(); }
 
-  Result<void> await_resume() const {
+  Result<void> await_resume() const { // NOLINT(modernize-use-nodiscard)
     if (!sent_) return std::unexpected(std::make_error_code(std::errc::broken_pipe));
     return {};
   }

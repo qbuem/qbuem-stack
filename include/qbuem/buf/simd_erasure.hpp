@@ -79,10 +79,10 @@ namespace detail {
 
 /// The products of a number with 0x00..0x0F and with 0x00..0xF0: any product is the XOR of two of them.
 struct GfTable {
-  alignas(16) std::array<uint8_t, 16> low;
-  alignas(16) std::array<uint8_t, 16> high;
+  alignas(16) std::array<uint8_t, 16> low{};
+  alignas(16) std::array<uint8_t, 16> high{};
 
-  explicit constexpr GfTable(uint8_t c = 0) noexcept : low{}, high{} {
+  explicit constexpr GfTable(uint8_t c = 0) noexcept {
     for (unsigned i = 0; i < 16; ++i) {
       low[i] = gf256::fast_mul(c, static_cast<uint8_t>(i));
       high[i] = gf256::fast_mul(c, static_cast<uint8_t>(i << 4U));
@@ -151,7 +151,7 @@ public:
    * @brief Fill the last m of the shards from the first k.
    * @returns `errc::invalid_argument` unless there are k + m of them, equally long.
    */
-  Result<void> encode(std::span<const std::span<std::byte>> shards) const {
+  [[nodiscard]] Result<void> encode(std::span<const std::span<std::byte>> shards) const {
     if (!fits(shards)) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     std::vector<int> from(static_cast<size_t>(k_));
     std::vector<int> to(static_cast<size_t>(m_));

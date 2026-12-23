@@ -406,7 +406,7 @@ struct App::Worker::Connection : ResponseStream, RequestStream {
     w.app.alive_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  ~Connection() {
+  ~Connection() override {
     if (timer >= 0) (void)w.reactor->unregister_timer(timer);
     if (fd >= 0) {
       (void)w.reactor->unregister_event(fd, EventType::Read);
@@ -679,9 +679,9 @@ private:
   void refuse_request(int status);
   Task<bool> serve_http2(std::string_view peer_ip);
   void h2_tick();
-  bool start_upload(bool answered_expect);
+  void start_upload(bool expects_100);
   bool end_upload();
-  WsServer<> *wants_websocket() const;
+  [[nodiscard]] WsServer<> *wants_websocket() const;
   void upgrade(const Peer &peer, size_t size);
 
   enum class Next : uint8_t { Respond, Run, Close };
@@ -809,19 +809,18 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
   }
 }
 
-/// Whether the request, which is not complete, is for a handler that does not wait for that.
-bool App::Worker::Connection::start_upload(bool answered_expect) {
+/// If the request, which is not complete, is for a handler that does not wait for that, get ready.
+void App::Worker::Connection::start_upload(bool expects_100) {
   const HttpParser &parser = x->parser;
   RouteParams params;
   const HandlerVariant *handler = w.app.router_.find(x->req.method(), x->req.path(), params);
   if (handler == nullptr || !std::holds_alternative<StreamHandler>(*handler) || !x->req.header("Upgrade").empty())
-    return false;
+    return;
   upload = std::make_unique<Upload>();
   upload->reader = parser.body_reader();
   upload->rest = x->in.data().substr(parser.head_size());
-  upload->expects_100 = !answered_expect && ascii_iequals(x->req.header("Expect"), "100-continue");
+  upload->expects_100 = expects_100;
   x->req.set_stream(this);
-  return true;
 }
 
 /// After the response. What follows the body goes to where requests are read. False if the body
@@ -900,10 +899,9 @@ App::Worker::Connection::start_request(std::string_view peer_ip, bool &keep_aliv
 Task<void> App::Worker::Connection::loop(const Peer &peer) {
   std::array<char, INET6_ADDRSTRLEN> address{};
   const std::string_view peer_ip = peer.text(address);
-  bool answered_expect = false;
   bool keep_alive = true;
   bool fresh = true; // nothing is known about the protocol yet
-  bool route_known = !w.app.router_.has_stream_handlers(); // or of no interest before the body is here
+  bool header_seen = false; // of the request that is arriving
   const auto flush = [this](bool &ok, std::string_view body = {}, int flags = 0) {
     return send_now(body, flags, ok);
   };
@@ -938,27 +936,25 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     // ── Answer all requests that are complete ────────────────────────────────
     while (keep_alive && !x->in.empty()) {
       const auto size = x->parser.parse(x->in.data(), x->req);
-      if (!route_known && (x->parser.headers_complete() || (!size && x->parser.error_status() == 413))) {
-        route_known = true;
-        if ((!size || *size == 0) && !start_upload(answered_expect)) upload.reset();
-      }
-      if (upload != nullptr) {
-        // Goes on below: the handler starts now.
-      } else if (!size) {
-        refuse_request(x->parser.error_status());
-        keep_alive = false;
-        break;
-      } else if (*size == 0) {
-        if (!answered_expect && x->parser.headers_complete() &&
-            ascii_iequals(x->req.header("Expect"), "100-continue")) {
-          x->out += "HTTP/1.1 100 Continue\r\n\r\n";
-          answered_expect = true;
+      // Once, when the header has just been read: later its bytes may have moved.
+      if (!header_seen && (x->parser.headers_complete() || (!size && x->parser.error_status() == 413))) {
+        header_seen = true;
+        if (!size || *size == 0) {
+          const bool expects = ascii_iequals(x->req.header("Expect"), "100-continue");
+          if (w.app.router_.has_stream_handlers()) start_upload(expects);
+          if (upload == nullptr && size && expects) x->out += "HTTP/1.1 100 Continue\r\n\r\n";
         }
-        break;
+      }
+      if (upload == nullptr) {
+        if (!size) {
+          refuse_request(x->parser.error_status());
+          keep_alive = false;
+          break;
+        }
+        if (*size == 0) break;
       }
 
       const auto start = w.log_start();
-      answered_expect = false;
       const HandlerVariant *handler = nullptr;
       const Next next_step = start_request(peer_ip, keep_alive, handler);
       if (next_step == Next::Close) break;
@@ -1007,7 +1003,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
       if (res.status_code() >= 400) w.errors.add(1);
       w.log(*x, start);
 
-      route_known = !w.app.router_.has_stream_handlers();
+      header_seen = false;
       if (upload == nullptr) x->in.consume(*size);
       else if (!end_upload()) x->in.consume(x->in.data().size());
       x->parser.reset();
@@ -1717,7 +1713,7 @@ void App::Worker::refuse(int fd) const {
                                               "Content-Length: 32\r\n"
                                               "Connection: close\r\n\r\n"
                                               "{\"error\":\"too many connections\"}";
-  (void)!::send(fd, kAnswer.data(), kAnswer.size(), MSG_DONTWAIT | detail::kNoSignal);
+  [[maybe_unused]] const ssize_t sent = ::send(fd, kAnswer.data(), kAnswer.size(), MSG_DONTWAIT | detail::kNoSignal);
   ::close(fd);
 }
 

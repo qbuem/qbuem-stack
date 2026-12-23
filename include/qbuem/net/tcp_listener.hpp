@@ -170,7 +170,7 @@ public:
    * @brief Returns the underlying file descriptor.
    * @returns The listen socket fd. -1 if invalid.
    */
-  int fd() const noexcept { return fd_; }
+  [[nodiscard]] int fd() const noexcept { return fd_; }
 
 private:
   /** @brief The managed listen socket file descriptor. */
