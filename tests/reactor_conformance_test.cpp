@@ -181,8 +181,9 @@ TEST_P(ReactorTest, TimersAroundASlotOfTheWheelFireInOrderAndOnTime) {
 TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
   // Some virtual machines cannot do it, or not all the time: so a plain sleep takes turns with it.
   const ExactSleep sleep_exactly;
+  int judged = 0;
   for (const auto delay : {50us, 250us, 1000us, 1300us, 7100us}) {
-    auto system = std::chrono::nanoseconds::max();
+    std::vector<std::chrono::nanoseconds> system;
     auto least = std::chrono::nanoseconds::max(); // others may be late because of whatever else runs here
     for (int i = 0; i < 40; ++i) {
       const auto start = Clock::now();
@@ -193,10 +194,15 @@ TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
       least = std::min(least, took - delay);
       const auto slept = Clock::now();
       sleep_exactly(delay);
-      system = std::min<std::chrono::nanoseconds>(system, Clock::now() - slept - delay);
+      system.push_back(Clock::now() - slept - delay);
     }
-    EXPECT_LT(least, std::max<std::chrono::nanoseconds>(system, 0us) + 400us) << "after " << delay.count() << " us";
+    std::ranges::sort(system);
+    if (system[system.size() / 2] > 200us) continue;
+    ++judged;
+    EXPECT_LT(least, 400us) << "after " << delay.count() << " us";
   }
+  RecordProperty("judged", judged);
+  if (judged == 0) GTEST_SKIP() << "this system cannot sleep exactly";
 }
 
 // What the kernel was told about the first timer has to follow.
