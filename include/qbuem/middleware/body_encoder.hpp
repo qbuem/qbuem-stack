@@ -93,13 +93,18 @@ inline void compress_response(IBodyEncoder &encoder, const Request &req, Respons
   if (!accepts_encoding(req.header("Accept-Encoding"), encoder.accept_token()))
     return;
 
-  std::string encoded;
-  if (!encoder.encode(body, encoded) || encoded.size() >= body.size())
-    return;
-  // A strong tag promises the same bytes, and these are others.
-  if (const std::string_view tag = res.get_header("ETag"); !tag.empty() && !tag.starts_with("W/"))
-    res.header("ETag", "W/" + std::string(tag));
-  res.header("Content-Encoding", encoder.encoding_name()).body(std::move(encoded));
+  // Changes places with the body, so there are always two strings that have the memory already.
+  static thread_local std::string spare;
+  std::string encoded = std::exchange(spare, {}); // the encoder might come here as well
+  encoded.clear();
+  const bool is_better = encoder.encode(body, encoded) && encoded.size() < body.size();
+  if (is_better) {
+    // A strong tag promises the same bytes, and these are others.
+    if (const std::string_view tag = res.get_header("ETag"); !tag.empty() && !tag.starts_with("W/"))
+      res.header("ETag", "W/" + std::string(tag));
+    res.header("Content-Encoding", encoder.encoding_name()).swap_body(encoded);
+  }
+  if (encoded.capacity() <= size_t{64} * 1024) spare = std::move(encoded);
 }
 
 /**

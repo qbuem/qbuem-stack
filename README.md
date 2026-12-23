@@ -85,7 +85,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SpscChannel`, `PriorityChannel`, `ArenaChannel` | one sender and one receiver; urgent items first; batches in one thread | 7.5, 11.5 and 1.7 ns | `SpscChannel` is not faster than `AsyncChannel` in one thread |
 | `MessageBus` | topics within the process | publish and receive: 59 ns, 0 alloc. | |
 | `BatchAction`, `ThrottleAction`, `WindowedAction` | writing in blocks, limits of other services, sums over time | 37, 57 and 117 ns per item | |
-| `ScatterGatherAction` | asking several services at once | 4 parts: 181 ns, 3 alloc. | it waits for several at a time, it does not compute on several threads |
+| `ScatterGatherAction` | asking several services at once | 4 parts: 137 ns, 2 alloc. | it waits for several at a time, it does not compute on several threads |
 | `RetryAction`, `CircuitBreakerAction`, `DlqAction` | calls that can fail | 8–9 ns if all is well, 0 alloc. | |
 | `SagaOrchestrator`, `IdempotencyFilter`, `InMemoryCheckpointStore` | undoing steps, orders that arrive twice, continuing after a stop | 61, 80 and 72 ns | they remember in memory. After a crash you need stores of your own |
 | `CanaryRouter`, `DynamicRouter`, `ErrorBudgetTracker` | trying a new version on a part of the items, routing by content, service levels | 63, 30 and 5 ns | |
@@ -105,8 +105,8 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `cors()`, `secure_headers()`, `request_id()` | nearly every public service | 33, 189 and 104 ns | |
 | `rate_limit()`, `quota()` | too many requests from one client or tenant | 126 and 120 ns | each process counts for itself |
 | `bearer_auth()` | access with JWTs | HS256: 606 ns, 260 with `CachingTokenVerifier` | a cached token still works for up to `max_age` after its key was withdrawn |
-| `serve_file()`, `serve_static()` | files that belong to the service | 580 ns, and `sendfile` for the contents | a CDN is better for many large files |
-| `compress()` | text over slow networks | 283 ns without the compression itself | bring the algorithm: there is no gzip here |
+| `serve_file()`, `serve_static()` | files that belong to the service | 518 ns, 0 alloc., and `sendfile` for the contents | a CDN is better for many large files |
+| `compress()` | text over slow networks | 201 ns without the compression itself, 0 alloc. | bring the algorithm: there is no gzip here |
 | `CompiledTemplate` | small HTML pages | title and list of 10: 265 ns, 0 alloc. | |
 
 ### Between processes, network, files · [Guide](docs/guide/06-net-io-shm.md)

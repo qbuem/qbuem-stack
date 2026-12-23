@@ -11,10 +11,16 @@
  * - ThrottleAction Config: rate_per_sec / burst / channel_cap
  */
 
+#include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/event_actions.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <future>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
 
@@ -179,4 +185,54 @@ TEST(ScatterGatherAction, TakesAFunctionOfTheItemOnly) {
         [](int, std::vector<int> v) -> int { return v.empty() ? 0 : v[0]; }
     );
     EXPECT_NE(action.input(), nullptr);
+}
+
+// Parts that are done at once, that wait, that fail and that throw, before and after waiting, in any order.
+TEST(ScatterGatherAction, PartsOfEveryKind) {
+    std::atomic<int> running{0};
+    std::atomic<int> most{0};
+    std::atomic<int> errors{0};
+    constexpr size_t kParallel = 3;
+    ScatterGatherAction<int, int, int, std::vector<int>> action(
+        [](int n) { return split_ints(n, n % 40); },
+        [&](int x, ActionEnv) -> Task<Result<int>> {
+            struct Count {
+                std::atomic<int> &n;
+                ~Count() { --n; }
+            } count{running};
+            most = std::max(most.load(), ++running);
+            if (x % 7 == 3) throw std::runtime_error("at once");
+            if (x % 5 != 0) co_await sleep(x % 3);
+            if (x % 7 == 4) throw std::runtime_error("later");
+            if (x % 7 == 5) co_return unexpected(std::make_error_code(std::errc::io_error));
+            co_return x * 10;
+        },
+        [](int, std::vector<int> v) { return v; },
+        {.max_parallel = kParallel, .on_error = [&](std::error_code, const Context &) { ++errors; }});
+    const auto out = std::make_shared<AsyncChannel<ContextualItem<std::vector<int>>>>(64);
+    Dispatcher d(1);
+    action.start(d, out);
+    std::promise<void> done;
+    int expected_errors = 0;
+    d.spawn([](auto &a, auto results, int &failures, std::promise<void> &end) -> Task<void> {
+        for (int n = 0; n < 60; ++n) (void)co_await a.push(n);
+        for (int n = 0; n < 60; ++n) {
+            std::vector<int> expected;
+            for (const int x : split_ints(n, n % 40)) {
+                if (x % 7 >= 3 && x % 7 <= 5) ++failures;
+                else expected.push_back(x * 10);
+            }
+            const auto got = co_await results->recv();
+            EXPECT_TRUE(got && got->value == expected) << n;
+        }
+        end.set_value();
+    }(action, out, expected_errors, done));
+    std::thread t([&] { d.run(); });
+    EXPECT_EQ(done.get_future().wait_for(std::chrono::seconds(20)), std::future_status::ready);
+    action.stop();
+    d.stop();
+    t.join();
+    EXPECT_EQ(errors, expected_errors);
+    EXPECT_EQ(most, static_cast<int>(kParallel));
+    EXPECT_EQ(running, 0);
 }

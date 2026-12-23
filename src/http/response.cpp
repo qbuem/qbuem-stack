@@ -291,7 +291,7 @@ std::string Response::serialize() const {
 }
 
 Response &Response::sendfile_path(std::string_view path, size_t size) {
-  sendfile_path_ = std::string(path);
+  sendfile_path_.assign(path);
   sendfile_size_ = size;
   return *this;
 }

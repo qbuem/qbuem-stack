@@ -138,13 +138,25 @@ TEST_P(AppTest, ProbesAndMetrics) {
   EXPECT_EQ(body_of(ask(port, "GET /live")), R"({"alive":true})");
   EXPECT_EQ(body_of(ask(port, "GET /ready")), R"({"ready":true})");
   EXPECT_TRUE(has(ask(port, "GET /none"), " 404 "));
-  const std::string detail = body_of(ask(port, "GET /health/detail"));
-  EXPECT_TRUE(detail.starts_with(R"({"status":"ok","connections":1,"uptime_s":0,"requests_total":)")) << detail;
-  const std::string metrics = ask(port, "GET /metrics");
+  // The one before still counts until the server has seen that the client has closed it, too.
+  int requests = 4;
+  const auto ask_until = [&](const char *what, std::string_view part) {
+    std::string answer;
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    do {
+      answer = ask(port, what);
+      ++requests;
+    } while (!has(answer, part) && std::chrono::steady_clock::now() < end);
+    return answer;
+  };
+  const std::string detail = body_of(ask_until("GET /health/detail", R"("connections":1,)"));
+  EXPECT_TRUE(detail.starts_with(R"({"status":"ok","connections":1,"uptime_s":)")) << detail;
+  EXPECT_TRUE(detail.ends_with("\"requests_total\":" + std::to_string(requests) + "}")) << detail;
+  const std::string metrics = ask_until("GET /metrics", "\nqbuem_active_connections 1\n");
   EXPECT_TRUE(has(metrics, "Content-Type: text/plain; version=0.0.4"));
   EXPECT_TRUE(has(metrics, "\nqbuem_errors_total 1\n")) << metrics;
   EXPECT_TRUE(has(metrics, "\nqbuem_active_connections 1\n")) << metrics;
-  EXPECT_TRUE(has(metrics, "qbuem_requests_total 6\n")) << metrics;
+  EXPECT_TRUE(has(metrics, "qbuem_requests_total " + std::to_string(requests) + "\n")) << metrics;
 
   // A connection that is under way while the server ends still gets answers: this one says "not ready".
   const int fd = connect_to(port);

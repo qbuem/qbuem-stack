@@ -182,18 +182,47 @@ private:
     detail::WorkerCount running;
   };
 
-  static Task<void> part_worker(std::shared_ptr<State> st, std::shared_ptr<Job> job, ActionEnv env) {
-    while (job->next < job->parts.size() && !env.stop.stop_requested()) {
-      const size_t i = job->next++;
-      std::error_code error;
+  /// The next part that nobody works on yet; the number of parts if there is none.
+  static size_t take(Job &job, const ActionEnv &env) {
+    return job.next < job.parts.size() && !env.stop.stop_requested() ? job.next++ : job.parts.size();
+  }
+  static void keep(const State &st, Job &job, const ActionEnv &env, size_t i, Result<SubOut> r) {
+    if (r) job.results[i].emplace(std::move(*r));
+    else failed(st, env, r.error());
+  }
+  static void failed(const State &st, const ActionEnv &env, std::error_code error) {
+    if (st.cfg.on_error) st.cfg.on_error(error, env.ctx);
+  }
+
+  /// Works on one part after the other. Only when one has to wait a coroutine is made, which does the rest.
+  static void work(const std::shared_ptr<State> &st, const std::shared_ptr<Job> &job, const ActionEnv &env) {
+    job->running.enter();
+    for (size_t i = take(*job, env); i < job->parts.size(); i = take(*job, env)) {
       try {
-        auto r = co_await st->process(std::move(job->parts[i]), env);
-        if (r) job->results[i].emplace(std::move(*r));
-        else error = r.error();
+        StageStep<SubOut> step = st->process(std::move(job->parts[i]), env);
+        if (!step.start()) {
+          auto rest = go_on(st, job, env, std::move(step), i);
+          const auto h = rest.handle;
+          rest.detach();
+          return h.resume();
+        }
+        keep(*st, *job, env, i, step.await_resume());
       } catch (...) {
-        error = detail::error_of(std::current_exception());
+        failed(*st, env, detail::error_of(std::current_exception()));
       }
-      if (error && st->cfg.on_error) st->cfg.on_error(error, env.ctx);
+    }
+    job->running.leave();
+  }
+  static Task<void> go_on(std::shared_ptr<State> st, std::shared_ptr<Job> job, ActionEnv env, StageStep<SubOut> first, size_t i) {
+    std::optional<StageStep<SubOut>> step(std::move(first));
+    for (; i < job->parts.size(); i = take(*job, env)) {
+      try {
+        if (!step) step.emplace(st->process(std::move(job->parts[i]), env));
+        keep(*st, *job, env, i, co_await *step);
+      } catch (...) {
+        failed(*st, env, detail::error_of(std::current_exception()));
+      }
+      step.reset();
     }
     job->running.leave();
   }
@@ -213,11 +242,7 @@ private:
         // Each runs until it has to wait. If nothing waits the first does all the work.
         for (size_t i = 0; i < st->cfg.max_parallel && job->next < job->parts.size(); ++i) {
           if (st->stop.stop_requested()) break;
-          job->running.enter();
-          auto w = part_worker(st, job, {.ctx = item->ctx, .stop = st->stop.get_token(), .worker_idx = i, .registry = registry});
-          const auto h = w.handle;
-          w.detach();
-          h.resume();
+          work(st, job, {.ctx = item->ctx, .stop = st->stop.get_token(), .worker_idx = i, .registry = registry});
         }
         co_await job->running.idle();
         std::vector<SubOut> results;

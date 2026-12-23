@@ -240,6 +240,7 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
 - Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
 - `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- Compressing a response and serving a file no longer allocate (2 and 1 before); `ScatterGatherAction` allocates 2 times per item, not 3
 - Bitmaps look at eight cells at a time: a box of 16×16 is counted in 23 instead of 57 ns
 - Slower than before: `try_send()` with `try_recv()` on one thread (3.7 → 6.6 ns), channels between two threads
   that never pause (11–13 → 23–27 ns), `SmartCache` with one thread (17–22 → 24 ns), numbers from `ConfigManager`

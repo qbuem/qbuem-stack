@@ -447,6 +447,28 @@ TEST(BodyEncoder, CompressResponseAppliesWhenEligible) {
   EXPECT_EQ(res.get_body(), std::string(299, 'A')); // uppercased by encoder
 }
 
+// The memory goes back and forth between responses: nothing of one may show up in another.
+TEST(BodyEncoder, ResponsesAfterEachOther) {
+  UpperEncoder enc;
+  std::string key = "Accept-Encoding";
+  std::string value = "x-upper";
+  Request req = make_request(Method::Get, "/x");
+  req.add_header(key, value);
+  Response res;
+  Response other;
+  for (const size_t size : {size_t{5000}, size_t{300}, size_t{200'000}, size_t{257}, size_t{1000}}) {
+    res.clear();
+    res.header("Content-Type", "text/plain").body(std::string(size, 'a'));
+    mw::compress_response(enc, req, res, 256);
+    EXPECT_TRUE(res.get_body() == std::string(size - 1, 'A')) << size;
+    other.clear();
+    other.header("Content-Type", "text/plain").body(std::string(size + 1, 'b'));
+    mw::compress_response(enc, req, other, 256);
+    EXPECT_TRUE(other.get_body() == std::string(size, 'B')) << size;
+    EXPECT_TRUE(res.get_body() == std::string(size - 1, 'A')) << size;
+  }
+}
+
 TEST(BodyEncoder, CompressResponseSkipsBelowMinSize) {
   UpperEncoder enc;
   std::string ae_key = "Accept-Encoding";

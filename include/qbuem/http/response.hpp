@@ -96,6 +96,12 @@ public:
     return *this;
   }
 
+  /** @brief Exchange the body for @p other, so that the memory of both is used again. */
+  Response &swap_body(std::string &other) noexcept {
+    body_.swap(other);
+    return *this;
+  }
+
   /**
    * @brief Append a chunk to a chunked-encoding response.
    *
