@@ -23,43 +23,45 @@ std::error_code too_large() { return std::make_error_code(std::errc::message_siz
 // ── FetchResponse ────────────────────────────────────────────────────────────
 
 std::string_view FetchResponse::header(std::string_view n) const noexcept {
-  for (const Field &f : fields_)
-    if (ascii_iequals(name(f), n)) return value(f);
+  for (size_t i = 0; i < where_.count; ++i)
+    if (const Field &f = field(i); ascii_iequals(name(f), n)) return value(f);
   return {};
 }
 
 std::vector<std::pair<std::string_view, std::string_view>> FetchResponse::headers() const {
   std::vector<std::pair<std::string_view, std::string_view>> all;
-  all.reserve(fields_.size());
-  for (const Field &f : fields_) all.emplace_back(name(f), value(f));
+  all.reserve(where_.count);
+  for (size_t i = 0; i < where_.count; ++i) all.emplace_back(name(field(i)), value(field(i)));
   return all;
 }
 
 // ── ResponseParser ───────────────────────────────────────────────────────────
 
-/// Collect the header until its end.
+/// Collect the header until its end. One that arrives as a whole is read where it is.
 std::error_code ResponseParser::head(std::string_view &data) {
-  std::string &h = out_->head_;
-  const size_t before = h.size();
+  std::string &collected = out_->text_;
+  const size_t before = collected.size();
   const size_t take = std::min(data.size(), kMaxHead - head_bytes_);
-  h.append(data.substr(0, take));
+  if (before != 0) collected.append(data.substr(0, take));
+  const std::string_view h = before != 0 ? std::string_view(collected) : data.substr(0, take);
   constexpr std::string_view kStart = "HTTP/1.";
   const size_t known = std::min(h.size(), kStart.size());
-  if (std::string_view(h).substr(0, known) != kStart.substr(0, known)) return wrong();
+  if (h.substr(0, known) != kStart.substr(0, known)) return wrong();
   const size_t end = h.find("\r\n\r\n", before > 3 ? before - 3 : 0);
-  if (end == std::string::npos) {
+  if (end == std::string_view::npos) {
+    if (before == 0) collected.assign(h);
+    out_->where_.body = collected.size(); // there is no body yet
     data.remove_prefix(take);
     head_bytes_ += take;
     return head_bytes_ == kMaxHead ? too_large() : std::error_code{};
   }
   data.remove_prefix(end + 4 - before);
   head_bytes_ += end + 4 - before;
-  h.resize(end + 4);
-  return read_head();
+  return read_head(h.substr(0, end + 4), data.size());
 }
 
-std::error_code ResponseParser::read_head() {
-  const std::string_view h = out_->head_;
+/// @param behind How much of what follows has arrived.
+std::error_code ResponseParser::read_head(std::string_view h, size_t behind) {
   size_t at = h.find('\n') + 1;
   const std::string_view status = h.substr(0, at - 2);
   // "HTTP/1.1 200 OK". Some servers leave out the text together with the space before it.
@@ -74,7 +76,8 @@ std::error_code ResponseParser::read_head() {
   if (code < 100) return wrong();
   if (code < 200) {
     if (code == 101) return wrong(); // nobody asked for that
-    out_->head_.clear();
+    out_->text_.clear();
+    out_->where_.body = 0;
     return {};
   }
 
@@ -92,9 +95,8 @@ std::error_code ResponseParser::read_head() {
     const std::string_view name = one.substr(0, colon);
     const std::string_view value = trim_ows(one.substr(colon + 1));
     if (name.empty() || !all(name, kToken) || !all(value, kText)) return wrong();
-    if (out_->fields_.empty()) out_->fields_.reserve(16);
-    out_->fields_.push_back({static_cast<uint32_t>(at), static_cast<uint32_t>(name.size()),
-                             static_cast<uint32_t>(value.data() - h.data()), static_cast<uint32_t>(value.size())});
+    out_->add({static_cast<uint32_t>(at), static_cast<uint32_t>(name.size()),
+               static_cast<uint32_t>(value.data() - h.data()), static_cast<uint32_t>(value.size())});
     at = end + 1;
     if (ascii_iequals(name, "Content-Length")) {
       if (length && *length != value) return wrong();
@@ -122,20 +124,31 @@ std::error_code ResponseParser::read_head() {
       left_ = left_ * 10 + static_cast<size_t>(c - '0');
       if (left_ > max_body_) return too_large();
     }
-    out_->body_.reserve(left_);
+    behind = left_;
     state_ = left_ == 0 ? State::Complete : State::Body;
   } else {
     state_ = State::ToTheEnd;
     reusable_ = false;
     left_ = max_body_;
   }
+
+  std::string &text = out_->text_;
+  if (complete()) behind = 0;
+  if (text.empty()) {
+    text.reserve(h.size() + behind);
+    text.append(h);
+  } else { // `h` is in it
+    text.resize(h.size());
+    text.reserve(h.size() + behind);
+  }
+  out_->where_.body = text.size();
   return {};
 }
 
 std::error_code ResponseParser::append(std::string_view &data) {
   const size_t n = std::min(left_, data.size());
   if (n == 0) return too_large(); // only when it has no length
-  out_->body_.append(data.substr(0, n));
+  out_->text_.append(data.substr(0, n));
   data.remove_prefix(n);
   left_ -= n;
   return {};
@@ -168,7 +181,7 @@ std::error_code ResponseParser::line(std::string_view &data) {
     size_t digits = 0;
     for (; digits < line_.size() && hex_digit(line_[digits]) >= 0; ++digits) {
       size = size * 16 + static_cast<size_t>(hex_digit(line_[digits]));
-      if (size > max_body_ - out_->body_.size()) return too_large();
+      if (size > max_body_ - out_->body().size()) return too_large();
     }
     const std::string_view extension = trim_ows(std::string_view(line_).substr(digits));
     if (digits == 0 || (!extension.empty() && extension.front() != ';')) return wrong();
@@ -223,8 +236,8 @@ bool FetchStream::is_quiet() const noexcept {
   return ::recv(tcp.fd(), &c, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && would_block(errno);
 }
 
-std::optional<FetchStream> FetchPool::take(const std::string &key) {
-  const auto it = idle_.find(key);
+std::optional<FetchStream> FetchPool::take(const ParsedUrl &to) {
+  const auto it = idle_.find(to);
   if (it == idle_.end()) return std::nullopt;
   auto &list = it->second;
   const auto now = Clock::now();
@@ -237,11 +250,13 @@ std::optional<FetchStream> FetchPool::take(const std::string &key) {
   return found; // drop_old() removes the list if it stays empty
 }
 
-void FetchPool::put(const std::string &key, FetchStream s) {
+void FetchPool::put(const ParsedUrl &to, FetchStream s) {
   const auto now = Clock::now();
   if (now >= next_cleaning_) drop_old(now);
   if (max_per_host == 0) return;
-  auto &list = idle_[key];
+  auto it = idle_.find(to);
+  if (it == idle_.end()) it = idle_.try_emplace(Origin(to)).first;
+  auto &list = it->second;
   if (list.size() >= max_per_host) list.erase(list.begin());
   list.push_back({std::move(s), now});
 }
@@ -254,9 +269,20 @@ void FetchPool::drop_old(Clock::time_point now) {
   });
 }
 
+FetchPool::Record FetchPool::record() {
+  if (records_.empty()) return std::make_unique_for_overwrite<std::array<char, kRecord>>();
+  Record r = std::move(records_.back());
+  records_.pop_back();
+  return r;
+}
+
+void FetchPool::give_back(Record r) {
+  if (records_.size() < 4) records_.push_back(std::move(r));
+}
+
 size_t FetchPool::size() const noexcept {
   size_t n = 0;
-  for (const auto &[key, list] : idle_) n += list.size();
+  for (const auto &[to, list] : idle_) n += list.size();
   return n;
 }
 
@@ -278,7 +304,7 @@ std::string_view name_of(Method m) noexcept {
 
 /// The request at the moment, which redirects may change.
 struct Target {
-  ParsedUrl url;
+  const ParsedUrl *url;
   Method method;
   bool with_body;
   bool same_origin = true;
@@ -287,7 +313,7 @@ struct Target {
 void head_of(std::string &out, const Target &step, const FetchData &data, bool keep_alive) {
   out.clear();
   out.reserve(256);
-  out.append(name_of(step.method)).append(" ").append(step.url.path).append(" HTTP/1.1\r\n");
+  out.append(name_of(step.method)).append(" ").append(step.url->path).append(" HTTP/1.1\r\n");
   bool has_host = false;
   for (const auto &[name, value] : data.headers) {
     const bool host = ascii_iequals(name, "Host");
@@ -296,7 +322,11 @@ void head_of(std::string &out, const Target &step, const FetchData &data, bool k
     has_host = has_host || host;
     out.append(name).append(": ").append(value).append("\r\n");
   }
-  if (!has_host) out.append("Host: ").append(step.url.authority()).append("\r\n");
+  if (!has_host) {
+    out += "Host: ";
+    step.url->append_authority(out);
+    out += "\r\n";
+  }
   const bool expects_body = step.method == Method::Post || step.method == Method::Put || step.method == Method::Patch;
   if (step.with_body && (expects_body || !data.body.empty()))
     out.append("Content-Length: ").append(std::to_string(data.body.size())).append("\r\n");
@@ -331,23 +361,6 @@ struct SendOp {
   }
 };
 
-Task<std::error_code> send(ITransport &stream, std::string_view head, std::string_view body) {
-  std::string together; // in one record if it is small
-  if (body.size() <= 16 * 1024) {
-    together.append(head).append(body);
-    head = together;
-    body = {};
-  }
-  for (std::string_view part : {head, body})
-    while (!part.empty()) {
-      const auto n = co_await stream.write(std::as_bytes(std::span(part)));
-      if (!n) co_return n.error();
-      if (*n == 0) co_return std::make_error_code(std::errc::connection_reset);
-      part.remove_prefix(*n);
-    }
-  co_return std::error_code{};
-}
-
 /// Read once, and pass it on.
 struct ReceiveOp {
   ResponseParser *parser;
@@ -361,38 +374,31 @@ struct ReceiveOp {
   }
 };
 
-Task<std::error_code> receive(ITransport &stream, ResponseParser &parser) {
-  std::array<char, 16 * 1024> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init): as much as a record has
-  const auto n = co_await stream.read(std::as_writable_bytes(std::span(buffer)));
-  if (!n) co_return n.error();
-  co_return *n == 0 ? parser.end() : parser.feed({buffer.data(), *n});
-}
-
 Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shared_ptr<FetchPool> pool) {
-  auto url = ParsedUrl::parse(data->url);
-  if (!url) co_return std::unexpected(url.error());
+  if (!data->url) co_return std::unexpected(data->url.error());
   if (data->error || name_of(data->method).empty())
     co_return std::unexpected(data->error ? data->error : std::make_error_code(std::errc::invalid_argument));
-  Target step{.url = std::move(*url), .method = data->method, .with_body = true};
+  ParsedUrl moved; // after a redirect
+  Target step{.url = &*data->url, .method = data->method, .with_body = true};
 
   for (int redirects = 0;; ++redirects) {
-    if (step.url.scheme != "http" && (step.url.scheme != "https" || !pool || !pool->tls))
+    const ParsedUrl &url = *step.url;
+    if (url.scheme != "http" && (url.scheme != "https" || !pool || !pool->tls))
       co_return std::unexpected(std::make_error_code(std::errc::protocol_not_supported));
-    const std::string key = pool ? step.url.scheme + " " + step.url.host + " " + std::to_string(step.url.port) : std::string();
     const bool repeatable = step.method != Method::Post && step.method != Method::Patch;
     const std::string_view body = step.with_body ? std::string_view(data->body) : std::string_view{};
     Exchange x;
     for (bool again = true; again;) {
-      auto stream = pool ? pool->take(key) : std::nullopt;
+      auto stream = pool ? pool->take(url) : std::nullopt;
       again = stream.has_value() && repeatable;
       if (!stream) {
         stream.emplace();
-        if (step.url.scheme == "https") {
-          auto s = co_await pool->tls(step.url.host, step.url.port);
+        if (url.scheme == "https") {
+          auto s = co_await pool->tls(url.host, url.port);
           if (!s) co_return std::unexpected(s.error());
           stream->tls = std::move(*s);
         } else {
-          auto s = co_await connect_tcp(step.url.host, step.url.port);
+          auto s = co_await connect_tcp(url.host, url.port);
           if (!s) co_return std::unexpected(s.error());
           s->set_nodelay(true);
           stream->tcp = std::move(*s);
@@ -403,7 +409,18 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
       // Send the request. A server may answer without reading everything, and close.
       std::error_code broken;
       if (stream->tls) {
-        broken = co_await send(*stream->tls, stream->out, body);
+        std::string_view rest = body;
+        if (body.size() <= FetchPool::kRecord) { // in one record if it is small
+          stream->out += body;
+          rest = {};
+        }
+        for (std::string_view part : {std::string_view(stream->out), rest})
+          while (!part.empty() && !broken) {
+            const auto n = co_await stream->tls->write(std::as_bytes(std::span(part)));
+            if (!n) broken = n.error();
+            else if (*n == 0) broken = std::make_error_code(std::errc::connection_reset);
+            else part.remove_prefix(*n);
+          }
       } else {
         const IoResult r = co_await async_try<EventType::Write>(stream->tcp.fd(), SendOp{{stream->out, body}});
         if (r.error != 0) broken = std::error_code(r.error, std::system_category());
@@ -413,7 +430,11 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
       while (!parser.complete()) {
         std::error_code e;
         if (stream->tls) {
-          e = co_await receive(*stream->tls, parser);
+          FetchPool::Record record = pool->record();
+          const auto n = co_await stream->tls->read(std::as_writable_bytes(std::span(*record)));
+          if (!n) e = n.error();
+          else e = *n == 0 ? parser.end() : parser.feed({record->data(), *n});
+          pool->give_back(std::move(record));
         } else {
           const IoResult r = co_await async_try<EventType::Read>(stream->tcp.fd(), ReceiveOp{&parser, &e});
           if (r.error != 0) e = std::error_code(r.error, std::system_category());
@@ -427,7 +448,7 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
       x.answered = parser.started();
       x.reusable = !broken && parser.reusable();
       again = again && x.error && !x.answered;
-      if (x.reusable && pool) pool->put(key, std::move(*stream));
+      if (x.reusable && pool) pool->put(url, std::move(*stream));
     }
     if (x.error) co_return std::unexpected(x.error);
 
@@ -435,10 +456,11 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
     const std::string_view location = x.response.header("Location");
     const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
     if (!redirect || location.empty() || redirects >= data->options.max_redirects) co_return std::move(x.response);
-    auto next = step.url.resolve(location);
+    auto next = url.resolve(location);
     if (!next) co_return std::unexpected(wrong());
-    if (!next->same_origin(step.url)) step.same_origin = false; // and stays so
-    step.url = std::move(*next);
+    if (!next->same_origin(url)) step.same_origin = false; // and stays so
+    moved = std::move(*next); // `url` may have been this one
+    step.url = &moved;
     if ((status == 303 && step.method != Method::Head) || (status <= 302 && step.method == Method::Post)) {
       step.method = Method::Get;
       step.with_body = false;
@@ -464,7 +486,7 @@ FetchRequest &FetchRequest::header(std::string_view name, std::string_view value
   return *this;
 }
 
-Task<Result<FetchResponse>> FetchRequest::send(std::stop_token stop) const {
+FetchCall FetchRequest::send(std::stop_token stop) const {
   auto limit = data_->options.timeout;
   if (limit <= std::chrono::milliseconds(0)) limit = std::chrono::milliseconds::max();
   return detail::give_up(detail::to_step(detail::run(data_, pool_)), detail::in_nanoseconds(limit), std::move(stop));

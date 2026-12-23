@@ -30,6 +30,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/transport.hpp>
 #include <qbuem/http/request.hpp>
@@ -37,6 +38,7 @@
 #include <qbuem/http/url.hpp>
 #include <qbuem/net/tcp_stream.hpp>
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -76,8 +78,14 @@ struct FetchStream {
 /// Connections that wait for the next request. One thread.
 class FetchPool {
 public:
-  std::optional<FetchStream> take(const std::string &key);
-  void put(const std::string &key, FetchStream s);
+  std::optional<FetchStream> take(const ParsedUrl &to);
+  void put(const ParsedUrl &to, FetchStream s);
+
+  /// What a TLS record holds. Those that wait for an answer have one each.
+  static constexpr size_t kRecord = size_t{16} * 1024;
+  using Record = std::unique_ptr<std::array<char, kRecord>>;
+  [[nodiscard]] Record record();
+  void give_back(Record r);
   void clear() noexcept { idle_.clear(); }
   [[nodiscard]] size_t size() const noexcept;
 
@@ -91,14 +99,34 @@ private:
     FetchStream stream;
     Clock::time_point since;
   };
+  /// Where a connection leads. A URL can be looked up without making one of these.
+  struct Origin {
+    explicit Origin(const ParsedUrl &u) : scheme(u.scheme), host(u.host), port(u.port) {}
+    std::string scheme;
+    std::string host;
+    uint16_t port;
+  };
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(const auto &o) const noexcept {
+      return std::hash<std::string_view>{}(o.host) ^ (size_t{o.port} << 1U) ^ o.scheme.size();
+    }
+  };
+  struct Equal {
+    using is_transparent = void;
+    bool operator()(const auto &a, const auto &b) const noexcept {
+      return a.port == b.port && a.host == b.host && a.scheme == b.scheme;
+    }
+  };
   void drop_old(Clock::time_point now);
 
-  std::unordered_map<std::string, std::vector<Idle>, StringViewHash, StringViewEqual> idle_;
+  std::unordered_map<Origin, std::vector<Idle>, Hash, Equal> idle_;
+  std::vector<Record> records_; // a few that are not in use
   Clock::time_point next_cleaning_{};
 };
 
 struct FetchData {
-  std::string url;
+  Result<ParsedUrl> url;
   Method method = Method::Get;
   std::vector<std::pair<std::string, std::string>> headers;
   std::string body;
@@ -108,6 +136,9 @@ struct FetchData {
 
 } // namespace detail
 
+/** @brief What `send()` gives: to be awaited once. Becomes a `Task<Result<FetchResponse>>` where one is needed. */
+using FetchCall = detail::GivingUp<Result<FetchResponse>>;
+
 /**
  * @brief A request to be sent. Comes from `fetch()` or `FetchClient::request()`.
  *
@@ -115,9 +146,8 @@ struct FetchData {
  */
 class FetchRequest {
 public:
-  FetchRequest(std::string url, FetchOptions options, std::shared_ptr<detail::FetchPool> pool)
-      : data_(std::make_shared<detail::FetchData>()), pool_(std::move(pool)) {
-    data_->url = std::move(url);
+  FetchRequest(std::string_view url, FetchOptions options, std::shared_ptr<detail::FetchPool> pool)
+      : data_(std::make_shared<detail::FetchData>(ParsedUrl::parse(url))), pool_(std::move(pool)) {
     data_->options = options;
   }
   FetchRequest(FetchRequest &&) noexcept = default;
@@ -163,7 +193,7 @@ public:
    *          `connection_refused`, `connection_reset`, `protocol_error`, `message_size`, an error
    *          of `dns_category()`, ...
    */
-  [[nodiscard]] Task<Result<FetchResponse>> send(std::stop_token stop = {}) const;
+  [[nodiscard]] FetchCall send(std::stop_token stop = {}) const;
 
 private:
   std::shared_ptr<detail::FetchData> data_;
@@ -171,7 +201,7 @@ private:
 };
 
 /** @brief A request with a connection of its own. For more than one to the same host see `FetchClient`. */
-[[nodiscard]] inline FetchRequest fetch(std::string_view url) { return {std::string(url), {}, nullptr}; }
+[[nodiscard]] inline FetchRequest fetch(std::string_view url) { return {url, {}, nullptr}; }
 
 /**
  * @brief Keeps connections open for the next requests to the same host.
@@ -182,7 +212,7 @@ class FetchClient {
 public:
   explicit FetchClient(FetchOptions options = {}) : options_(options) {}
 
-  [[nodiscard]] FetchRequest request(std::string_view url) const { return {std::string(url), options_, pool_}; }
+  [[nodiscard]] FetchRequest request(std::string_view url) const { return {url, options_, pool_}; }
 
   /** @brief For the requests made from now on. */
   void set_timeout(std::chrono::milliseconds limit) noexcept { options_.timeout = limit; }

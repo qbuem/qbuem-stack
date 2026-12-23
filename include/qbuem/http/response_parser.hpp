@@ -8,6 +8,8 @@
 
 #include <qbuem/common.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -30,21 +32,52 @@ public:
   /** @brief All fields as `{name, value}`, in their order. There may be several `Set-Cookie`. */
   [[nodiscard]] std::vector<std::pair<std::string_view, std::string_view>> headers() const;
 
-  [[nodiscard]] std::string_view body() const noexcept { return body_; }
-  [[nodiscard]] std::string take_body() && noexcept { return std::move(body_); }
+  [[nodiscard]] std::string_view body() const noexcept { return rest(where_.body); }
+  /** @brief The body as a string of its own. The fields are gone then. */
+  [[nodiscard]] std::string take_body() && noexcept {
+    text_.erase(0, std::exchange(where_, {}).body);
+    more_.clear();
+    return std::move(text_);
+  }
 
 private:
   friend class ResponseParser;
   struct Field {
-    uint32_t name, name_size, value, value_size; // in head_
+    uint32_t name, name_size, value, value_size; // in text_
   };
-  [[nodiscard]] std::string_view name(const Field &f) const noexcept { return std::string_view(head_).substr(f.name, f.name_size); }
-  [[nodiscard]] std::string_view value(const Field &f) const noexcept { return std::string_view(head_).substr(f.value, f.value_size); }
+  /// Positions in text_. Empty after a move, like that.
+  struct Positions {
+    Positions() = default;
+    Positions(const Positions &) = default;
+    Positions(Positions &&o) noexcept : Positions(std::as_const(o)) { o.body = o.count = 0; }
+    Positions &operator=(const Positions &) = default;
+    Positions &operator=(Positions &&o) noexcept {
+      *this = std::as_const(o);
+      if (&o != this) o.body = o.count = 0;
+      return *this;
+    }
+    ~Positions() = default;
+
+    size_t body = 0;  // where it starts
+    size_t count = 0; // of fields
+    std::array<Field, 16> first; // the others are in more_
+  };
+  [[nodiscard]] std::string_view rest(size_t at) const noexcept { return {text_.data() + at, text_.size() - at}; }
+  [[nodiscard]] std::string_view name(const Field &f) const noexcept { return {text_.data() + f.name, f.name_size}; }
+  [[nodiscard]] std::string_view value(const Field &f) const noexcept { return {text_.data() + f.value, f.value_size}; }
+  [[nodiscard]] const Field &field(size_t i) const noexcept {
+    return i < where_.first.size() ? where_.first[i] : more_[i - where_.first.size()];
+  }
+  void add(const Field &f) {
+    if (where_.count < where_.first.size()) where_.first[where_.count] = f;
+    else more_.push_back(f);
+    ++where_.count;
+  }
 
   int status_ = 0;
-  std::string head_;
-  std::vector<Field> fields_;
-  std::string body_;
+  std::string text_; // the header, and right behind it the body: one piece of memory
+  Positions where_;
+  std::vector<Field> more_;
 };
 
 /**
@@ -79,7 +112,7 @@ private:
   enum class State : uint8_t { Head, Body, ToTheEnd, ChunkSize, Chunk, ChunkEnd, Trailer, Complete };
 
   std::error_code head(std::string_view &data);
-  std::error_code read_head();
+  std::error_code read_head(std::string_view h, size_t behind);
   std::error_code append(std::string_view &data);
   std::error_code line(std::string_view &data);
 

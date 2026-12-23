@@ -80,6 +80,11 @@ TEST(Url, Resolve) { // RFC 3986 §5.4, as far as it concerns http
   EXPECT_FALSE(ParsedUrl::parse("http://h\0x/"sv));
   EXPECT_EQ(ParsedUrl::parse("http://[::1]:9/")->authority(), "[::1]:9");
   EXPECT_EQ(ParsedUrl::parse("https://h/")->authority(), "h");
+  std::string host = "Host: ";
+  ParsedUrl::parse("http://[::1]:9/")->append_authority(host);
+  EXPECT_EQ(host, "Host: [::1]:9");
+  EXPECT_EQ(ParsedUrl::parse("http://h/\xc3\xa4/x")->path, "/%C3%A4/x");
+  EXPECT_EQ(ParsedUrl::parse("http://h/\xc3\xa4/../x?/../\xc3")->path, "/x?/../%C3");
   EXPECT_EQ(parts(ParsedUrl::parse("http://[::1]/a/b")->resolve("c")), "http|::1|80|/a/c");
 }
 
@@ -126,6 +131,9 @@ TEST(ResponseParser, Bodies) {
   EXPECT_TRUE(p.complete && !p.reusable);
   EXPECT_EQ(p.r.body(), "all of it");
   EXPECT_FALSE(parse("HTTP/1.1 200 OK\r\n\r\nmore?").complete);
+  EXPECT_EQ(parse("HTTP/1.1 200 OK\r\nA: b\r\n").r.body(), "") << "the header is not complete";
+  EXPECT_EQ(parse("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200").r.body(), "");
+  EXPECT_EQ(parse_split("HTTP/1.1 100 Continue\r\n\r\n", [] { return size_t{7}; }).r.body(), "");
   p = parse("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
   EXPECT_TRUE(p.complete && p.reusable);
   EXPECT_EQ(p.r.status(), 204);
@@ -137,6 +145,33 @@ TEST(ResponseParser, Bodies) {
   EXPECT_EQ(p.r.headers().size(), 3U);
   EXPECT_EQ(p.r.header("Set-Cookie"), "a=1");
   EXPECT_EQ(std::move(p.r).take_body(), "");
+}
+
+TEST(FetchResponse, ManyFieldsMovesAndCopies) { // more fields than have a fixed place
+  std::string text = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n";
+  for (int i = 0; i < 40; ++i) text += "X-" + std::to_string(i) + ": " + std::to_string(i * i) + "\r\n";
+  const auto check = [](const FetchResponse &r) {
+    EXPECT_EQ(r.headers().size(), 41U);
+    for (int i = 0; i < 40; ++i) EXPECT_EQ(r.header("x-" + std::to_string(i)), std::to_string(i * i));
+    EXPECT_EQ(r.body(), "body");
+  };
+  const auto check_empty = [](const FetchResponse &r) {
+    EXPECT_TRUE(r.body().empty() && r.headers().empty() && r.header("x-1").empty());
+  };
+  FetchResponse a = parse(text + "\r\nbody").r;
+  check(a);
+  const FetchResponse copy = a;
+  check(copy);
+  FetchResponse b = std::move(a);
+  check(b);
+  check_empty(a); // NOLINT(bugprone-use-after-move): it has to be harmless
+  a = std::move(b);
+  check(a);
+  check_empty(b); // NOLINT(bugprone-use-after-move)
+  EXPECT_EQ(std::move(a).take_body(), "body");
+  check_empty(a); // NOLINT(bugprone-use-after-move)
+  check(copy);
+  check_empty(FetchResponse{});
 }
 
 TEST(ResponseParser, Reuse) {

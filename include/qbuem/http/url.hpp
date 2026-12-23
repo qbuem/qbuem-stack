@@ -36,6 +36,8 @@ struct ParsedUrl {
 
   /** @brief For the Host field: brackets around an IPv6 address, and the port unless it is the usual one. */
   [[nodiscard]] std::string authority() const;
+  /** @brief The same at the end of `out`. */
+  void append_authority(std::string &out) const;
 
   [[nodiscard]] bool same_origin(const ParsedUrl &other) const noexcept {
     return scheme == other.scheme && host == other.host && port == other.port;

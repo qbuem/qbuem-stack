@@ -84,7 +84,14 @@ Result<ParsedUrl> ParsedUrl::parse(std::string_view url) {
   if (path.empty() || path.front() == '?') out.path = '/';
   if (!path.empty() && !all(path, kTarget)) return invalid();
   const size_t query = std::min(path.find('?'), path.size());
-  const std::string plain = without_dots(path.substr(0, query)) + std::string(path.substr(query));
+  out.path.reserve(out.path.size() + path.size());
+  std::string dotless;
+  if (path.substr(0, query).contains("/.")) dotless = without_dots(path.substr(0, query));
+  else if (std::ranges::all_of(path, [](char c) { return static_cast<uint8_t>(c) < 0x80; })) {
+    out.path += path; // nearly always
+    return out;
+  } else dotless = path.substr(0, query);
+  const std::string plain = dotless.append(path.substr(query));
   for (const char c : plain) {
     const auto b = static_cast<uint8_t>(c);
     if (b < 0x80) {
@@ -112,9 +119,15 @@ Result<ParsedUrl> ParsedUrl::resolve(std::string_view reference) const {
   return parse(origin + full);
 }
 
+void ParsedUrl::append_authority(std::string &out) const {
+  if (host.contains(':')) out.append("[").append(host).append("]");
+  else out += host;
+  if (port != (scheme == "https" ? 443 : 80)) out.append(":").append(std::to_string(port));
+}
+
 std::string ParsedUrl::authority() const {
-  std::string out = host.find(':') == std::string::npos ? host : "[" + host + "]";
-  if (port != (scheme == "https" ? 443 : 80)) out += ":" + std::to_string(port);
+  std::string out;
+  append_authority(out);
   return out;
 }
 
