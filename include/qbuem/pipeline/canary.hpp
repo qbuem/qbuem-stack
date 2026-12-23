@@ -31,6 +31,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -39,7 +40,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -165,7 +165,7 @@ public:
    */
   bool push(T item) {
     uint32_t pct = canary_pct_.load(std::memory_order_relaxed);
-    bool send_to_canary = (pct > 0) && (rng_() % 100 < pct);
+    bool send_to_canary = (pct > 0) && (crypto::pooled_random_u64() % 100 < pct);
 
     if (send_to_canary && canary_push_) {
       auto t0 = std::chrono::steady_clock::now();
@@ -298,13 +298,7 @@ private:
   std::atomic<uint32_t> canary_pct_{0};
   std::atomic<bool>   rollout_active_{false};
   RolloutConfig       cfg_;
-
-  // Thread-local RNG (simple implementation; speed over precision)
-  static thread_local std::mt19937 rng_;
 };
-
-template <typename T>
-thread_local std::mt19937 CanaryRouter<T>::rng_{std::random_device{}()};
 
 /** @} */
 

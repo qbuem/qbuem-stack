@@ -2,252 +2,146 @@
 
 /**
  * @file qbuem/tracing/sampler.hpp
- * @brief Pluggable Sampler interface and built-in implementations.
+ * @brief Which traces to record.
  * @defgroup qbuem_sampler Sampler
  * @ingroup qbuem_tracing
  *
- * ## Design
- * The `Sampler` interface makes a sampling decision at the start of each span.
- *
- * ## Provided implementations
- * - `AlwaysSampler`        — always samples (development/debug)
- * - `NeverSampler`         — always drops (disables tracing with zero overhead)
- * - `ProbabilitySampler`   — probability-based sampling in the range [0.0, 1.0]
- * - `RateLimitingSampler`  — token-bucket-based maximum samples per second
- * - `ParentBasedSampler`   — follows the sampled flag of the parent span
- *
- * ## Usage example
- * ```cpp
- * auto sampler = std::make_shared<qbuem::tracing::ProbabilitySampler>(0.1);
- * qbuem::tracing::PipelineTracer::global().set_sampler(sampler);
- * ```
+ * @code
+ * // One in ten of the traces that begin here; those of others as they decided.
+ * PipelineTracer::global().set_sampler(
+ *     std::make_shared<ParentBasedSampler>(std::make_shared<ProbabilitySampler>(0.1)));
+ * @endcode
  * @{
  */
 
 #include <qbuem/tracing/trace_context.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
-#include <mutex>
-#include <random>
 #include <string_view>
+#include <utility>
 
 namespace qbuem::tracing {
 
-// ---------------------------------------------------------------------------
-// SamplingDecision
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Sampling decision enumeration.
- */
 enum class SamplingDecision {
-  DROP,             ///< Do not sample this span.
-  RECORD_AND_SAMPLE ///< Record and sample this span.
+  DROP,             ///< Do not record the span.
+  RECORD_AND_SAMPLE ///< Record it.
 };
 
-// ---------------------------------------------------------------------------
-// SamplingContext — information required to make a sampling decision
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Context provided to the Sampler at sampling time.
- */
+/** @brief What a sampler can look at. */
 struct SamplingContext {
-  std::string_view pipeline_name;  ///< Pipeline name
-  std::string_view action_name;    ///< Action name
-  std::string_view span_name;      ///< Span name
-  const TraceContext *parent;      ///< Parent TraceContext (nullptr for root)
+  std::string_view pipeline_name;
+  std::string_view action_name;
+  std::string_view span_name;
+  const TraceContext *parent = nullptr; ///< nullptr for the first span of a trace.
+  TraceId trace_id = {};                ///< The trace the span belongs to.
 };
 
-// ---------------------------------------------------------------------------
-// Sampler — pure virtual interface
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Span sampling decision interface.
- */
+/** @brief Decides about spans. Called by any thread at any time. */
 class Sampler {
 public:
   virtual ~Sampler() = default;
-
-  /**
-   * @brief Decides whether to sample the given context.
-   * @param ctx Sampling context.
-   * @returns RECORD_AND_SAMPLE or DROP.
-   */
-  [[nodiscard]] virtual SamplingDecision should_sample(
-      const SamplingContext &ctx) noexcept = 0;
-
-  /// @brief Description string for this Sampler.
+  [[nodiscard]] virtual SamplingDecision should_sample(const SamplingContext &ctx) noexcept = 0;
   [[nodiscard]] virtual std::string_view description() const noexcept = 0;
+
+protected:
+  static SamplingDecision decision(bool record) noexcept {
+    return record ? SamplingDecision::RECORD_AND_SAMPLE : SamplingDecision::DROP;
+  }
 };
 
-// ---------------------------------------------------------------------------
-// AlwaysSampler
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Always samples. Suitable for development/debug environments.
- */
+/** @brief Records everything. */
 class AlwaysSampler final : public Sampler {
 public:
-  [[nodiscard]] SamplingDecision should_sample(
-      const SamplingContext &) noexcept override {
-    return SamplingDecision::RECORD_AND_SAMPLE;
-  }
-
-  [[nodiscard]] std::string_view description() const noexcept override {
-    return "AlwaysSampler";
-  }
+  [[nodiscard]] SamplingDecision should_sample(const SamplingContext &) noexcept override { return decision(true); }
+  [[nodiscard]] std::string_view description() const noexcept override { return "AlwaysSampler"; }
 };
 
-// ---------------------------------------------------------------------------
-// NeverSampler
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Never samples. Zero-overhead when tracing is disabled.
- */
+/** @brief Records nothing. */
 class NeverSampler final : public Sampler {
 public:
-  [[nodiscard]] SamplingDecision should_sample(
-      const SamplingContext &) noexcept override {
-    return SamplingDecision::DROP;
-  }
-
-  [[nodiscard]] std::string_view description() const noexcept override {
-    return "NeverSampler";
-  }
+  [[nodiscard]] SamplingDecision should_sample(const SamplingContext &) noexcept override { return decision(false); }
+  [[nodiscard]] std::string_view description() const noexcept override { return "NeverSampler"; }
 };
 
-// ---------------------------------------------------------------------------
-// ProbabilitySampler
-// ---------------------------------------------------------------------------
-
 /**
- * @brief Probability-based sampler in the range [0.0, 1.0].
+ * @brief Records a share of all traces.
  *
- * `rate = 0.1` → 10% sampling, `rate = 1.0` → 100% sampling.
- * Uses per-thread RNG for lock-free operation.
+ * Decides by the trace id, so all spans of a trace, and all services with the same share, come
+ * to the same decision. Somebody who chooses the trace id also chooses the decision.
  */
 class ProbabilitySampler final : public Sampler {
 public:
-  /**
-   * @param rate Sampling probability [0.0, 1.0]. Values outside the range are clamped.
-   */
+  /** @param rate From 0 for none to 1 for all. */
   explicit ProbabilitySampler(double rate) noexcept
-      : rate_(std::clamp(rate, 0.0, 1.0)) {}
+      : rate_(rate > 0 ? std::min(rate, 1.0) : 0.0), // NaN is 0
+        limit_(static_cast<uint64_t>(rate_ * 0x1p63)) {}
 
-  [[nodiscard]] SamplingDecision should_sample(
-      const SamplingContext &) noexcept override {
-    if (rate_ <= 0.0) return SamplingDecision::DROP;
-    if (rate_ >= 1.0) return SamplingDecision::RECORD_AND_SAMPLE;
-    thread_local std::mt19937_64 rng{std::random_device{}()};
-    thread_local std::uniform_real_distribution<double> dist{0.0, 1.0};
-    return (dist(rng) < rate_) ? SamplingDecision::RECORD_AND_SAMPLE
-                                : SamplingDecision::DROP;
+  [[nodiscard]] SamplingDecision should_sample(const SamplingContext &ctx) noexcept override {
+    uint64_t v = 0;
+    if (ctx.trace_id.is_valid()) {
+      for (size_t i = 8; i < 16; ++i) v = v << 8 | ctx.trace_id.bytes[i];
+    } else {
+      try {
+        v = crypto::pooled_random_u64();
+      } catch (...) {
+        return decision(false);
+      }
+    }
+    return decision((v >> 1) < limit_);
   }
-
-  [[nodiscard]] std::string_view description() const noexcept override {
-    return "ProbabilitySampler";
-  }
-
+  [[nodiscard]] std::string_view description() const noexcept override { return "ProbabilitySampler"; }
   [[nodiscard]] double rate() const noexcept { return rate_; }
 
 private:
   double rate_;
+  uint64_t limit_;
 };
 
-// ---------------------------------------------------------------------------
-// RateLimitingSampler
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Token-bucket-based sampler that limits the maximum number of samples per second.
- *
- * `max_per_second = 100` → samples at most 100 spans per second.
- * Burst allowance equals `max_per_second`.
- */
+/** @brief Records so many per second at most. After a pause that many at once, and at least one. */
 class RateLimitingSampler final : public Sampler {
 public:
-  /**
-   * @param max_per_second Maximum samples per second. 0 behaves like NeverSampler.
-   */
-  explicit RateLimitingSampler(double max_per_second)
-      : rate_(max_per_second),
-        tokens_(max_per_second),
-        last_refill_(clock::now()) {}
+  /** @param max_per_second May be below 1: 0.1 is one in ten seconds. 0 records nothing. */
+  explicit RateLimitingSampler(double max_per_second) noexcept
+      : each_(max_per_second > 0 ? static_cast<int64_t>(std::clamp(1e9 / max_per_second, 1.0, 1e18)) : 0),
+        ahead_(max_per_second > 1 ? 1'000'000'000 - each_ : 0) {}
 
-  [[nodiscard]] SamplingDecision should_sample(
-      const SamplingContext &) noexcept override {
-    if (rate_ <= 0.0) return SamplingDecision::DROP;
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto now = clock::now();
-    double elapsed = std::chrono::duration<double>(now - last_refill_).count();
-
-    // Refill tokens
-    tokens_ = std::min(rate_, tokens_ + elapsed * rate_);
-    last_refill_ = now;
-
-    if (tokens_ >= 1.0) {
-      tokens_ -= 1.0;
-      return SamplingDecision::RECORD_AND_SAMPLE;
+  [[nodiscard]] SamplingDecision should_sample(const SamplingContext &) noexcept override {
+    if (each_ == 0) return decision(false);
+    // `next_` is the time up to which recordings are used up. It may be ahead by the burst.
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1);
+    int64_t next = next_.load(std::memory_order_relaxed);
+    for (;;) {
+      if (next > now + ahead_) return decision(false);
+      if (next_.compare_exchange_weak(next, std::max(next, now) + each_, std::memory_order_relaxed)) return decision(true);
     }
-    return SamplingDecision::DROP;
   }
-
-  [[nodiscard]] std::string_view description() const noexcept override {
-    return "RateLimitingSampler";
-  }
+  [[nodiscard]] std::string_view description() const noexcept override { return "RateLimitingSampler"; }
 
 private:
-  using clock = std::chrono::steady_clock;
-
-  double           rate_;
-  double           tokens_;
-  clock::time_point last_refill_;
-  mutable std::mutex mutex_;
+  int64_t each_;
+  int64_t ahead_;
+  std::atomic<int64_t> next_{0};
 };
 
-// ---------------------------------------------------------------------------
-// ParentBasedSampler
-// ---------------------------------------------------------------------------
-
 /**
- * @brief Sampler that follows the sampled flag of the parent span.
+ * @brief Does as the parent did, and asks another sampler where there is none.
  *
- * - Parent present with sampled=1 → RECORD_AND_SAMPLE
- * - Parent present with sampled=0 → DROP
- * - No parent (root) → delegates to `root_sampler`
+ * This keeps traces complete. If requests come from strangers, they decide what is recorded.
  */
 class ParentBasedSampler final : public Sampler {
 public:
-  /**
-   * @param root_sampler Sampler to apply to root spans (no parent).
-   *                     If nullptr, uses AlwaysSampler.
-   */
-  explicit ParentBasedSampler(std::shared_ptr<Sampler> root_sampler = nullptr)
-      : root_(root_sampler
-                  ? std::move(root_sampler)
-                  : std::make_shared<AlwaysSampler>()) {}
+  /** @param root For the first span of a trace. nullptr records all of them. */
+  explicit ParentBasedSampler(std::shared_ptr<Sampler> root = nullptr)
+      : root_(root != nullptr ? std::move(root) : std::make_shared<AlwaysSampler>()) {}
 
-  [[nodiscard]] SamplingDecision should_sample(
-      const SamplingContext &ctx) noexcept override {
-    if (ctx.parent == nullptr) {
-      return root_->should_sample(ctx);
-    }
-    // W3C trace-flags: bit 0 = sampled
-    bool parent_sampled = (ctx.parent->flags & 0x01) != 0;
-    return parent_sampled ? SamplingDecision::RECORD_AND_SAMPLE
-                          : SamplingDecision::DROP;
+  [[nodiscard]] SamplingDecision should_sample(const SamplingContext &ctx) noexcept override {
+    return ctx.parent == nullptr ? root_->should_sample(ctx) : decision(ctx.parent->is_sampled());
   }
-
-  [[nodiscard]] std::string_view description() const noexcept override {
-    return "ParentBasedSampler";
-  }
+  [[nodiscard]] std::string_view description() const noexcept override { return "ParentBasedSampler"; }
 
 private:
   std::shared_ptr<Sampler> root_;

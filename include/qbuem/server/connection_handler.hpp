@@ -81,7 +81,7 @@ public:
     HandlerFactory factory;
     std::function<std::unique_ptr<Codec>()> codec;   ///< One for each connection.
     Dispatcher *dispatcher = nullptr;                ///< Spread connections over its threads. If null, all stay on this one.
-    size_t max_frame_size = 1024 * 1024;             ///< Bytes kept of a frame that is not complete.
+    size_t max_frame_size = 1024 * 1024;             ///< Bytes kept of a frame that is not complete. Codecs that collect frames themselves have a limit of their own.
     int idle_timeout_ms = 60'000;                    ///< Close when nothing arrives for this long. 0: never.
     size_t max_connections = 65'536;                 ///< More are closed at once.
   };

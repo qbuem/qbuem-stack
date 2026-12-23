@@ -1,6 +1,6 @@
 /**
  * @file examples/01-foundation/config/config_example.cpp
- * @brief ConfigManager + Secret<T> — secure, zero-allocation-at-access config.
+ * @brief ConfigManager and Secret<T>: settings from several sources, and values that stay out of logs.
  *
  * Demonstrates the qbuem::config module:
  *   1. Layered config loading (defaults → env → explicit set)
@@ -11,14 +11,6 @@
  *        - requires explicit reveal() at every audited call site
  *        - wipes its backing bytes on destruction (RAII zeroing)
  *   5. The missing-key default path (get_or fallback + get_secret error).
- *
- * Pillars honoured (teaching material):
- *   - Zero Allocation: get_or()/get_secret()/contains() are O(1) lock-free reads
- *     over a fixed flat hash table — no heap traffic on the access path.
- *   - Zero Copy: keys are passed as std::string_view; values returned by value
- *     (trivially-copyable scalars) or as zero-copy string_view.
- *   - C++23: std::expected return types, std::print/std::println, if constexpr
- *     dispatch inside get_or<T>(), std::to_underlying for the enum tag.
  */
 
 #include <qbuem/config/config_manager.hpp>
@@ -58,7 +50,7 @@ static std::string_view type_name(cfg::ConfigValue::Type t) {
 static void demo_typed_values(const cfg::ConfigManager& cm) {
     banner("1. Typed reads — get_or<T>() (int / string / bool / double)");
 
-    // O(1), lock-free, zero-heap reads. Default is returned only on miss.
+    // The default is returned if there is no such key, or if its value is no such number.
     const auto port    = cm.get_or<std::int64_t>("server.port", 8080);
     const auto host    = cm.get_or<std::string_view>("server.host", "127.0.0.1");
     const auto debug   = cm.get_or<bool>("server.debug", false);
@@ -110,30 +102,6 @@ static void demo_secret(const cfg::ConfigManager& cm) {
     const std::string& raw = api_key->reveal();
     const auto prefix = std::string_view{raw}.substr(0, 4);
     println("  reveal() prefix      -> {}… ({} bytes total)", prefix, raw.size());
-
-    // RAII wipe demonstration: a Secret scoped here zeroes its bytes on exit.
-    // We capture the backing pointer/size to inspect the buffer afterwards.
-    const char* observed_ptr = nullptr;
-    std::size_t observed_len = 0;
-    {
-        cfg::Secret<std::string> tmp{std::string{"top-secret-token-XYZ"}};
-        const std::string& tmp_raw = tmp.reveal();
-        observed_ptr = tmp_raw.data();
-        observed_len = tmp_raw.size();
-        println("  scoped secret alive  -> {} bytes (masked: {})",
-                observed_len, tmp);
-    } // ~Secret() runs a volatile byte-clear here.
-
-    // NOTE: reading freed/moved storage is technically UB; this is illustrative
-    // only. The destructor's volatile clear prevents dead-store elimination so a
-    // memory scraper cannot recover the value after scope exit.
-    bool all_zero = true;
-    if (observed_ptr != nullptr) {
-        for (std::size_t i = 0; i < observed_len; ++i) {
-            if (observed_ptr[i] != '\0') { all_zero = false; break; }
-        }
-    }
-    println("  after scope: backing buffer zeroed = {} (RAII wipe)", all_zero);
 }
 
 // ─── Section 4 — missing-key paths ──────────────────────────────────────────────
@@ -141,7 +109,7 @@ static void demo_secret(const cfg::ConfigManager& cm) {
 static void demo_missing_keys(const cfg::ConfigManager& cm) {
     banner("4. Missing-key paths — get_or fallback + get_secret error");
 
-    // get_or returns the supplied default on a miss (never throws, never allocs).
+    // get_or returns the supplied default on a miss .
     const auto timeout = cm.get_or<std::int64_t>("server.timeout_ms", 30'000);
     println("  get_or(\"server.timeout_ms\", 30000) -> {} (default, key absent)",
             timeout);
@@ -172,7 +140,7 @@ int main() {
     println("");
     println("════════════════════════════════════════════════════════════════");
     println("  qbuem::config — ConfigManager + Secret<T> demonstration");
-    println("  Zero allocation at access · masked secrets · std::expected");
+    println("  Layers of settings · masked secrets · std::expected");
     println("════════════════════════════════════════════════════════════════");
 
     cfg::ConfigManager cm;
@@ -212,7 +180,6 @@ int main() {
     demo_missing_keys(cm);
 
     banner("Done");
-    println("  All reads are O(1), lock-free, and heap-free after init.");
     println("");
     return 0;
 }

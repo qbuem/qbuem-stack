@@ -209,19 +209,6 @@ bool climbs_out(std::string_view path) noexcept {
   return false;
 }
 
-std::string_view method_name(Method m) noexcept {
-  switch (m) {
-  case Method::Get: return "GET";
-  case Method::Post: return "POST";
-  case Method::Put: return "PUT";
-  case Method::Delete: return "DELETE";
-  case Method::Patch: return "PATCH";
-  case Method::Head: return "HEAD";
-  case Method::Options: return "OPTIONS";
-  default: return "UNKNOWN";
-  }
-}
-
 /// Turn the exception being handled into a 500. Call from a catch block only.
 void fail_response(Response &res, const char *where) {
   try {
@@ -740,7 +727,7 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
   const int status = x.res.status_code();
   if (app.structured_logger_) {
     StructuredLogRecord r;
-    r.method = method_name(req.method());
+    r.method = method_to_string(req.method());
     r.path = req.path();
     r.status = status;
     r.duration_us = us.count();
@@ -751,7 +738,7 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
     if (r.trace_id.empty()) r.trace_id = req.header("traceparent");
     app.structured_logger_(r);
   } else {
-    app.logger_(method_name(req.method()), req.path(), status, us.count());
+    app.logger_(method_to_string(req.method()), req.path(), status, us.count());
   }
 }
 

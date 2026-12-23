@@ -249,6 +249,16 @@ add_executable(qbuem_quota_tests quota_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_quota_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_quota_tests COMMAND qbuem_quota_tests)
 
+# ── Templates, settings, tagged entities ───────────────────────────────────────
+add_executable(qbuem_template_config_tests template_config_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_template_config_tests PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json GTest::gtest_main)
+add_test(NAME qbuem_template_config_tests COMMAND qbuem_template_config_tests)
+
+# ── Tracing against its rules, with many threads and strangers ────────────────
+add_executable(qbuem_tracing_rules_tests tracing_rules_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_tracing_rules_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_tracing_rules_tests COMMAND qbuem_tracing_rules_tests)
+
 # ── Tokens, limits per client and the other middlewares, against hostile input ─
 add_executable(qbuem_auth_tests auth_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_auth_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)

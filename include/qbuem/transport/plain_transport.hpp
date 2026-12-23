@@ -37,9 +37,10 @@ namespace qbuem {
  *
  * ### Typical usage pattern
  * @code
- * // Inject the fd obtained from TcpListener::accept() into PlainTransport
+ * // The socket of a connection, no longer owned by anyone else
  * auto transport = std::make_unique<PlainTransport>(client_fd);
- * // Inject into Connection, etc., for use
+ * auto n = co_await transport->read(buffer);
+ * co_await transport->close();
  * @endcode
  *
  * @note The destructor does not close the fd. Close it by calling `close()` explicitly

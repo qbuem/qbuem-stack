@@ -2,273 +2,220 @@
 
 /**
  * @file qbuem/tracing/otlp_exporter.hpp
- * @brief OTLP/HTTP (JSON) span exporter — ships completed spans off-process to an
- *        OpenTelemetry collector. Implements the `SpanExporter` port.
+ * @brief Spans for an OpenTelemetry collector, as OTLP/JSON.
  * @ingroup qbuem_tracing_exporter
  *
- * Two parts:
- *  - `encode_otlp_traces_json()` — a pure function rendering spans as an OTLP/HTTP
- *    `ExportTraceServiceRequest` JSON document (RFC: OTLP/JSON; trace/span IDs as
- *    lowercase hex, timestamps as decimal-string Unix nanos, status 0/1/2).
- *  - `OtlpHttpExporter` — buffers spans and flushes batches on a background
- *    thread via an **injected transport** callback, so the exporter stays
- *    zero-dependency and reactor-agnostic (ports & adapters). Supply a transport
- *    that delivers the JSON body to your collector — e.g. a `fetch()` POST to a
- *    local collector (`http://localhost:4318/v1/traces`) driven by your app's
- *    dispatcher, or a write to a sidecar agent. The encoding is the value here;
- *    the byte delivery is deployment-specific.
- *
- * Off the hot path: `export_span()` only enqueues (a span completes far less often
- * than a packet arrives); the blocking transport runs on a dedicated flush thread
- * so it never stalls a reactor (Pillar 1). The internal mutex/cv mirror
- * `LoggingSpanExporter`/`TraceLogger`, which are likewise cold-path.
+ * `encode_otlp_traces_json()` writes the body of a `POST /v1/traces`. `OtlpHttpExporter`
+ * collects spans and gives such bodies to a function of yours, on a thread of its own.
  *
  * @code
- * auto exp = std::make_shared<qbuem::tracing::OtlpHttpExporter>(
- *     [](std::string_view json) { post_to_collector(json); },          // transport
- *     qbuem::tracing::OtlpHttpExporter::Config{.service_name = "orders"});
- * qbuem::tracing::PipelineTracer::instance().set_exporter(exp);
+ * auto exporter = std::make_shared<OtlpHttpExporter>(
+ *     [](std::string_view json) { post_to_collector(json); }, // may wait, throws if it failed
+ *     OtlpHttpExporter::Config{.service_name = "orders"});
+ * PipelineTracer::global().set_exporter(exporter);
+ * …
+ * exporter->shutdown(); // before the end of the program
  * @endcode
  */
 
+#include <qbuem/core/text.hpp>
+#include <qbuem/core/thread.hpp>
 #include <qbuem/tracing/exporter.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace qbuem::tracing {
 
-namespace detail::otlp {
-
-inline void json_escape_to(std::string& out, std::string_view s) {
-  constexpr std::string_view hex = "0123456789abcdef";
-  for (char c : s) {
-    switch (c) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n";  break;
-      case '\r': out += "\\r";  break;
-      case '\t': out += "\\t";  break;
-      default:
-        if (static_cast<unsigned char>(c) < 0x20) {
-          out += "\\u00";
-          out += hex[(static_cast<unsigned char>(c) >> 4) & 0x0F];
-          out += hex[static_cast<unsigned char>(c) & 0x0F];
-        } else {
-          out += c;
-        }
-    }
-  }
-}
-
-inline uint64_t to_unix_nano(std::chrono::system_clock::time_point tp) {
-  return static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch())
-          .count());
-}
-
-// OTLP status code: 0 UNSET, 1 OK, 2 ERROR.
-inline int status_code(SpanStatus s) {
-  switch (s) {
-    case SpanStatus::Ok:    return 1;
-    case SpanStatus::Error: return 2;
-    default:                return 0;
-  }
-}
-
-} // namespace detail::otlp
-
 /**
- * @brief Render spans as one OTLP/HTTP JSON `ExportTraceServiceRequest`.
+ * @brief Spans as the JSON of an `ExportTraceServiceRequest`.
  *
- * All spans go under a single resource (`service.name`) and instrumentation scope
- * (`qbuem-stack`). `pipeline_name`/`action_name` become `qbuem.pipeline`/
- * `qbuem.action` attributes; an Error status carries its message.
+ * `pipeline_name` and `action_name` become the attributes `qbuem.pipeline` and `qbuem.action`.
+ * Bytes that are not UTF-8 are replaced.
  */
-[[nodiscard]] inline std::string encode_otlp_traces_json(
-    std::span<const SpanData> spans, std::string_view service_name) {
-  using namespace detail::otlp;
+[[nodiscard]] inline std::string encode_otlp_traces_json(std::span<const SpanData> spans, std::string_view service_name) {
   std::string out;
-  out.reserve(256 + spans.size() * 256);
+  out.reserve(256 + spans.size() * 512);
+  const auto text = [&](std::string_view before, std::string_view s) {
+    out += before;
+    out += '"';
+    qbuem::detail::append_json(out, s);
+    out += '"';
+  };
+  const auto time = [&](std::string_view before, std::chrono::system_clock::time_point t) {
+    out += before;
+    out += '"';
+    out += std::to_string(t.time_since_epoch() / std::chrono::nanoseconds(1));
+    out += '"';
+  };
 
-  out += "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\","
-         "\"value\":{\"stringValue\":\"";
-  json_escape_to(out, service_name);
-  out += "\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"qbuem-stack\"},\"spans\":[";
+  text(R"({"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":)", service_name);
+  out += R"(}}]},"scopeSpans":[{"scope":{"name":"qbuem-stack"},"spans":[)";
+  for (const SpanData &s : spans) {
+    if (&s != spans.data()) out += ',';
+    text(R"({"traceId":)", s.trace_id.to_string());
+    text(R"(,"spanId":)", s.span_id.to_string());
+    if (s.parent_span_id.is_valid()) text(R"(,"parentSpanId":)", s.parent_span_id.to_string());
+    text(R"(,"name":)", s.name);
+    out += R"(,"kind":)";
+    out += std::to_string(static_cast<int>(s.kind));
+    time(R"(,"startTimeUnixNano":)", s.start_time);
+    time(R"(,"endTimeUnixNano":)", s.end_time);
 
-  bool first_span = true;
-  for (const auto& s : spans) {
-    if (!first_span) out += ',';
-    first_span = false;
-
-    std::array<char, 33> tb{};
-    std::array<char, 17> sb{};
-    s.trace_id.to_chars(tb.data(), tb.size());
-    s.span_id.to_chars(sb.data(), sb.size());
-
-    out += "{\"traceId\":\"";
-    out += tb.data();
-    out += "\",\"spanId\":\"";
-    out += sb.data();
-    out += "\"";
-    if (s.parent_span_id.is_valid()) {
-      std::array<char, 17> pb{};
-      s.parent_span_id.to_chars(pb.data(), pb.size());
-      out += ",\"parentSpanId\":\"";
-      out += pb.data();
-      out += "\"";
-    }
-    out += ",\"name\":\"";
-    json_escape_to(out, s.name);
-    out += "\",\"kind\":1,\"startTimeUnixNano\":\"";
-    out += std::to_string(to_unix_nano(s.start_time));
-    out += "\",\"endTimeUnixNano\":\"";
-    out += std::to_string(to_unix_nano(s.end_time));
-    out += "\",\"attributes\":[";
-
-    bool first_attr = true;
-    auto emit_attr = [&](std::string_view k, std::string_view v) {
-      if (!first_attr) out += ',';
-      first_attr = false;
-      out += "{\"key\":\"";
-      json_escape_to(out, k);
-      out += "\",\"value\":{\"stringValue\":\"";
-      json_escape_to(out, v);
-      out += "\"}}";
+    out += R"(,"attributes":[)";
+    bool first = true;
+    const auto attribute = [&](std::string_view key, std::string_view value) {
+      text(first ? R"({"key":)" : R"(,{"key":)", key);
+      text(R"(,"value":{"stringValue":)", value);
+      out += "}}";
+      first = false;
     };
-    if (!s.pipeline_name.empty()) emit_attr("qbuem.pipeline", s.pipeline_name);
-    if (!s.action_name.empty())   emit_attr("qbuem.action", s.action_name);
-    for (size_t i = 0; i < s.attribute_count; ++i)
-      emit_attr(s.attributes[i].key, s.attributes[i].value);
-    out += "]";
-
-    out += ",\"status\":{\"code\":";
-    out += std::to_string(status_code(s.status));
-    if (s.status == SpanStatus::Error && !s.error_message.empty()) {
-      out += ",\"message\":\"";
-      json_escape_to(out, s.error_message);
-      out += "\"";
+    if (!s.pipeline_name.empty()) attribute("qbuem.pipeline", s.pipeline_name);
+    if (!s.action_name.empty()) attribute("qbuem.action", s.action_name);
+    for (const auto &a : s.attributes) attribute(a.key, a.value);
+    out += ']';
+    if (s.dropped_attributes != 0) {
+      out += R"(,"droppedAttributesCount":)";
+      out += std::to_string(s.dropped_attributes);
     }
+
+    out += R"(,"status":{"code":)";
+    out += s.status == SpanStatus::Ok ? '1' : s.status == SpanStatus::Error ? '2' : '0';
+    if (s.status == SpanStatus::Error && !s.error_message.empty()) text(R"(,"message":)", s.error_message);
     out += "}}";
   }
-
-  out += "]}]}]}"; // close spans, scopeSpan, scopeSpans, resourceSpan, resourceSpans, root
+  out += "]}]}]}";
   return out;
 }
 
 /**
- * @brief OTLP/HTTP span exporter with a background flush thread + injected transport.
+ * @brief Collects spans and sends them in batches on a thread of its own.
  *
- * Thread-safe: `export_span()` may be called concurrently; transport calls are
- * serialized. `flush()` drains and sends synchronously on the caller; the worker
- * thread also flushes every `flush_interval`. `shutdown()` (also run by the
- * destructor) stops the worker and performs a final flush.
+ * Ending a span takes a mutex for as long as it takes to move the span into a list. If a batch
+ * cannot be sent, it is tried again with the next one, until there is no room: then new spans are
+ * dropped and counted.
  */
 class OtlpHttpExporter final : public SpanExporter {
 public:
-  /** @brief Delivers a finished OTLP/JSON body to the collector. */
+  /** @brief Brings a body to the collector. May wait. Throws if it failed. Called by one thread at a time. */
   using Transport = std::function<void(std::string_view json_body)>;
 
   struct Config {
-    std::string               service_name   = "qbuem-service";
-    std::chrono::milliseconds flush_interval = std::chrono::milliseconds{1000};
-    size_t                    max_queue      = 4096; ///< Bound; spans beyond are dropped.
-    size_t                    max_batch      = 512;  ///< Spans per OTLP request.
+    std::string service_name = "qbuem-service";
+    std::chrono::milliseconds flush_interval = std::chrono::milliseconds{1000}; ///< Longest wait of a span.
+    size_t max_queue = 4096;                                                    ///< Spans that can wait.
+    size_t max_batch = 512; ///< Spans per body. So many that wait are sent at once.
   };
 
-  explicit OtlpHttpExporter(Transport transport)
-      : OtlpHttpExporter(std::move(transport), Config{}) {}
-
-  OtlpHttpExporter(Transport transport, Config cfg)
-      : transport_(std::move(transport)), cfg_(std::move(cfg)) {
-    worker_ = std::jthread([this] { run_(); });
+  explicit OtlpHttpExporter(Transport transport) : OtlpHttpExporter(std::move(transport), Config{}) {}
+  OtlpHttpExporter(Transport transport, Config cfg) : transport_(std::move(transport)), cfg_(std::move(cfg)) {
+    cfg_.max_batch = std::max<size_t>(cfg_.max_batch, 1);
+    worker_ = Thread([this] { run(); });
   }
-
   ~OtlpHttpExporter() override { shutdown(); }
+  OtlpHttpExporter(const OtlpHttpExporter &) = delete;
+  OtlpHttpExporter &operator=(const OtlpHttpExporter &) = delete;
 
-  OtlpHttpExporter(const OtlpHttpExporter&) = delete;
-  OtlpHttpExporter& operator=(const OtlpHttpExporter&) = delete;
+  void export_span(const SpanData &span) override { take_span(SpanData(span)); }
 
-  /** @brief Enqueue a completed span (drops if the queue is full). */
-  void export_span(const SpanData& span) override {
-    std::lock_guard lk(mtx_);
-    if (queue_.size() < cfg_.max_queue) queue_.push_back(span);
-    else dropped_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  /** @brief Drain the queue and send it now (synchronous, on the caller). */
-  void flush() override { send_(drain_()); }
-
-  /** @brief Stop the worker and perform a final flush. Idempotent. */
-  void shutdown() override {
-    bool was;
+  void take_span(SpanData &&span) override {
+    bool enough = false;
     {
-      // Set the stop flag UNDER the mutex so the notify cannot be lost in the
-      // window where the worker has checked the predicate but not yet entered
-      // cv_.wait_for() — otherwise the worker could sleep the full flush_interval
-      // and join() would hang (caught by CI ASan as a timeout).
-      std::lock_guard lk(mtx_);
-      was = stop_.exchange(true);
+      const std::scoped_lock lock(mutex_);
+      if (stop_ || queue_.size() >= cfg_.max_queue) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      queue_.push_back(std::move(span));
+      enough = queue_.size() == cfg_.max_batch;
     }
-    cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
-    if (!was) flush(); // final drain once
+    if (enough) wake_.notify_one();
   }
 
-  /** @brief Number of spans dropped because the queue was full. */
-  [[nodiscard]] uint64_t dropped() const noexcept {
-    return dropped_.load(std::memory_order_relaxed);
+  /** @brief Send all that waits, on this thread. What cannot be sent waits for the next time. */
+  void flush() override {
+    const std::scoped_lock sending(sending_);
+    std::vector<SpanData> spans;
+    {
+      const std::scoped_lock lock(mutex_);
+      spans.swap(queue_);
+    }
+    size_t sent = 0;
+    try {
+      while (sent < spans.size() && transport_) {
+        const size_t n = std::min(cfg_.max_batch, spans.size() - sent);
+        transport_(encode_otlp_traces_json(std::span(spans).subspan(sent, n), cfg_.service_name));
+        sent += n;
+      }
+    } catch (...) {
+      failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (sent == spans.size()) return;
+    // Back to the front, as many as there is room for.
+    const std::scoped_lock lock(mutex_);
+    const size_t room = cfg_.max_queue - std::min(cfg_.max_queue, queue_.size());
+    const size_t back = stop_ ? 0 : std::min(room, spans.size() - sent);
+    dropped_.fetch_add(spans.size() - sent - back, std::memory_order_relaxed);
+    const auto from = spans.begin() + static_cast<std::ptrdiff_t>(sent);
+    queue_.insert(queue_.begin(), std::make_move_iterator(from),
+                  std::make_move_iterator(from + static_cast<std::ptrdiff_t>(back)));
   }
+
+  /** @brief Stop the thread and try once more to send what waits. Later spans are dropped. */
+  void shutdown() override {
+    const std::scoped_lock once(shutting_down_);
+    if (!worker_.joinable()) return;
+    {
+      const std::scoped_lock lock(mutex_);
+      stop_ = true;
+    }
+    wake_.notify_one();
+    worker_.join();
+    flush();
+  }
+
+  /** @brief Spans that were lost. */
+  [[nodiscard]] uint64_t dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+  /** @brief How often the transport threw. */
+  [[nodiscard]] uint64_t failures() const noexcept { return failures_.load(std::memory_order_relaxed); }
 
 private:
-  void run_() {
-    while (!stop_.load()) {
-      {
-        std::unique_lock lk(mtx_);
-        cv_.wait_for(lk, cfg_.flush_interval, [this] { return stop_.load(); });
-      }
+  void run() {
+    std::unique_lock lock(mutex_);
+    while (!stop_) {
+      const uint64_t before = failures_.load(std::memory_order_relaxed);
+      lock.unlock();
       flush();
+      lock.lock();
+      // After a failure the full time, however much waits.
+      const bool failed = failures_.load(std::memory_order_relaxed) != before;
+      wake_.wait_for(lock, cfg_.flush_interval, [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
     }
   }
 
-  std::vector<SpanData> drain_() {
-    std::lock_guard lk(mtx_);
-    std::vector<SpanData> batch;
-    batch.swap(queue_);
-    return batch;
-  }
-
-  void send_(const std::vector<SpanData>& batch) {
-    if (batch.empty() || !transport_) return;
-    std::lock_guard lk(send_mtx_); // serialize transport calls
-    const size_t step = cfg_.max_batch > 0 ? cfg_.max_batch : batch.size();
-    for (size_t i = 0; i < batch.size(); i += step) {
-      const size_t n = std::min(step, batch.size() - i);
-      transport_(encode_otlp_traces_json(
-          std::span<const SpanData>(batch.data() + i, n), cfg_.service_name));
-    }
-  }
-
-  Transport                 transport_;
-  Config                    cfg_;
-  std::mutex                mtx_;       // guards queue_
-  std::condition_variable   cv_;
-  std::vector<SpanData>     queue_;
-  std::mutex                send_mtx_;  // serializes transport_ calls
-  std::atomic<bool>         stop_{false};
-  std::atomic<uint64_t>     dropped_{0};
-  std::jthread              worker_;
+  Transport transport_;
+  Config cfg_;
+  std::mutex mutex_; ///< For `queue_` and `stop_`.
+  std::condition_variable wake_;
+  std::vector<SpanData> queue_;
+  bool stop_ = false;
+  std::mutex sending_; ///< One caller of the transport at a time.
+  std::mutex shutting_down_;
+  std::atomic<uint64_t> dropped_{0};
+  std::atomic<uint64_t> failures_{0};
+  Thread worker_;
 };
 
 } // namespace qbuem::tracing

@@ -97,6 +97,21 @@ inline Method string_to_method(std::string_view m) {
   return Method::Unknown;
 }
 
+/** @brief "GET" for `Method::Get`, "UNKNOWN" for `Method::Unknown`. */
+[[nodiscard]] inline std::string_view method_to_string(Method m) noexcept {
+  switch (m) {
+  case Method::Get: return "GET";
+  case Method::Post: return "POST";
+  case Method::Put: return "PUT";
+  case Method::Delete: return "DELETE";
+  case Method::Patch: return "PATCH";
+  case Method::Options: return "OPTIONS";
+  case Method::Head: return "HEAD";
+  case Method::Unknown: break;
+  }
+  return "UNKNOWN";
+}
+
 /** @brief Where a request gets its body from while it is still arriving. */
 class RequestStream {
 public:

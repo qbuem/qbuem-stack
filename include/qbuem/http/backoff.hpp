@@ -28,14 +28,16 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random_pool.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <coroutine>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <random>
 #include <thread>   // std::this_thread::sleep_for (off-reactor fallback)
 
 namespace qbuem::backoff {
@@ -56,7 +58,7 @@ namespace detail {
     const int shift = std::max(attempt, 0);
     if (base.count() <= 0) return std::chrono::milliseconds{0};
     if (shift >= 62 || base.count() > (cap.count() >> shift)) return cap;
-    return std::min(base * (1LL << shift), cap);
+    return std::min(std::chrono::milliseconds{base.count() * (int64_t{1} << shift)}, cap);
 }
 } // namespace detail
 
@@ -82,7 +84,7 @@ namespace detail {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
         const long long times = static_cast<long long>(std::max(attempt, 0)) + 1;
         if (base.count() > 0 && times > cap.count() / base.count()) return cap;
-        return std::min(base * times, cap);
+        return std::min(std::chrono::milliseconds{base.count() * times}, cap);
     };
 }
 
@@ -118,35 +120,29 @@ namespace detail {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
         const long long ceil = detail::doubled(base, attempt, cap).count();
         if (ceil <= 0) return std::chrono::milliseconds{0};
-        thread_local std::mt19937_64 rng{std::random_device{}()};
-        std::uniform_int_distribution<long long> dist{0, ceil};
-        return std::chrono::milliseconds{dist(rng)};
+        return std::chrono::milliseconds{crypto::pooled_random_up_to(static_cast<uint64_t>(ceil))};
     };
 }
 
 /**
- * @brief Decorrelated Jitter — delay = random(base, prev_delay * 3), capped at cap.
+ * @brief Decorrelated jitter: a random time between `base` and three times the last one, at most `cap`.
  *
- * An alternative to full jitter with slightly higher average delays but better
- * decorrelation across concurrent clients.
- *
- * @param base  Minimum delay.
- * @param cap   Maximum delay (default: 30 s).
+ * It remembers the last time, and starts again at attempt 0. So every loop that retries needs one
+ * of its own; copies share the memory. Sharing it is safe but mixes the times.
  */
 [[nodiscard]] inline BackoffFn decorrelated(
     std::chrono::milliseconds base = 500ms,
     std::chrono::milliseconds cap  = 30s)
 {
-    // prev_delay is captured in a shared_ptr so the returned lambda is copyable.
-    auto prev = std::make_shared<long long>(base.count());
-    return [base, cap, prev](int) -> std::chrono::milliseconds {
-        thread_local std::mt19937_64 rng{std::random_device{}()};
-        const long long lo   = base.count();
-        const long long hi   = std::min<long long>(*prev * 3, cap.count());
-        const long long hi2  = std::max(lo, hi); // guard lo > hi if cap < base
-        std::uniform_int_distribution<long long> dist{lo, hi2};
-        *prev = dist(rng);
-        return std::chrono::milliseconds{*prev};
+    const long long low = std::clamp<long long>(base.count(), 0, std::max<long long>(cap.count(), 0));
+    const long long high = std::max(low, static_cast<long long>(cap.count()));
+    auto last = std::make_shared<std::atomic<long long>>(low);
+    return [low, high, last](int attempt) -> std::chrono::milliseconds {
+        const long long before = attempt <= 0 ? low : last->load(std::memory_order_relaxed);
+        const long long top = before > high / 3 ? high : std::max(low, before * 3);
+        const long long now = low + static_cast<long long>(crypto::pooled_random_up_to(static_cast<uint64_t>(top - low)));
+        last->store(now, std::memory_order_relaxed);
+        return std::chrono::milliseconds{now};
     };
 }
 

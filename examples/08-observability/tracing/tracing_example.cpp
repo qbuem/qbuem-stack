@@ -27,7 +27,7 @@ public:
             s.status == SpanStatus::Ok ? "OK"
             : s.status == SpanStatus::Error ? "ERR" : "Unset",
             dur.count());
-        for (size_t i = 0; i < s.attribute_count; ++i) {
+        for (size_t i = 0; i < s.attributes.size(); ++i) {
             std::println("        {}={}", s.attributes[i].key, s.attributes[i].value);
         }
     }

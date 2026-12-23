@@ -37,7 +37,7 @@ option(QBUEM_BUILD_BENCH    "Build the benchmarks"      ${QBUEM_TOP_LEVEL})
 option(QBUEM_INSTALL        "Generate install rules"    ${QBUEM_TOP_LEVEL})
 option(QBUEM_WERROR         "Treat warnings as errors"  OFF)
 option(QBUEM_IOURING        "Linux: add the io_uring reactor if liburing is there" ON)
-set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json git tag (for examples only)")
+set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests and examples only")
 
 option(QBUEM_ENABLE_LTO "Link-time optimization of the libraries" OFF)
 if(QBUEM_ENABLE_LTO)
@@ -245,7 +245,7 @@ qbuem_module(channel        DEPS reactor context)
 qbuem_module(pipeline       DEPS channel)
 qbuem_module(pipeline-graph DEPS pipeline)
 qbuem_module(resilience     DEPS pipeline)
-qbuem_module(tracing        DEPS context crypto)
+qbuem_module(tracing        DEPS channel crypto)
 qbuem_module(metrics        DEPS pipeline)
 
 # HTTP: parser, router, request and response, HPACK, the HTTP/2 protocol
@@ -290,6 +290,17 @@ if(QBUEM_INSTALL)
 endif()
 
 # ── Tests, benchmarks, examples ──────────────────────────────────────────────
+if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES) AND NOT TARGET qbuem_json::qbuem_json)
+    # Only its headers: its own CMakeLists.txt would add itself to our installation.
+    FetchContent_Declare(qbuem_json
+        GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git
+        GIT_TAG        ${QBUEM_JSON_TAG}
+        SOURCE_SUBDIR  include/headers-only)
+    FetchContent_MakeAvailable(qbuem_json)
+    add_library(qbuem_json::qbuem_json INTERFACE IMPORTED GLOBAL)
+    target_include_directories(qbuem_json::qbuem_json INTERFACE ${qbuem_json_SOURCE_DIR}/include)
+endif()
+
 if(QBUEM_BUILD_TESTS)
     enable_testing()
     FetchContent_Declare(googletest

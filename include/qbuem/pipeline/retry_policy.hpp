@@ -20,13 +20,13 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
-#include <random>
 #include <stop_token>
 #include <system_error>
 
@@ -138,8 +138,7 @@ private:
         if (cfg_.strategy != BackoffStrategy::Fixed)
             for (size_t i = 1; i < failed && ms < limit; ++i) ms = ms > limit / 2 ? limit : ms * 2;
         if (cfg_.strategy == BackoffStrategy::Jitter) {
-            thread_local std::minstd_rand rng{std::random_device{}()};
-            ms = std::min(ms + std::uniform_int_distribution<int64_t>(0, ms / 10)(rng), limit);
+            ms = std::min(ms + static_cast<int64_t>(crypto::pooled_random_up_to(static_cast<uint64_t>(ms / 10))), limit);
         }
         return std::chrono::milliseconds{ms};
     }

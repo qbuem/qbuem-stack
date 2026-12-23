@@ -2,13 +2,13 @@
 
 /**
  * @file qbuem/core/transport.hpp
- * @brief TLS layer injection point — ITransport abstract interface
+ * @brief ITransport — one interface for streams with and without TLS
  * @defgroup qbuem_transport Transport
  * @ingroup qbuem_core
  *
- * qbuem-stack does not implement TLS directly.
- * Implementations such as OpenSSL, mbedTLS, or BoringSSL implement this
- * interface at the service layer and inject it into `Connection`.
+ * For protocols of your own that should run over plain TCP and over TLS. qbuem-stack has no
+ * TLS: implement this with OpenSSL, BoringSSL or mbedTLS. The servers and `fetch()`
+ * do not use it; put a proxy that ends TLS in front of servers.
  * @{
  */
 
@@ -29,9 +29,10 @@ namespace qbuem {
  * Reactor thread without blocking.
  *
  * ### Lifetime Rules
- * - `read()`/`write()` must not be called after `close()`.
- * - The destructor is not required to guarantee `close()` — explicit calls
- *   are recommended.
+ * - One `read()` and one `write()` may wait at the same time, not two of a kind.
+ * - No operation may wait during `close()` or when the transport is destroyed, none may start
+ *   afterwards.
+ * - Destroying need not close: see the implementation.
  *
  * ### Implementation Guide
  * - `read()`:  On EAGAIN/EWOULDBLOCK register a read event with the Reactor and co_await.
@@ -52,7 +53,7 @@ public:
   virtual Task<Result<size_t>> read(std::span<std::byte> buf) = 0;
 
   /**
-   * @brief Transmit all data in `buf`.
+   * @brief Transmit data from `buf`: at least one byte, not necessarily all.
    *
    * @param buf Send buffer. Returns 0 immediately if empty.
    * @returns Number of bytes sent.

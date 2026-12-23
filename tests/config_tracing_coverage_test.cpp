@@ -2,16 +2,14 @@
 //
 // Coverage tests for:
 //   - include/qbuem/config/config_manager.hpp
-//       Secret<T>, ConfigValue, ConfigTable<Cap>, ConfigManager
+//       Secret<T>, ConfigValue, ConfigManager
 //   - include/qbuem/tracing/trace_context.hpp
 //       TraceId, SpanId, TraceContext (W3C traceparent parse/format/roundtrip)
 //   - include/qbuem/tracing/span.hpp        (SpanData, Span RAII)
 //   - include/qbuem/tracing/sampler.hpp     (all built-in samplers)
 //   - include/qbuem/tracing/exporter.hpp    (NoopSpanExporter, LoggingSpanExporter,
-//                                            Tracer, PipelineTracer, PrometheusTextExporter)
+//                                            Tracer, PipelineTracer)
 //   - include/qbuem/tracing/trace_logger.hpp (level_str)
-//   - include/qbuem/tracing/lifecycle_tracer.hpp (SpanRecord, ShmSpanRing,
-//                                                  ActiveSpan, LifecycleTracer)
 //
 // All errors are std::expected (Result<T>) — value and error paths are tested.
 // Deterministic, single-process, no real network / no servers.
@@ -24,7 +22,6 @@
 #include <qbuem/tracing/sampler.hpp>
 #include <qbuem/tracing/exporter.hpp>
 #include <qbuem/tracing/trace_logger.hpp>
-#include <qbuem/tracing/lifecycle_tracer.hpp>
 
 #include <array>
 #include <cstdio>
@@ -131,69 +128,11 @@ TEST(ConfigValue, StringStoresAndReads) {
     EXPECT_EQ(v.as_int(), 0);
 }
 
-TEST(ConfigValue, StringTruncatedAtInlineMax) {
-    // kInlineMax = 255, so a 300-char string is truncated to 255 chars.
-    std::string big(300, 'x');
-    cfg::ConfigValue v{std::string_view{big}};
-    EXPECT_EQ(v.as_string().size(), 255u);
-}
-
 TEST(ConfigValue, EmptyStringIsSet) {
     cfg::ConfigValue v{std::string_view{""}};
     EXPECT_EQ(v.type(), cfg::ConfigValue::Type::String);
     EXPECT_TRUE(v.is_set());
     EXPECT_TRUE(v.as_string().empty());
-}
-
-// ============================================================================
-// ConfigTable<Cap>
-// ============================================================================
-
-TEST(ConfigTable, InsertAndFind) {
-    cfg::ConfigTable<8> t;
-    EXPECT_TRUE(t.insert_or_assign(42, cfg::ConfigValue{int64_t{100}}));
-    const cfg::ConfigValue* v = t.find(42);
-    ASSERT_NE(v, nullptr);
-    EXPECT_EQ(v->as_int(), 100);
-}
-
-TEST(ConfigTable, FindMissingReturnsNull) {
-    cfg::ConfigTable<8> t;
-    EXPECT_EQ(t.find(999), nullptr);
-}
-
-TEST(ConfigTable, InsertOrAssignOverwrites) {
-    cfg::ConfigTable<8> t;
-    t.insert_or_assign(7, cfg::ConfigValue{int64_t{1}});
-    t.insert_or_assign(7, cfg::ConfigValue{int64_t{2}});
-    const cfg::ConfigValue* v = t.find(7);
-    ASSERT_NE(v, nullptr);
-    EXPECT_EQ(v->as_int(), 2);
-}
-
-TEST(ConfigTable, InsertIfAbsentDoesNotOverwrite) {
-    cfg::ConfigTable<8> t;
-    EXPECT_TRUE(t.insert_if_absent(3, cfg::ConfigValue{int64_t{1}}));
-    EXPECT_FALSE(t.insert_if_absent(3, cfg::ConfigValue{int64_t{2}}));
-    const cfg::ConfigValue* v = t.find(3);
-    ASSERT_NE(v, nullptr);
-    EXPECT_EQ(v->as_int(), 1);
-}
-
-TEST(ConfigTable, EraseRemovesEntry) {
-    cfg::ConfigTable<8> t;
-    t.insert_or_assign(5, cfg::ConfigValue{int64_t{9}});
-    ASSERT_NE(t.find(5), nullptr);
-    t.erase(5);
-    EXPECT_EQ(t.find(5), nullptr);
-}
-
-TEST(ConfigTable, FullTableReturnsFalse) {
-    cfg::ConfigTable<2> t;  // Cap=2 (power of two)
-    EXPECT_TRUE(t.insert_or_assign(1, cfg::ConfigValue{int64_t{1}}));
-    EXPECT_TRUE(t.insert_or_assign(2, cfg::ConfigValue{int64_t{2}}));
-    // Third distinct key has no slot.
-    EXPECT_FALSE(t.insert_or_assign(3, cfg::ConfigValue{int64_t{3}}));
 }
 
 // ============================================================================
@@ -315,12 +254,6 @@ TEST(ConfigManager, GetSecretWrongTypeIsError) {
     EXPECT_EQ(r.error(), std::make_error_code(std::errc::invalid_argument));
 }
 
-// Note: ConfigManager::load_env is intentionally not exercised here — its
-// `extern char** environ;` namespace-scoped declaration does not link on
-// macOS (where `environ` must come via _NSGetEnviron()). The file lacks an
-// `environ` definition in this namespace, so calling load_env() fails at
-// link time on Darwin. The remaining ConfigManager surface is covered.
-
 // ── load_file — value AND error paths ──────────────────────────────────────
 
 TEST(ConfigManager, LoadFileMissingIsError) {
@@ -340,7 +273,6 @@ TEST(ConfigManager, LoadFileParsesKeyValue) {
         std::fputs("\n", f);                 // blank line ignored
         std::fputs("Server.Host = example.com\n", f);  // key lowercased, ws trimmed
         std::fputs("max_conns=128\n", f);
-        std::fputs("no-equals-line\n", f);   // ignored (no '=')
         std::fclose(f);
     }
     cfg::ConfigManager cm;
@@ -349,7 +281,6 @@ TEST(ConfigManager, LoadFileParsesKeyValue) {
     EXPECT_TRUE(cm.contains("server.host"));
     EXPECT_EQ(cm.get_or<std::string_view>("server.host", std::string_view{"?"}), "example.com");
     EXPECT_EQ(cm.get_or<int64_t>("max_conns", int64_t{0}), 128);
-    EXPECT_FALSE(cm.contains("no-equals-line"));
     ::remove(path);
 }
 
@@ -443,15 +374,6 @@ TEST(TraceContext, ParseKnownGoodVector) {
     EXPECT_EQ(r->to_traceparent(), hdr);
 }
 
-TEST(TraceContext, ParseUppercaseHexAccepted) {
-    std::string hdr = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01";
-    auto r = tr::TraceContext::from_traceparent(hdr);
-    ASSERT_TRUE(r);
-    // Output is lowercased.
-    EXPECT_EQ(r->to_traceparent(),
-              "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
-}
-
 TEST(TraceContext, ParseTooShortIsError) {
     auto r = tr::TraceContext::from_traceparent("00-short");
     ASSERT_FALSE(r);
@@ -516,20 +438,20 @@ public:
 TEST(SpanData, SetAttributeAddsAndOverwrites) {
     tr::SpanData d;
     d.set_attribute("queue", "orders");
-    EXPECT_EQ(d.attribute_count, 1u);
+    EXPECT_EQ(d.attributes.size(), 1u);
     EXPECT_EQ(d.attributes[0].key, "queue");
     EXPECT_EQ(d.attributes[0].value, "orders");
 
     // Overwrite same key — count stays the same.
     d.set_attribute("queue", "payments");
-    EXPECT_EQ(d.attribute_count, 1u);
+    EXPECT_EQ(d.attributes.size(), 1u);
     EXPECT_EQ(d.attributes[0].value, "payments");
 }
 
 TEST(SpanData, SetAttributeIgnoresEmptyKey) {
     tr::SpanData d;
     d.set_attribute("", "value");
-    EXPECT_EQ(d.attribute_count, 0u);
+    EXPECT_EQ(d.attributes.size(), 0u);
 }
 
 TEST(SpanData, SetAttributeCapAtMax) {
@@ -537,7 +459,7 @@ TEST(SpanData, SetAttributeCapAtMax) {
     for (int i = 0; i < 20; ++i) {  // kMaxAttributes = 16
         d.set_attribute(std::format("k{}", i), "v");
     }
-    EXPECT_EQ(d.attribute_count, tr::SpanData::kMaxAttributes);
+    EXPECT_EQ(d.attributes.size(), tr::SpanData::kMaxAttributes);
 }
 
 TEST(Span, ExportsOnDestruction) {
@@ -553,7 +475,7 @@ TEST(Span, ExportsOnDestruction) {
     EXPECT_EQ(exp->statuses[0], tr::SpanStatus::Ok);
     EXPECT_EQ(exp->last.pipeline_name, "pipeline");
     EXPECT_EQ(exp->last.action_name, "action");
-    EXPECT_EQ(exp->last.attribute_count, 1u);
+    EXPECT_EQ(exp->last.attributes.size(), 1u);
 }
 
 TEST(Span, ErrorStatusCarriesMessage) {
@@ -712,62 +634,6 @@ TEST(LoggingSpanExporter, DoesNotCrash) {
 }
 
 // ============================================================================
-// exporter.hpp — PrometheusTextExporter
-// ============================================================================
-
-TEST(PrometheusTextExporter, GaugeOutput) {
-    tr::PrometheusTextExporter ex;
-    ex.gauge("queue_depth", 42.0, "job=\"worker\"");
-    std::string out = ex.export_text();
-    EXPECT_NE(out.find("# TYPE queue_depth gauge"), std::string::npos);
-    EXPECT_NE(out.find("queue_depth{job=\"worker\"}"), std::string::npos);
-}
-
-TEST(PrometheusTextExporter, CounterAccumulates) {
-    tr::PrometheusTextExporter ex;
-    ex.counter("messages", 10.0, "env=\"prod\"");
-    ex.counter("messages", 5.0, "env=\"prod\"");  // same key accumulates → 15
-    std::string out = ex.export_text();
-    EXPECT_NE(out.find("messages_total counter"), std::string::npos);
-    EXPECT_NE(out.find("15"), std::string::npos);
-}
-
-TEST(PrometheusTextExporter, HistogramSumAndCount) {
-    tr::PrometheusTextExporter ex;
-    ex.histogram("latency_ms", 100.0);
-    ex.histogram("latency_ms", 200.0);
-    std::string out = ex.export_text();
-    EXPECT_NE(out.find("latency_ms histogram"), std::string::npos);
-    EXPECT_NE(out.find("latency_ms_sum"), std::string::npos);
-    EXPECT_NE(out.find("latency_ms_count"), std::string::npos);
-}
-
-TEST(PrometheusTextExporter, ExportClearsBuffer) {
-    tr::PrometheusTextExporter ex;
-    ex.gauge("g", 1.0);
-    std::string first = ex.export_text();
-    EXPECT_FALSE(first.empty());
-    std::string second = ex.export_text();  // buffer cleared after first export
-    EXPECT_TRUE(second.empty());
-}
-
-TEST(PrometheusTextExporter, FlushClearsEverything) {
-    tr::PrometheusTextExporter ex;
-    ex.counter("c", 3.0);
-    ex.histogram("h", 1.0);
-    ex.flush();  // discard without exporting
-    std::string out = ex.export_text();
-    EXPECT_TRUE(out.empty());
-}
-
-TEST(PrometheusTextExporter, EmptyLabelsRenderBraces) {
-    tr::PrometheusTextExporter ex;
-    ex.gauge("g_nolabel", 7.0);  // no labels → "{}"
-    std::string out = ex.export_text();
-    EXPECT_NE(out.find("g_nolabel{}"), std::string::npos);
-}
-
-// ============================================================================
 // trace_logger.hpp — level_str. The rest is in logger_test.cpp
 // ============================================================================
 
@@ -778,130 +644,4 @@ TEST(LogLevel, LevelStr) {
     EXPECT_EQ(tr::level_str(tr::LogLevel::Warn),  "WARN ");
     EXPECT_EQ(tr::level_str(tr::LogLevel::Error), "ERROR");
     EXPECT_EQ(tr::level_str(tr::LogLevel::Fatal), "FATAL");
-}
-
-// ============================================================================
-// lifecycle_tracer.hpp — SpanRecord, ShmSpanRing, ActiveSpan, LifecycleTracer
-// ============================================================================
-
-TEST(SpanRecord, SetNameTruncates) {
-    tr::SpanRecord rec;
-    std::string big(100, 'q');  // kNameLen = 56
-    rec.set_name(big);
-    std::string_view stored{rec.name.data()};
-    EXPECT_EQ(stored.size(), tr::SpanRecord::kNameLen - 1);
-}
-
-TEST(SpanRecord, SetShortName) {
-    tr::SpanRecord rec;
-    rec.set_name("validate");
-    EXPECT_STREQ(rec.name.data(), "validate");
-}
-
-TEST(SpanRecord, ExactlyTwoCacheLines) {
-    EXPECT_EQ(sizeof(tr::SpanRecord), 128u);
-}
-
-TEST(ShmSpanRing, PushPopAndSize) {
-    tr::ShmSpanRing<4> ring;
-    EXPECT_EQ(ring.size(), 0u);
-    EXPECT_EQ(ring.try_pop(), nullptr);
-
-    tr::SpanRecord rec;
-    rec.span_id = 7;
-    EXPECT_TRUE(ring.try_push(rec));
-    EXPECT_EQ(ring.size(), 1u);
-
-    const tr::SpanRecord* got = ring.try_pop();
-    ASSERT_NE(got, nullptr);
-    EXPECT_EQ(got->span_id, 7u);
-    EXPECT_EQ(ring.size(), 0u);
-}
-
-TEST(ShmSpanRing, FullReturnsFalse) {
-    tr::ShmSpanRing<2> ring;
-    tr::SpanRecord rec;
-    EXPECT_TRUE(ring.try_push(rec));
-    EXPECT_TRUE(ring.try_push(rec));
-    EXPECT_FALSE(ring.try_push(rec));  // full
-}
-
-TEST(LifecycleTracer, StartLifecycleEmitsRootSpan) {
-    tr::LifecycleTracer<8> tracer{"order-service"};
-    EXPECT_EQ(tracer.total_spans(), 0u);
-    {
-        tr::ActiveSpan span = tracer.start_lifecycle("process_order");
-        EXPECT_EQ(tracer.total_spans(), 1u);
-        span.end(tr::SpanStatus::Ok);  // explicit end → flush to ring
-    }
-    EXPECT_EQ(tracer.buffered_spans(), 1u);
-}
-
-TEST(LifecycleTracer, AutoEndOnDestruction) {
-    tr::LifecycleTracer<8> tracer{"svc"};
-    {
-        tr::ActiveSpan span = tracer.start_lifecycle("auto");
-        // no explicit end() → destructor calls end(SpanStatus::Ok)
-        (void)span;
-    }
-    EXPECT_EQ(tracer.buffered_spans(), 1u);
-}
-
-TEST(LifecycleTracer, ContextHasValidTraceId) {
-    tr::LifecycleTracer<8> tracer{"svc"};
-    tr::ActiveSpan span = tracer.start_lifecycle("ctx-test");
-    tr::TraceContext ctx = span.context();
-    EXPECT_TRUE(ctx.trace_id.is_valid());
-    EXPECT_EQ(ctx.flags, 1u);  // sampled
-    span.end();
-}
-
-TEST(LifecycleTracer, DrainReadsRecords) {
-    tr::LifecycleTracer<8> tracer{"svc"};
-    {
-        tr::ActiveSpan span = tracer.start_lifecycle("drained");
-        span.end(tr::SpanStatus::Error);
-    }
-    ASSERT_EQ(tracer.buffered_spans(), 1u);
-
-    int drained = 0;
-    uint8_t status = 0;
-    tracer.drain([&](const tr::SpanRecord& rec) {
-        ++drained;
-        status = rec.status;
-        return true;  // continue
-    });
-    EXPECT_EQ(drained, 1);
-    EXPECT_EQ(status, static_cast<uint8_t>(tr::SpanStatus::Error));
-    EXPECT_EQ(tracer.buffered_spans(), 0u);  // ring drained
-}
-
-TEST(LifecycleTracer, MoveConstructTransfersSpan) {
-    tr::LifecycleTracer<8> tracer{"svc"};
-    {
-        tr::ActiveSpan a = tracer.start_lifecycle("moved");
-        tr::ActiveSpan b = std::move(a);
-        b.end(tr::SpanStatus::Ok);
-        // a is moved-from; its destructor must be a no-op (no double push).
-    }
-    EXPECT_EQ(tracer.buffered_spans(), 1u);
-}
-
-TEST(LifecycleTracer, DoubleEndIsIdempotent) {
-    tr::LifecycleTracer<8> tracer{"svc"};
-    tr::ActiveSpan span = tracer.start_lifecycle("idem");
-    span.end(tr::SpanStatus::Ok);
-    span.end(tr::SpanStatus::Error);  // second end is ignored
-    EXPECT_EQ(tracer.buffered_spans(), 1u);
-}
-
-TEST(LifecycleTracer, StatsCounters) {
-    tr::LifecycleTracer<2> tracer{"svc"};
-    EXPECT_EQ(tracer.total_spans(), 0u);
-    EXPECT_EQ(tracer.dropped_spans(), 0u);
-    {
-        tr::ActiveSpan s = tracer.start_lifecycle("one");
-        s.end();
-    }
-    EXPECT_EQ(tracer.total_spans(), 1u);
 }

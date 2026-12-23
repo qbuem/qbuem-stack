@@ -262,64 +262,41 @@ add_executable(open_world_example
 target_link_libraries(open_world_example PRIVATE qbuem-stack::qbuem)
 
 # ── qbuem-json dependent examples ────────────────────────────────────────────
-# Fetches qbuem-json via FetchContent; skipped if unavailable or no network.
+# 12 SaaS/Game — extensible Entity framework (qbuem/entity, on qbuem-json)
+add_executable(entity_example
+    12-saas/entity/entity_example.cpp)
+target_link_libraries(entity_example
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
-FetchContent_Declare(qbuem_json
-    GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git
-    GIT_TAG        ${QBUEM_JSON_TAG}
-)
-FetchContent_GetProperties(qbuem_json)
-if(NOT qbuem_json_POPULATED)
-    message(STATUS "Fetching qbuem-json (tag: ${QBUEM_JSON_TAG})")
-    set(QBUEM_JSON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(QBUEM_JSON_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-    FetchContent_MakeAvailable(qbuem_json)
-endif()
+# 09 Database — Connection pool + session store
+add_executable(db_session_example
+    09-database/db_session/db_session_example.cpp)
+target_link_libraries(db_session_example
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
-if(TARGET qbuem_json::qbuem_json)
-    # 12 SaaS/Game — extensible Entity framework (qbuem/entity, on qbuem-json)
-    add_executable(entity_example
-        12-saas/entity/entity_example.cpp)
-    target_link_libraries(entity_example
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
+# 09 Database — Coroutine JSON request/response
+add_executable(coro_json
+    09-database/coro_json/coro_json.cpp)
+target_link_libraries(coro_json
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
-    # 09 Database — Connection pool + session store
-    add_executable(db_session_example
-        09-database/db_session/db_session_example.cpp)
-    target_link_libraries(db_session_example
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
+# 11 Advanced — HTTP middleware: CORS, RateLimit, RequestID, HSTS, BearerAuth, SSE
+add_executable(middleware_example
+    11-advanced-apps/middleware/middleware_example.cpp)
+target_link_libraries(middleware_example
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
-    # 09 Database — Coroutine JSON request/response
-    add_executable(coro_json
-        09-database/coro_json/coro_json.cpp)
-    target_link_libraries(coro_json
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
+# 11 Advanced — Full HFT trading platform
+add_executable(trading_platform
+    11-advanced-apps/trading_platform/trading_platform.cpp)
+target_link_libraries(trading_platform
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
-    # 11 Advanced — HTTP middleware: CORS, RateLimit, RequestID, HSTS, BearerAuth, SSE
-    add_executable(middleware_example
-        11-advanced-apps/middleware/middleware_example.cpp)
-    target_link_libraries(middleware_example
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
-
-    # 11 Advanced — Full HFT trading platform
-    add_executable(trading_platform
-        11-advanced-apps/trading_platform/trading_platform.cpp)
-    target_link_libraries(trading_platform
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
-
-    # 11 Advanced — Real-time multiplayer turn-based game server
-    add_executable(game_server
-        11-advanced-apps/game_server/game_server.cpp)
-    target_link_libraries(game_server
-        PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
-else()
-    message(WARNING
-        "qbuem-json target not found — skipping:\n"
-        "  entity_example, db_session_example, coro_json,\n"
-        "  middleware_example, trading_platform, game_server\n"
-        "  Set -DQBUEM_JSON_TAG=<tag> or ensure network access."
-    )
-endif()
+# 11 Advanced — Real-time multiplayer turn-based game server
+add_executable(game_server
+    11-advanced-apps/game_server/game_server.cpp)
+target_link_libraries(game_server
+    PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 
 # ── Newly registered (2026-06-14): 3 new module samples (config / transport
 #    codec / dev tools) + 3 previously-orphaned examples that build cleanly.
