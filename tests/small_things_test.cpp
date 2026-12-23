@@ -440,7 +440,7 @@ TEST_F(OnADispatcher, PausesBetweenTries) {
     p.set_value(std::chrono::steady_clock::now() - start);
   }(took));
   EXPECT_GE(took.get_future().get(), 5ms);
-  auto here = backoff::async_sleep(2ms); // without a reactor
+  const Task<void> here = backoff::async_sleep(2ms); // without a reactor
   EXPECT_TRUE(here.start());
 }
 

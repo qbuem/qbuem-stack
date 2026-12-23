@@ -75,13 +75,14 @@ public:
 
   /// join(), and the values in the order of spawn(). All tasks that have one must have type `T`.
   template <typename T>
-  Task<Result<std::vector<T>>> join_all() {
+  Step<Result<std::vector<T>>> join_all() {
+    if (state_->running.size() == 0) return values_of<T>(*state_);
     return collect<T>(state_);
   }
 
   /// Ask all tasks to stop.
-  void cancel() { state_->stop.request_stop(); }
-  [[nodiscard]] std::stop_token stop_token() const noexcept { return state_->stop.get_token(); }
+  void cancel() { state_->cancel({}); }
+  [[nodiscard]] std::stop_token stop_token() const { return state_->stop_token(); }
 
 private:
   struct Values {
@@ -93,13 +94,14 @@ private:
   };
   template <typename T>
   struct ValuesOf final : Values {
-    ValuesOf() : Values(typeid(T)) {}
+    ValuesOf() : Values(typeid(T)) { all.reserve(8); }
     std::vector<std::optional<T>> all; ///< In the order of spawn().
   };
   struct State {
     detail::WorkerCount running;
-    std::stop_source stop;
     std::mutex mu;
+    std::stop_source stop{std::nostopstate}; ///< Made when somebody asks for a token.
+    bool is_cancelled = false;
     std::error_code error;
     std::unique_ptr<Values> values; ///< Of the type of the first task that has one.
     size_t places = 0;
@@ -110,12 +112,23 @@ private:
       if (error) return unexpected(error);
       return {};
     }
-    void failed(std::error_code e) {
+    void cancel(std::error_code reason) {
+      std::stop_source to_stop(std::nostopstate);
       {
         const std::lock_guard lock(mu);
-        if (!error) error = e;
+        if (!error) error = reason;
+        is_cancelled = true;
+        to_stop = stop;
       }
-      stop.request_stop();
+      to_stop.request_stop(); // calls others, so without the lock
+    }
+    std::stop_token stop_token() {
+      const std::lock_guard lock(mu);
+      if (!stop.stop_possible()) {
+        stop = std::stop_source();
+        if (is_cancelled) stop.request_stop();
+      }
+      return stop.get_token();
     }
   };
 
@@ -125,13 +138,13 @@ private:
     try {
       Result<T> r = task.await_resume();
       if (!r) {
-        st.failed(r.error());
+        st.cancel(r.error());
       } else if constexpr (!std::is_void_v<T>) {
         const std::lock_guard lock(st.mu);
         if (!st.is_mixed) static_cast<ValuesOf<T> &>(*st.values).all[place].emplace(std::move(*r));
       }
     } catch (...) {
-      st.failed(detail::error_of(std::current_exception()));
+      st.cancel(detail::error_of(std::current_exception()));
     }
   }
   /// Waits for a task, and leaves the result in it.
@@ -157,17 +170,21 @@ private:
   template <typename T>
   static Task<Result<std::vector<T>>> collect(std::shared_ptr<State> st) {
     co_await st->running.idle();
-    if (auto r = st->result(); !r) co_return unexpected(r.error());
+    co_return values_of<T>(*st);
+  }
+  template <typename T>
+  static Result<std::vector<T>> values_of(State &st) {
+    const std::lock_guard lock(st.mu);
+    if (st.error) return unexpected(st.error);
     std::vector<T> values;
-    const std::lock_guard lock(st->mu);
-    if (!st->values) co_return values;
-    if (st->is_mixed || st->values->type != typeid(T)) throw std::bad_any_cast();
-    auto &all = static_cast<ValuesOf<T> &>(*st->values).all;
+    if (!st.values) return values;
+    if (st.is_mixed || st.values->type != typeid(T)) throw std::bad_any_cast();
+    auto &all = static_cast<ValuesOf<T> &>(*st.values).all;
     values.reserve(all.size());
     for (auto &v : all) values.push_back(std::move(*v));
-    st->values.reset();
-    st->places = 0;
-    co_return values;
+    st.values.reset();
+    st.places = 0;
+    return values;
   }
 
   std::shared_ptr<State> state_;

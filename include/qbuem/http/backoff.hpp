@@ -168,31 +168,37 @@ struct RetryConfig {
 
 // ─── async_sleep ─────────────────────────────────────────────────────────────
 
+/** @brief What `async_sleep()` returns: to be awaited, or converted to a `Task<void>`. */
+class [[nodiscard]] Pause {
+public:
+    explicit Pause(std::chrono::milliseconds delay) noexcept
+        : sleep_(static_cast<int>(std::clamp<long long>(delay.count(), 0, std::numeric_limits<int>::max()))) {}
+
+    [[nodiscard]] bool await_ready() const noexcept { return sleep_.await_ready(); }
+    bool await_suspend(std::coroutine_handle<> h) {
+        if (Reactor::current() != nullptr) return sleep_.await_suspend(h);
+        std::this_thread::sleep_for(sleep_.time);
+        return false;
+    }
+    void await_resume() const noexcept {}
+
+    operator Task<void>() && { // NOLINT(google-explicit-constructor)
+        return [](Pause p) -> Task<void> { co_await p; }(*this);
+    }
+
+private:
+    AsyncSleep sleep_;
+};
+
 /**
  * @brief Asynchronously sleep for `delay` without blocking the reactor thread.
  *
- * Uses `Reactor::register_timer()` so that other coroutines continue to run
- * during the wait — unlike `std::this_thread::sleep_for`.
- *
- * Falls back to blocking sleep when called without a running Reactor
- * (e.g., unit-test contexts).
+ * Other coroutines continue to run during the wait. Without a running Reactor (e.g., in a unit
+ * test) it blocks the thread instead. It allocates nothing.
  *
  * @param delay  How long to wait.
  */
-inline Task<void> async_sleep(std::chrono::milliseconds delay) {
-    if (delay.count() <= 0) co_return;
-
-    if (Reactor::current() == nullptr) {
-        // Off-reactor context: fall back to a blocking sleep.
-        std::this_thread::sleep_for(delay);
-        co_return;
-    }
-
-    const int ms = static_cast<int>(
-        std::min<long long>(delay.count(),
-                 static_cast<long long>(std::numeric_limits<int>::max())));
-    co_await sleep(ms);
-}
+inline Pause async_sleep(std::chrono::milliseconds delay) noexcept { return Pause(delay); }
 
 } // namespace qbuem::backoff
 

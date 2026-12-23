@@ -457,3 +457,41 @@ TEST(TaskGroupTest, SpawnAndJoinAll) {
         EXPECT_EQ(total->load(), 1 + 2 + 3 + 4 + 5);
     });
 }
+
+// A token that is asked for before or after the end of everything says the same.
+TEST(TaskGroupTest, TokensBeforeAndAfter) {
+    const auto fails = []() -> Task<Result<void>> { co_return unexpected(std::make_error_code(std::errc::io_error)); };
+    TaskGroup early;
+    int calls = 0;
+    const std::stop_callback on_stop(early.stop_token(), [&] {
+        ++calls;
+        EXPECT_TRUE(early.stop_token().stop_requested()); // no lock is held here
+    });
+    EXPECT_FALSE(early.stop_token().stop_requested());
+    early.spawn(fails());
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(early.join().await_resume().error(), std::errc::io_error);
+
+    TaskGroup late;
+    late.spawn(fails());
+    EXPECT_TRUE(late.stop_token().stop_requested());
+
+    TaskGroup cancelled;
+    cancelled.cancel();
+    cancelled.cancel();
+    EXPECT_TRUE(cancelled.stop_token().stop_requested());
+    EXPECT_TRUE(cancelled.join().await_resume().has_value()) << "to be cancelled is not an error";
+}
+
+TEST(TaskGroupTest, ValuesWithoutWaiting) {
+    TaskGroup g;
+    for (int i = 0; i < 20; ++i) g.spawn([](int n) -> Task<Result<int>> { co_return n; }(i));
+    auto values = g.join_all<int>();
+    ASSERT_TRUE(values.await_ready());
+    const auto all = values.await_resume();
+    ASSERT_TRUE(all.has_value());
+    ASSERT_EQ(all->size(), 20u);
+    for (int i = 0; i < 20; ++i) EXPECT_EQ((*all)[static_cast<size_t>(i)], i);
+    g.spawn([]() -> Task<Result<int>> { co_return 7; }()); // and again
+    EXPECT_EQ(g.join_all<int>().await_resume().value(), std::vector{7});
+}

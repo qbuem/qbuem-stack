@@ -32,6 +32,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/crypto/siphash.hpp>
@@ -67,10 +68,11 @@ struct Connection;
 /// A coroutine that waits for something to happen to a connection.
 struct Waiter {
   std::coroutine_handle<> handle;
-  bool (*is_over)(Connection &);
+  Connection *connection = nullptr;
+  bool (*is_over)(Connection &) = nullptr;
 };
 
-struct Connection {
+struct Connection : std::enable_shared_from_this<Connection> {
   Connection(const RudpConfig &config, uint32_t local, uint32_t peer, bool opened_here, const sockaddr_storage &a,
              socklen_t size)
       : link(config, local, peer, opened_here, Clock::now()), address(a), address_size(size) {}
@@ -170,7 +172,7 @@ public:
     }
     Result<ConnectionPtr> await_resume() noexcept { return std::move(result); }
     ~Opening() {
-      std::erase(endpoint->resume_, handle);
+      endpoint->do_not_resume(handle);
       if (endpoint->opening_ != this) return;
       endpoint->opening_ = nullptr;
       stop_timer();
@@ -217,7 +219,7 @@ public:
     void await_resume() const noexcept {}
     ~Accept() {
       std::erase(endpoint->accepting_, this);
-      if (handle) std::erase(endpoint->resume_, handle);
+      if (handle) endpoint->do_not_resume(handle);
     }
   };
   /// The next connection, or null: wait for `Accept`.
@@ -232,31 +234,65 @@ public:
     const auto self = shared_from_this();
     if (!std::exchange(listening_, false)) return;
     for (const auto &c : std::exchange(accepted_, {})) abort(*c);
-    for (const Accept *a : accepting_) resume_.push_back(a->handle);
+    for (const Accept *a : accepting_) resume_.push_back({a->handle});
     accepting_.clear();
     finish();
   }
 
   // ── Connections ──────────────────────────────────────────────────────────
 
-  struct Wait : Waiter {
-    Endpoint *endpoint;
-    Connection *connection;
-    Wait(Endpoint &e, Connection &c, bool (*is_over)(Connection &))
-        : Waiter{{}, is_over}, endpoint(&e), connection(&c) {}
-    Wait(const Wait &) = delete;
-    Wait &operator=(const Wait &) = delete;
-    [[nodiscard]] bool await_ready() const { return is_over(*connection); }
+  /**
+   * What the calls of a socket return, to be awaited: the result if it was there at once, else the
+   * wait for it. Can be moved before it is awaited. No allocation, unless it becomes a `Task`.
+   *
+   * `Op::is_over(connection)` tells whether `op(endpoint, connection)` can give the result.
+   */
+  template <typename T, typename Op>
+  class [[nodiscard]] Call : Waiter {
+  public:
+    Call(Endpoint &e, Connection &c, Op op) : Waiter{{}, &c, Op::is_over}, endpoint_(&e), op_(op) { try_now(); }
+    explicit Call(T result) : Waiter{}, result_(std::move(result)) {}
+    Call(Call &&) noexcept = default;
+    Call &operator=(Call &&) = delete;
+    Call(const Call &) = delete;
+    Call &operator=(const Call &) = delete;
+    ~Call() {
+      if (!handle) return; // it has not waited
+      std::erase(connection->waiters, static_cast<Waiter *>(this));
+      endpoint_->do_not_resume(handle);
+    }
+
+    [[nodiscard]] bool await_ready() {
+      if (!result_) try_now();
+      return result_.has_value();
+    }
     void await_suspend(std::coroutine_handle<> h) {
-      handle = h;
+      keep_endpoint_ = endpoint_->shared_from_this();
+      keep_connection_ = connection->shared_from_this();
       connection->waiters.push_back(this);
+      handle = h;
     }
-    void await_resume() const noexcept {}
-    ~Wait() {
-      std::erase(connection->waiters, this);
-      if (handle) std::erase(endpoint->resume_, handle);
+    T await_resume() {
+      if (!result_) result_.emplace(op_(*endpoint_, *connection));
+      return std::move(*result_);
     }
+    operator Task<T>() && { // NOLINT(google-explicit-constructor)
+      return [](Call c) -> Task<T> { co_return co_await c; }(std::move(*this));
+    }
+
+  private:
+    void try_now() {
+      if (is_over(*connection)) result_.emplace(op_(*endpoint_, *connection));
+    }
+    Endpoint *endpoint_ = nullptr;
+    Op op_{};
+    std::optional<T> result_;
+    Ptr keep_endpoint_; // while it waits
+    ConnectionPtr keep_connection_;
   };
+  void do_not_resume(std::coroutine_handle<> h) {
+    resume_.erase_if([h](const Ready &r) { return r.handle == h; });
+  }
 
   /// Send what the connection has to send, and wake up who waits for it.
   void update(Connection &c) {
@@ -366,7 +402,7 @@ private:
       connections_.emplace(h.to, c);
       touch(c);
       opening_->result = c;
-      resume_.push_back(opening_->handle);
+      resume_.push_back({opening_->handle});
       opening_->stop_timer();
       opening_ = nullptr;
       return;
@@ -397,7 +433,7 @@ private:
       it = connections_.emplace(h.to, c).first;
       accepted_.push_back(std::move(c));
       if (!accepting_.empty()) {
-        resume_.push_back(accepting_.front()->handle);
+        resume_.push_back({accepting_.front()->handle});
         accepting_.erase(accepting_.begin());
       }
     }
@@ -462,7 +498,7 @@ private:
   void wake(Connection &c) {
     std::erase_if(c.waiters, [&](Waiter *w) {
       if (!w->is_over(c)) return false;
-      resume_.push_back(w->handle);
+      resume_.push_back({w->handle, w});
       return true;
     });
   }
@@ -504,9 +540,10 @@ private:
     if (is_resuming_) return;
     is_resuming_ = true;
     while (!resume_.empty()) {
-      const auto h = resume_.front();
+      const Ready next = resume_.front();
       resume_.pop_front();
-      h.resume();
+      if (Waiter *w = next.waiter; w != nullptr && !w->is_over(*w->connection)) w->connection->waiters.push_back(w); // another one was faster
+      else next.handle.resume();
     }
     is_resuming_ = false;
   }
@@ -531,7 +568,11 @@ private:
   std::unordered_map<uint32_t, ConnectionPtr> connections_;
   std::vector<ConnectionPtr> touched_;
   std::vector<std::byte> scratch_;
-  std::deque<std::coroutine_handle<>> resume_;
+  struct Ready {
+    std::coroutine_handle<> handle;
+    Waiter *waiter = nullptr; ///< If it waits for a connection.
+  };
+  detail::RingQueue<Ready> resume_;
   bool is_resuming_ = false;
 
   Opening *opening_ = nullptr;
@@ -607,26 +648,17 @@ public:
    *
    * `message` is copied. What the other side has not read is not lost: it slows this side down.
    */
-  [[nodiscard]] Step<Result<void>> send(std::span<const std::byte> message) {
-    if (message.size() > max_message()) return std::unexpected(std::make_error_code(std::errc::message_size));
-    if (can_send(*connection_)) return send_now(*endpoint_, *connection_, message);
-    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c, std::span<const std::byte> m) -> Task<Result<void>> {
-      while (!can_send(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_send);
-      co_return send_now(*e, *c, m);
-    }(endpoint_, connection_, message);
+  auto send(std::span<const std::byte> message) {
+    using Sent = rudp::Endpoint::Call<Result<void>, Send>;
+    if (message.size() > max_message()) return Sent(std::unexpected(std::make_error_code(std::errc::message_size)));
+    return Sent(*endpoint_, *connection_, Send{message});
   }
 
   /**
    * @brief Receive a message.
    * @returns nothing if the other side has closed the connection, after all it has sent.
    */
-  [[nodiscard]] Step<Result<std::optional<Message>>> recv() {
-    if (can_receive(*connection_)) return receive_now(*endpoint_, *connection_);
-    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c) -> Task<Result<std::optional<Message>>> {
-      while (!can_receive(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_receive);
-      co_return receive_now(*e, *c);
-    }(endpoint_, connection_);
-  }
+  auto recv() { return rudp::Endpoint::Call<Result<std::optional<Message>>, Receive>(*endpoint_, *connection_, {}); }
 
   /**
    * @brief Receive a message into @p message, whose memory is then used for messages to come.
@@ -634,25 +666,13 @@ public:
    * Nothing is copied, and in a loop with the same `message` no memory is taken for small ones.
    * @returns false if the other side has closed the connection, after all it has sent.
    */
-  [[nodiscard]] Step<Result<bool>> recv(Message &message) {
-    if (can_receive(*connection_)) return receive_into(*endpoint_, *connection_, message);
-    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c, Message &m) -> Task<Result<bool>> {
-      while (!can_receive(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_receive);
-      co_return receive_into(*e, *c, m);
-    }(endpoint_, connection_, message);
-  }
+  auto recv(Message &message) { return rudp::Endpoint::Call<Result<bool>, ReceiveInto>(*endpoint_, *connection_, {&message}); }
 
   /** @brief Wait until everything that was sent has arrived. */
-  [[nodiscard]] Step<Result<void>> flush() {
-    if (is_flushed(*connection_)) return flushed(*connection_);
-    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c) -> Task<Result<void>> {
-      while (!is_flushed(*c)) co_await rudp::Endpoint::Wait(*e, *c, is_flushed);
-      co_return flushed(*c);
-    }(endpoint_, connection_);
-  }
+  auto flush() { return rudp::Endpoint::Call<Result<void>, Flush>(*endpoint_, *connection_, {}); }
 
   /** @brief Send nothing more, and wait until everything has arrived. `recv()` still works. */
-  [[nodiscard]] Step<Result<void>> close() {
+  auto close() {
     connection_->link.close();
     endpoint_->update(*connection_);
     return flush();
@@ -681,11 +701,6 @@ private:
   static std::error_code reason(const rudp::Connection &c) noexcept {
     return c.aborted ? std::make_error_code(std::errc::operation_canceled) : c.link.error();
   }
-  // For Endpoint::Wait: whether the call goes on.
-  static bool can_send(rudp::Connection &c) { return over(c) || c.link.can_send(); }
-  static bool can_receive(rudp::Connection &c) { return c.link.front() != nullptr || c.link.peer_closed() || over(c); }
-  static bool is_flushed(rudp::Connection &c) { return over(c) || c.link.is_flushed(); }
-
   static Result<void> send_now(rudp::Endpoint &e, rudp::Connection &c, std::span<const std::byte> message) {
     if (over(c)) return std::unexpected(reason(c));
     if (c.link.is_closing()) return std::unexpected(std::make_error_code(std::errc::broken_pipe));
@@ -712,6 +727,26 @@ private:
     if (over(c)) return std::unexpected(reason(c));
     return {};
   }
+
+  // For Endpoint::Call.
+  struct Send {
+    std::span<const std::byte> message;
+    static bool is_over(rudp::Connection &c) { return over(c) || c.link.can_send(); }
+    Result<void> operator()(rudp::Endpoint &e, rudp::Connection &c) const { return send_now(e, c, message); }
+  };
+  struct Receive {
+    static bool is_over(rudp::Connection &c) { return c.link.front() != nullptr || c.link.peer_closed() || over(c); }
+    Result<std::optional<Message>> operator()(rudp::Endpoint &e, rudp::Connection &c) const { return receive_now(e, c); }
+  };
+  struct ReceiveInto {
+    Message *message = nullptr;
+    static bool is_over(rudp::Connection &c) { return Receive::is_over(c); }
+    Result<bool> operator()(rudp::Endpoint &e, rudp::Connection &c) const { return receive_into(e, c, *message); }
+  };
+  struct Flush {
+    static bool is_over(rudp::Connection &c) { return over(c) || c.link.is_flushed(); }
+    Result<void> operator()(rudp::Endpoint &, rudp::Connection &c) const { return flushed(c); }
+  };
 
   void let_go() {
     if (!connection_) return;

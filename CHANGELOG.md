@@ -71,9 +71,9 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   | `BufferedReader::read_line()`, 32 bytes | 30.9 ns | 10.6 ns |
   | `PipelineGraph::push()`, three nodes | 113 ns | 92 ns |
   | `DynamicRouter::route()`, two routes | 34.6 ns | 30.7 ns |
-  | `ConnectionPool`, acquire and give back | 156 ns | 135 ns, 2 → 1 allocations |
+  | `ConnectionPool`, acquire and give back | 156 ns | 123 ns, 2 → 0 allocations |
 
-  Also `chain()` of coroutines, `RudpSocket` (6 → 4 allocations there and back; the time is the same), `TcpStream::write_all()`
+  Also `chain()` of coroutines, `TcpStream::write_all()`
   and `read_exact()`, `DnsResolver` for numeric addresses, `accept()` and `zero_copy`.
 - **Changed interfaces**: `ITransport`, `ISubscription::recv()`, `IConnectionHandler`, `ICheckpointStore`,
   `IIdempotencyStore`, `ISessionStore` and the interfaces of `db/driver.hpp` return a `Step`, e.g. for each row of a result. In classes of yours, write `Step` where `Task` was in the return type: a coroutine can return one, and
@@ -105,8 +105,10 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   `FetchClient` 19.1 → 16.8 µs, 21 → 18 allocations; looking up "localhost" 12.4 → 0.17 µs.
 - `OtlpHttpExporter` keeps the memory of its queue. Handing over a span, macOS, medians of three runs: p99 1.7 → 0.17 µs,
   p99.9 18 → 4.6 µs.
-- `RudpSocket::recv(message)` receives into a message of yours and uses its memory again: 4 → 2 allocations for a message there
-  and one back.
+- `RudpSocket` allocates nothing for a message there and one back (6 before), if you use `recv(message)`, which receives
+  into a message of yours and uses its memory again. Its calls return an awaiter that converts to a `Task`.
+- `TaskGroup`: 8 tasks with values and `join_all()` 104 → 83 ns per task, 2.1 → 1.5 allocations. The first token is made when
+  you ask for it. `backoff::async_sleep()` returns an awaiter and allocates nothing.
 - Handlers that read the body themselves, `App::stream()` and gRPC, start when everything that has arrived was read, not
   right after the header: with HTTP/2 the body is often there by then, and nobody waits for it. `AsyncHandler` returns a
   `Step<void>`; coroutines that return `Task<void>` work as before. gRPC methods may return a `Step` or just the result.

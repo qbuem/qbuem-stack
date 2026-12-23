@@ -89,7 +89,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `RetryAction`, `CircuitBreakerAction`, `DlqAction` | calls that can fail | 8–9 ns if all is well, 0 alloc. | |
 | `SagaOrchestrator`, `IdempotencyFilter`, `InMemoryCheckpointStore` | undoing steps, orders that arrive twice, continuing after a stop | 61, 80 and 72 ns | they remember in memory. After a crash you need stores of your own |
 | `CanaryRouter`, `DynamicRouter`, `ErrorBudgetTracker` | trying a new version on a part of the items, routing by content, service levels | 63, 30 and 5 ns | |
-| `TaskGroup` | several tasks, and wait for all | 58 ns per task, 1.3 alloc. | |
+| `TaskGroup` | several tasks, and wait for all | 57 ns per task, 1.1 alloc., of which 1 is the task itself; with values 83 ns, 1.5 | |
 
 ### HTTP, WebSocket, gRPC · [Guide](docs/guide/04-http-and-server.md)
 
@@ -117,7 +117,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SHMBus` | topics between processes | 14 ns | |
 | `TcpStream`, `UnixSocket` | protocols of your own | 64 bytes there and back: 2.9 and 2.1 µs, 1 alloc. | |
 | `UdpSocket` | many small messages that may get lost | there and back: 3.5 µs, 0 alloc.; 32 with one call: 16 instead of 25 µs | on macOS the batch saves nothing |
-| `RudpSocket` | games: UDP that sends again | 3.9 µs, 2 alloc. | a protocol of our own, both ends need it |
+| `RudpSocket` | games: UDP that sends again | 3.7 µs, 0 alloc. with `recv(message)` | a protocol of our own, both ends need it |
 | `UnixSocket::send_fds()` | giving an open file or connection to another process | 0.7 µs, 2 alloc. | |
 | `AsyncFile` | files without holding up the thread | 4 KB from the cache of the system: 0.58 µs; written: 2.5 µs | what is not in the cache takes as long as the disk |
 | `zero_copy::sendfile()`, `splice()` | large contents from files or sockets into sockets | 64 KB between sockets: 5.5 µs instead of 8.4 with `read()` and `write()` | below some KB `read()` and `write()` are faster. `splice()` is for Linux |
@@ -157,7 +157,7 @@ Nobody outside the project has audited the cryptography. Where that is demanded,
 | `ConfigManager`, `Secret` | settings that change at run time; keys that never get into logs | 8–24 ns | |
 | `make_trace_middleware()`, OTLP | following a request through several services | a request takes 0.1–0.5 µs longer | record a sample, not everything |
 | Prometheus metrics, health checks | alarms, and what an orchestrator asks | observe a value: 2.5 ns | do not expose them |
-| `ConnectionPool` | databases, with a driver from qbuem-db | get one and give it back: 133 ns, 1 alloc. | there is no driver in this library |
+| `ConnectionPool` | databases, with a driver from qbuem-db | get one and give it back: 123 ns, 0 alloc. | there is no driver in this library |
 | `EntityRouter` | JSON messages with a type, needs qbuem-json | read and call: 94 ns, 1 alloc. | |
 
 ## Compared with version 2.1

@@ -5,11 +5,14 @@
 #include <qbuem/core/micro_ticker.hpp>
 #include <qbuem/core/numa.hpp>
 #include <qbuem/core/perf_counters.hpp>
+#include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/slab.hpp>
 #include <qbuem/core/tick_loop.hpp>
 #include <qbuem/core/unique_function.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <random>
@@ -20,6 +23,58 @@ using namespace qbuem;
 using namespace std::chrono_literals;
 
 namespace {
+
+// Against a deque: the same steps, the same contents.
+TEST(RingQueue, LikeADeque) {
+  std::mt19937 rng(11);
+  detail::RingQueue<std::unique_ptr<int>> ring;
+  std::deque<int> model;
+  int next = 0;
+  for (int step = 0; step < 60'000; ++step) {
+    const bool grows = step / 5'000 % 2 == 0; // to some hundreds, and back to nothing
+    const auto what = rng() % 100;
+    if (what < (grows ? 60U : 35U)) {
+      ring.push_back(std::make_unique<int>(next));
+      model.push_back(next++);
+    } else if (what < 90 && !model.empty()) {
+      EXPECT_EQ(*ring.front(), model.front());
+      ring.pop_front();
+      model.pop_front();
+    } else if (what < 97 && !model.empty()) {
+      EXPECT_EQ(*ring.back(), model.back());
+      ring.pop_back();
+      model.pop_back();
+    } else if (what == 98) {
+      const int unwanted = static_cast<int>(rng() % 5);
+      ring.erase_if([&](const auto &p) { return *p % 5 == unwanted; });
+      std::erase_if(model, [&](int v) { return v % 5 == unwanted; });
+    } else if (what == 99) {
+      detail::RingQueue<std::unique_ptr<int>> other(std::move(ring));
+      ring.push_back(nullptr); // what was moved from can be used
+      ring = std::move(other);
+    }
+    ASSERT_EQ(ring.size(), model.size());
+    ASSERT_EQ(ring.empty(), model.empty());
+    if (step % 64 == 0)
+      for (size_t i = 0; i < model.size(); ++i) ASSERT_EQ(*ring[i], model[i]);
+  }
+  ring.clear();
+  EXPECT_TRUE(ring.empty());
+}
+
+TEST(RingQueue, MemoryStaysUnlessThereIsMuch) {
+  detail::RingQueue<uint64_t> ring;
+  ring.push_back(0);
+  const size_t small = ring.capacity();
+  for (uint64_t i = 1; i < 1'000; ++i) {
+    ring.push_back(i);
+    ring.pop_front();
+  }
+  EXPECT_EQ(ring.capacity(), small);
+  for (uint64_t i = 0; i < 20'000; ++i) ring.push_back(i);
+  while (!ring.empty()) ring.pop_front();
+  EXPECT_EQ(ring.capacity(), 0U) << "160 KB are not kept for a queue with nothing in it";
+}
 
 TEST(Cpus, Lists) {
   using V = std::vector<int>;

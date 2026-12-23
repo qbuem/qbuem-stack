@@ -61,7 +61,7 @@ the time, and of the allocations where it is one of ours (marked with *):
 | `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 1 |
 | `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 1 |
 | `UdpSocket` * | 3.5 / 3.9 µs | 28 / 41 µs | 2.8 / 3.2 µs | 0 |
-| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 2 |
+| `RudpSocket` * | 3.7 / 4.4 µs | 29 / 46 µs | 3.4 / 3.6 µs | 0 |
 | WebSocket | 3.0 / 3.8 µs | 25 / 33 µs | 8.7 / 57 µs | 0 |
 | HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
 | HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
@@ -194,7 +194,7 @@ What stands around a function, in nanoseconds, `bench/bench_stages`, one thread,
 | `SHMBus`, publish and receive | 14 | 13 | 0 |
 | `PipelineGraph::push()`, and the work of three nodes | 92 | 77 | 0 |
 | `BufferedReader::read_line()`, 32 bytes | 11 | 12 | 0 |
-| `ConnectionPool`, acquire and give back | 135 | 72 | 1 |
+| `ConnectionPool`, acquire and give back | 123 | 67 | 0 |
 
 If something has to wait, a coroutine is allocated, and waking up costs what the first table says.
 

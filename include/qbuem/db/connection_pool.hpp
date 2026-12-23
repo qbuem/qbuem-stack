@@ -33,8 +33,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <functional>
-#include <iterator>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -126,6 +124,9 @@ private:
     int timer = -1;
     Grant grant;
     bool is_waiting = false;
+    Waiter *before = nullptr; ///< In the line.
+    Waiter *after = nullptr;
+    bool is_in_line = false;
     /// Under the lock, once, by whoever took it out of the list.
     void answer(Grant g) {
       grant = std::move(g);
@@ -136,6 +137,35 @@ private:
         handle.resume();
       });
     }
+  };
+  /// Those who wait, in the order in which they came. All of it under the lock.
+  class Line {
+  public:
+    [[nodiscard]] bool empty() const noexcept { return first_ == nullptr; }
+    void push(Waiter *w) noexcept {
+      w->before = last_;
+      w->after = nullptr;
+      (last_ != nullptr ? last_->after : first_) = w;
+      last_ = w;
+      w->is_in_line = true;
+    }
+    /// False if it is not in the line any more: its answer is on its way.
+    bool remove(Waiter *w) noexcept {
+      if (!w->is_in_line) return false;
+      (w->before != nullptr ? w->before->after : first_) = w->after;
+      (w->after != nullptr ? w->after->before : last_) = w->before;
+      w->is_in_line = false;
+      return true;
+    }
+    Waiter *pop() noexcept {
+      Waiter *w = first_;
+      remove(w);
+      return w;
+    }
+
+  private:
+    Waiter *first_ = nullptr;
+    Waiter *last_ = nullptr;
   };
   struct Idle {
     Connection connection;
@@ -183,9 +213,7 @@ private:
         if (closed) {
           if (total != 0) --total;
         } else if (!waiters.empty()) {
-          Waiter *w = waiters.front();
-          waiters.pop_front();
-          w->answer({.connection = std::move(c), .since = now, .error = {}});
+          waiters.pop()->answer({.connection = std::move(c), .since = now, .error = {}});
         } else {
           idle.push_back({std::move(c), now});
           old = take_old(now);
@@ -196,13 +224,8 @@ private:
     /// A connection is gone. The first in line may make another.
     void leave() noexcept {
       const std::scoped_lock lock(mutex);
-      if (waiters.empty()) {
-        --total;
-        return;
-      }
-      Waiter *w = waiters.front();
-      waiters.pop_front();
-      w->answer({});
+      if (waiters.empty()) --total;
+      else waiters.pop()->answer({});
     }
     void close() noexcept {
       std::vector<Idle> old;
@@ -210,9 +233,8 @@ private:
       closed = true;
       total -= idle.size();
       old.swap(idle);
-      for (Waiter *w : waiters)
-        w->answer({.connection = nullptr, .since = {}, .error = std::make_error_code(std::errc::operation_canceled)});
-      waiters.clear();
+      while (!waiters.empty())
+        waiters.pop()->answer({.connection = nullptr, .since = {}, .error = std::make_error_code(std::errc::operation_canceled)});
     }
 
     /// Under the lock. What it returns is to be destroyed without.
@@ -248,7 +270,7 @@ private:
     PoolConfig config;
     std::mutex mutex;
     std::vector<Idle> idle;
-    std::list<Waiter *> waiters;
+    Line waiters;
     size_t total = 0; ///< Idle, given out, or being made.
     bool closed = false;
     bool timer_running = false;
@@ -261,6 +283,14 @@ private:
     Lease(const Lease &) = delete;
     Lease &operator=(const Lease &) = delete;
     ~Lease() override { give_back(); }
+    /// Every request takes one: the memory of the last one that this thread gave back is used again.
+    static void *operator new(size_t size) {
+      if (void *p = std::exchange(spare().memory, nullptr)) return p;
+      return ::operator new(size);
+    }
+    static void operator delete(void *p) noexcept {
+      ::operator delete(std::exchange(spare().memory, p));
+    }
 
     [[nodiscard]] ConnectionState state() const noexcept override { return connection_ ? connection_->state() : ConnectionState::Closed; }
     Step<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
@@ -282,6 +312,17 @@ private:
     }
 
   private:
+    struct Spare {
+      void *memory = nullptr;
+      Spare() = default;
+      Spare(const Spare &) = delete;
+      Spare &operator=(const Spare &) = delete;
+      ~Spare() { ::operator delete(std::exchange(memory, nullptr)); }
+    };
+    static Spare &spare() noexcept {
+      static thread_local Spare one;
+      return one;
+    }
     template <typename T>
     static Step<Result<T>> gone() {
       return Result<T>(std::unexpected(std::make_error_code(std::errc::not_connected)));
@@ -357,7 +398,7 @@ private:
         this->grant.error = std::make_error_code(std::errc::resource_unavailable_try_again);
         return false;
       }
-      state_.waiters.push_back(this);
+      state_.waiters.push(this);
       // An answer comes through this reactor, so not before it is back in its loop.
       if (auto t = this->reactor->register_timer(static_cast<int>(state_.config.acquire_timeout_ms), [this](int) { expire(); }))
         this->timer = *t;
@@ -371,9 +412,7 @@ private:
       this->timer = -1;
       {
         const std::scoped_lock lock(state_.mutex);
-        const auto it = std::ranges::find(state_.waiters, static_cast<Waiter *>(this));
-        if (it == state_.waiters.end()) return; // the answer is on its way
-        state_.waiters.erase(it);
+        if (!state_.waiters.remove(this)) return; // the answer is on its way
       }
       this->grant.error = std::make_error_code(std::errc::timed_out);
       this->is_waiting = false;
@@ -384,11 +423,7 @@ private:
       if (this->timer >= 0) (void)this->reactor->unregister_timer(this->timer);
       {
         const std::scoped_lock lock(state_.mutex);
-        const auto it = std::ranges::find(state_.waiters, static_cast<Waiter *>(this));
-        if (it != state_.waiters.end()) {
-          state_.waiters.erase(it);
-          return;
-        }
+        if (state_.waiters.remove(this)) return;
       }
       this->reactor->cancel_posted(static_cast<Waiter *>(this));
       if (this->grant.connection) state_.give_back(std::move(this->grant.connection));

@@ -27,6 +27,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/ring_queue.hpp>
 
 #include <algorithm>
 #include <array>
@@ -35,7 +36,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <optional>
 #include <span>
 #include <system_error>
@@ -277,8 +277,10 @@ public:
     if (timer_ && now >= *timer_) {
       ++timeouts_;
       if (peer_closed_ && closing_ && timeouts_ >= 8) return drop_rest(); // nobody is there to confirm the end
-      for (Out &o : out_)
+      for (size_t i = 0; i < out_.size(); ++i) {
+        Out &o = out_[i];
         if (!o.acked && !o.lost && o.sent_at != Clock::time_point{}) o.lost = true;
+      }
       on_the_way_ = 0;
       threshold_ = std::max(congestion_ / 2, 2.0);
       congestion_ = 2;
@@ -466,7 +468,7 @@ private:
       if ((h.sack[i / 8] >> (i % 8) & 1U) != 0) confirm(out_[confirmed + 1 + i]);
     for (size_t i = 0; i < confirmed && spare_.size() < kSpare; ++i)
       if (out_[i].payload.capacity() != 0) spare_.push_back(std::move(out_[i].payload));
-    out_.erase(out_.begin(), out_.begin() + static_cast<std::ptrdiff_t>(confirmed));
+    for (size_t i = 0; i < confirmed; ++i) out_.pop_front();
     first_ += static_cast<uint32_t>(confirmed);
     const bool opened = std::exchange(peer_window_, h.window) == 0 && h.window != 0;
     pick_ = 0;
@@ -480,7 +482,8 @@ private:
     latest_ = std::max(latest_, latest);
     congestion_ += congestion_ < threshold_ ? static_cast<double>(fresh) : static_cast<double>(fresh) / congestion_;
     congestion_ = std::min(congestion_, static_cast<double>(kMaxWindow));
-    for (Out &o : out_) {
+    for (size_t i = 0; i < out_.size(); ++i) {
+      Out &o = out_[i];
       if (o.acked || o.lost || o.sent_at == Clock::time_point{} || o.number + 3 > latest_) continue;
       o.lost = true;
       --on_the_way_;
@@ -519,7 +522,7 @@ private:
   bool room_due_ = false;
 
   static constexpr size_t kSpare = 16;
-  std::deque<Out> out_; ///< From segment `first_` on.
+  detail::RingQueue<Out> out_; ///< From segment `first_` on.
   std::vector<std::vector<std::byte>> spare_; ///< Buffers of confirmed segments, to be used again.
   uint32_t first_ = kFirstSeq;
   uint32_t seq_of_last_pick_ = 0;
@@ -544,7 +547,7 @@ private:
   uint32_t limit_ = 0;   ///< The other side may send up to here.
   size_t ahead_ = 0;     ///< Segments in `in_`.
   Message partial_{{}, 0};
-  std::deque<Message> ready_;
+  detail::RingQueue<Message> ready_;
   size_t waiting_ = 0; ///< Segments in `ready_`.
   size_t told_window_ = 0;
   bool peer_closed_ = false;

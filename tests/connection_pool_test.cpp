@@ -345,3 +345,52 @@ TEST(ConnectionPool, DroppedOnesComeBackToo) {
   kept.reset();
   EXPECT_EQ(s.open, 0);
 }
+
+// Those in the middle, at the front and at the end of the line go away; the others keep their order.
+TEST(ConnectionPool, LeavingTheLineAnywhere) {
+  Server server;
+  ConnectionPool pool(factory(server), {.min_size = 0, .max_size = 1, .acquire_timeout_ms = 20'000});
+  Loop loop;
+  std::vector<int> order;
+  loop.run([&]() -> Task<void> {
+    auto first = co_await pool.acquire();
+    EXPECT_TRUE(first.has_value());
+    std::vector<Step<Result<std::unique_ptr<IConnection>>>> waiting;
+    for (int i = 0; i < 9; ++i) {
+      waiting.push_back(pool.acquire());
+      EXPECT_FALSE(waiting.back().start());
+    }
+    for (const size_t gone : {8U, 4U, 5U, 0U}) waiting.erase(waiting.begin() + static_cast<std::ptrdiff_t>(gone));
+    first->reset();
+    for (auto &w : waiting) {
+      auto c = co_await w;
+      EXPECT_TRUE(c.has_value());
+      order.push_back(fake_of(**c).rested); // one more each time it has been given back
+    }
+    EXPECT_EQ(pool.active_count(), 0U);
+  });
+  EXPECT_EQ(order, (std::vector{1, 2, 3, 4, 5}));
+  EXPECT_EQ(server.made, 1);
+}
+
+// The memory of what the pool gives out goes from thread to thread, and outlives the pool.
+TEST(ConnectionPool, GivenBackInAnotherThread) {
+  Server server;
+  std::vector<std::unique_ptr<IConnection>> kept;
+  {
+    ConnectionPool pool(factory(server), {.min_size = 0, .max_size = 4});
+    Loop loop;
+    for (int round = 0; round < 50; ++round) {
+      std::vector<std::unique_ptr<IConnection>> mine;
+      loop.run([&]() -> Task<void> {
+        for (int i = 0; i < 4; ++i) mine.push_back(std::move(*co_await pool.acquire()));
+      });
+      if (round == 49) kept = std::move(mine);
+      std::jthread([&] { mine.clear(); }).join();
+    }
+  }
+  EXPECT_EQ(server.made, 4);
+  EXPECT_EQ(server.open, 4);
+  kept.clear();
+  EXPECT_EQ(server.open, 0);
+}

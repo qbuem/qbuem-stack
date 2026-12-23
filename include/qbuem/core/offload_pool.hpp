@@ -27,6 +27,7 @@
 
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/thread.hpp>
 
 #include <algorithm>
@@ -36,7 +37,6 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -238,7 +238,7 @@ private:
 
   mutable std::mutex mutex_;
   std::condition_variable wake_;
-  std::deque<Job> queue_;
+  detail::RingQueue<Job> queue_;
   bool stopping_ = false;
   std::size_t limit_;
   std::size_t idle_ = 0;    ///< Without work, asleep or not.

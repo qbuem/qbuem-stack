@@ -3,6 +3,8 @@
 
 #include "reactor_kinds.hpp"
 
+#include <qbuem/core/cancel.hpp>
+
 #include <cerrno>
 #include <dlfcn.h>
 #include <sys/socket.h>
@@ -638,7 +640,7 @@ TEST_P(RudpSockets, CoroutinesThatWaitCanBeDestroyed) {
     auto client = co_await RudpSocket::connect(*listener.local_address());
     CO_ASSERT(client);
     {
-      auto r = client->recv();
+      const Task<Result<std::optional<RudpSocket::Message>>> r = client->recv();
       r.resume();
       auto a = listener.accept();
       auto b = listener.accept();
@@ -654,6 +656,56 @@ TEST_P(RudpSockets, CoroutinesThatWaitCanBeDestroyed) {
     auto m = co_await client->recv();
     CO_ASSERT(m && *m);
     EXPECT_EQ(number_of(**m), 5U);
+  });
+}
+
+// Three wait for a message each. Whatever arrives together, everyone gets one, and none gets nothing.
+TEST_P(RudpSockets, SeveralWaitForTheSameSocket) {
+  run([]() -> Task<void> {
+    auto listener = listen();
+    auto client = co_await RudpSocket::connect(*listener.local_address());
+    CO_ASSERT(client);
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    std::vector<uint32_t> got;
+    const auto reader = [](RudpSocket &s, std::vector<uint32_t> &all) -> Task<void> {
+      const auto m = co_await s.recv();
+      CO_ASSERT(m && *m);
+      all.push_back(number_of(**m));
+    };
+    for (uint32_t round = 0; round < 20; ++round) {
+      got.clear();
+      const std::array readers{reader(*client, got), reader(*client, got), reader(*client, got)};
+      for (const auto &r : readers) r.resume();
+      for (uint32_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE((co_await server->send(numbered(i, 10))).has_value());
+        if (round % 3 == i) co_await sleep(1);
+      }
+      for (int i = 0; i < 1000 && got.size() < 3; ++i) co_await sleep(1);
+      EXPECT_EQ(got, (std::vector<uint32_t>{0, 1, 2}));
+    }
+  });
+}
+
+TEST_P(RudpSockets, TimeLimits) {
+  run([]() -> Task<void> {
+    auto listener = listen();
+    auto client = co_await RudpSocket::connect(*listener.local_address());
+    CO_ASSERT(client);
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    RudpSocket::Message m;
+    for (int i = 0; i < 3; ++i) EXPECT_EQ((co_await with_timeout(client->recv(m), 2ms)).error(), std::errc::timed_out);
+    EXPECT_TRUE((co_await server->send(numbered(9, 10))).has_value());
+    const auto r = co_await with_timeout(client->recv(m), 5s);
+    CO_ASSERT(r && *r);
+    EXPECT_EQ(number_of(m), 9U);
+    // It is sent by the call, whether somebody waits for the result or not.
+    (void)server->send(numbered(10, 10));
+    auto later = client->recv(m);
+    co_await sleep(20);
+    EXPECT_TRUE((co_await later).value_or(false));
+    EXPECT_EQ(number_of(m), 10U);
   });
 }
 
