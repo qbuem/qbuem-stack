@@ -436,3 +436,8 @@ add_test(NAME qbuem_grid_spatial_tests COMMAND qbuem_grid_spatial_tests)
 
 
 add_subdirectory(conformance)
+
+# ── App: probes, metrics, logs, errors, signals, StackController ───────────────
+add_executable(qbuem_app_tests app_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_app_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_app_tests COMMAND qbuem_app_tests)

@@ -23,9 +23,13 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <net/if.h>
 #include <string_view>
 
 namespace qbuem {
@@ -63,6 +67,9 @@ struct SocketAddr {
   /** @brief Port number (unused for Unix domain, set to 0). */
   uint16_t port_ = 0;
 
+  /** @brief IPv6: the interface to which a link-local address (`fe80::...`) belongs, otherwise 0. */
+  uint32_t scope_id_ = 0;
+
   /** @brief Address storage union. */
   union {
     in_addr  ipv4_;         ///< IPv4 address storage
@@ -92,7 +99,8 @@ struct SocketAddr {
   /**
    * @brief Create a SocketAddr from an IPv6 address and port.
    *
-   * @param ip   Colon-notation IPv6 address string (e.g., "::1").
+   * @param ip   Colon-notation IPv6 address string (e.g., "::1"). Link-local addresses need the
+   *             interface as well, by name or number: "fe80::1%en0".
    * @param port Port number in host byte order.
    * @returns SocketAddr on successful parsing, or an error code on failure.
    */
@@ -100,9 +108,20 @@ struct SocketAddr {
     SocketAddr a;
     a.family_ = Family::IPv6;
     a.port_   = port;
-    if (inet_pton(AF_INET6, ip, &a.addr_.ipv6_) != 1)
+    const std::string_view all = ip;
+    const size_t at = std::min(all.find('%'), all.size());
+    std::array<char, INET6_ADDRSTRLEN> plain{};
+    if (at >= plain.size()) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    all.copy(plain.data(), at);
+    if (inet_pton(AF_INET6, plain.data(), &a.addr_.ipv6_) != 1)
       return std::unexpected(
           std::make_error_code(std::errc::invalid_argument));
+    if (at < all.size()) {
+      const std::string_view zone = all.substr(at + 1); // ends with 0, like `ip`
+      const auto [end, ec] = std::from_chars(zone.data(), zone.data() + zone.size(), a.scope_id_);
+      if (zone.empty() || ec != std::errc{} || end != zone.data() + zone.size()) a.scope_id_ = ::if_nametoindex(zone.data());
+      if (a.scope_id_ == 0) return std::unexpected(std::make_error_code(std::errc::no_such_device));
+    }
     return a;
   }
 
@@ -156,6 +175,7 @@ struct SocketAddr {
     a.family_     = Family::IPv6;
     a.port_       = port;
     a.addr_.ipv6_ = sa.sin6_addr;
+    a.scope_id_   = sa.sin6_scope_id;
     return a;
   }
 
@@ -187,6 +207,7 @@ struct SocketAddr {
       sa->sin6_family = AF_INET6;
       sa->sin6_port   = htons(port_);
       sa->sin6_addr   = addr_.ipv6_;
+      sa->sin6_scope_id = scope_id_;
       len = sizeof(sockaddr_in6);
       return Result<void>{};
     }
@@ -218,6 +239,7 @@ struct SocketAddr {
       a.family_ = Family::IPv6;
       a.port_ = ntohs(sa->sin6_port);
       a.addr_.ipv6_ = sa->sin6_addr;
+      a.scope_id_ = sa->sin6_scope_id;
     }
     return a;
   }
@@ -228,11 +250,11 @@ struct SocketAddr {
    * @brief Convert the address to a human-readable string without heap allocation.
    *
    * - IPv4: `"127.0.0.1:8080"`
-   * - IPv6: `"[::1]:8080"`
+   * - IPv6: `"[::1]:8080"`, `"[fe80::1%2]:8080"`
    * - Unix: `"unix:/tmp/my.sock"`
    *
    * @param buf  Buffer to store the result.
-   * @param n    Buffer size (at least INET6_ADDRSTRLEN + 10 recommended).
+   * @param n    Buffer size (INET6_ADDRSTRLEN + 20 is enough for IPv4 and IPv6).
    * @returns Number of characters written (excluding null terminator). -1 if buffer too small.
    */
   int to_chars(char *buf, size_t n) const noexcept {
@@ -249,21 +271,21 @@ struct SocketAddr {
       auto r = std::format_to_n(buf, n - 1, "{}:{}",
                                 std::string_view{ip}, static_cast<unsigned>(port_));
       *r.out = '\0';
-      return static_cast<int>(r.out - buf);
+      return static_cast<size_t>(r.size) < n ? static_cast<int>(r.size) : -1;
     }
     case Family::IPv6: {
       char ip[INET6_ADDRSTRLEN] = {}; // NOLINT(modernize-avoid-c-arrays)
       inet_ntop(AF_INET6, &addr_.ipv6_, ip, sizeof(ip));
-      auto r = std::format_to_n(buf, n - 1, "[{}]:{}",
-                                std::string_view{ip}, static_cast<unsigned>(port_));
+      const auto r = scope_id_ == 0 ? std::format_to_n(buf, n - 1, "[{}]:{}", std::string_view{ip}, port_)
+                                    : std::format_to_n(buf, n - 1, "[{}%{}]:{}", std::string_view{ip}, scope_id_, port_);
       *r.out = '\0';
-      return static_cast<int>(r.out - buf);
+      return static_cast<size_t>(r.size) < n ? static_cast<int>(r.size) : -1;
     }
     case Family::Unix: {
       auto r = std::format_to_n(buf, n - 1, "unix:{}",
                                 std::string_view{addr_.unix_});
       *r.out = '\0';
-      return static_cast<int>(r.out - buf);
+      return static_cast<size_t>(r.size) < n ? static_cast<int>(r.size) : -1;
     }
     }
     return -1;

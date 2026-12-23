@@ -53,6 +53,10 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - Asynchronous middlewares cost one allocation each, that of their own coroutine: an HTTP/2 request through two of them
   has 2 instead of 10, and takes 3.4 µs instead of 3.6 (Linux, client and server on one CPU).
 - Handlers can return `Step<void>` too.
+- Parts of a response with HTTP/2 wait for their turn only if they are larger than a frame or the client takes no more.
+  gRPC, ten messages from the server: 37 → 4 allocations.
+- `with_timeout()` and `with_stop()` begin the task before they set a timer, and need no memory of their own: around a
+  task that does not wait 50 → 15 ns (macOS), `with_stop()` 2 → 0 allocations, one in the other 3 → 0.
 - The same for whatever wraps something: a coroutine, and with it an allocation, only if something has to wait. Medians of
   five runs, Linux arm64 in a container, one thread:
 

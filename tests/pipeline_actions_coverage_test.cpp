@@ -424,6 +424,51 @@ TEST(MessageBusCoverageTest, CloseTopicMarksTopicClosed) {
     EXPECT_FALSE(bus.try_publish("closer", 1));
 }
 
+TEST(MessageBusCoverageTest, HandlersThatThrowDoNotStopTheOthers) {
+    MessageBus bus;
+    int reached = 0;
+    const auto bad = bus.subscribe("t", [](MessageBus::Msg, Context) -> Result<void> { throw std::system_error(std::make_error_code(std::errc::io_error)); });
+    const auto good = bus.subscribe("t", [&](MessageBus::Msg, Context) -> Result<void> { ++reached; return {}; });
+    auto step = bus.publish("t", 1);
+    ASSERT_TRUE(step.await_ready());
+    EXPECT_EQ(step.await_resume().error(), std::errc::io_error);
+    EXPECT_EQ(reached, 1);
+}
+
+TEST(MessageBusCoverageTest, HandlersThatAreBusyMissMessages) {
+    MessageBus bus;
+    Dispatcher dispatcher(1);
+    int calls = 0;
+    const auto s = bus.subscribe("t", [&](MessageBus::Msg, Context) -> Result<void> { ++calls; throw 1; }, 2);
+    EXPECT_FALSE(bus.try_publish("t", 0)) << "not started";
+    bus.start(dispatcher);
+    EXPECT_TRUE(bus.try_publish("t", 1));
+    EXPECT_TRUE(bus.try_publish("t", 2));
+    EXPECT_FALSE(bus.try_publish("t", 3)) << "two are waiting already";
+    std::jthread t([&] { dispatcher.run(); });
+    EXPECT_EQ(dispatcher.drain(std::chrono::seconds(5)), 0U);
+    EXPECT_TRUE(bus.try_publish("t", 4)) << "even if it threw";
+    EXPECT_EQ(dispatcher.drain(std::chrono::seconds(5)), 0U);
+    dispatcher.stop();
+    t.join();
+    EXPECT_EQ(calls, 3);
+}
+
+TEST(MessageBusCoverageTest, SubscriptionsMoveAndDrainClosesAll) {
+    MessageBus bus;
+    const auto handler = [](MessageBus::Msg, Context) -> Result<void> { return {}; };
+    auto a = bus.subscribe("a", handler);
+    a = bus.subscribe("b", handler);
+    EXPECT_EQ(bus.subscriber_count("a"), 0U);
+    EXPECT_EQ(bus.subscriber_count("b"), 1U);
+    const auto stream = bus.subscribe_stream<int>("c");
+    auto all = bus.drain();
+    all.resume();
+    EXPECT_TRUE(all.await_ready());
+    EXPECT_TRUE(stream->is_closed());
+    EXPECT_FALSE(bus.try_publish("b", 1));
+}
+
 TEST(MessageBusCoverageTest, CloseTopicUnknownIsNoOp) {
     MessageBus bus;
     bus.close_topic("does.not.exist"); // must not crash

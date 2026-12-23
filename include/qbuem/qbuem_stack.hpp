@@ -65,6 +65,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -407,7 +408,7 @@ public:
    */
   void set_signal_handling(bool on) noexcept { handle_signals_ = on; }
 
-  /** @brief The TCP port `listen()` is bound to, 0 before. Of interest after `listen(0)`. */
+  /** @brief The TCP port, while `listen()` listens, otherwise 0. Of interest with `listen(0)`. */
   [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
   /**
@@ -557,27 +558,30 @@ public:
   /**
    * @brief Start all registered apps and block until all are stopped.
    *
-   * Installs SIGTERM/SIGINT handlers.  Each app listens on its configured
-   * port in its own thread; run() joins all threads before returning.
+   * Each App listens on its port in a thread of its own. SIGTERM and SIGINT call `stop()`, unless all the
+   * Apps have `set_signal_handling(false)`. Can be called again afterwards.
+   * @returns The first error of an App that cannot listen. The others are stopped then.
    */
-  void run();
+  Result<void> run();
 
   /**
    * @brief Request graceful shutdown of all apps.
    *
-   * Safe to call from a signal handler or another thread.
+   * From any thread, but not from a signal handler: `run()` has its own. Before `run()`, that returns at once.
    */
   void stop();
 
 private:
   struct Entry {
-    App *app;
-    int  port;
-    bool ipv6;
+    App *app = nullptr;
+    int  port = 0;
+    bool ipv6 = false;
+    bool ended = false; ///< In this run().
   };
 
-  std::vector<Entry>      entries_;
-  std::atomic<bool>       stopping_{false};
+  std::vector<Entry> entries_;
+  std::mutex         mutex_; ///< For `ended` and the next one.
+  bool               stopping_ = false;
 };
 
 } // namespace qbuem

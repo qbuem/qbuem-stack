@@ -102,9 +102,9 @@ public:
   alignas(64) std::atomic<uint64_t> bytes_total_{0};    ///< Total bytes processed (optional)
 
   // ── Capacity watermark ────────────────────────────────────────────────────
-  uint64_t capacity_{256};
+  uint64_t capacity_{256}; ///< Channel capacity (set once at construction)
   /// Creation, or the last BackpressureMonitor::reset().
-  std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now(); ///< Channel capacity (set once at construction)
+  std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now();
 
   // ── Constructor ───────────────────────────────────────────────────────────
   explicit StageMetrics(uint64_t capacity = 256) noexcept : capacity_(capacity) {
@@ -157,13 +157,9 @@ public:
    * @brief Observe a latency sample (nanoseconds) into the histogram.
    */
   void observe_latency(uint64_t ns) noexcept {
-    for (size_t i = 0; i < kBuckets; ++i) {
-      if (ns <= kBucketBounds[i]) {
-        hist_[i].fetch_add(1, std::memory_order_relaxed);
-        return;
-      }
-    }
-    hist_[kBuckets - 1].fetch_add(1, std::memory_order_relaxed);
+    size_t i = 0;
+    while (ns > kBucketBounds[i]) ++i; // the last bound is the largest number
+    hist_[i].fetch_add(1, std::memory_order_relaxed);
   }
 
   // ── Utility ───────────────────────────────────────────────────────────────
@@ -365,8 +361,8 @@ public:
       bool breach = false;
       if (snap.fill_ratio >= alert.saturation_threshold) breach = true;
       if (snap.latency_p99_ns > alert.latency_p99_limit_ns) breach = true;
-      if (snap.dequeue_total > 0) {
-        const uint64_t err_ppm = snap.error_total * 1'000'000ULL / snap.dequeue_total;
+      if (snap.error_total > 0) { // an item is either processed or failed
+        const uint64_t err_ppm = snap.error_total * 1'000'000ULL / (snap.dequeue_total + snap.error_total);
         if (err_ppm > alert.error_rate_ppm) breach = true;
       }
       if (breach) alert.on_alert(snap);

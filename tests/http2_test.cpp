@@ -177,6 +177,98 @@ TEST(Http2Core, ErrorsOfTheConnection) {
   EXPECT_FALSE(s.receive({reinterpret_cast<const uint8_t *>(kHello.data()), kHello.size()})); // and stays so
 }
 
+TEST(Http2Core, WhatAnOpenStreamMayStillReceive) {
+  const std::string open = frame(kHeaders, kEndHeaders, 1, block(get("/", "POST")));
+  const std::string five = frame(kHeaders, kEndHeaders, 1, block(with(get("/", "POST"), {{"content-length", "5"}})));
+  const auto reset_by = [](const std::string &first, const std::string &then) {
+    Core c;
+    c.events.answer = false;
+    EXPECT_TRUE(c.put(first));
+    return c.reset_after(then);
+  };
+  const std::string sum = block({{"x-sum", "1"}});
+  // Trailers
+  EXPECT_EQ(reset_by(five, frame(kData, 0, 1, "12345") + frame(kHeaders, kEnd | kEndHeaders, 1, sum)), -1);
+  EXPECT_EQ(reset_by(five, frame(kData, 0, 1, "1234") + frame(kHeaders, kEnd | kEndHeaders, 1, sum)), code(Http2Error::ProtocolError));
+  EXPECT_EQ(reset_by(open, frame(kHeaders, kEndHeaders, 1, sum)), code(Http2Error::ProtocolError)) << "not the end";
+  EXPECT_EQ(reset_by(open, frame(kHeaders, kEnd | kEndHeaders, 1, block({{":path", "/"}}))), code(Http2Error::ProtocolError));
+  EXPECT_EQ(reset_by(open, frame(kHeaders, kEnd | kEndHeaders, 1, sum) + frame(kHeaders, kEnd | kEndHeaders, 1, sum)),
+            code(Http2Error::StreamClosed));
+  // Data
+  EXPECT_EQ(reset_by(five, frame(kData, 0, 1, "123456")), code(Http2Error::ProtocolError));
+  EXPECT_EQ(reset_by(five, frame(kData, kEnd, 1, "1234")), code(Http2Error::ProtocolError));
+  EXPECT_EQ(reset_by(open, frame(kData, kEnd, 1, "1") + frame(kData, 0, 1, "2")), code(Http2Error::StreamClosed));
+  EXPECT_EQ(reset_by(open + frame(kReset, 0, 1, u32(8)), frame(kData, 0, 1, "2")), code(Http2Error::StreamClosed));
+  // Windows and priorities
+  EXPECT_EQ(reset_by(open, frame(kWindow, 0, 1, u32(0))), code(Http2Error::ProtocolError));
+  EXPECT_EQ(reset_by(open, frame(kWindow, 0, 1, u32(0x7FFFFFFF))), code(Http2Error::FlowControlError));
+  EXPECT_EQ(reset_by(open, frame(kPriority, 0, 1, "1234")), code(Http2Error::FrameSizeError));
+  EXPECT_EQ(reset_by(open, frame(kPriority, 0, 1, u32(1) + "x")), code(Http2Error::ProtocolError)) << "depends on itself";
+  EXPECT_EQ(reset_by(open, frame(kPriority, 0, 1, u32(3) + "x")), -1);
+
+  // The trailers are the end of the request, and nothing else.
+  Core c;
+  ASSERT_TRUE(c.put(open + frame(kData, 0, 1, "body") + frame(kHeaders, kEnd | kEndHeaders, 1, sum)));
+  (void)c.out();
+  EXPECT_EQ(c.events.log, "H1 C1 X1 ");
+  EXPECT_EQ(c.events.bodies[1], "body");
+  EXPECT_EQ(c.error_after(frame(kHeaders, kEnd | kEndHeaders, 1, sum)), code(Http2Error::StreamClosed));
+}
+
+TEST(Http2Core, FramesOfLittleInterest) {
+  constexpr uint8_t kWithPriority = 0x20;
+  const auto on_fresh = [](std::string_view wire) { return Core().error_after(wire); };
+  EXPECT_EQ(on_fresh(frame(kGoAway, 0, 1, u32(0) + u32(0))), code(Http2Error::ProtocolError));
+  EXPECT_EQ(on_fresh(frame(kGoAway, 0, 0, "1234")), code(Http2Error::FrameSizeError));
+  EXPECT_EQ(on_fresh(frame(kPriority, 0, 0, u32(1) + "x")), code(Http2Error::ProtocolError));
+  EXPECT_EQ(on_fresh(frame(kPriority, 0, 1, "1234")), code(Http2Error::FrameSizeError)); // no such stream
+  EXPECT_EQ(on_fresh(frame(kHeaders, kEnd | kEndHeaders | kWithPriority, 1, "1234")), code(Http2Error::FrameSizeError));
+  EXPECT_EQ(on_fresh(frame(kHeaders, kEnd | kEndHeaders | kWithPriority, 1, u32(1) + "x" + block(get("/")))), code(Http2Error::ProtocolError));
+  EXPECT_EQ(on_fresh(frame(kSettings, 0, 0, setting(2, 2))), code(Http2Error::ProtocolError));      // ENABLE_PUSH
+  EXPECT_EQ(on_fresh(frame(kSettings, 0, 0, setting(5, 16383))), code(Http2Error::ProtocolError));  // MAX_FRAME_SIZE
+  EXPECT_EQ(on_fresh(frame(kSettings, 0, 0, setting(5, 1U << 24U))), code(Http2Error::ProtocolError));
+  EXPECT_EQ(on_fresh(frame(kSettings, 0, 0, setting(4, 0x80000000U))), code(Http2Error::FlowControlError));
+  EXPECT_EQ(on_fresh(frame(kSettings, 0, 0, setting(2, 0) + setting(5, 16384) + setting(0x99, 7))), -1);
+
+  Core c;
+  ASSERT_TRUE(c.put(frame(0x77, 0xFF, 5, "whatever")));
+  ASSERT_TRUE(c.put(frame(kHeaders, kEnd | kEndHeaders | kWithPriority, 1, u32(0) + "x" + block(get("/")))));
+  EXPECT_FALSE(c.session.is_going_away());
+  c.events.answer = false;
+  ASSERT_TRUE(c.put(frame(kHeaders, kEnd | kEndHeaders, 3, block(get("/")))));
+  ASSERT_TRUE(c.put(frame(kGoAway, 0, 0, u32(0) + u32(0)))); // what it has asked for it still gets
+  (void)c.out();
+  EXPECT_TRUE(c.session.is_going_away());
+  EXPECT_EQ(c.session.stream_count(), 1U);
+}
+
+TEST(Http2Core, SendNow) {
+  Core c;
+  c.events.answer = false;
+  ASSERT_TRUE(c.put(frame(kSettings, 0, 0, setting(4, 10)) + frame(kHeaders, kEndHeaders, 1, block(get("/", "POST")))));
+  Http2Stream *stream = nullptr;
+  c.session.for_each([&](Http2Stream &s) { stream = &s; });
+  ASSERT_NE(stream, nullptr);
+  std::string b;
+  HpackEncoder::status(b, 200);
+  c.session.send_header(*stream, b, false);
+  c.session.output().clear();
+  c.session.send(*stream, "12345678", false);
+  c.session.send_now(*stream, 100);
+  EXPECT_FALSE(stream->is_sending());
+  EXPECT_EQ(c.session.output().size(), 17U);
+  c.session.send(*stream, "abc", false); // 2 bytes are left of the window
+  c.session.send_now(*stream, 100);
+  EXPECT_TRUE(stream->is_sending()) << "waits as a whole";
+  EXPECT_EQ(c.session.output().size(), 17U);
+  ASSERT_TRUE(c.put(frame(kWindow, 0, 1, u32(100))));
+  c.session.send_now(*stream, 5);
+  EXPECT_TRUE(stream->is_sending()) << "there is too much already";
+  const auto all = c.out();
+  ASSERT_EQ(all.size(), 2U);
+  EXPECT_EQ(all[1].payload, "abc");
+}
+
 TEST(Http2Core, FlowControlOfResponses) {
   Core c;
   c.events.text = std::string(200'000, 'r');
@@ -352,6 +444,19 @@ TEST_P(Http2Server, RequestsAndResponses) {
   a = c.ask(with(get("/big"), {{"range", "bytes=3-6"}}));
   EXPECT_EQ(a[":status"], "206");
   EXPECT_EQ(a.body, "bbbb");
+}
+
+TEST_P(Http2Server, ExpectContinue) {
+  Client c(run());
+  const Fields f = with(get("/echo/1", "POST"), {{"expect", "100-continue"}, {"content-length", "2"}});
+  const uint32_t id = c.send(f, false);
+  while (c.answers[id].fields.empty() && c.step()) {}
+  EXPECT_EQ(c.answers[id][":status"], "100");
+  c.answers[id].fields.clear();
+  c.put(frame(kData, kEnd, id, "ok"));
+  const Answer a = c.wait(id);
+  EXPECT_EQ(a[":status"], "200");
+  EXPECT_EQ(a.body, "ok");
 }
 
 TEST_P(Http2Server, SlowRequestsDoNotHoldUpOthers) {

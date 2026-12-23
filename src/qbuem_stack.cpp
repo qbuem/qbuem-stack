@@ -5,10 +5,12 @@
 #include <qbuem/core/thread.hpp>
 #include <qbuem/middleware/static_files.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -184,35 +186,48 @@ void App::set_max_connections(uint64_t max) {
 // ─── StackController ──────────────────────────────────────────────────────────
 
 void StackController::add(App &app, int port, bool ipv6) {
-  entries_.push_back({&app, port, ipv6});
+  entries_.push_back({.app = &app, .port = port, .ipv6 = ipv6});
 }
 
 void StackController::stop() {
-  if (stopping_.exchange(true, std::memory_order_relaxed))
-    return;
-  for (auto &e : entries_)
-    e.app->stop();
+  const std::scoped_lock lock(mutex_);
+  if (std::exchange(stopping_, true)) return;
+  for (const Entry &e : entries_)
+    if (!e.ended) e.app->stop(); // the others would keep it for the next listen()
 }
 
-void StackController::run() {
-  // One app receives the signals, for all of them.
-  bool first = true;
-  for (auto &e : entries_) {
-    e.app->handle_signals_ = std::exchange(first, false);
-    e.app->on_signal_ = [this] { stop(); };
-  }
+Result<void> StackController::run() {
+  // One App receives the signals, for all of them: the first that wants any.
+  const auto takes_signals = std::ranges::find_if(entries_, [](const Entry &e) { return e.app->handle_signals_; });
+  std::vector<Entry *> silenced;
+  for (Entry &e : entries_)
+    if (e.app->handle_signals_ && &e != std::to_address(takes_signals)) {
+      e.app->handle_signals_ = false;
+      silenced.push_back(&e);
+    }
+  if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = [this] { stop(); };
 
-  // Start each app in its own thread.
-  std::vector<qbuem::Thread> threads;
-  threads.reserve(entries_.size());
-  for (auto &e : entries_) {
-    threads.emplace_back([&e]() {
-      if (auto r = e.app->listen(e.port, e.ipv6); !r) {
-        std::fprintf(stderr, "qbuem: listening on port %d failed: %s\n", e.port, r.error().message().c_str());
-      }
-    });
-  }
-  // qbuem::Thread auto-joins on destruction.
+  Result<void> result;
+  {
+    std::vector<Thread> threads;
+    threads.reserve(entries_.size());
+    for (Entry &e : entries_)
+      threads.emplace_back([&] {
+        const auto r = e.app->listen(e.port, e.ipv6);
+        {
+          const std::scoped_lock lock(mutex_);
+          e.ended = true;
+          if (result) result = r;
+        }
+        if (!r) stop();
+      });
+  } // joins them
+  if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = nullptr;
+  for (const Entry *e : silenced) e->app->handle_signals_ = true;
+  const std::scoped_lock lock(mutex_);
+  for (Entry &e : entries_) e.ended = false;
+  stopping_ = false;
+  return result;
 }
 
 } // namespace qbuem

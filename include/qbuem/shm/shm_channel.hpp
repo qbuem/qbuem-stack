@@ -240,9 +240,10 @@ class SHMView {
 public:
   SHMView(SHMView &&o) noexcept : channel_(std::exchange(o.channel_, nullptr)), value_(o.value_), pos_(o.pos_) {}
   SHMView &operator=(SHMView &&o) noexcept {
-    std::swap(channel_, o.channel_);
-    std::swap(value_, o.value_);
-    std::swap(pos_, o.pos_);
+    SHMView other(std::move(o)); // takes the old message with it, whose slot is free at once
+    std::swap(channel_, other.channel_);
+    std::swap(value_, other.value_);
+    std::swap(pos_, other.pos_);
     return *this;
   }
   SHMView(const SHMView &) = delete;

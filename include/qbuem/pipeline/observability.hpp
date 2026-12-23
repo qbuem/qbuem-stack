@@ -22,12 +22,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <qbuem/compat/print.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -219,8 +221,15 @@ struct alignas(64) ActionMetrics {
 struct PipelineMetrics {
   /** @brief Pipeline name. */
   std::string name;
-  /** @brief Per-action metric list (action name, metric reference). */
-  std::vector<std::pair<std::string, ActionMetrics>> actions;
+  /** @brief Name and metrics of each action. They stay where they are when more are added. */
+  std::deque<std::pair<std::string, ActionMetrics>> actions;
+
+  /** @brief Add an action. The reference is valid as long as this object. */
+  ActionMetrics &add(std::string action) {
+    return actions
+        .emplace_back(std::piecewise_construct, std::forward_as_tuple(std::move(action)), std::forward_as_tuple())
+        .second;
+  }
 
   /**
    * @brief Returns the total number of processed items across all actions.
@@ -243,15 +252,11 @@ struct PipelineMetrics {
   }
 
   /**
-   * @brief Returns the error rate (0.0 if no items have been processed).
-   *
-   * @returns `total_errors() / total_processed()`. Returns 0.0 when processed count is 0.
+   * @brief The share of items that failed, from 0 to 1. `items_processed` counts only those that did not.
    */
   [[nodiscard]] double error_rate() const noexcept {
-    uint64_t processed = total_processed();
-    if (processed == 0) return 0.0;
-    return static_cast<double>(total_errors()) /
-           static_cast<double>(processed);
+    const auto failed = static_cast<double>(total_errors());
+    return failed == 0 ? 0.0 : failed / (failed + static_cast<double>(total_processed()));
   }
 };
 

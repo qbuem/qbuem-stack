@@ -37,7 +37,6 @@
 #include <concepts>
 #include <cstdint>
 #include <expected>
-#include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -474,9 +473,9 @@ private:
     try {
       throw;
     } catch (const std::exception &e) {
-      std::cerr << "[ERROR] " << req.path() << ": " << e.what() << "\n";
+      std::fprintf(stderr, "[ERROR] %s: %s\n", std::string(req.path()).c_str(), e.what());
     } catch (...) {
-      std::cerr << "[ERROR] " << req.path() << ": unknown exception\n";
+      std::fprintf(stderr, "[ERROR] %s: unknown exception\n", std::string(req.path()).c_str());
     }
     return {Code::Unknown, "the method has failed"}; // no more: it may be confidential
   }

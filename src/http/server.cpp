@@ -25,7 +25,6 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <netinet/in.h>
@@ -174,9 +173,9 @@ void fail_response(Response &res, const char *where) {
   try {
     throw;
   } catch (const std::exception &e) {
-    std::cerr << "[ERROR] " << where << " exception: " << e.what() << "\n";
+    std::fprintf(stderr, "[ERROR] %s exception: %s\n", where, e.what());
   } catch (...) {
-    std::cerr << "[ERROR] " << where << " unknown exception\n";
+    std::fprintf(stderr, "[ERROR] %s unknown exception\n", where);
   }
   if (res.is_streamed()) { // the header is already on the wire
     res.set_stream(nullptr); // so break off: a proper end would make it look complete
@@ -246,6 +245,7 @@ struct App::Worker {
   App &app;
   Reactor *reactor;
   int listen_fd = -1;
+  bool accepts_later = false; // out of descriptors: a timer looks again
   bool draining = false;
   bool share = false; // hand accepted sockets to all threads in turn
   size_t next_thread = 0;
@@ -378,7 +378,7 @@ struct App::Worker::Connection : ResponseStream, RequestStream {
       task.capture_exceptions();
       co_await task;
     } catch (const std::exception &e) { // out of memory, or a handler's doing
-      std::cerr << "[ERROR] connection: " << e.what() << "\n";
+      std::fprintf(stderr, "[ERROR] connection: %s\n", e.what());
     }
     if (Reactor::current() != worker.reactor) co_await ContinueOn{worker.reactor};
   }
@@ -1396,7 +1396,7 @@ struct App::Worker::Http2 final : Http2Events {
       if (call.res.is_streamed() && !call.res.is_stream_ended() && call.res.is_stream_open())
         co_await call.res.flush_end();
     } catch (const std::exception &e) { // out of memory
-      std::cerr << "[ERROR] stream: " << e.what() << "\n";
+      std::fprintf(stderr, "[ERROR] stream: %s\n", e.what());
       failed = true;
     }
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
@@ -1527,6 +1527,7 @@ Step<bool> App::Worker::Call::send(Part p) {
   if (stream->closed) return false;
   if (p.first) link->send_header(*this, -1, false);
   link->session.send(*stream, p.bytes, p.last, p.last ? link->trailers(res) : std::string{});
+  link->session.send_now(*stream, Http2::kBacklog); // pump() does nothing while the client's frames are read
   link->pump();
   if (!WaitToWrite{this}.await_ready()) return wait_sent(p.last);
   return p.last ? stream->is_ended() : !stream->closed;
@@ -1794,8 +1795,13 @@ void App::Worker::accept_all() {
       if (detail::would_block(errno)) return;
       // Out of descriptors or memory. The clients stay in the queue, and nobody would tell us
       // about them again: look for ourselves.
-      std::cerr << "[ERROR] accept: " << std::strerror(errno) << "\n";
-      (void)reactor->register_timer(100, [this](int) { accept_all(); });
+      if (std::exchange(accepts_later, true)) return;
+      std::fprintf(stderr, "[ERROR] accept: %s\n", std::strerror(errno));
+      if (!reactor->register_timer(100, [this](int) {
+            accepts_later = false;
+            if (listen_fd >= 0) accept_all();
+          }))
+        accepts_later = false;
       return;
     }
     const uint64_t limit = app.max_connections_.load(std::memory_order_relaxed);
@@ -1930,6 +1936,12 @@ Result<int> listen_tcp(uint16_t port, bool ipv6) {
   return fd.release();
 }
 
+// Not with std::cout: several Apps may begin at the same time.
+void announce(const std::string &where) {
+  std::printf("qbuem-stack v%s listening on %s\n", Version::string.data(), where.c_str());
+  std::fflush(stdout);
+}
+
 uint16_t port_of(int fd) noexcept {
   sockaddr_storage a{};
   socklen_t size = sizeof(a);
@@ -1960,8 +1972,7 @@ Result<void> App::listen(int port, bool ipv6) {
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
-  std::cout << "qbuem-stack v" << Version::string << " listening on http" << (ipv6 ? "://[::]:" : "://0.0.0.0:")
-            << port << " (" << fds.size() << " threads)" << std::endl;
+  announce(std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(fds.size()) + " threads)");
   return serve(fds);
 }
 
@@ -1971,7 +1982,7 @@ Result<void> App::listen_unix(std::string_view path) {
   const std::string name(path);
   struct stat ours{};
   const bool is_file = ::lstat(name.c_str(), &ours) == 0;
-  std::cout << "qbuem-stack v" << Version::string << " listening on unix:" << name << std::endl;
+  announce("unix:" + name);
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
   auto r = serve({socket->release()});
@@ -2019,6 +2030,7 @@ Result<void> App::serve(const std::vector<int> &fds) {
 
   // The threads have ended. Close what is left; only handlers that still wait for something
   // stay as they are, because what they wait for may yet touch them.
+  port_.store(0, std::memory_order_release);
   for (const int s : signals) (void)first->unregister_signal(s);
   if (stop_timer_ >= 0) (void)first->unregister_timer(std::exchange(stop_timer_, -1));
   Reactor *const outer = Reactor::current();

@@ -193,7 +193,10 @@ TEST_P(Grpc, TakenBackAtOnce) {
   for (int i = 0; i < 100; ++i) {
     std::string all; // in one piece
     uint32_t id = 0;
-    for (int k = 0; k < 10; ++k) all += c.request(head(k % 2 == 0 ? "DoubleNow" : "Echo"), id) + frame(kReset, 0, id, u32(8));
+    for (int k = 0; k < 10; ++k) {
+      all += c.request(head(k % 2 == 0 ? "DoubleNow" : "Echo"), id);
+      all += frame(kReset, 0, id, u32(8));
+    }
     c.put(all);
     ASSERT_EQ(result(c.ask(head("DoubleNow"), message("1"))), "0 |" + message("2"));
   }

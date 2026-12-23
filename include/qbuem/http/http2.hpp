@@ -135,6 +135,9 @@ public:
   /// Part of the body, which must stay until on_sent(). One at a time.
   /// @param trailers A header block to be sent after the body; only with `end`.
   void send(Http2Stream &s, std::string_view data, bool end, std::string trailers = {});
+  /// Put what send() was given into output() without a turn: only if it is one frame at most, may be sent, and output()
+  /// is shorter than @p max. Also from within Http2Events.
+  void send_now(Http2Stream &s, size_t max);
   void reset(Http2Stream &s, Http2Error why);
   void consumed(Http2Stream &s, size_t n);
   /// Ask the client for a sign of life. The answer is only seen as bytes that arrive.

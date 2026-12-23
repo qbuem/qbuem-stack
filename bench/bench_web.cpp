@@ -193,6 +193,21 @@ void web() {
   grpc::Service service(app, "bench.Echo");
   service.unary<std::string, std::string>("Say", [](const std::string &m, grpc::Call &) -> Task<grpc::Outcome<std::string>> { co_return m; });
   service.unary<std::string, std::string>("Now", [](const std::string &m, grpc::Call &) -> grpc::Outcome<std::string> { return m; });
+  service.server_stream<std::string, std::string>("Ten", [](const std::string &m, grpc::Writer<std::string> &out) -> Task<grpc::Status> {
+    for (int i = 0; i < 10; ++i) co_await out.write(m);
+    co_return grpc::Status{};
+  });
+  service.client_stream<std::string, std::string>("Count", [](grpc::Reader<std::string> &in) -> Task<grpc::Outcome<std::string>> {
+    size_t n = 0;
+    while (const auto m = co_await in.read()) n += m->size();
+    co_return std::to_string(n);
+  });
+  app.post("/whole", [](const Request &req, Response &res) { res.body(std::to_string(req.body().size())); });
+  app.stream(Method::Post, "/parts", [](const Request &req, Response &res) -> Task<void> {
+    size_t n = 0;
+    for (auto part = co_await req.read(); !part.empty(); part = co_await req.read()) n += part.size();
+    res.body(std::to_string(n));
+  });
   // It has one worker. A thread hands its CPUs down to those it starts.
   std::thread server([&] {
     take_next_cpu();
@@ -208,6 +223,10 @@ void web() {
     const std::string message = std::string("\0\0\0\0\x40", 5) + std::string(64, 'x');
     http2("gRPC, unary, 64 bytes", app.port(), fields("POST", "/bench.Echo/Say", "application/grpc"), message);
     http2("gRPC, the same from a function", app.port(), fields("POST", "/bench.Echo/Now", "application/grpc"), message);
+    http2("gRPC, 10 messages from the server", app.port(), fields("POST", "/bench.Echo/Ten", "application/grpc"), message);
+    std::string ten;
+    for (int i = 0; i < 10; ++i) ten += message;
+    http2("gRPC, 10 messages from the client", app.port(), fields("POST", "/bench.Echo/Count", "application/grpc"), ten);
   }).join();
   {
     (void)next_cpu(); // that of the server
@@ -222,6 +241,15 @@ void web() {
       };
       co_await measure("FetchClient, GET", get("/hello"));
       co_await measure("FetchClient, GET from a coroutine", get("/later"));
+      const std::string body(65'536, 'x');
+      const auto post = [&](std::string path) {
+        return [&http, &body, address = url + std::move(path)]() -> Task<bool> {
+          const auto r = co_await http.request(address).post().body(body).send();
+          co_return r && r->ok() && r->body() == "65536";
+        };
+      };
+      co_await measure("FetchClient, POST of 64 KiB, read as a whole", post("/whole"));
+      co_await measure("FetchClient, POST of 64 KiB, read in parts", post("/parts"));
       co_await measure("SseStream: 10 events and the end, with FetchClient", get("/events"));
     }(base));
   }

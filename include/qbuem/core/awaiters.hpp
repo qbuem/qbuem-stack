@@ -347,6 +347,7 @@ template <EventType Type>
 struct MsgOp {
   std::span<const iovec> parts;
   ssize_t operator()(int fd) const noexcept {
+    if (parts.empty()) return 0; // for macOS an error, for Linux not
     msghdr m{};
     m.msg_iov = const_cast<iovec *>(parts.data()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
     m.msg_iovlen = static_cast<decltype(m.msg_iovlen)>(parts.size());

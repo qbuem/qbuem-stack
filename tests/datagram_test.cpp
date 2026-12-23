@@ -4,8 +4,11 @@
 
 #include <gtest/gtest.h>
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/net/tcp_listener.hpp>
+#include <qbuem/net/tcp_stream.hpp>
 #include <qbuem/net/udp_socket.hpp>
 #include <qbuem/net/unix_socket.hpp>
+#include <qbuem/transport/plain_transport.hpp>
 
 #include <fstream>
 #include <ifaddrs.h>
@@ -213,6 +216,102 @@ TEST(UdpSocket, MulticastOptionsOfIpv6) {
   EXPECT_EQ(hops, 3);
 }
 
+// Such an address means nothing without its interface: an answer would not find the way.
+TEST_P(Net, LinkLocalPeersGetAnswers) {
+#ifndef __APPLE__
+  GTEST_SKIP() << "only macOS has such an address on the loopback interface";
+#endif
+  run([]() -> Task<void> {
+    auto a = UdpSocket::bind(*SocketAddr::from_ipv6("fe80::1%lo0", 0));
+    auto b = UdpSocket::bind(*SocketAddr::from_ipv6("fe80::1%lo0", 0));
+    CO_ASSERT(a && b);
+    std::array<std::byte, 16> buffer{};
+    CO_ASSERT(co_await a->send_to(bytes("ping"), *b->local_address()));
+    const auto ping = co_await b->recv_from(buffer);
+    CO_ASSERT(ping);
+    CO_ASSERT(co_await b->send_to(bytes("pong!"), ping->from));
+    const auto pong = co_await a->recv_from(buffer);
+    CO_ASSERT(pong);
+    EXPECT_EQ(pong->size, 5U);
+  }());
+}
+
+TEST(UdpSocket, GroupsOfIpv6) {
+  auto s = UdpSocket::bind(*SocketAddr::from_ipv6("::", 0));
+  if (!s) GTEST_SKIP() << "no IPv6 here";
+  const unsigned lo = ::if_nametoindex(
+#ifdef __APPLE__
+      "lo0"
+#else
+      "lo"
+#endif
+  );
+  const auto group = *SocketAddr::from_ipv6(("ff02::7171%" + std::to_string(lo)).c_str(), 0);
+  if (auto r = s->join(group); !r) GTEST_SKIP() << "not on this interface: " << r.error().message();
+  EXPECT_EQ(s->join(group).error(), std::errc::address_in_use) << "already in it";
+  EXPECT_TRUE(s->leave(group));
+  EXPECT_FALSE(s->leave(group));
+}
+
+// ── TCP ──────────────────────────────────────────────────────────────────────
+
+TEST_P(Net, TcpListenersAndStreamsMove) {
+  run([]() -> Task<void> {
+    TcpListener listener;
+    EXPECT_EQ(listener.fd(), -1);
+    EXPECT_FALSE(listener.local_address());
+    listener = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)));
+    const auto old = *listener.local_address();
+    listener = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)));
+    EXPECT_NE(listener.local_address()->port(), old.port());
+    EXPECT_EQ((co_await TcpStream::connect(old)).error(), std::errc::connection_refused) << "closed by the assignment";
+    EXPECT_FALSE(TcpListener::bind(*SocketAddr::from_ipv4("192.0.2.1", 0))) << "not an address of this machine";
+
+    auto a = co_await TcpStream::connect(*listener.local_address());
+    auto b = co_await listener.accept();
+    CO_ASSERT(a && b);
+    a->set_keepalive(true);
+    int on = 0;
+    socklen_t n = sizeof(on);
+    EXPECT_EQ(::getsockopt(a->fd(), SOL_SOCKET, SO_KEEPALIVE, &on, &n), 0);
+    EXPECT_NE(on, 0);
+    const std::string x = "one ";
+    const std::string y = "two";
+    const std::array<iovec, 2> out{{{const_cast<char *>(x.data()), x.size()}, {const_cast<char *>(y.data()), y.size()}}};
+    const auto sent = co_await a->writev(out);
+    CO_ASSERT(sent);
+    EXPECT_EQ(*sent, 7U);
+    std::array<char, 3> first{};
+    std::array<char, 10> second{};
+    std::array<iovec, 2> in{{{first.data(), first.size()}, {second.data(), second.size()}}};
+    const auto got = co_await b->readv(in);
+    CO_ASSERT(got);
+    EXPECT_EQ(*got, 7U);
+    EXPECT_EQ(std::string(first.data(), 3) + std::string(second.data(), 4), "one two");
+    EXPECT_EQ(*co_await a->writev({}), 0U);
+  }());
+}
+
+TEST_P(Net, PlainTransportEndsTheConnection) {
+  run([]() -> Task<void> {
+    std::array<int, 2> ends{};
+    CO_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends.data()) == 0);
+    for (const int fd : ends) ::fcntl(fd, F_SETFL, O_NONBLOCK);
+    PlainTransport a(ends[0]);
+    PlainTransport b(ends[1]);
+    std::array<std::byte, 8> buffer{};
+    EXPECT_TRUE(co_await a.handshake());
+    EXPECT_EQ(*co_await a.write({}), 0U);
+    EXPECT_EQ(*co_await b.read({}), 0U);
+    EXPECT_EQ(*co_await a.write(bytes("bye")), 3U);
+    EXPECT_TRUE(co_await a.close());
+    EXPECT_TRUE(co_await a.close()) << "again";
+    EXPECT_EQ(*co_await b.read(buffer), 3U);
+    EXPECT_EQ(*co_await b.read(buffer), 0U);
+    EXPECT_TRUE(co_await b.close());
+  }());
+}
+
 // ── Unix domain sockets ──────────────────────────────────────────────────────
 
 TEST_P(Net, UnixStream) {
@@ -273,6 +372,38 @@ TEST_P(Net, UnixPaths) {
   }(path));
 }
 
+// Too many who are not accepted yet: on Linux the others wait as well, elsewhere they are refused.
+TEST_P(Net, UnixQueueIsFull) {
+  run([](std::string p) -> Task<void> {
+    auto listener = UnixSocket::bind(p);
+    CO_ASSERT(listener);
+    CO_ASSERT(::listen(listener->fd(), 1) == 0);
+    std::vector<Task<Result<UnixSocket>>> clients;
+    for (int i = 0; i < 8; ++i) {
+      clients.push_back(UnixSocket::connect(p));
+      clients.back().resume();
+    }
+    co_await sleep(20);
+    std::vector<UnixSocket> accepted;
+#ifdef __linux__
+    EXPECT_FALSE(clients.back().await_ready());
+    while (accepted.size() < 8) {
+      auto s = co_await listener->accept();
+      CO_ASSERT(s);
+      accepted.push_back(std::move(*s));
+    }
+#endif
+    for (auto &c : clients) {
+      const auto r = co_await c;
+#ifdef __linux__
+      EXPECT_TRUE(r);
+#else
+      EXPECT_TRUE(r || r.error() == std::errc::connection_refused);
+#endif
+    }
+  }(path));
+}
+
 TEST_P(Net, UnixPassesFds) {
   run([](std::string p) -> Task<void> {
     auto listener = UnixSocket::bind(p);
@@ -305,6 +436,8 @@ TEST_P(Net, UnixPassesFds) {
       EXPECT_EQ(c, 'k');
       ::close(fds[i]);
     }
+
+    EXPECT_EQ((co_await b->recv_fds(fds, {})).error(), std::errc::invalid_argument) << "fds come with bytes only";
 
     // No room for two of them: they are closed, not leaked.
     CO_ASSERT(co_await a->send_fds(ends, bytes("again")));

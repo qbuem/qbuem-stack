@@ -330,7 +330,7 @@ private:
     if (group.family() == SocketAddr::Family::IPv6) {
       ipv6_mreq m{};
       m.ipv6mr_multiaddr = reinterpret_cast<const sockaddr_in6 &>(a).sin6_addr;
-      m.ipv6mr_interface = *index;
+      m.ipv6mr_interface = *index != 0 ? *index : group.scope_id_;
       return set(IPPROTO_IPV6, v6, m);
     }
     if (group.family() != SocketAddr::Family::IPv4)

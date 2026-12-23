@@ -143,6 +143,35 @@ TEST(SHMChannel, ClosedKeepsWhatWasSent) {
   EXPECT_FALSE(peer->try_recv());
 }
 
+TEST(SHMChannel, ViewsAndSegmentsMove) {
+  const Name name;
+  const auto c = made(name, 2);
+  ASSERT_TRUE(c->try_send(Msg::make(1, 1)));
+  ASSERT_TRUE(c->try_send(Msg::make(1, 2)));
+  auto a = c->try_recv();
+  auto b = c->try_recv();
+  ASSERT_TRUE(a && b);
+  EXPECT_FALSE(c->try_send(Msg::make(1, 3)));
+  *a = std::move(*b);
+  EXPECT_EQ((*a)->n, 2U);
+  EXPECT_TRUE(c->try_send(Msg::make(1, 3))) << "the slot of the first is free, though the second object still exists";
+
+  const Name x;
+  auto s = SHMSegment::create(x, 100);
+  ASSERT_TRUE(s);
+  EXPECT_TRUE(s->valid());
+  SHMSegment other;
+  EXPECT_FALSE(other.valid());
+  other = std::move(*s);
+  EXPECT_TRUE(other.valid());
+  EXPECT_EQ(SHMSegment::create(x, 100).error(), std::errc::file_exists);
+  EXPECT_TRUE(SHMSegment::unlink(x));
+  EXPECT_TRUE(SHMSegment::unlink(x)) << "nothing to do";
+  EXPECT_EQ(SHMSegment::open(x).error(), std::errc::no_such_file_or_directory);
+  EXPECT_FALSE(SHMSegment::create(x, size_t{1} << 60U));
+  EXPECT_EQ(SHMSegment::open(x).error(), std::errc::no_such_file_or_directory) << "nothing is left behind";
+}
+
 struct alignas(256) Wide {
   uint64_t x[40]; // NOLINT
 };

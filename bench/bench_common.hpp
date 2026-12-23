@@ -29,7 +29,11 @@ inline void do_not_optimize(T const& value) {
 
 template <typename T>
 inline void do_not_optimize(T& value) {
+#ifdef __clang__
     asm volatile("" : "+r,m"(value) : : "memory");
+#else
+    asm volatile("" : "+m"(value) : : "memory"); // GCC refuses the other one for some constants
+#endif
 }
 
 inline void clobber_memory() {

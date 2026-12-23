@@ -66,7 +66,10 @@ the time, and of the allocations where it is one of ours (marked with *):
 | HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
 | HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
 | gRPC, unary | 4.0 / 4.6 µs | 28 / 43 µs | 11–32 / 60 µs | 4 |
+| gRPC, 10 messages from the server | 4.7 / 8.8 µs | | | 4 |
+| gRPC, 10 messages from the client | 4.5 / 11 µs | | | 12 |
 | `FetchClient`, HTTP/1.1 * | 5.0 / 10 µs | 31 / 41 µs | 4.5 / 9.4 µs | 8 |
+| `FetchClient`, 64 KiB to an `app.stream()` handler * | 13 / 19 µs | | | 13 |
 | `SseStream`, 10 events, read with `FetchClient` * | 17 / 24 µs | 42 / 59 µs | 15 / 23 µs | 16 |
 
 Where only the server is busy, the sleeping client is what takes the time in the third column.
@@ -100,6 +103,9 @@ How late `co_await sleep(1)` is:
 | macOS, `set_busy_poll(2ms)` | 1.4 µs | 26 µs |
 | Linux in our virtual machine | 2.0 ms | 3.5 ms |
 | the same, `set_busy_poll(2ms)` | 1.3 µs | 4.3 µs |
+
+`TickLoop` on macOS: a thread of its own that ticks every 250 µs and spins for the last 50 is late by 0.04 µs (p50) and
+13 µs (p99), one that always spins by 0.5 µs (p99); a coroutine that ticks every 1 ms by 29 µs (p50) and 2.4 ms (p99).
 
 The third line is the virtual machine: a plain `clock_nanosleep()` is just as late there. On a machine of your own
 measure with `bench_io`; we had none with Linux.
@@ -217,6 +223,11 @@ OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 fo
 | `Arena`, 64 bytes | 3.2 ns | 3.1 ns |
 | `malloc` and `free`, 64 bytes | 7.5 ns | 13.5 ns |
 | `SmartCache::get`, 1 thread / each of 4 threads | | 24 / 25 ns |
+| `with_timeout()` around a task that does not wait | 11 ns | 15 ns |
+| `with_timeout()` around one that does | 80 ns | 58 ns |
+| `with_stop()` around one that waits | 24 ns | 48 ns |
+| `LifecycleTracer`: a span, sent and taken out | 130–210 ns | 139 ns |
+| `ConfigManager::get<int>()` | 26 ns | 10 ns |
 | A tracing span without exporter | | 35 ns |
 
 ## Measure

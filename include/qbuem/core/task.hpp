@@ -329,7 +329,14 @@ namespace detail {
 /// What an awaiter gives, if it is there already. A coroutine, in which it is asked once more, only to wait.
 template <typename A>
 auto step_of(A awaiter) -> Step<std::remove_cvref_t<decltype(awaiter.await_resume())>> {
-  if (awaiter.await_ready()) return awaiter.await_resume();
+  if (awaiter.await_ready()) {
+    if constexpr (std::is_void_v<decltype(awaiter.await_resume())>) {
+      awaiter.await_resume();
+      return {};
+    } else {
+      return awaiter.await_resume();
+    }
+  }
   return [](A a) -> Task<std::remove_cvref_t<decltype(a.await_resume())>> { co_return co_await a; }(std::move(awaiter));
 }
 } // namespace detail

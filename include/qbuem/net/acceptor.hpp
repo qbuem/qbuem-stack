@@ -112,16 +112,20 @@ private:
         continue;
       }
       if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;
-      if (!detail::would_block(errno)) // those that wait are not reported again
-        (void)Reactor::current()->register_timer(100, [this, alive = std::weak_ptr(waiting_)](int) {
-          if (!alive.expired()) accept_all();
-        });
+      // Out of descriptors. Those that wait are not reported again. More that come do not need a timer each.
+      if (!detail::would_block(errno) && !looks_again_)
+        looks_again_ = Reactor::current()->register_timer(100, [this, alive = std::weak_ptr(waiting_)](int) {
+          if (alive.expired()) return;
+          looks_again_ = false;
+          accept_all();
+        }).has_value();
       return;
     }
   }
 
   std::function<void(int, SocketAddr)> on_accept_;
   int fd_ = -1;
+  bool looks_again_ = false; ///< A timer will.
   std::shared_ptr<std::coroutine_handle<>> waiting_ = std::make_shared<std::coroutine_handle<>>();
   std::atomic<Reactor *> reactor_{nullptr};
   std::atomic<bool> stop_requested_{false};

@@ -621,6 +621,12 @@ void Http2Session::send(Http2Stream &s, std::string_view data, bool end, std::st
   s.sending = true;
 }
 
+void Http2Session::send_now(Http2Stream &s, size_t max) {
+  const auto size = static_cast<int64_t>(s.data.size());
+  if (!s.closed && s.data.size() <= kFrame && size <= send_window_ && size <= s.send_window && out_.size() < max)
+    (void)put_data(s, kFrame);
+}
+
 void Http2Session::ping() {
   frame_header(8, kPing, 0, 0);
   out_.append(8, '\0');

@@ -327,6 +327,72 @@ TEST_P(RudpSockets, Echo) {
   });
 }
 
+TEST_P(RudpSockets, Ipv6AndMoves) {
+  run([]() -> Task<void> {
+    auto bound = RudpListener::bind(*SocketAddr::from_ipv6("::1", 0));
+    if (!bound) co_return; // no IPv6 here
+    auto listener = std::move(*bound);
+    const auto address = *listener.local_address();
+    auto a = co_await RudpSocket::connect(address);
+    auto b = co_await RudpSocket::connect(address);
+    CO_ASSERT(a && b);
+    EXPECT_EQ(a->remote().port(), address.port());
+    EXPECT_EQ(a->retransmits(), 0U);
+    auto at_a = co_await listener.accept();
+    auto at_b = co_await listener.accept();
+    CO_ASSERT(at_a && at_b);
+    CO_ASSERT(co_await a->send(numbered(1, 10)));
+    CO_ASSERT(co_await b->send(numbered(2, 10)));
+    const auto one = co_await at_a->recv();
+    CO_ASSERT(one && *one);
+    EXPECT_EQ(number_of(**one), 1U);
+    *a = std::move(*b); // lets the first connection go
+    const auto end = co_await at_a->recv();
+    CO_ASSERT(end);
+    EXPECT_FALSE(*end);
+    CO_ASSERT(co_await a->send(numbered(3, 10)));
+    for (const uint32_t n : {2U, 3U}) {
+      const auto m = co_await at_b->recv();
+      CO_ASSERT(m && *m);
+      EXPECT_EQ(number_of(**m), n);
+    }
+
+    listener = listen(); // the other port is free again
+    EXPECT_NE(listener.local_address()->port(), address.port());
+    auto c = co_await RudpSocket::connect(*listener.local_address());
+    EXPECT_TRUE(c);
+  });
+}
+
+// The sender waits for the reader, also when the system has no room for datagrams.
+TEST_P(RudpSockets, ASenderWaitsForItsReader) {
+  run([]() -> Task<void> {
+    auto listener = listen({.window = 256});
+    auto client = co_await RudpSocket::connect(*listener.local_address(), {.window = 256});
+    CO_ASSERT(client);
+    int small = 4096;
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    for (int fd = 3; fd < 64; ++fd) (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)); // both of them
+    constexpr uint32_t kCount = 3000;
+    bool sent = false;
+    auto sender = [](RudpSocket &s, bool &done) -> Task<void> {
+      for (uint32_t i = 0; i < kCount; ++i) EXPECT_TRUE(co_await s.send(numbered(i, 1000)));
+      done = true;
+    }(*client, sent);
+    sender.resume();
+    co_await sleep(20);
+    EXPECT_FALSE(sent);
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto m = co_await server->recv();
+      CO_ASSERT(m && *m);
+      CO_ASSERT(number_of(**m) == i);
+    }
+    co_await sender;
+    EXPECT_TRUE(sent);
+  });
+}
+
 // The memory goes round: from the reader's message to what arrives next.
 TEST_P(RudpSockets, ReceivesIntoAMessage) {
   run([]() -> Task<void> {

@@ -378,6 +378,50 @@ TEST_P(Cancel, WithStop) {
   EXPECT_EQ(r.error(), std::errc::operation_canceled);
 }
 
+TEST_P(Cancel, OneInTheOther) {
+  // Whichever comes first.
+  std::stop_source source;
+  auto both = [](std::stop_token s, std::chrono::milliseconds inner, std::chrono::milliseconds outer) -> Task<Result<void>> {
+    co_return co_await with_timeout(with_timeout(with_stop(sleep(60'000), s), inner), outer);
+  };
+  EXPECT_EQ(run(both(source.get_token(), 5ms, 60s)).error(), std::errc::timed_out);
+  EXPECT_EQ(run(both(source.get_token(), 60s, 5ms)).error(), std::errc::timed_out);
+  auto other = [](std::stop_token s, std::chrono::milliseconds limit) -> Task<Result<void>> {
+    co_return co_await with_stop(with_timeout(sleep(60'000), limit), s);
+  };
+  EXPECT_EQ(run(other(source.get_token(), 5ms)).error(), std::errc::timed_out);
+  auto t = other(source.get_token(), 60s);
+  t.resume();
+  source.request_stop(); // in this thread
+  EXPECT_EQ(finish(std::move(t)).error(), std::errc::operation_canceled);
+  EXPECT_EQ(run(both(source.get_token(), 60s, 60s)).error(), std::errc::operation_canceled);
+}
+
+TEST_P(Cancel, WhatIsReadyIsNotGivenUp) {
+  std::stop_source source;
+  source.request_stop();
+  auto r = run([](std::stop_token s) -> Task<Result<int>> {
+    EXPECT_TRUE(co_await with_stop(sleep(0), s));
+    EXPECT_EQ(*co_await with_timeout(Step<int>(4), 0ms), 4);
+    EXPECT_EQ((co_await with_stop(Step<Result<int>>(std::unexpected(std::make_error_code(std::errc::io_error))), s)).error(), std::errc::io_error);
+    co_return co_await with_timeout(with_stop(Step<Result<int>>(5), s), 0ms);
+  }(source.get_token()));
+  ASSERT_TRUE(r);
+  EXPECT_EQ(*r, 5);
+}
+
+TEST_P(Cancel, StopComesWhenItIsOver) {
+  // What the stop has posted is still in the queue when nobody waits any more.
+  std::stop_source source;
+  {
+    auto t = [](std::stop_token s) -> Task<Result<void>> { co_return co_await with_stop(sleep(60'000), s); }(source.get_token());
+    t.resume();
+    poll();
+    source.request_stop();
+  }
+  poll();
+}
+
 TEST_P(Cancel, StopRacesWithTheEnd) {
   for (int i = 0; i < 300; ++i) {
     std::stop_source source;

@@ -352,3 +352,77 @@ TEST(TickScheduler, ConcurrentStatsReadIsSafe) {
   reader.join();
   SUCCEED(); // no data race / crash under TSan + ASan
 }
+
+// ─── What a driver asks for ──────────────────────────────────────────────────
+
+TEST(TickLoop, HowLongToSleepAndHowFarBehind) {
+  TickLoop loop({.interval = 10ms, .max_catchup = 0});
+  EXPECT_EQ(loop.interval(), 10ms);
+  EXPECT_EQ(loop.next_sleep(), 10ms) << "not begun";
+  EXPECT_EQ(loop.next_sleep_ms(), 10);
+  EXPECT_EQ(loop.behind(), 0U);
+  const auto t0 = Clock::now() - 1h;
+  loop.advance(t0, [](TickInfo) {});
+  EXPECT_EQ(loop.next_sleep(t0 + 4ms), 6ms);
+  EXPECT_EQ(loop.next_sleep(t0 + 11ms), 0ms);
+  EXPECT_EQ(loop.behind(t0 + 35ms), 3U);
+  EXPECT_EQ(loop.next_sleep(), 0ms);
+  EXPECT_EQ(loop.next_sleep_ms(), 0);
+  EXPECT_GE(loop.behind(), 360'000U - 1);
+
+  TickHistogram h;
+  h.record(5);
+  h.reset();
+  EXPECT_EQ(h.count(), 0U);
+}
+
+TEST(TickScheduler, StateAndPlaceBetweenTicks) {
+  TickScheduler s({.interval = 10ms});
+  EXPECT_EQ(s.system_count(), 0U);
+  (void)s.add_system({}, [](const TickContext &) {});
+  EXPECT_EQ(s.system_count(), 1U);
+  EXPECT_FALSE(s.running());
+  EXPECT_EQ(s.next_sleep(), 10ms);
+  EXPECT_EQ(s.next_sleep_ms(), 10);
+  EXPECT_EQ(s.advance(), 0U);
+  EXPECT_LE(s.next_sleep(), 10ms);
+  EXPECT_EQ(&s.loop(), &s.loop());
+
+  TickScheduler slow({.interval = 10ms});
+  slow.set_time_scale(-1);
+  EXPECT_EQ(slow.time_scale(), 0.0);
+  slow.set_time_scale(0.25);
+  EXPECT_EQ(slow.time_scale(), 0.25);
+  const auto t0 = Clock::now();
+  slow.advance(t0);
+  EXPECT_EQ(slow.next_sleep(t0 + 1ms), 9ms);
+  EXPECT_EQ(slow.next_sleep_ms(t0 + 1ms), 9);
+  EXPECT_EQ(slow.advance(t0 + 30ms), 0U);
+  EXPECT_DOUBLE_EQ(slow.alpha(), 0.75);
+  EXPECT_EQ(slow.advance(t0 + 40ms), 1U);
+  EXPECT_DOUBLE_EQ(slow.alpha(), 0.0);
+  slow.pause();
+  EXPECT_TRUE(slow.paused());
+  EXPECT_EQ(slow.advance(t0 + 80ms), 0U);
+  slow.resume();
+  EXPECT_FALSE(slow.paused());
+}
+
+TEST(TickRng, StaysInItsRange) {
+  TickRng rng;
+  rng.reseed(1, 2);
+  EXPECT_EQ(rng.below(0), 0U);
+  std::vector<int> seen(7);
+  double sum = 0;
+  for (int i = 0; i < 7000; ++i) {
+    const uint32_t v = rng.below(7);
+    ASSERT_LT(v, 7U);
+    ++seen[v];
+    const double u = rng.unit();
+    ASSERT_GE(u, 0.0);
+    ASSERT_LT(u, 1.0);
+    sum += u;
+  }
+  for (const int n : seen) EXPECT_NEAR(n, 1000, 150);
+  EXPECT_NEAR(sum / 7000, 0.5, 0.02);
+}

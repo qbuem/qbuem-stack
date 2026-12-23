@@ -6,15 +6,21 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/exact_sleep.hpp>
 #include <qbuem/core/numa.hpp>
+#include <qbuem/core/offload_pool.hpp>
+#include <qbuem/core/thread.hpp>
 #include <qbuem/crypto/hkdf.hpp>
 #include <qbuem/crypto/jwt.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/http/backoff.hpp>
 #include <qbuem/io/socket_opts.hpp>
 #include <qbuem/net/acceptor.hpp>
+#include <qbuem/http/template_engine.hpp>
+#include <qbuem/pipeline/backpressure_monitor.hpp>
+#include <qbuem/pipeline/checkpoint.hpp>
 #include <qbuem/pipeline/health.hpp>
 #include <qbuem/pipeline/observability.hpp>
 #include <qbuem/pipeline/slo.hpp>
+#include <qbuem/tracing/sampler.hpp>
 
 #include <cstdio>
 #include <deque>
@@ -195,6 +201,52 @@ TEST(SystemHelpers, SleepsAreNeverShort) {
     pause(t);
     EXPECT_GE(std::chrono::steady_clock::now() - start, t);
   }
+}
+
+TEST(SystemHelpers, ThreadsAreHandedOver) {
+  std::atomic<int> ended{0};
+  const auto until_stopped = [&](const std::stop_token &stop) {
+    while (!stop.stop_requested()) std::this_thread::sleep_for(1ms);
+    ++ended;
+  };
+  Thread a(until_stopped);
+  Thread b(until_stopped);
+  const auto id = a.get_id();
+  EXPECT_NE(a.native_handle(), Thread::native_handle_type{});
+  swap(a, b);
+  EXPECT_EQ(b.get_id(), id);
+  a = std::move(b); // ends the other one first
+  EXPECT_EQ(ended, 1);
+  EXPECT_EQ(a.get_id(), id);
+  EXPECT_FALSE(b.joinable());
+  EXPECT_FALSE(a.get_stop_token().stop_requested());
+  EXPECT_TRUE(a.get_stop_source().request_stop());
+  a.join();
+  EXPECT_EQ(ended, 2);
+  Thread c([&] { ++ended; });
+  c.detach();
+  EXPECT_FALSE(c.joinable());
+  while (ended != 3) std::this_thread::sleep_for(1ms);
+}
+
+TEST(SystemHelpers, WhatWaitsInAPool) {
+  EXPECT_GE(OffloadPool::default_threads(), 1U);
+  OffloadPool pool(0);
+  EXPECT_EQ(pool.thread_count(), 1U);
+  std::promise<void> begun;
+  std::promise<void> go;
+  EXPECT_TRUE(pool.submit([&] {
+    begun.set_value();
+    go.get_future().wait();
+  }));
+  begun.get_future().wait();
+  EXPECT_TRUE(pool.submit([] {}));
+  EXPECT_TRUE(pool.submit([] {}));
+  EXPECT_EQ(pool.queued(), 2U);
+  go.set_value();
+  pool.shutdown();
+  EXPECT_EQ(pool.queued(), 0U);
+  EXPECT_FALSE(pool.submit([] {}));
 }
 
 TEST(SystemHelpers, SocketOptions) {
@@ -394,6 +446,119 @@ TEST(Watching, BucketsEndWithTheirBound) {
   EXPECT_EQ(some[1], 2U);
   h.reset();
   EXPECT_EQ(h.bucket_counts(), (std::vector<uint64_t>{0, 0, 0}));
+}
+
+TEST(Watching, MetricsOfAPipeline) {
+  PipelineMetrics all{.name = "p", .actions = {}};
+  EXPECT_EQ(all.error_rate(), 0.0);
+  ActionMetrics &a = all.add("a");
+  ActionMetrics &b = all.add("b");
+  for (int i = 0; i < 100; ++i) (void)all.add("more"); // the first ones stay in place
+  EXPECT_EQ(&all.actions[0].second, &a);
+  EXPECT_EQ(all.actions[1].first, "b");
+  b.errors = 3;
+  EXPECT_EQ(all.error_rate(), 1.0) << "all failed";
+  a.items_processed = 7;
+  b.items_processed = 2;
+  EXPECT_EQ(all.total_processed(), 9U);
+  EXPECT_EQ(all.total_errors(), 3U);
+  EXPECT_DOUBLE_EQ(all.error_rate(), 0.25);
+
+  a.histogram = std::make_shared<HistogramMetrics>(std::vector<uint64_t>{5, 50'000});
+  for (const uint64_t us : {0, 999, 1000, 9999, 10'000, 99'999, 100'000}) a.record_latency_us(us);
+  EXPECT_EQ(a.lat_buckets[0], 2U);
+  EXPECT_EQ(a.lat_buckets[1], 2U);
+  EXPECT_EQ(a.lat_buckets[2], 2U);
+  EXPECT_EQ(a.lat_buckets[3], 1U);
+  EXPECT_EQ(a.histogram->bucket_count(), 3U);
+  EXPECT_EQ(a.histogram->bucket_counts(), (std::vector<uint64_t>{1, 4, 2}));
+  a.reset();
+  EXPECT_EQ(a.items_processed + a.lat_buckets[0] + a.lat_buckets[3], 0U);
+  EXPECT_EQ(a.histogram->bucket_counts(), (std::vector<uint64_t>{0, 0, 0}));
+}
+
+TEST(Watching, AlertsOfStages) {
+  BackpressureMonitor monitor;
+  StageMetrics &m = monitor.stage("made when first used");
+  EXPECT_EQ(&monitor.stage("made when first used"), &m);
+  std::vector<std::string> told;
+  const BackpressureAlert alert{.on_alert = [&](const StagePressure &p) { told.push_back(p.name); }};
+  monitor.check_alerts(alert);
+  EXPECT_TRUE(told.empty());
+  m.record_enqueue();
+  m.record_error();
+  monitor.check_alerts(alert);
+  EXPECT_EQ(told.size(), 1U) << "all failed";
+  for (int i = 0; i < 1000; ++i) {
+    m.record_enqueue();
+    m.record_dequeue(500);
+  }
+  monitor.check_alerts(alert);
+  EXPECT_EQ(told.size(), 1U) << "1 of 1001 is less than a thousandth";
+  m.record_enqueue();
+  m.record_error();
+  monitor.check_alerts(alert);
+  EXPECT_EQ(told.size(), 2U);
+  monitor.reset();
+  for (int i = 0; i < 100; ++i) {
+    m.record_enqueue();
+    m.record_dequeue(2'000'000);
+  }
+  monitor.check_alerts(alert);
+  EXPECT_EQ(told.size(), 3U) << "slow";
+  EXPECT_LT(StageMetrics::now_ns(), StageMetrics::now_ns() + 1);
+}
+
+TEST(Watching, OneRegistryForTheProcess) {
+  HealthRegistry::global().update({.name = "watched"});
+  EXPECT_TRUE(HealthRegistry::global().get("watched"));
+  EXPECT_FALSE(HealthRegistry::global().get("other"));
+  auto &versions = PipelineVersionRegistry::global();
+  versions.set_version("p", {.major = 2, .minor = 3});
+  EXPECT_TRUE(versions.get("p"));
+  EXPECT_FALSE(versions.get("q"));
+  EXPECT_TRUE(versions.compatible_with("p", {.major = 2, .minor = 1}));
+  EXPECT_FALSE(versions.compatible_with("p", {.major = 3}));
+  EXPECT_FALSE(versions.compatible_with("q", {.major = 2}));
+}
+
+TEST(Watching, CheckpointsInMemory) {
+  InMemoryCheckpointStore store;
+  const auto load = [&](std::string_view name) {
+    auto step = store.load(name);
+    EXPECT_TRUE(step.await_ready());
+    return step.await_resume();
+  };
+  EXPECT_EQ(load("p").error(), std::errc::no_such_file_or_directory);
+  EXPECT_TRUE(store.save("p", 1, "{}").await_resume());
+  EXPECT_TRUE(store.save("p", 2, R"({"a":1})").await_resume());
+  EXPECT_TRUE(store.save("q", 3, "").await_resume());
+  EXPECT_EQ(store.size(), 2U);
+  EXPECT_EQ(load("p")->offset, 2U);
+  EXPECT_EQ(load("p")->metadata_json, R"({"a":1})");
+  store.clear();
+  EXPECT_EQ(store.size(), 0U);
+  EXPECT_FALSE(load("q"));
+}
+
+TEST(Watching, SamplersHaveNames) {
+  using namespace tracing;
+  EXPECT_EQ(AlwaysSampler().description(), "AlwaysSampler");
+  EXPECT_EQ(NeverSampler().description(), "NeverSampler");
+  EXPECT_EQ(ProbabilitySampler(0.5).description(), "ProbabilitySampler");
+  EXPECT_EQ(RateLimitingSampler(1).description(), "RateLimitingSampler");
+  EXPECT_EQ(ParentBasedSampler().description(), "ParentBasedSampler");
+}
+
+TEST(Watching, VariablesOfTemplates) {
+  http::TemplateContext vars;
+  vars.set("a", "1");
+  vars.set("a", "2");
+  EXPECT_EQ(vars.get("a"), "2");
+  EXPECT_TRUE(vars.is_truthy("a"));
+  vars.clear();
+  EXPECT_FALSE(vars.is_truthy("a"));
+  EXPECT_EQ(vars.get("a"), "");
 }
 
 TEST(Watching, ObserversWriteALineForEachEvent) {
