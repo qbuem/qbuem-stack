@@ -396,36 +396,56 @@ struct AsyncWrite {
   }
 };
 
-/**
- * @brief Awaiter that writes an ENTIRE buffer to a non-blocking fd. False on an error.
- *
- * Used for mid-handler chunked/SSE flushes (`Response::flush`). The caller must keep `buf`
- * alive across the `co_await`: a string in the coroutine frame does that.
- */
-struct WriteAll {
-  WriteAll(int fd, const char *buf, size_t count) noexcept : io_(fd, Rest{buf, count}) {}
+namespace detail {
+/// What is left of a buffer. The call returns 0 when all of it is written.
+template <typename Write>
+struct Rest {
+  const char *buf;
+  size_t left;
+  ssize_t operator()(int fd) noexcept {
+    while (left > 0) {
+      const ssize_t n = Write{}(fd, buf, left);
+      if (n < 0) return -1;
+      buf += n;
+      left -= static_cast<size_t>(n);
+    }
+    return 0;
+  }
+};
+
+template <typename Write>
+struct Everything {
+  Everything(int fd, const void *buf, size_t count) noexcept
+      : io_(fd, Rest<Write>{static_cast<const char *>(buf), count}) {}
 
   bool await_ready() { return io_.await_ready(); }
   bool await_suspend(std::coroutine_handle<> handle) { return io_.await_suspend(handle); }
   [[nodiscard]] bool await_resume() const noexcept { return io_.await_resume().value == 0; }
 
 private:
-  struct Rest {
-    const char *buf;
-    size_t left;
-    // 0 when all is written; what is left is kept for the next call.
-    ssize_t operator()(int fd) noexcept {
-      while (left > 0) {
-        const ssize_t n = ::write(fd, buf, left);
-        if (n < 0) return -1;
-        buf += n;
-        left -= static_cast<size_t>(n);
-      }
-      return 0;
-    }
-  };
-  AsyncIo<EventType::Write, IoStart::Try, Rest> io_;
+  AsyncIo<EventType::Write, IoStart::Try, Rest<Write>> io_;
 };
+
+struct CallWrite {
+  ssize_t operator()(int fd, const char *buf, size_t n) const noexcept { return ::write(fd, buf, n); }
+};
+struct CallSend {
+  ssize_t operator()(int fd, const char *buf, size_t n) const noexcept {
+    return ::send(fd, buf, n, MSG_DONTWAIT | kNoSignal);
+  }
+};
+} // namespace detail
+
+/**
+ * @brief Awaiter that writes an ENTIRE buffer to a non-blocking fd. False on an error.
+ *
+ * The caller must keep `buf` alive across the `co_await`: a string in the coroutine frame does
+ * that. For a socket use `SendAll`: writing to one that the other side has closed raises SIGPIPE.
+ */
+using WriteAll = detail::Everything<detail::CallWrite>;
+
+/// Like `WriteAll`, for sockets.
+using SendAll = detail::Everything<detail::CallSend>;
 
 /**
  * @brief Awaiter for asynchronous sleep.

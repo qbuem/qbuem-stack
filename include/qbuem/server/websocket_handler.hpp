@@ -24,8 +24,7 @@
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/task.hpp>
-#include <qbuem/http/request.hpp>
+#include <qbuem/crypto.hpp>
 
 #include <algorithm>
 #include <array>
@@ -109,280 +108,12 @@ struct WsFrame {
 // ─── WebSocketHandler ─────────────────────────────────────────────────────────
 
 /**
- * @brief RFC 6455 WebSocket server handler (low-level, single-connection).
+ * @brief The WebSocket wire format: frames and the handshake key.
  *
- * Handles server-side WebSocket protocol processing from the HTTP/1.1 Upgrade
- * handshake through binary/text frame send and receive.
- *
- * @note **This is the low-level reference handler.** Its `run()` loop uses
- *       blocking `::read`/`::write` and drives exactly one connection with no
- *       backpressure, heartbeat, fragmentation reassembly, or broadcast. It is
- *       suitable for tests, examples, and simple single-connection tools.
- *       For a production, high-concurrency server (many simultaneous
- *       connections, rooms, broadcast, dead-connection detection, bounded
- *       send queues), use @ref qbuem::WsServer in
- *       `<qbuem/server/ws_server.hpp>`, which is non-blocking (reactor-driven)
- *       and reuses this class's static codec (`encode_frame`/`decode_frame`/
- *       `encode_header`/`compute_accept_key`/`xor_mask`).
- *
- * ### Usage example
- * @code
- * auto ws_handler = std::make_shared<WebSocketHandler>(
- *     [](WsFrame frame) -> Task<void> {
- *         if (frame.opcode == WsFrame::Opcode::Text) {
- *             std::string text(frame.payload.begin(), frame.payload.end());
- *             // echo back
- *         }
- *         co_return;
- *     }
- * );
- *
- * // Connect as the upgrade callback of Http1Handler
- * auto http_handler = std::make_unique<Http1Handler>(router,
- *     [ws_handler](UpgradeRequest req) -> Task<void> {
- *         auto result = co_await ws_handler->upgrade(req.fd, req.original_request);
- *         if (result) co_await ws_handler->run(req.fd);
- *     }
- * );
- * @endcode
+ * Only functions, no I/O. The server is `WsServer`, or `App::ws()`.
  */
 class WebSocketHandler {
 public:
-  /**
-   * @brief Callback type for handling received WebSocket frames.
-   *
-   * Called by the `run()` loop each time a complete frame is received.
-   * Control frames (Ping, Close) are handled automatically and not passed to the callback.
-   */
-  using MessageHandler = std::function<Task<void>(WsFrame)>;
-
-  /**
-   * @brief Constructs a WebSocketHandler.
-   *
-   * @param on_message Callback invoked for each received frame.
-   */
-  explicit WebSocketHandler(MessageHandler on_message)
-      : on_message_(std::move(on_message)) {}
-
-  // ── Upgrade handshake ───────────────────────────────────────────────────
-
-  /**
-   * @brief Performs the HTTP/1.1 WebSocket upgrade handshake.
-   *
-   * RFC 6455 §4.2.2 procedure:
-   * 1. Validate `Sec-WebSocket-Key` header.
-   * 2. Compute `Sec-WebSocket-Accept` key (SHA-1 + Base64).
-   * 3. Send `101 Switching Protocols` response.
-   *
-   * @param fd  Connected socket file descriptor.
-   * @param req Original HTTP request that initiated the upgrade.
-   * @returns `Result<void>{}` on success, or an error code for an invalid request.
-   */
-  Task<Result<void>> upgrade(int fd, const Request& req) {
-    std::string_view ws_key = req.header("Sec-WebSocket-Key");
-    if (ws_key.empty()) {
-      // 400 Bad Request: Sec-WebSocket-Key missing
-      static constexpr std::string_view k400 =
-          "HTTP/1.1 400 Bad Request\r\n"
-          "Connection: close\r\n"
-          "Content-Length: 0\r\n"
-          "\r\n";
-      write_all(fd, k400);
-      co_return unexpected(
-          std::make_error_code(std::errc::invalid_argument));
-    }
-
-    std::string accept_key = compute_accept_key(ws_key);
-
-    std::string response =
-        "HTTP/1.1 101 Switching Protocols\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Accept: " + accept_key + "\r\n"
-        "\r\n";
-
-    if (!write_all(fd, response)) {
-      co_return unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-
-    co_return Result<void>{};
-  }
-
-  // ── Frame send/receive loop ─────────────────────────────────────────────
-
-  /**
-   * @brief Runs the WebSocket frame receive/dispatch loop.
-   *
-   * Call after a successful `upgrade()`. Repeats the following until the connection closes:
-   * - Read frames from the socket.
-   * - Ping → automatic Pong response.
-   * - Close → echo Close and exit loop.
-   * - Text/Binary/Continuation → invoke `on_message_` callback.
-   *
-   * @param fd Connected socket file descriptor.
-   */
-  Task<void> run(int fd) {
-    std::vector<uint8_t> buf;
-    buf.reserve(4096);
-
-    for (;;) {
-      // Receive data from socket (simplified: up to 64KB chunks)
-      std::array<uint8_t, 65536> tmp;
-      ssize_t n = ::read(fd, tmp.data(), tmp.size());
-      if (n <= 0) break; // EOF or error
-
-      buf.insert(buf.end(), tmp.data(), tmp.data() + n);
-
-      // Extract complete frames from buffer
-      size_t consumed = 0;
-      for (;;) {
-        auto span = std::span<const uint8_t>(buf.data() + consumed,
-                                             buf.size() - consumed);
-        size_t frame_consumed = 0;
-        auto result = decode_frame(span, frame_consumed);
-        if (!result.has_value()) break; // Frame incomplete
-
-        WsFrame frame = std::move(result.value());
-        consumed += frame_consumed;
-
-        // Automatically handle control frames
-        if (frame.opcode == WsFrame::Opcode::Ping) {
-          // Send Pong response
-          auto pong_bytes = encode_frame(
-              WsFrame{.opcode = WsFrame::Opcode::Pong, .fin = true,
-                      .masked = false, .payload = {}}, false);
-          write_all(fd, std::string_view(
-              reinterpret_cast<const char*>(pong_bytes.data()),
-              pong_bytes.size()));
-          continue;
-        }
-
-        if (frame.opcode == WsFrame::Opcode::Close) {
-          // Echo Close and exit loop
-          auto close_bytes = encode_frame(
-              WsFrame{.opcode = WsFrame::Opcode::Close, .fin = true,
-                      .masked = false, .payload = frame.payload}, false);
-          write_all(fd, std::string_view(
-              reinterpret_cast<const char*>(close_bytes.data()),
-              close_bytes.size()));
-          buf.clear();
-          co_return;
-        }
-
-        // Data frame → application callback
-        if (on_message_) {
-          co_await on_message_(std::move(frame));
-        }
-      }
-
-      // Remove consumed bytes
-      if (consumed > 0) {
-        buf.erase(buf.begin(),
-                  buf.begin() + static_cast<std::ptrdiff_t>(consumed));
-      }
-    }
-    co_return;
-  }
-
-  // ── Frame send helpers ───────────────────────────────────────────────────
-
-  /**
-   * @brief Sends a UTF-8 text frame.
-   *
-   * @param fd   Target socket file descriptor.
-   * @param text UTF-8 text to send.
-   * @returns `Result<void>{}` on success, or an error code on send failure.
-   */
-  Task<Result<void>> send_text(int fd, std::string_view text) {
-    WsFrame frame;
-    frame.opcode  = WsFrame::Opcode::Text;
-    frame.fin     = true;
-    frame.masked  = false;
-    frame.payload.assign(
-        reinterpret_cast<const uint8_t*>(text.data()),
-        reinterpret_cast<const uint8_t*>(text.data()) + text.size());
-
-    auto bytes = encode_frame(frame, false);
-    if (!write_all(fd, std::string_view(
-            reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
-      co_return unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-    co_return Result<void>{};
-  }
-
-  /**
-   * @brief Sends a binary frame.
-   *
-   * @param fd   Target socket file descriptor.
-   * @param data Raw bytes to send.
-   * @returns `Result<void>{}` on success, or an error code on send failure.
-   */
-  Task<Result<void>> send_binary(int fd, std::span<const uint8_t> data) {
-    WsFrame frame;
-    frame.opcode  = WsFrame::Opcode::Binary;
-    frame.fin     = true;
-    frame.masked  = false;
-    frame.payload.assign(data.begin(), data.end());
-
-    auto bytes = encode_frame(frame, false);
-    if (!write_all(fd, std::string_view(
-            reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
-      co_return unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-    co_return Result<void>{};
-  }
-
-  /**
-   * @brief Sends a Close frame and requests connection closure.
-   *
-   * @param fd   Target socket file descriptor.
-   * @param code Status code defined in RFC 6455 §7.4.1. Default 1000 = normal closure.
-   * @returns `Result<void>{}` on success, or an error code on send failure.
-   */
-  Task<Result<void>> send_close(int fd, uint16_t code = 1000) {
-    WsFrame frame;
-    frame.opcode = WsFrame::Opcode::Close;
-    frame.fin    = true;
-    frame.masked = false;
-    // Close frame payload: 2-byte big-endian status code
-    frame.payload.push_back(static_cast<uint8_t>(code >> 8));
-    frame.payload.push_back(static_cast<uint8_t>(code & 0xFF));
-
-    auto bytes = encode_frame(frame, false);
-    if (!write_all(fd, std::string_view(
-            reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
-      co_return unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-    co_return Result<void>{};
-  }
-
-  /**
-   * @brief Sends a Ping frame.
-   *
-   * @param fd Target socket file descriptor.
-   * @returns `Result<void>{}` on success, or an error code on send failure.
-   */
-  Task<Result<void>> send_ping(int fd) {
-    WsFrame frame;
-    frame.opcode = WsFrame::Opcode::Ping;
-    frame.fin    = true;
-    frame.masked = false;
-
-    auto bytes = encode_frame(frame, false);
-    if (!write_all(fd, std::string_view(
-            reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
-      co_return unexpected(
-          std::error_code(errno, std::system_category()));
-    }
-    co_return Result<void>{};
-  }
-
-  // ── Static utilities (public for testing and examples) ──────────────────
-
   /**
    * @brief XOR-mask a buffer in-place using RFC 6455 §5.3 masking.
    *
@@ -460,48 +191,17 @@ public:
    * @param mask  Whether to mask the payload.
    * @returns Encoded WebSocket frame bytes.
    */
-  static std::vector<uint8_t> encode_frame(const WsFrame& frame,
-                                            bool mask = false) {
-    std::vector<uint8_t> out;
-    out.reserve(10 + frame.payload.size());
-
-    // Byte 0: FIN(1 bit) + RSV(3 bits) + Opcode(4 bits)
-    uint8_t b0 = static_cast<uint8_t>(
-        (frame.fin ? 0x80u : 0x00u) |
-        (std::to_underlying(frame.opcode) & 0x0Fu));
-    out.push_back(b0);
-
-    // Byte 1: MASK(1 bit) + Payload Len(7 bits)
-    uint64_t payload_len = frame.payload.size();
-    uint8_t mask_bit = mask ? 0x80u : 0x00u;
-
-    if (payload_len < 126) {
-      out.push_back(mask_bit | static_cast<uint8_t>(payload_len));
-    } else if (payload_len <= 0xFFFF) {
-      out.push_back(mask_bit | 126u);
-      out.push_back(static_cast<uint8_t>(payload_len >> 8));
-      out.push_back(static_cast<uint8_t>(payload_len & 0xFF));
-    } else {
-      out.push_back(mask_bit | 127u);
-      for (int i = 7; i >= 0; --i) {
-        out.push_back(static_cast<uint8_t>((payload_len >> (i * 8)) & 0xFF));
-      }
-    }
-
-    if (mask) {
-      // Masking key (fixed value for testing; replace with random value in production)
-      std::array<uint8_t, 4> masking_key = {0x37, 0xfa, 0x21, 0x3d};
-      out.insert(out.end(), masking_key.begin(), masking_key.end());
-      const size_t plen = frame.payload.size();
-      const size_t old_sz = out.size();
-      out.resize(old_sz + plen);
-      xor_mask(frame.payload.data(), out.data() + old_sz, plen, masking_key);
-    } else {
-      out.insert(out.end(), frame.payload.begin(), frame.payload.end());
-    }
-
+  static std::vector<uint8_t> encode_frame(const WsFrame& frame, bool mask = false) {
+    std::array<uint8_t, 4> key{};
+    if (mask) qbuem::random_fill(key.data(), key.size()); // must not be predictable
+    std::vector<uint8_t> out(kMaxHeaderBytes + frame.payload.size());
+    const size_t n = encode_header(out.data(), frame.opcode, frame.payload.size(), frame.fin, mask, key);
+    if (mask) xor_mask(frame.payload.data(), out.data() + n, frame.payload.size(), key);
+    else if (!frame.payload.empty()) std::memcpy(out.data() + n, frame.payload.data(), frame.payload.size());
+    out.resize(n + frame.payload.size());
     return out;
   }
+
 
   /**
    * @brief Encodes only the RFC 6455 §5.2 frame header into a caller buffer.
@@ -551,101 +251,74 @@ public:
     return n;
   }
 
+  /// The beginning of a frame.
+  struct Header {
+    WsFrame::Opcode opcode{};
+    bool fin = false;
+    uint8_t rsv = 0;                  ///< The three reserved bits; 0 unless an extension is in use.
+    bool masked = false;
+    std::array<uint8_t, 4> key{};
+    size_t size = 0;                  ///< Bytes before the payload.
+    uint64_t payload = 0;             ///< Bytes of the payload.
+  };
+
   /**
-   * @brief Decodes a WebSocket frame from a byte span.
+   * @brief Read the header of a frame.
    *
-   * Parses according to RFC 6455 §5.2.
-   * Sets `consumed` to 0 and returns a result with `has_value() == false` if data is insufficient.
-   *
-   * @param data     Byte range to decode.
-   * @param consumed Number of bytes consumed on success.
-   * @returns Decoded frame. has_value() == false if data is insufficient.
+   * @returns Its size, 0 if there is more to come, or -1 if the length is not written as the
+   *          standard demands (in the shortest form, below 2^63).
    */
-  static Result<WsFrame> decode_frame(std::span<const uint8_t> data,
-                                       size_t& consumed) {
-    consumed = 0;
-
-    // Minimum 2 bytes (header)
-    if (data.size() < 2) {
-      return unexpected(
-          std::make_error_code(std::errc::resource_unavailable_try_again));
+  static int parse_header(std::span<const uint8_t> data, Header& h) noexcept {
+    if (data.size() < 2) return 0;
+    h.fin    = (data[0] & 0x80u) != 0;
+    h.rsv    = static_cast<uint8_t>(data[0] >> 4 & 0x7u);
+    h.opcode = static_cast<WsFrame::Opcode>(data[0] & 0x0Fu);
+    h.masked = (data[1] & 0x80u) != 0;
+    const unsigned len = data[1] & 0x7Fu;
+    const size_t extra = len < 126 ? 0 : len == 126 ? 2 : 8;
+    h.size = 2 + extra + (h.masked ? 4 : 0);
+    if (data.size() < h.size) return 0;
+    h.payload = len;
+    if (extra != 0) {
+      h.payload = 0;
+      for (size_t i = 0; i < extra; ++i) h.payload = h.payload << 8 | data[2 + i];
+      if (h.payload < (extra == 2 ? 126U : 65536U) || h.payload >> 63 != 0) return -1;
     }
-
-    WsFrame frame;
-    size_t pos = 0;
-
-    uint8_t b0 = data[pos++];
-    uint8_t b1 = data[pos++];
-
-    frame.fin     = (b0 & 0x80u) != 0;
-    frame.rsv1    = (b0 & 0x40u) != 0;
-    frame.rsv2    = (b0 & 0x20u) != 0;
-    frame.rsv3    = (b0 & 0x10u) != 0;
-    frame.opcode  = static_cast<WsFrame::Opcode>(b0 & 0x0Fu);
-    frame.masked  = (b1 & 0x80u) != 0;
-
-    uint64_t payload_len = b1 & 0x7Fu;
-
-    if (payload_len == 126) {
-      if (data.size() < pos + 2) {
-        return unexpected(
-            std::make_error_code(std::errc::resource_unavailable_try_again));
-      }
-      payload_len = (static_cast<uint64_t>(data[pos]) << 8) |
-                     static_cast<uint64_t>(data[pos + 1]);
-      pos += 2;
-    } else if (payload_len == 127) {
-      if (data.size() < pos + 8) {
-        return unexpected(
-            std::make_error_code(std::errc::resource_unavailable_try_again));
-      }
-      payload_len = 0;
-      for (int i = 0; i < 8; ++i) {
-        payload_len = (payload_len << 8) | static_cast<uint64_t>(data[pos++]);
-      }
-    }
-
-    // Reject oversized frames before allocating (unbounded-resize DoS guard).
-    constexpr uint64_t kMaxFramePayload = 16ull * 1024 * 1024;  // 16 MiB
-    if (payload_len > kMaxFramePayload) {
-      return unexpected(std::make_error_code(std::errc::message_size));
-    }
-
-    // Read masking key (client → server is always masked)
-    std::array<uint8_t, 4> masking_key{};
-    if (frame.masked) {
-      if (data.size() < pos + 4) {
-        return unexpected(
-            std::make_error_code(std::errc::resource_unavailable_try_again));
-      }
-      masking_key[0] = data[pos++];
-      masking_key[1] = data[pos++];
-      masking_key[2] = data[pos++];
-      masking_key[3] = data[pos++];
-    }
-
-    // Read payload
-    if (data.size() < pos + payload_len) {
-      return unexpected(
-          std::make_error_code(std::errc::resource_unavailable_try_again));
-    }
-
-    const size_t plen = static_cast<size_t>(payload_len);
-    frame.payload.resize(plen);
-    if (plen > 0) {  // empty payload (e.g. zero-length close/ping): payload.data() is
-                     // null, so skip memcpy/xor_mask to avoid null-pointer UB
-      std::memcpy(frame.payload.data(), data.data() + pos, plen);
-      if (frame.masked) {
-        xor_mask(data.data() + pos, frame.payload.data(), plen, masking_key);
-      }
-    }
-    pos += plen;
-
-    consumed = pos;
-    return frame;
+    if (h.masked) std::memcpy(h.key.data(), data.data() + 2 + extra, 4);
+    return static_cast<int>(h.size);
   }
 
-  // ── SHA-1 + Base64 (Sec-WebSocket-Accept computation) ───────────────────
+  /**
+   * @brief Decode one frame, copying its payload.
+   *
+   * @param consumed Its size, or 0 after an error.
+   * @returns `resource_unavailable_try_again` if there is more to come, `message_size` above
+   *          16 MiB, `protocol_error` if the length is malformed.
+   */
+  static Result<WsFrame> decode_frame(std::span<const uint8_t> data, size_t& consumed) {
+    consumed = 0;
+    Header h;
+    const int r = parse_header(data, h);
+    if (r < 0) return unexpected(std::make_error_code(std::errc::protocol_error));
+    if (r == 0) return unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+    constexpr uint64_t kMaxFramePayload = 16ull * 1024 * 1024;
+    if (h.payload > kMaxFramePayload) return unexpected(std::make_error_code(std::errc::message_size));
+    if (data.size() - h.size < h.payload)
+      return unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+
+    WsFrame frame;
+    frame.opcode = h.opcode;
+    frame.fin    = h.fin;
+    frame.rsv1   = (h.rsv & 4u) != 0;
+    frame.rsv2   = (h.rsv & 2u) != 0;
+    frame.rsv3   = (h.rsv & 1u) != 0;
+    frame.masked = h.masked;
+    const auto payload = data.subspan(h.size, static_cast<size_t>(h.payload));
+    frame.payload.assign(payload.begin(), payload.end());
+    if (h.masked) xor_mask(frame.payload.data(), frame.payload.data(), frame.payload.size(), h.key);
+    consumed = h.size + payload.size();
+    return frame;
+  }
 
   /**
    * @brief Computes the `Sec-WebSocket-Accept` header value per RFC 6455 §4.2.2.
@@ -763,21 +436,6 @@ public:
    * @param data Data to send.
    * @returns true on success, false on error.
    */
-private:
-  static bool write_all(int fd, std::string_view data) noexcept {
-    const char *ptr      = data.data();
-    size_t      remaining = data.size();
-    while (remaining > 0) {
-      ssize_t n = ::write(fd, ptr, remaining);
-      if (n <= 0) return false;
-      ptr       += static_cast<size_t>(n);
-      remaining -= static_cast<size_t>(n);
-    }
-    return true;
-  }
-
-  /** @brief Received frame handler provided by the application. */
-  MessageHandler on_message_;
 };
 
 } // namespace qbuem

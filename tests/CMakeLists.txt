@@ -152,6 +152,11 @@ add_executable(qbuem_server_e2e_tests server_e2e_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_server_e2e_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_server_e2e_tests COMMAND qbuem_server_e2e_tests)
 
+# ── AcceptLoop and Task ───────────────────────────────────────────────────────
+add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_accept_loop_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_accept_loop_tests COMMAND qbuem_accept_loop_tests)
+
 # ── High-level WsServer (handshake / framing / rooms / backpressure) ───────────
 add_executable(qbuem_ws_server_tests ws_server_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_ws_server_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)

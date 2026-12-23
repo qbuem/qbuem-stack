@@ -13,15 +13,10 @@
 
 #include <cstring>
 #include <ctime>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
-#include <unordered_map>
-#ifdef __linux__
-#  include <fcntl.h>
-#  include <sys/sendfile.h>
-#endif
+#include <utility>
 
 namespace qbuem::middleware {
 
@@ -32,8 +27,7 @@ namespace qbuem::middleware {
  * Returns "application/octet-stream" for unknown extensions.
  */
 inline std::string_view mime_type(std::string_view ext) {
-  // Static table: extension → MIME type.
-  static const std::unordered_map<std::string_view, std::string_view> kTable{
+  static constexpr std::pair<std::string_view, std::string_view> kTable[] = {
       // Text
       {".html",  "text/html; charset=utf-8"},
       {".htm",   "text/html; charset=utf-8"},
@@ -70,8 +64,9 @@ inline std::string_view mime_type(std::string_view ext) {
       {".mp4",   "video/mp4"},
       {".webm",  "video/webm"},
   };
-  auto it = kTable.find(ext);
-  return (it != kTable.end()) ? it->second : "application/octet-stream";
+  for (const auto &[e, type] : kTable)
+    if (ascii_iequals(e, ext)) return type;
+  return "application/octet-stream";
 }
 
 /**
@@ -93,7 +88,6 @@ inline std::string_view file_extension(std::string_view path) {
  *
  * On success: sets status 200, Content-Type, ETag, Last-Modified, and body.
  * On not found:  sets status 404.
- * On read error: sets status 500.
  *
  * The ETag is a weak tag of the form W/"<size>-<mtime>".
  */
@@ -124,20 +118,8 @@ inline void serve_file(std::string_view fs_path, Response &res) {
      .header("ETag", etag_val)
      .last_modified(static_cast<std::time_t>(st.st_mtime));
 
-#ifdef __linux__
-  // Zero-copy path: store file path; qbuem.cpp send loop will use sendfile(2).
+  // The server sends it with sendfile(2), whatever its size and without reading it into memory.
   res.sendfile_path(path_str, static_cast<size_t>(st.st_size));
-#else
-  // Portable fallback: read into body.
-  std::ifstream f(path_str, std::ios::binary);
-  if (!f) {
-    res.status(500).body("Internal Server Error");
-    return;
-  }
-  std::string content((std::istreambuf_iterator<char>(f)),
-                       std::istreambuf_iterator<char>());
-  res.body(content);
-#endif
 }
 
 } // namespace qbuem::middleware

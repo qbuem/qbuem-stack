@@ -2,331 +2,236 @@
 
 /**
  * @file qbuem/server/connection_handler.hpp
- * @brief Connection lifecycle abstractions — IConnectionHandler, AcceptLoop, ConnectionPool
+ * @brief Servers for your own protocol: a codec, a handler per connection, an accept loop.
  * @defgroup qbuem_server Server Abstractions
  * @ingroup qbuem_io
  *
- * This header provides the core abstractions for server-side connection handling:
- *
- * - `IConnectionHandler<Frame>` : Per-protocol connection handler interface
- * - `AcceptLoop<Frame, HandlerFactory>` : SO_REUSEPORT accept loop
- * - `ConnectionPool<T>` : Outbound connection pool
- *
+ * For HTTP, HTTP/2, gRPC and WebSocket use `qbuem::App`.
  * @{
  */
 
+#include <qbuem/codec/frame_codec.hpp>
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/net/acceptor.hpp>
 #include <qbuem/net/socket_addr.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <system_error>
+#include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace qbuem {
 
-// Forward declaration
-class Dispatcher;
-
-// ─── IConnectionHandler<Frame> ───────────────────────────────────────────────
-
 /**
- * @brief Abstract interface for frame-based connection handlers.
+ * @brief What happens on one connection. There is one object for each.
  *
- * One instance is created per client connection.
- * `HandlerFactory` provides instances when a new connection is accepted.
- *
- * ### Lifecycle
- * `on_connect()` → (repeated) `on_frame()` → `on_disconnect()`
- *
- * @tparam Frame Frame type processed by this handler.
+ * `on_connect()`, then `on_frame()` for each frame in order, then `on_disconnect()`. The next one
+ * is called when the one before has completed. To answer, use `co_await SendAll{fd, ...}`.
  */
 template <typename Frame>
 class IConnectionHandler {
 public:
   virtual ~IConnectionHandler() = default;
 
-  /**
-   * @brief Called when a new connection is established.
-   *
-   * @param fd     Accepted socket file descriptor.
-   * @param remote Remote address.
-   */
+  /// `fd` belongs to the AcceptLoop and is valid until `on_disconnect()` has completed.
   virtual Task<void> on_connect(int fd, SocketAddr remote) = 0;
 
-  /**
-   * @brief Called for each decoded frame.
-   *
-   * @param frame Received frame.
-   * @returns Processing result. Returning an error closes the connection.
-   */
+  /// An error ends the connection. A frame may refer to the read buffer: it is valid until then.
   virtual Task<Result<void>> on_frame(Frame frame) = 0;
 
-  /**
-   * @brief Called when the connection is closed.
-   *
-   * @param ec Error code indicating the reason for closure. Default (invalid) code for normal closure.
-   */
+  /// No error if the other side closed the connection between two frames.
   virtual Task<void> on_disconnect(std::error_code ec) = 0;
 };
 
-// ─── AcceptLoop<Frame, HandlerFactory> ───────────────────────────────────────
-
 /**
- * @brief SO_REUSEPORT-based connection accept loop.
- *
- * `HandlerFactory` is a callable that must return
- * `std::unique_ptr<IConnectionHandler<Frame>>` when invoked.
+ * @brief A TCP server for frames.
  *
  * @code
- * auto factory = []{ return std::make_unique<MyHandler>(); };
- * AcceptLoop<MyFrame, decltype(factory)> loop({
- *     .addr    = *SocketAddr::from_ipv4("0.0.0.0", 8080),
+ * auto factory = [] { return std::make_unique<MyHandler>(); };
+ * AcceptLoop<codec::LengthPrefixedFrame, decltype(factory)> loop({
+ *     .addr    = *SocketAddr::from_ipv4("0.0.0.0", 9000),
  *     .factory = factory,
- *     .dispatcher = &dispatcher,
+ *     .codec   = [] { return std::make_unique<codec::LengthPrefixedCodec>(); },
  * });
  * co_await loop.run();
  * @endcode
  *
- * @tparam Frame          Frame type the handler processes.
- * @tparam HandlerFactory Callable type: `() -> std::unique_ptr<IConnectionHandler<Frame>>`.
+ * @tparam HandlerFactory Returns a `std::unique_ptr<IConnectionHandler<Frame>>`. Called on the
+ *                        thread of the connection.
  */
 template <typename Frame, typename HandlerFactory>
 class AcceptLoop {
 public:
-  /**
-   * @brief AcceptLoop configuration struct.
-   */
+  using Codec = codec::IFrameCodec<Frame>;
+
   struct Config {
-    /** @brief Server address to bind. */
-    SocketAddr addr;
-    /** @brief Factory that creates a handler instance for each new connection. */
+    SocketAddr addr;                                 ///< Port 0: any free one, see `port()`.
     HandlerFactory factory;
-    /** @brief Dispatcher to run workers on. Uses the current thread's Reactor if nullptr. */
-    Dispatcher *dispatcher = nullptr;
-    /** @brief listen() backlog size. */
-    size_t backlog = 1024;
+    std::function<std::unique_ptr<Codec>()> codec;   ///< One for each connection.
+    Dispatcher *dispatcher = nullptr;                ///< Spread connections over its threads. If null, all stay on this one.
+    size_t max_frame_size = 1024 * 1024;             ///< Bytes kept of a frame that is not complete.
+    int idle_timeout_ms = 60'000;                    ///< Close when nothing arrives for this long. 0: never.
+    size_t max_connections = 65'536;                 ///< More are closed at once.
   };
 
-  /**
-   * @brief Constructs an AcceptLoop.
-   *
-   * @param cfg AcceptLoop configuration.
-   */
-  explicit AcceptLoop(Config cfg)
-      : cfg_(std::move(cfg)) {}
+  explicit AcceptLoop(Config cfg) : cfg_(std::move(cfg)) {}
 
   /**
-   * @brief Starts the accept loop. Runs until stop() is called.
+   * @brief Serve until `stop()`.
    *
-   * bind() → listen() → repeated accept() → spawn handler coroutine per connection.
-   *
-   * @returns Task that completes when the loop exits.
+   * Afterwards each connection finishes the frame it is working on and is closed. This returns
+   * when all are, so the handlers may use what outlives this call.
    */
-  Task<void> run() {
-    running_.store(true, std::memory_order_release);
-    // Concrete implementation is delegated to the platform-specific TcpListener.
-    // Only the basic structure is defined here; actual binding is performed by the subclass.
-    while (running_.load(std::memory_order_acquire)) {
-      // In derived classes or integration code, after calling accept(), use the pattern below:
-      //   auto handler = cfg_.factory();
-      //   int  conn_fd  = <platform accept>;
-      //   SocketAddr remote = <remote address>;
-      //   auto task = handle_connection(std::move(handler), conn_fd, remote);
-      //   if (cfg_.dispatcher) cfg_.dispatcher->spawn(std::move(task));
-      //   else task.detach();
-
-      // This default implementation returns immediately (override or replace with platform code).
-      co_return;
-    }
-    co_return;
-  }
-
-  /**
-   * @brief Signals the accept loop to stop.
-   *
-   * Thread-safe.
-   */
-  void stop() {
-    running_.store(false, std::memory_order_release);
-  }
-
-private:
-  /**
-   * @brief Coroutine managing the lifecycle of a single connection.
-   *
-   * @param handler Handler instance for this connection.
-   * @param fd      Socket file descriptor.
-   * @param remote  Remote address.
-   */
-  Task<void> handle_connection(
-      std::unique_ptr<IConnectionHandler<Frame>> handler,
-      int fd, SocketAddr remote) {
-    co_await handler->on_connect(fd, remote);
-    // The actual frame read/dispatch loop integrates with the platform transport layer.
-    co_await handler->on_disconnect(std::error_code{});
-    co_return;
-  }
-
-  Config cfg_;
-  std::atomic<bool> running_{false};
-};
-
-// ─── ConnectionPool<T> ───────────────────────────────────────────────────────
-
-/**
- * @brief Outbound connection pool.
- *
- * Pre-creates a minimum number of idle connections and enforces a maximum pool size.
- * Supports idle timeout and health checks.
- *
- * @tparam T Connection type. Must have a `connect(SocketAddr)` factory.
- */
-template <typename T>
-class ConnectionPool {
-public:
-  /**
-   * @brief ConnectionPool configuration struct.
-   */
-  struct Config {
-    /** @brief Remote address to connect to. */
-    SocketAddr addr;
-    /** @brief Minimum number of idle connections. */
-    size_t min_idle = 2;
-    /** @brief Maximum total number of connections. */
-    size_t max_size = 32;
-    /** @brief Idle connection timeout (ms). */
-    uint64_t idle_timeout_ms = 30000;
-    /** @brief Connection health check function. Health check is disabled if nullptr. */
-    std::function<Task<Result<bool>>(T &)> health_check;
-  };
-
-  /**
-   * @brief RAII handle for a connection.
-   *
-   * Returns the connection to the pool on destruction.
-   */
-  struct Handle {
-    /** @brief Pointer to the acquired connection. */
-    T *conn = nullptr;
-    /** @brief Pool to which the connection will be returned. */
-    ConnectionPool *pool = nullptr;
-
-    Handle() noexcept = default;
-    Handle(T *c, ConnectionPool *p) noexcept : conn(c), pool(p) {}
-
-    ~Handle() {
-      if (pool && conn) pool->release(conn);
-    }
-
-    // Move-only (copy prohibited)
-    Handle(const Handle &) = delete;
-    Handle &operator=(const Handle &) = delete;
-
-    Handle(Handle &&other) noexcept
-        : conn(other.conn), pool(other.pool) {
-      other.conn = nullptr;
-      other.pool = nullptr;
-    }
-
-    Handle &operator=(Handle &&other) noexcept {
-      if (this != &other) {
-        if (pool && conn) pool->release(conn);
-        conn = other.conn;
-        pool = other.pool;
-        other.conn = nullptr;
-        other.pool = nullptr;
-      }
-      return *this;
-    }
-
-    /** @brief Checks whether the connection is valid. */
-    explicit operator bool() const noexcept { return conn != nullptr; }
-    /** @brief Dereferences the connection pointer. */
-    T *operator->() noexcept { return conn; }
-    /** @brief Dereferences the connection reference. */
-    T &operator*() noexcept { return *conn; }
-  };
-
-  /**
-   * @brief Constructs a ConnectionPool.
-   *
-   * @param cfg Pool configuration.
-   */
-  explicit ConnectionPool(Config cfg)
-      : cfg_(std::move(cfg)) {}
-
-  /**
-   * @brief Acquires an idle connection, creating a new one if none are available.
-   *
-   * @returns Connection handle. Returns errc::resource_unavailable_try_again if the max size is exceeded.
-   */
-  Task<Result<Handle>> acquire() {
+  Task<Result<void>> run() {
+    Result<void> r = co_await acceptor_.run(cfg_.addr, [this](int fd, SocketAddr remote) { start(fd, remote); });
     {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (!idle_.empty()) {
-        auto *conn = idle_.back().release();
-        idle_.pop_back();
-        co_return Handle{conn, this};
-      }
+      std::lock_guard lock(mu_);
+      for (const int fd : fds_) ::shutdown(fd, SHUT_RD);
     }
-
-    // Check if max size exceeded
-    size_t cur = total_.load(std::memory_order_relaxed);
-    if (cur >= cfg_.max_size) {
-      co_return unexpected(
-          std::make_error_code(std::errc::resource_unavailable_try_again));
-    }
-
-    // Create new connection
-    total_.fetch_add(1, std::memory_order_relaxed);
-    auto conn = std::make_unique<T>();
-    // Actual connect() is implemented by type T — here we only return the instance
-    T *raw = conn.release();
-    co_return Handle{raw, this};
+    while (open_.load(std::memory_order_acquire) > 0) co_await sleep(1);
+    co_return r;
   }
 
-  /**
-   * @brief Returns a connection to the pool.
-   *
-   * @param conn Pointer to the connection to return.
-   */
-  void release(T *conn) {
-    if (!conn) return;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (idle_.size() < cfg_.max_size) {
-      idle_.emplace_back(conn);
-    } else {
-      // Delete excess connection
-      delete conn;
-      total_.fetch_sub(1, std::memory_order_relaxed);
-    }
-  }
+  /// From any thread.
+  void stop() { acceptor_.stop(); }
 
-  /** @brief Returns the current number of idle connections. */
-  [[nodiscard]] size_t idle_count() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return idle_.size();
-  }
-
-  /** @brief Returns the current total connection count (idle + borrowed). */
-  [[nodiscard]] size_t total_count() const {
-    return total_.load(std::memory_order_relaxed);
-  }
+  [[nodiscard]] uint16_t port() const noexcept { return acceptor_.port(); }
+  [[nodiscard]] size_t connection_count() const noexcept { return open_.load(std::memory_order_acquire); }
 
 private:
+  static int64_t now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
+  /// Ends a connection on which nothing arrives, by making its read() return.
+  struct Idle {
+    int fd;
+    int limit_ms;
+    bool reading = false;
+    bool expired = false;
+    int64_t since = 0;
+    int timer = -1;
+
+    void watch(int ms) {
+      auto r = Reactor::current()->register_timer(ms, [this](int) {
+        timer = -1;
+        const int64_t left = reading ? since + limit_ms - now_ms() : limit_ms;
+        if (left > 0) return watch(static_cast<int>(left));
+        expired = true;
+        ::shutdown(fd, SHUT_RDWR);
+      });
+      if (r) timer = *r;
+    }
+    ~Idle() {
+      if (timer != -1) Reactor::current()->unregister_timer(timer);
+    }
+  };
+
+  void start(int fd, SocketAddr remote) {
+    if (open_.load(std::memory_order_relaxed) >= cfg_.max_connections) {
+      ::close(fd);
+      return;
+    }
+    open_.fetch_add(1, std::memory_order_relaxed);
+    {
+      std::lock_guard lock(mu_);
+      fds_.insert(fd);
+    }
+    Task<void> task = serve(fd, remote);
+    if (cfg_.dispatcher != nullptr) {
+      cfg_.dispatcher->spawn(std::move(task));
+      return;
+    }
+    const auto handle = task.handle;
+    task.detach();
+    handle.resume();
+  }
+
+  Task<void> serve(int fd, SocketAddr remote) {
+    const int on = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    try {
+      auto handler = cfg_.factory();
+      co_await handler->on_connect(fd, remote);
+      std::error_code ec;
+      try {
+        ec = co_await read_frames(fd, *handler);
+      } catch (...) {
+        ec = std::make_error_code(std::errc::state_not_recoverable);
+        if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+      }
+      co_await handler->on_disconnect(ec);
+    } catch (...) {
+      if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+    }
+    {
+      std::lock_guard lock(mu_);
+      fds_.erase(fd);
+    }
+    ::close(fd);
+    open_.fetch_sub(1, std::memory_order_acq_rel); // last: `this` may be gone after it
+  }
+
+  Task<std::error_code> read_frames(int fd, IConnectionHandler<Frame> &handler) {
+    const std::unique_ptr<Codec> codec = cfg_.codec();
+    std::vector<uint8_t> buf(4096);
+    size_t begin = 0;
+    size_t end = 0;
+    StreamState stream;
+    Idle idle{.fd = fd, .limit_ms = cfg_.idle_timeout_ms};
+    if (idle.limit_ms > 0) idle.watch(idle.limit_ms);
+
+    for (;;) {
+      while (begin < end) {
+        BufferView view(buf.data() + begin, end - begin);
+        Frame frame{};
+        const codec::DecodeStatus status = codec->decode(view, frame);
+        begin = end - view.size();
+        if (status == codec::DecodeStatus::Error) co_return std::make_error_code(std::errc::protocol_error);
+        if (status == codec::DecodeStatus::Incomplete) break;
+        if (auto r = co_await handler.on_frame(std::move(frame)); !r) co_return r.error();
+        codec->reset();
+      }
+      const size_t left = end - begin;
+      if (left >= cfg_.max_frame_size) co_return std::make_error_code(std::errc::message_size);
+      if (begin > 0 && (left == 0 || end == buf.size())) {
+        std::memmove(buf.data(), buf.data() + begin, left);
+        begin = 0;
+        end = left;
+      }
+      if (end == buf.size()) buf.resize(buf.size() * 2);
+
+      idle.since = now_ms();
+      idle.reading = true;
+      const auto n = co_await StreamRead{fd, {buf.data() + end, buf.size() - end}, buf.size() - end, stream};
+      idle.reading = false;
+      if (idle.expired) co_return std::make_error_code(std::errc::timed_out);
+      if (!n) co_return n.error();
+      if (*n == 0) co_return left == 0 ? std::error_code{} : std::make_error_code(std::errc::connection_reset);
+      end += *n;
+    }
+  }
+
   Config cfg_;
-  /** @brief List of idle connections. */
-  std::vector<std::unique_ptr<T>> idle_;
-  /** @brief Total connection count (idle + borrowed). */
-  std::atomic<size_t> total_{0};
-  /** @brief Mutex protecting idle_. */
-  mutable std::mutex mu_;
+  Acceptor acceptor_;
+  std::atomic<size_t> open_{0};
+  std::mutex mu_;
+  std::unordered_set<int> fds_;
 };
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_server
+/** @} */

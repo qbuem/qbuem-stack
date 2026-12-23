@@ -2,63 +2,36 @@
 
 /**
  * @file qbuem/server/ws_server.hpp
- * @brief High-level, non-blocking, multi-connection WebSocket server (RFC 6455)
+ * @brief WebSocket server (RFC 6455).
  * @defgroup qbuem_ws_server WebSocket Server
  * @ingroup qbuem_server
  *
- * `WsServer<Ctx>` is the production, high-concurrency WebSocket layer. Unlike
- * the low-level @ref qbuem::WebSocketHandler (single connection, blocking
- * `::read`/`::write`), this server is fully **reactor-driven and
- * non-blocking**, so one slow peer never stalls the event loop, and a single
- * reactor thread can drive tens of thousands of connections.
+ * Usually reached through `App::ws()`; `WsServer::listen()` does without the App.
  *
- * ### Feature set
- * - **Non-blocking I/O**: persistent reactor Read callback + buffered,
- *   back-pressured Write callback (no blocking syscalls on the reactor thread).
- * - **Lifecycle callbacks**: `on_open` / `on_message` / `on_close` / `on_error`.
- * - **Per-connection context** `Ctx`: attach arbitrary application state to
- *   each connection (e.g. a player id) with zero extra allocation.
- * - **Connection registry + rooms + broadcast**: O(1) lookup by id, named
- *   rooms, `broadcast_*()` / `broadcast_room_*()`.
- * - **Back-pressure**: bounded per-connection send queue. A peer that cannot
- *   keep up is dropped (closed) rather than growing server memory without
- *   bound — the correct policy for a real-time game server.
- * - **Heartbeat**: periodic Ping with a Pong deadline; dead peers are detected
- *   and closed within `pong_timeout_ms`.
- * - **Strict RFC 6455 framing**: fragmentation reassembly, control-frame
- *   constraints (FIN + ≤125 bytes), RSV/opcode/mask validation, message-size
- *   cap, optional UTF-8 validation for text, and a proper Close handshake.
- * - **Zero-allocation send fast path**: header is encoded into a stack buffer
- *   and sent with the payload in a single `::writev` (scatter-gather); the
- *   send buffer is only touched under back-pressure.
+ * - Nothing blocks the thread. What a client does not take is kept in its send queue, and a client
+ *   whose queue is full is disconnected.
+ * - Messages arrive whole in `on_message`. One that came in a single frame and a single read is
+ *   passed on where it was read, without a copy. Sending writes from the caller's buffer and
+ *   copies only what the socket does not take.
+ * - A client from which nothing is heard is asked with a Ping and disconnected without an answer.
+ * - Rooms, and sending to a room or to all.
+ * - No extensions; in particular messages are not compressed.
  *
- * ### Threading model (single-reactor-per-server)
- * A `WsServer` instance and all of its connections live on **one reactor
- * thread** — the registry and rooms are not locked. This is the
- * shared-nothing model used by Redis / Node.js and is ideal for an
- * authoritative game world (one match = one thread = one `WsServer`). To scale
- * across cores, run one `WsServer` per reactor thread behind `SO_REUSEPORT`
- * (the kernel load-balances accepts). `WsConnection::send_*()` is nonetheless
- * safe to call from another thread: it detects the foreign thread and forwards
- * the work to the owning reactor via `Reactor::post()`.
+ * ### Threads
+ * A `WsServer` with its connections belongs to one reactor thread; nothing is locked. For more
+ * threads use a server on each (`App::ws()` does that), sharing the port with SO_REUSEPORT.
+ * `WsConnection::send_*()` and `close()` may be called from other threads: they hand the work
+ * over to the connection's own.
  *
- * ### Usage
  * @code
- * struct Player { uint32_t id; std::string name; };
+ * struct Player { uint32_t id; };
  *
  * qbuem::WsServer<Player> server({
- *   .on_open    = [](auto conn){ conn->context().id = next_player_id(); },
- *   .on_message = [&](auto conn, qbuem::WsMessage msg){
- *       apply_input(conn->context(), msg.bytes());      // synchronous, fast
- *   },
- *   .on_close   = [](auto conn, uint16_t code){ remove_player(conn->context()); },
+ *   .on_open    = [](auto conn) { conn->context().id = next_player_id(); },
+ *   .on_message = [](auto conn, qbuem::WsMessage msg) { apply_input(conn->context(), msg.bytes()); },
+ *   .on_close   = [](auto conn, uint16_t code) { remove_player(conn->context()); },
  * });
- *
- * // Inside a Dispatcher worker coroutine:
- * co_await server.listen(9001);            // bind + accept + upgrade + run
- *
- * // From the game tick (same reactor thread):
- * server.broadcast_binary(snapshot_bytes);
+ * co_await server.listen(9001);
  * @endcode
  *
  * @{
@@ -70,19 +43,16 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/request.hpp>
-#include <qbuem/io/iovec.hpp>
+#include <qbuem/net/acceptor.hpp>
 #include <qbuem/net/socket_addr.hpp>
-#include <qbuem/server/http1_handler.hpp>
+#include <qbuem/net/socket_compat.hpp>
 #include <qbuem/server/websocket_handler.hpp>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
-#include <coroutine>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <netinet/in.h>
@@ -101,690 +71,489 @@
 
 namespace qbuem {
 
-// ─── WsCloseCode ─────────────────────────────────────────────────────────────
-
-/**
- * @brief RFC 6455 §7.4.1 WebSocket close status codes.
- */
+/** @brief Close status codes (RFC 6455 §7.4.1). */
 enum class WsCloseCode : uint16_t {
-  Normal          = 1000, ///< Normal closure.
-  GoingAway       = 1001, ///< Endpoint is going away (server shutdown, dead peer).
-  ProtocolError   = 1002, ///< Protocol violation.
-  UnsupportedData = 1003, ///< Received data of a type it cannot accept.
-  InvalidPayload  = 1007, ///< Text payload was not valid UTF-8.
-  PolicyViolation = 1008, ///< Generic policy violation.
-  MessageTooBig   = 1009, ///< Message exceeded the configured size limit.
-  InternalError   = 1011, ///< Server encountered an unexpected condition.
-  TryAgainLater   = 1013, ///< Server is overloaded / back-pressure drop.
+  Normal          = 1000,
+  GoingAway       = 1001,
+  ProtocolError   = 1002,
+  UnsupportedData = 1003,
+  InvalidPayload  = 1007,
+  PolicyViolation = 1008,
+  MessageTooBig   = 1009,
+  InternalError   = 1011,
+  TryAgainLater   = 1013,
 };
 
-/** @brief WS close code used internally for abnormal teardown (never sent on the wire). */
+/** @brief `on_close` code when the client sent a Close without a code. Never sent. */
+inline constexpr uint16_t kWsNoStatus = 1005;
+/** @brief `on_close` code when the connection ended without a Close frame. Never sent. */
 inline constexpr uint16_t kWsAbnormalClosure = 1006;
 
-// ─── UTF-8 validation (RFC 6455 §8.1) ────────────────────────────────────────
-
-/**
- * @brief Strict UTF-8 well-formedness check.
- *
- * Rejects overlong encodings, UTF-16 surrogate code points (U+D800..U+DFFF),
- * values above U+10FFFF, and truncated multi-byte sequences. Used by `WsServer`
- * to enforce that Text frames carry valid UTF-8 (closing with code 1007
- * otherwise). Exposed as a free function so it is unit-testable and shared
- * across all `WsServer<Ctx>` instantiations.
- *
- * @param s   Pointer to the bytes to validate.
- * @param len Number of bytes.
- * @returns true if `[s, s+len)` is well-formed UTF-8.
- */
+/** @brief Is this well-formed UTF-8 (no overlong forms, no surrogates)? */
 [[nodiscard]] inline bool ws_is_valid_utf8(const uint8_t* s, size_t len) noexcept {
   size_t i = 0;
   while (i < len) {
+    if (len - i >= 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, s + i, 8);
+      if ((w & 0x8080808080808080ULL) == 0) {
+        i += 8;
+        continue;
+      }
+    }
     const uint8_t c = s[i];
-    if (c < 0x80) { ++i; continue; }
-    size_t extra;
-    uint32_t cp;
-    if ((c & 0xE0) == 0xC0) {
-      if (c < 0xC2) return false; // overlong 2-byte
-      extra = 1; cp = c & 0x1Fu;
-    } else if ((c & 0xF0) == 0xE0) {
-      extra = 2; cp = c & 0x0Fu;
-    } else if ((c & 0xF8) == 0xF0) {
-      if (c > 0xF4) return false; // > U+10FFFF
-      extra = 3; cp = c & 0x07u;
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    size_t extra = 0;
+    uint8_t low = 0x80; // range of the second byte
+    uint8_t high = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) {
+      extra = 1;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      extra = 2;
+      if (c == 0xE0) low = 0xA0;
+      if (c == 0xED) high = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      extra = 3;
+      if (c == 0xF0) low = 0x90;
+      if (c == 0xF4) high = 0x8F;
     } else {
-      return false; // lone continuation byte, or 0xF5..0xFF
+      return false;
     }
-    if (i + extra >= len) return false; // truncated sequence
-    for (size_t k = 1; k <= extra; ++k) {
-      const uint8_t cc = s[i + k];
-      if ((cc & 0xC0u) != 0x80u) return false;
-      cp = (cp << 6) | (cc & 0x3Fu);
-    }
-    if (extra == 2 && cp < 0x800) return false;     // overlong 3-byte
-    if (extra == 3 && cp < 0x10000) return false;   // overlong 4-byte
-    if (cp >= 0xD800 && cp <= 0xDFFF) return false; // UTF-16 surrogate
-    if (cp > 0x10FFFF) return false;
+    if (len - i <= extra || s[i + 1] < low || s[i + 1] > high) return false;
+    for (size_t k = 2; k <= extra; ++k)
+      if ((s[i + k] & 0xC0U) != 0x80U) return false;
     i += extra + 1;
   }
   return true;
 }
 
-// ─── WsMessage ───────────────────────────────────────────────────────────────
-
-/**
- * @brief A complete, reassembled application message delivered to `on_message`.
- *
- * The view is valid only for the duration of the `on_message` callback. Copy
- * the bytes if you need to retain them past the callback.
- */
+/** @brief A whole message. The bytes are valid during `on_message` only. */
 struct WsMessage {
-  /** @brief true for a Text message, false for Binary. */
   bool is_text{false};
-  /** @brief The full message payload (fragments already reassembled). */
   std::span<const std::byte> data;
 
-  /** @brief View the payload as raw bytes. */
   [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return data; }
-
-  /**
-   * @brief View a text message as a `std::string_view`.
-   * @note Only meaningful when `is_text` is true.
-   */
   [[nodiscard]] std::string_view text() const noexcept {
     return {reinterpret_cast<const char*>(data.data()), data.size()};
   }
 };
 
-// ─── WsServerConfig ──────────────────────────────────────────────────────────
-
-/**
- * @brief Tunable limits and timeouts for a `WsServer`.
- */
 struct WsServerConfig {
-  /** @brief Maximum reassembled message size. Larger → Close 1009. */
+  /** @brief Longer messages end the connection with 1009, as soon as the length is known. */
   size_t max_message_size = 16ull * 1024 * 1024;
-  /** @brief Maximum bytes buffered for a single connection's send queue.
-   *         Exceeding it drops (closes) the slow connection. */
+  /** @brief Bytes kept for a client that does not take them. Beyond this it is disconnected. */
   size_t max_send_queue = 8ull * 1024 * 1024;
-  /** @brief Interval between heartbeat Pings (ms). 0 disables heartbeat. */
+  /** @brief Send a Ping when nothing was received for this long. 0: never, so a client that has
+   *         vanished without closing the connection is not noticed. */
   int ping_interval_ms = 30000;
-  /** @brief Time to wait for a Pong after a Ping before declaring the peer dead (ms). */
+  /** @brief How long to wait for anything to arrive after a Ping. */
   int pong_timeout_ms = 10000;
-  /** @brief Maximum number of simultaneous connections. Beyond it → 503. */
+  /** @brief How long to wait for the other side after sending Close. */
+  int close_timeout_ms = 1000;
+  /** @brief More connections than this are refused with 503. */
   size_t max_connections = 65536;
-  /** @brief Validate that Text payloads are well-formed UTF-8 (RFC 6455 §8.1). */
+  /** @brief Check text messages, as the standard demands. */
   bool validate_utf8 = true;
-  /** @brief Set TCP_NODELAY on accepted sockets (low latency, recommended for games). */
   bool tcp_nodelay = true;
-  /** @brief Time a connection has to complete the HTTP upgrade handshake before
-   *  it is dropped (ms). Bounds slowloris on the pre-upgrade reader, which is
-   *  not yet covered by the post-upgrade heartbeat. 0 disables. Used by listen(). */
+  /** @brief `listen()` only: time for the request that opens the connection. 0: no limit. */
   int handshake_timeout_ms = 10000;
 };
 
-// Forward declaration — WsConnection holds a back-pointer to its owning server.
 template <class Ctx> class WsServer;
 
-// ─── WsConnection<Ctx> ───────────────────────────────────────────────────────
-
 /**
- * @brief A single live WebSocket connection, owned by a `WsServer`.
+ * @brief A connection. Obtained from the callbacks of a `WsServer`, as a shared_ptr that may be
+ *        kept; after the connection has ended its functions do nothing.
  *
- * Drives one socket non-blockingly: a persistent reactor Read callback decodes
- * inbound frames, and a buffered Write callback flushes outbound frames with
- * back-pressure. Application code interacts with it via `send_text()`,
- * `send_binary()`, `close()`, `context()`, and `id()`.
- *
- * @tparam Ctx Per-connection application state type.
+ * @tparam Ctx Whatever the application wants to keep with a connection.
  */
 template <class Ctx = std::monostate>
 class WsConnection : public std::enable_shared_from_this<WsConnection<Ctx>> {
 public:
-  /** @brief Private-construction tag — create connections only via `WsServer`. */
   struct PrivateTag { explicit PrivateTag() = default; };
-
   using Self = std::shared_ptr<WsConnection<Ctx>>;
 
-  WsConnection(PrivateTag, uint64_t id, int fd, Reactor* reactor,
-               WsServer<Ctx>* server, SocketAddr remote) noexcept
-      : id_(id), fd_(fd), reactor_(reactor), server_(server),
-        remote_(remote) {}
-
+  WsConnection(PrivateTag, uint64_t id, int fd, Reactor* reactor, WsServer<Ctx>* server,
+               SocketAddr remote) noexcept
+      : id_(id), fd_(fd), reactor_(reactor), server_(server), remote_(remote) {}
   WsConnection(const WsConnection&)            = delete;
   WsConnection& operator=(const WsConnection&) = delete;
+  ~WsConnection() { ::close(fd_); }
 
-  ~WsConnection() {
-    if (fd_ >= 0) ::close(fd_);
-  }
-
-  // ── Accessors ─────────────────────────────────────────────────────────────
-
-  /** @brief Unique, monotonically-assigned connection id. */
+  /** @brief Unique within the server and never used again. */
   [[nodiscard]] uint64_t id() const noexcept { return id_; }
-  /** @brief Mutable per-connection application context. */
   [[nodiscard]] Ctx& context() noexcept { return ctx_; }
-  /** @brief Const per-connection application context. */
   [[nodiscard]] const Ctx& context() const noexcept { return ctx_; }
-  /** @brief Remote peer address (default-constructed if unavailable). */
   [[nodiscard]] SocketAddr remote() const noexcept { return remote_; }
-  /** @brief Whether the connection is open (handshake done, not closing). */
-  [[nodiscard]] bool is_open() const noexcept { return open_ && !closing_; }
-
-  // ── Send API (safe to call from any thread) ────────────────────────────────
+  /** @brief Can messages be sent? */
+  [[nodiscard]] bool is_open() const noexcept { return state_ == State::Open; }
+  /** @brief Bytes the client has not taken yet. */
+  [[nodiscard]] size_t send_queue_size() const noexcept { return out_.size() - sent_; }
 
   /**
-   * @brief Queue a UTF-8 text message for sending.
-   * @returns false if the connection is closed or the send queue is full
-   *          (the connection is then closed). When called from a foreign
-   *          thread the work is posted to the owning reactor and true is
-   *          returned optimistically.
+   * @brief Send a message.
+   * @returns False if the connection has ended, or does so now because the send queue is full.
+   *          From another thread always true: the message is copied and sent later.
    */
   bool send_text(std::string_view text) {
-    return send_user(WsFrame::Opcode::Text,
-                     std::as_bytes(std::span{text.data(), text.size()}));
+    return send(WsFrame::Opcode::Text, std::as_bytes(std::span{text.data(), text.size()}));
   }
+  bool send_binary(std::span<const std::byte> data) { return send(WsFrame::Opcode::Binary, data); }
 
-  /**
-   * @brief Queue a binary message for sending.
-   * @returns see `send_text()`.
-   */
-  bool send_binary(std::span<const std::byte> data) {
-    return send_user(WsFrame::Opcode::Binary, data);
-  }
-
-  /**
-   * @brief Begin a graceful close handshake (sends a Close frame, then tears down).
-   * @param code   RFC 6455 close code.
-   * @param reason Optional UTF-8 reason (truncated to fit a 125-byte control frame).
-   */
+  /** @brief Send what is queued, then Close, and end the connection. */
   void close(WsCloseCode code = WsCloseCode::Normal, std::string_view reason = {}) {
     if (Reactor::current() != reactor_) {
-      auto self = this->shared_from_this();
-      uint16_t c = std::to_underlying(code);
-      std::string r{reason};
-      reactor_->post([self, c, r] { self->begin_close(c, r, self); });
+      reactor_->post([self = this->shared_from_this(), code, r = std::string(reason)] { self->close(code, r); });
       return;
     }
-    begin_close(std::to_underlying(code), reason, this->shared_from_this());
+    const Self self = this->shared_from_this();
+    begin_close(std::to_underlying(code), reason, false);
   }
 
 private:
   friend class WsServer<Ctx>;
 
-  // ── Setup (called by WsServer) ──────────────────────────────────────────────
+  enum class State : uint8_t {
+    Open,
+    Closing, ///< Close is sent or in the queue; what arrives is thrown away
+    Closed
+  };
 
-  // Queue the HTTP/1.1 101 handshake response (raw bytes, not a WS frame).
-  void queue_handshake(std::string_view response, const Self& self) {
-    raw_append(reinterpret_cast<const std::byte*>(response.data()),
-               response.size());
-    arm_write(self);
+  static constexpr size_t kKeepBuffer = 64 * 1024;
+
+  void start(std::string_view handshake) {
+    append(std::as_bytes(std::span{handshake.data(), handshake.size()}));
+    flush();
+    if (state_ == State::Closed) return;
+    if (!reactor_->register_event(fd_, EventType::Read, [self = this->shared_from_this()](int) {
+          const Self keep = self; // ending the connection destroys this callback
+          keep->on_readable();
+        }))
+      return finish(kWsAbnormalClosure);
+    wait_for_traffic(server_->config().ping_interval_ms, false);
   }
 
-  // Register the persistent Read callback and start the heartbeat timer.
-  void start(const Self& self) {
-    open_ = true;
-    arm_read(self);
-    arm_ping(self);
-  }
+  // ── Receiving ─────────────────────────────────────────────────────────────
 
-  void receive_early(std::string_view bytes, const Self& self) {
-    if (closing_ || finished_) return;
-    rbuf_.insert(rbuf_.end(), bytes.begin(), bytes.end());
-    drain_frames(self);
-  }
-
-  // ── Read path ───────────────────────────────────────────────────────────────
-
-  void arm_read(const Self& self) {
-    if (read_armed_ || finished_) return;
-    read_armed_ = true;
-    reactor_->register_event(fd_, EventType::Read,
-                             [self](int fd) { self->on_readable(fd, self); });
-  }
-
-  // self by value: keeps the connection alive for the whole callback even if
-  // teardown unregisters (and destroys) the stored callback mid-execution.
-  void on_readable(int fd, Self self) {
-    static thread_local std::array<uint8_t, 65536> scratch;
-    // Read until EAGAIN: an edge-triggered reactor reports readiness once, so
-    // stopping early would strand the tail of a message larger than `scratch`.
-    while (!closing_ && !finished_) {
-      const ssize_t n = ::read(fd, scratch.data(), scratch.size());
+  void on_readable() {
+    static thread_local std::array<uint8_t, 64 * 1024> scratch;
+    // Other connections get their turn after this many reads.
+    for (int i = 0; i < 16; ++i) {
+      if (state_ == State::Closed) return;
+      const ssize_t n = ::recv(fd_, scratch.data(), scratch.size(), MSG_DONTWAIT);
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && detail::would_block(errno)) return;
       if (n <= 0) {
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        // EOF or hard error — abnormal teardown (no Close frame can be sent).
-        report_error(std::error_code(n == 0 ? 0 : errno, std::system_category()),
-                     self);
-        finish_close(kWsAbnormalClosure, self);
-        return;
-      }
-
-      rbuf_.insert(rbuf_.end(), scratch.data(), scratch.data() + n);
-      drain_frames(self);
-    }
-  }
-
-  // Decode and dispatch every complete frame in rbuf_. Returns with the buffer
-  // compacted; tears the connection down on protocol violations.
-  void drain_frames(const Self& self) {
-    size_t pos = 0;
-    while (true) {
-      size_t consumed = 0;
-      auto r = WebSocketHandler::decode_frame(
-          std::span<const uint8_t>(rbuf_.data() + pos, rbuf_.size() - pos),
-          consumed);
-      if (!r) {
-        if (r.error() == std::make_error_code(std::errc::message_size)) {
-          begin_close(std::to_underlying(WsCloseCode::MessageTooBig), {}, self);
-          return; // connection torn down / closing
+        if (state_ == State::Open) {
+          if (n < 0) server_->dispatch_error(this->shared_from_this(), last_error());
+          return finish(kWsAbnormalClosure);
         }
-        break; // incomplete frame — wait for more bytes
+        return finish(close_code_);
       }
-      pos += consumed;
-      if (!handle_frame(*r, self)) return;     // teardown started
-      if (closing_ || finished_) return;
+      heard_ = true;
+      receive({scratch.data(), static_cast<size_t>(n)});
     }
-    if (pos > 0)
-      rbuf_.erase(rbuf_.begin(), rbuf_.begin() + static_cast<std::ptrdiff_t>(pos));
-    // An incomplete-but-oversized accumulation cannot happen: decode_frame caps
-    // the payload at 16 MiB and rejects larger lengths before buffering grows.
+    reactor_->post([self = this->shared_from_this()] { self->on_readable(); });
   }
 
-  // Validate and act on one decoded frame. Returns false if teardown started.
-  bool handle_frame(WsFrame& frame, const Self& self) {
-    // RSV bits require a negotiated extension (none supported) → protocol error.
-    if (frame.rsv1 || frame.rsv2 || frame.rsv3) {
-      begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-      return false;
+  /// Bytes may be changed: payloads are unmasked in place.
+  void receive(std::span<uint8_t> bytes) {
+    if (state_ != State::Open) return;
+    if (in_.empty()) {
+      const size_t used = frames(bytes);
+      if (state_ == State::Open) in_.assign(bytes.begin() + static_cast<std::ptrdiff_t>(used), bytes.end());
+      return;
     }
-    // RFC 6455 §5.1: client-to-server frames MUST be masked.
-    if (!frame.masked) {
-      begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-      return false;
-    }
-
-    const WsFrame::Opcode op = frame.opcode;
-    const bool is_control = (op == WsFrame::Opcode::Close ||
-                             op == WsFrame::Opcode::Ping ||
-                             op == WsFrame::Opcode::Pong);
-    const bool is_data = (op == WsFrame::Opcode::Continuation ||
-                          op == WsFrame::Opcode::Text ||
-                          op == WsFrame::Opcode::Binary);
-    if (!is_control && !is_data) { // unknown opcode
-      begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-      return false;
-    }
-    // Control frames must not be fragmented and must be ≤125 bytes.
-    if (is_control && (!frame.fin || frame.payload.size() > 125)) {
-      begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-      return false;
-    }
-
-    switch (op) {
-      case WsFrame::Opcode::Ping:
-        send_frame(WsFrame::Opcode::Pong,
-                   std::as_bytes(std::span{frame.payload.data(),
-                                           frame.payload.size()}),
-                   &self);
-        return !finished_;
-      case WsFrame::Opcode::Pong:
-        on_pong(self);
-        return true;
-      case WsFrame::Opcode::Close: {
-        uint16_t code = std::to_underlying(WsCloseCode::Normal);
-        if (frame.payload.size() >= 2)
-          code = static_cast<uint16_t>((frame.payload[0] << 8) | frame.payload[1]);
-        begin_close(code, {}, self);
-        return false;
-      }
-      default:
-        return handle_data(frame, self);
+    in_.insert(in_.end(), bytes.begin(), bytes.end());
+    const size_t used = frames(in_);
+    if (used == in_.size() || state_ != State::Open) {
+      in_.clear();
+      if (in_.capacity() > kKeepBuffer) in_ = {};
+    } else {
+      in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(used));
     }
   }
 
-  // Fragmentation reassembly + message delivery.
-  bool handle_data(WsFrame& frame, const Self& self) {
-    const WsServerConfig& cfg = server_->config();
-    if (frame.opcode == WsFrame::Opcode::Continuation) {
-      if (frag_opcode_ == 0) { // continuation with no started message
-        begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-        return false;
+  /// @returns How many bytes the complete frames have.
+  size_t frames(std::span<uint8_t> bytes) {
+    size_t used = 0;
+    while (state_ == State::Open) {
+      const std::span<uint8_t> rest = bytes.subspan(used);
+      WebSocketHandler::Header h;
+      const int r = WebSocketHandler::parse_header(rest, h);
+      if (r == 0) break;
+      const bool control = (std::to_underlying(h.opcode) & 0x8U) != 0;
+      if (r < 0 || h.rsv != 0 || !h.masked || !is_known(h.opcode) || (control && (!h.fin || h.payload > 125)) ||
+          (!control && (h.opcode == WsFrame::Opcode::Continuation) != in_message_)) {
+        fail(WsCloseCode::ProtocolError);
+        break;
       }
-      if (assembly_.size() + frame.payload.size() > cfg.max_message_size) {
-        begin_close(std::to_underlying(WsCloseCode::MessageTooBig), {}, self);
-        return false;
+      if (!control && h.payload > server_->config().max_message_size - message_.size()) {
+        fail(WsCloseCode::MessageTooBig);
+        break;
       }
-      assembly_.insert(assembly_.end(), frame.payload.begin(),
-                       frame.payload.end());
-      if (frame.fin) {
-        const bool is_text = (frag_opcode_ ==
-                              std::to_underlying(WsFrame::Opcode::Text));
-        WsFrame::Opcode op = static_cast<WsFrame::Opcode>(frag_opcode_);
-        frag_opcode_ = 0;
-        bool ok = deliver(op, assembly_.data(), assembly_.size(), is_text, self);
-        assembly_.clear();
-        return ok;
-      }
-      return true;
+      if (rest.size() - h.size < h.payload) break;
+      const std::span<uint8_t> payload = rest.subspan(h.size, static_cast<size_t>(h.payload));
+      WebSocketHandler::xor_mask(payload.data(), payload.data(), payload.size(), h.key);
+      used += h.size + payload.size();
+      if (control) on_control(h.opcode, payload);
+      else on_data(h, payload);
     }
-
-    // New Text/Binary data frame.
-    if (frag_opcode_ != 0) { // a previous fragmented message is still open
-      begin_close(std::to_underlying(WsCloseCode::ProtocolError), {}, self);
-      return false;
-    }
-    if (frame.payload.size() > cfg.max_message_size) {
-      begin_close(std::to_underlying(WsCloseCode::MessageTooBig), {}, self);
-      return false;
-    }
-    const bool is_text = (frame.opcode == WsFrame::Opcode::Text);
-    if (frame.fin) {
-      return deliver(frame.opcode, frame.payload.data(), frame.payload.size(),
-                     is_text, self);
-    }
-    // Start of a fragmented message.
-    frag_opcode_ = std::to_underlying(frame.opcode);
-    assembly_.assign(frame.payload.begin(), frame.payload.end());
-    return true;
+    return used;
   }
 
-  // Validate (UTF-8) and hand a complete message to the application.
-  bool deliver(WsFrame::Opcode /*op*/, const uint8_t* data, size_t len,
-               bool is_text, const Self& self) {
-    if (is_text && server_->config().validate_utf8 &&
-        !ws_is_valid_utf8(data, len)) {
-      begin_close(std::to_underlying(WsCloseCode::InvalidPayload), {}, self);
-      return false;
-    }
-    WsMessage msg{is_text, std::span<const std::byte>(
-                               reinterpret_cast<const std::byte*>(data), len)};
-    server_->dispatch_message(self, msg);
-    return !closing_ && !finished_;
+  static bool is_known(WsFrame::Opcode op) noexcept {
+    const unsigned v = std::to_underlying(op);
+    return v <= 2 || (v >= 8 && v <= 10);
   }
 
-  // ── Send / Write path ───────────────────────────────────────────────────────
+  void on_control(WsFrame::Opcode op, std::span<const uint8_t> payload) {
+    if (op == WsFrame::Opcode::Ping) {
+      (void)send_frame(WsFrame::Opcode::Pong, std::as_bytes(payload));
+    } else if (op == WsFrame::Opcode::Close) {
+      uint16_t code = kWsNoStatus;
+      if (!payload.empty()) {
+        code = payload.size() < 2 ? uint16_t{0} : static_cast<uint16_t>(payload[0] << 8 | payload[1]);
+        const bool allowed = (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
+                             (code >= 3000 && code <= 4999);
+        if (!allowed) return fail(WsCloseCode::ProtocolError);
+        if (!ws_is_valid_utf8(payload.data() + 2, payload.size() - 2)) return fail(WsCloseCode::InvalidPayload);
+      }
+      begin_close(code, {}, true);
+    }
+  }
 
-  // Application send (Text/Binary). Blocked once the connection is closing so
-  // no data frame can follow a queued Close. Thread-safe: a foreign-thread call
-  // copies the payload and forwards it to the owning reactor.
-  bool send_user(WsFrame::Opcode op, std::span<const std::byte> payload) {
+  void on_data(const WebSocketHandler::Header& h, std::span<const uint8_t> payload) {
+    if (!in_message_) is_text_ = h.opcode == WsFrame::Opcode::Text;
+    if (h.fin && !in_message_) return deliver(payload);
+    in_message_ = !h.fin;
+    message_.insert(message_.end(), payload.begin(), payload.end());
+    if (!h.fin) return;
+    const std::vector<uint8_t> whole = std::exchange(message_, {});
+    deliver(whole);
+    if (message_.capacity() == 0 && whole.capacity() <= kKeepBuffer) message_.reserve(whole.capacity());
+  }
+
+  void deliver(std::span<const uint8_t> data) {
+    if (is_text_ && server_->config().validate_utf8 && !ws_is_valid_utf8(data.data(), data.size()))
+      return fail(WsCloseCode::InvalidPayload);
+    server_->dispatch_message(this->shared_from_this(), WsMessage{is_text_, std::as_bytes(data)});
+  }
+
+  // ── Sending ───────────────────────────────────────────────────────────────
+
+  bool send(WsFrame::Opcode op, std::span<const std::byte> payload) {
     if (Reactor::current() == reactor_) {
-      if (finished_ || closing_) return false;
-      auto self = this->shared_from_this();
-      return send_frame(op, payload, &self);
+      if (state_ != State::Open) return false;
+      const Self self = this->shared_from_this();
+      return send_frame(op, payload);
     }
-    // Foreign thread: copy and post to the owning reactor.
-    auto self = this->shared_from_this();
-    auto buf = std::make_shared<std::vector<std::byte>>(payload.begin(),
-                                                        payload.end());
-    reactor_->post([self, op, buf] {
-      if (self->finished_ || self->closing_) return;
-      self->send_frame(op, std::span<const std::byte>(buf->data(), buf->size()),
-                       &self);
+    reactor_->post([self = this->shared_from_this(), op, data = std::vector<std::byte>(payload.begin(), payload.end())] {
+      if (self->state_ == State::Open) (void)self->send_frame(op, data);
     });
     return true;
   }
 
-  // Encode and send one frame on the reactor thread. Used for both application
-  // frames (via send_user) and control frames (Ping/Pong/Close) — the latter
-  // must be sendable while `closing_`, so this only refuses when `finished_`.
-  // `self` must be live for the duration. Returns false if the frame was
-  // dropped (connection finished / back-pressure abort).
-  bool send_frame(WsFrame::Opcode op, std::span<const std::byte> payload,
-                  const Self* self) {
-    if (finished_) return false;
+  bool send_frame(WsFrame::Opcode op, std::span<const std::byte> payload) {
+    std::array<uint8_t, WebSocketHandler::kMaxHeaderBytes> bytes{};
+    const size_t n = WebSocketHandler::encode_header(bytes.data(), op, payload.size());
+    return send_parts(std::as_bytes(std::span(bytes).first(n)), payload);
+  }
 
-    std::array<uint8_t, WebSocketHandler::kMaxHeaderBytes> hdr;
-    const size_t hlen = WebSocketHandler::encode_header(
-        hdr.data(), op, payload.size(), /*fin=*/true, /*mask=*/false);
-
-    const size_t pending = sbuf_.size() - ssent_;
-    const size_t need = hlen + payload.size();
-    if (pending + need > server_->config().max_send_queue) {
-      // Slow consumer — drop it rather than grow unbounded.
-      report_error(std::make_error_code(std::errc::no_buffer_space), *self);
-      finish_close(std::to_underlying(WsCloseCode::TryAgainLater), *self);
+  bool send_parts(std::span<const std::byte> header, std::span<const std::byte> payload) {
+    const size_t size = header.size() + payload.size();
+    if (send_queue_size() + size > server_->config().max_send_queue) {
+      server_->dispatch_error(this->shared_from_this(), std::make_error_code(std::errc::no_buffer_space));
+      finish(std::to_underlying(WsCloseCode::TryAgainLater));
       return false;
     }
+    size_t done = 0;
+    if (send_queue_size() == 0) {
+      std::array<iovec, 2> parts{{{const_cast<std::byte*>(header.data()), header.size()},
+                                  {const_cast<std::byte*>(payload.data()), payload.size()}}};
+      msghdr m{};
+      m.msg_iov = parts.data();
+      m.msg_iovlen = 2;
+      ssize_t n = 0;
+      do n = ::sendmsg(fd_, &m, MSG_DONTWAIT | detail::kNoSignal);
+      while (n < 0 && errno == EINTR);
+      if (n < 0 && !detail::would_block(errno)) {
+        broken();
+        return false;
+      }
+      done = n < 0 ? 0 : static_cast<size_t>(n);
+      if (done == size) return true;
+    }
+    if (done < header.size()) append(header.subspan(done));
+    append(payload.subspan(done > header.size() ? done - header.size() : 0));
+    if (!waiting_to_write_) flush();
+    return state_ != State::Closed;
+  }
 
-    if (pending == 0 && !write_armed_) {
-      // Fast path: single writev of header + payload, no buffering.
-      IOVec<2> vec;
-      vec.push(hdr.data(), hlen);
-      if (!payload.empty()) vec.push(payload.data(), payload.size());
-      ssize_t n = ::writev(fd_, vec.vecs.data(), static_cast<int>(vec.count));
+  void append(std::span<const std::byte> bytes) {
+    if (sent_ > out_.size() / 2) {
+      out_.erase(out_.begin(), out_.begin() + static_cast<std::ptrdiff_t>(sent_));
+      sent_ = 0;
+    }
+    out_.insert(out_.end(), bytes.begin(), bytes.end());
+  }
+
+  /// Write what the socket takes, and the rest when it takes more.
+  void flush() {
+    while (sent_ < out_.size()) {
+      const ssize_t n = ::send(fd_, out_.data() + sent_, out_.size() - sent_, MSG_DONTWAIT | detail::kNoSignal);
       if (n >= 0) {
-        if (static_cast<size_t>(n) == need) return true; // fully sent
-        buffer_tail(hdr.data(), hlen, payload, static_cast<size_t>(n));
-        arm_write(*self);
-        return true;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        raw_append(reinterpret_cast<const std::byte*>(hdr.data()), hlen);
-        raw_append(payload.data(), payload.size());
-        arm_write(*self);
-        return true;
-      }
-      report_error(std::error_code(errno, std::system_category()), *self);
-      finish_close(kWsAbnormalClosure, *self);
-      return false;
-    }
-
-    // Already buffering — append and keep the Write callback armed.
-    raw_append(reinterpret_cast<const std::byte*>(hdr.data()), hlen);
-    raw_append(payload.data(), payload.size());
-    if (!write_armed_) arm_write(*self);
-    return true;
-  }
-
-  // Append the unsent tail after a partial writev (n bytes of header+payload sent).
-  void buffer_tail(const uint8_t* hdr, size_t hlen,
-                   std::span<const std::byte> payload, size_t sent) {
-    if (sent < hlen) {
-      raw_append(reinterpret_cast<const std::byte*>(hdr) + sent, hlen - sent);
-      raw_append(payload.data(), payload.size());
-    } else {
-      const size_t po = sent - hlen;
-      raw_append(payload.data() + po, payload.size() - po);
-    }
-  }
-
-  void raw_append(const std::byte* p, size_t n) {
-    if (n == 0) return;
-    sbuf_.insert(sbuf_.end(), p, p + n);
-  }
-
-  void arm_write(const Self& self) {
-    if (write_armed_ || finished_) return;
-    write_armed_ = true;
-    reactor_->register_event(fd_, EventType::Write,
-                             [self](int fd) { self->on_writable(fd, self); });
-  }
-
-  void on_writable(int fd, Self self) {
-    if (finished_) return;
-    while (ssent_ < sbuf_.size()) {
-      ssize_t n = ::write(fd, sbuf_.data() + ssent_, sbuf_.size() - ssent_);
-      if (n > 0) {
-        ssent_ += static_cast<size_t>(n);
-      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        return; // stay armed; the reactor will call us again when writable
-      } else {
-        report_error(std::error_code(errno, std::system_category()), self);
-        finish_close(kWsAbnormalClosure, self);
+        sent_ += static_cast<size_t>(n);
+      } else if (detail::would_block(errno)) {
+        if (waiting_to_write_) return;
+        waiting_to_write_ = true;
+        if (!reactor_->register_event(fd_, EventType::Write, [self = this->shared_from_this()](int) {
+              const Self keep = self;
+              keep->flush();
+            }))
+          finish(kWsAbnormalClosure);
         return;
+      } else if (errno != EINTR) {
+        return broken();
       }
     }
-    // Fully drained.
-    sbuf_.clear();
-    ssent_ = 0;
-    reactor_->unregister_event(fd_, EventType::Write);
-    write_armed_ = false;
-    if (closing_) finish_close(close_code_, self);
-  }
-
-  // ── Heartbeat ───────────────────────────────────────────────────────────────
-
-  void arm_ping(const Self& self) {
-    if (finished_ || closing_) return;
-    if (server_->config().ping_interval_ms <= 0) return;
-    auto r = reactor_->register_timer(
-        server_->config().ping_interval_ms,
-        [self](int) { self->on_ping_tick(self); });
-    if (r) ping_timer_id_ = *r;
-  }
-
-  void on_ping_tick(Self self) {
-    ping_timer_id_ = -1;
-    if (finished_ || closing_) return;
-    send_frame(WsFrame::Opcode::Ping, {}, &self);
-    if (finished_ || closing_) return; // send may have aborted on back-pressure
-    awaiting_pong_ = true;
-    auto r = reactor_->register_timer(
-        server_->config().pong_timeout_ms,
-        [self](int) { self->on_pong_timeout(self); });
-    if (r) pong_timer_id_ = *r;
-    arm_ping(self); // schedule the next ping
-  }
-
-  void on_pong_timeout(Self self) {
-    pong_timer_id_ = -1;
-    if (awaiting_pong_ && !finished_ && !closing_) {
-      report_error(std::make_error_code(std::errc::timed_out), self);
-      finish_close(std::to_underlying(WsCloseCode::GoingAway), self);
+    out_.clear();
+    sent_ = 0;
+    if (out_.capacity() > kKeepBuffer) out_ = {};
+    if (waiting_to_write_) {
+      waiting_to_write_ = false;
+      (void)reactor_->unregister_event(fd_, EventType::Write);
     }
+    if (state_ == State::Closing) close_sent();
   }
 
-  void on_pong(const Self& /*self*/) {
-    awaiting_pong_ = false;
-    if (pong_timer_id_ != -1) {
-      reactor_->unregister_timer(pong_timer_id_);
-      pong_timer_id_ = -1;
+  void broken() {
+    if (state_ == State::Open) server_->dispatch_error(this->shared_from_this(), last_error());
+    finish(state_ == State::Open ? kWsAbnormalClosure : close_code_);
+  }
+
+  // ── Alive? ────────────────────────────────────────────────────────────────
+
+  void wait_for_traffic(int ms, bool asked) {
+    if (ms <= 0 || state_ == State::Closed) return;
+    heard_ = false;
+    auto r = reactor_->register_timer(ms, [self = this->shared_from_this(), asked](int) {
+      const Self keep = self;
+      keep->timer_ = -1;
+      keep->on_timer(asked);
+    });
+    if (r) timer_ = *r;
+  }
+
+  void on_timer(bool asked) {
+    if (state_ == State::Closing) return finish(close_code_);
+    const WsServerConfig& cfg = server_->config();
+    if (heard_) return wait_for_traffic(cfg.ping_interval_ms, false);
+    if (asked) {
+      server_->dispatch_error(this->shared_from_this(), std::make_error_code(std::errc::timed_out));
+      return finish(kWsAbnormalClosure);
     }
+    if (send_frame(WsFrame::Opcode::Ping, {})) wait_for_traffic(std::max(cfg.pong_timeout_ms, 1), true);
   }
 
-  // ── Teardown ────────────────────────────────────────────────────────────────
+  void stop_timer() {
+    if (timer_ != -1) reactor_->unregister_timer(std::exchange(timer_, -1));
+  }
 
-  // Graceful: queue a Close frame, stop reading, finish once flushed.
-  void begin_close(uint16_t code, std::string_view reason, const Self& self) {
-    if (closing_ || finished_) return;
-    closing_ = true;
+  // ── The end ───────────────────────────────────────────────────────────────
+
+  void fail(WsCloseCode code) { begin_close(std::to_underlying(code), {}, false); }
+
+  void begin_close(uint16_t code, std::string_view reason, bool answer) {
+    if (state_ != State::Open) return;
+    state_ = State::Closing;
     close_code_ = code;
-
-    // Stop reading further frames.
-    if (read_armed_) {
-      reactor_->unregister_event(fd_, EventType::Read);
-      read_armed_ = false;
-    }
-
-    // Build the Close payload: 2-byte big-endian code + optional reason.
+    peer_closed_ = answer;
     std::array<std::byte, 125> payload{};
-    size_t plen = 2;
-    payload[0] = static_cast<std::byte>((code >> 8) & 0xFF);
-    payload[1] = static_cast<std::byte>(code & 0xFF);
-    const size_t rlen = std::min<size_t>(reason.size(), 123);
-    for (size_t i = 0; i < rlen; ++i)
-      payload[2 + i] = static_cast<std::byte>(reason[i]);
-    plen += rlen;
-
-    send_frame(WsFrame::Opcode::Close,
-               std::span<const std::byte>(payload.data(), plen), &self);
-
-    // If nothing is left to flush, finish immediately.
-    if (!finished_ && sbuf_.size() == ssent_ && !write_armed_)
-      finish_close(code, self);
+    size_t size = 0;
+    if (code != kWsNoStatus && code != kWsAbnormalClosure) {
+      payload[0] = static_cast<std::byte>(code >> 8);
+      payload[1] = static_cast<std::byte>(code & 0xFF);
+      size_t n = std::min<size_t>(reason.size(), payload.size() - 2);
+      while (n > 0 && !ws_is_valid_utf8(reinterpret_cast<const uint8_t*>(reason.data()), n)) --n;
+      if (n > 0) std::memcpy(payload.data() + 2, reason.data(), n);
+      size = 2 + n;
+    }
+    stop_timer();
+    wait_for_traffic(std::max(server_->config().close_timeout_ms, 1), false);
+    if (send_frame(WsFrame::Opcode::Close, std::span(payload).first(size)) && send_queue_size() == 0) close_sent();
   }
 
-  // Terminal: unregister everything, fire on_close, drop from the registry.
-  void finish_close(uint16_t code, const Self& self) {
-    if (finished_) return;
-    finished_ = true;
-    closing_ = true;
-    open_ = false;
-
-    if (read_armed_)  { reactor_->unregister_event(fd_, EventType::Read);  read_armed_ = false; }
-    if (write_armed_) { reactor_->unregister_event(fd_, EventType::Write); write_armed_ = false; }
-    if (ping_timer_id_ != -1) { reactor_->unregister_timer(ping_timer_id_); ping_timer_id_ = -1; }
-    if (pong_timer_id_ != -1) { reactor_->unregister_timer(pong_timer_id_); pong_timer_id_ = -1; }
-
-    server_->dispatch_close(self, code);
-    server_->deregister(id_);
-    // The fd is closed by ~WsConnection once the last shared_ptr drops.
+  /// The one that sent Close first waits for the other. Closing the socket while there is
+  /// something unread in it could destroy what was sent.
+  void close_sent() {
+    if (state_ != State::Closing) return;
+    if (peer_closed_) return finish(close_code_);
+    ::shutdown(fd_, SHUT_WR);
   }
 
-  void report_error(std::error_code ec, const Self& self) {
-    server_->dispatch_error(self, ec);
+  void finish(uint16_t code) {
+    if (state_ == State::Closed) return;
+    const Self self = this->shared_from_this();
+    state_ = State::Closed;
+    (void)reactor_->unregister_event(fd_, EventType::Read);
+    if (std::exchange(waiting_to_write_, false)) (void)reactor_->unregister_event(fd_, EventType::Write);
+    stop_timer();
+    ::shutdown(fd_, SHUT_RDWR); // the application may keep this object, and with it the socket
+    in_ = {};
+    message_ = {};
+    out_ = {};
+    sent_ = 0;
+    server_->on_finished(self, code);
   }
 
-  // ── State ───────────────────────────────────────────────────────────────────
+  static std::error_code last_error() noexcept { return {errno, std::system_category()}; }
 
   uint64_t       id_;
   int            fd_;
+  State          state_            = State::Open;
+  bool           peer_closed_      = false;
+  bool           waiting_to_write_ = false;
+  bool           heard_            = false; // since the timer was set
+  bool           in_message_       = false; // more fragments to come
+  bool           is_text_          = false;
+  uint16_t       close_code_       = 0;
+  int            timer_            = -1;
   Reactor*       reactor_;
   WsServer<Ctx>* server_;
+  std::vector<uint8_t>   in_;       // the beginning of a frame
+  std::vector<uint8_t>   message_;  // the fragments so far
+  std::vector<std::byte> out_;      // to be sent, from sent_
+  size_t                 sent_ = 0;
+  std::vector<std::string> rooms_;
   SocketAddr     remote_;
-  Ctx            ctx_{};
-
-  bool open_         = false;
-  bool closing_      = false;
-  bool finished_     = false;
-  bool read_armed_   = false;
-  bool write_armed_  = false;
-  bool awaiting_pong_ = false;
-  uint16_t close_code_ = std::to_underlying(WsCloseCode::Normal);
-  int ping_timer_id_ = -1;
-  int pong_timer_id_ = -1;
-
-  // Inbound: raw byte accumulation + in-progress fragmented message.
-  std::vector<uint8_t> rbuf_;
-  std::vector<uint8_t> assembly_;
-  uint8_t frag_opcode_ = 0; // 0 = no fragmented message in progress
-
-  // Outbound: pending bytes [ssent_, sbuf_.size()).
-  std::vector<std::byte> sbuf_;
-  size_t ssent_ = 0;
-
-  // Room membership (for O(rooms-of-this-conn) cleanup on close).
-  std::unordered_set<std::string> rooms_;
+  [[no_unique_address]] Ctx ctx_{};
 };
 
-// ─── WsHandlers<Ctx> ─────────────────────────────────────────────────────────
-
-/**
- * @brief Application lifecycle callbacks for a `WsServer`.
- *
- * All callbacks run synchronously on the server's reactor thread. Keep
- * `on_message` fast (apply input, enqueue work) — for a game server the heavy
- * lifting belongs in the fixed-timestep simulation, not the I/O callback.
- *
- * @tparam Ctx Per-connection context type.
- */
+/** @brief Callbacks, all run on the server's thread. Each is optional. */
 template <class Ctx = std::monostate>
 struct WsHandlers {
   using Conn = std::shared_ptr<WsConnection<Ctx>>;
-
-  /** @brief Called once after a successful upgrade handshake. */
   std::function<void(Conn)> on_open;
-  /** @brief Called for each complete (reassembled) Text/Binary message. */
   std::function<void(Conn, WsMessage)> on_message;
-  /** @brief Called once when the connection is fully closed (with the close code). */
+  /** @brief Last callback of a connection. The code comes from the client, from `close()`, or is
+   *         `kWsAbnormalClosure`. */
   std::function<void(Conn, uint16_t)> on_close;
-  /** @brief Optional: called on an I/O / protocol / heartbeat error, before on_close. */
+  /** @brief A socket error, a full send queue or no answer. `on_close` follows. */
   std::function<void(Conn, std::error_code)> on_error;
+  /**
+   * @brief Decide about a connection. False refuses it with 403.
+   *
+   * A browser sends the cookies of your site with a WebSocket request of *any* site: if you rely
+   * on cookies, compare the `Origin` header here. To choose one of the protocols in the request
+   * header `Sec-WebSocket-Protocol`, assign it to `protocol`.
+   */
+  std::function<bool(const Request& req, std::string& protocol)> on_request;
 };
 
-// ─── WsServer<Ctx> ───────────────────────────────────────────────────────────
-
-/**
- * @brief High-level, non-blocking WebSocket server.
- *
- * Owns the connection registry and rooms, dispatches lifecycle callbacks, and
- * provides broadcast. See the file-level docs for the threading model and a
- * usage example.
- *
- * @tparam Ctx Per-connection application context type.
- */
 template <class Ctx = std::monostate>
 class WsServer {
 public:
@@ -792,175 +561,95 @@ public:
 
   explicit WsServer(WsHandlers<Ctx> handlers, WsServerConfig cfg = {})
       : handlers_(std::move(handlers)), cfg_(cfg) {}
-
   WsServer(const WsServer&)            = delete;
   WsServer& operator=(const WsServer&) = delete;
 
-  /**
-   * @brief Hard-terminates every connection and closes the listen socket.
-   *
-   * Connections hold a raw back-pointer to the server, so on destruction they
-   * must be torn down *immediately* (all reactor callbacks/timers unregistered)
-   * rather than via a graceful close that would leave a pending Write callback
-   * dereferencing a freed server.
-   *
-   * @warning Destroy the `WsServer` **on its reactor thread, while that reactor
-   *          is still alive** (i.e. before the owning `Dispatcher`/`Reactor`).
-   *          Teardown unregisters events/timers through `reactor_`; destroying
-   *          the reactor first leaves a dangling pointer.
-   */
+  /** @brief Ends all connections. The reactor must still exist. */
   ~WsServer() {
-    if (auto h = std::exchange(*waiting_, nullptr)) h.resume(); // the loop has ended before listen()
-    std::vector<Conn> snapshot;
-    snapshot.reserve(conns_.size());
-    for (auto& [id, c] : conns_) snapshot.push_back(c);
-    for (auto& c : snapshot)
-      c->finish_close(std::to_underlying(WsCloseCode::GoingAway), c);
-    stop_accepting();
+    for (const Conn& c : everyone()) c->finish(std::to_underlying(WsCloseCode::GoingAway));
   }
 
-  /** @brief The active configuration. */
   [[nodiscard]] const WsServerConfig& config() const noexcept { return cfg_; }
-  /** @brief Current number of live connections. */
   [[nodiscard]] size_t connection_count() const noexcept { return conns_.size(); }
-  /** @brief Look up a connection by id (nullptr if gone). */
+  /** @brief The connection, or null if it has ended. */
   [[nodiscard]] Conn find(uint64_t id) const {
-    auto it = conns_.find(id);
+    const auto it = conns_.find(id);
     return it == conns_.end() ? nullptr : it->second;
   }
 
-  // ── Connection entry points ─────────────────────────────────────────────────
-
   /**
-   * @brief Drive one already-accepted socket whose HTTP upgrade request was
-   *        already parsed. Performs the handshake and starts the I/O loop.
+   * @brief Turn a request into a WebSocket connection, on this thread.
    *
-   * Must be called on the reactor thread that owns @p fd. Takes ownership of
-   * @p fd (closes it on failure or when the connection ends).
-   *
-   * @param fd      Connected, soon-to-be-non-blocking socket.
-   * @param req     The HTTP request carrying the WebSocket upgrade headers.
-   * @param remote  Optional remote address (default-constructed if omitted).
-   * @param early   Bytes that were received after the request.
+   * @param fd    The socket. It belongs to the server from now on, also after an error.
+   * @param req   The request. If it is not one for a WebSocket it is refused.
+   * @param early Bytes that have already been read behind the request.
    */
-  [[nodiscard]] Result<void> serve_connection(int fd, const Request& req,
-                                              SocketAddr remote = {},
+  [[nodiscard]] Result<void> serve_connection(int fd, const Request& req, SocketAddr remote = {},
                                               std::string_view early = {}) {
+    const auto refuse = [fd](std::string_view response, std::errc e) -> Result<void> {
+      if (!response.empty()) (void)::send(fd, response.data(), response.size(), MSG_DONTWAIT | detail::kNoSignal);
+      ::close(fd);
+      return unexpected(std::make_error_code(e));
+    };
     Reactor* r = Reactor::current();
-    if (r == nullptr) {
-      ::close(fd);
-      return unexpected(std::make_error_code(std::errc::operation_not_permitted));
-    }
+    if (r == nullptr) return refuse({}, std::errc::operation_not_permitted);
+    const std::string_view key = req.header("Sec-WebSocket-Key");
+    if (req.method() != Method::Get || !header_has_token(req.header("Upgrade"), "websocket") ||
+        !header_has_token(req.header("Connection"), "upgrade") || key.size() != 24 || !key.ends_with("=="))
+      return refuse("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    std::errc::invalid_argument);
+    if (req.header("Sec-WebSocket-Version") != "13")
+      return refuse("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nUpgrade: websocket\r\n"
+                    "Connection: Upgrade, close\r\nContent-Length: 0\r\n\r\n",
+                    std::errc::protocol_not_supported);
+    if (conns_.size() >= cfg_.max_connections)
+      return refuse("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    std::errc::too_many_files_open);
+    std::string protocol;
+    if (handlers_.on_request && !handlers_.on_request(req, protocol))
+      return refuse("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    std::errc::permission_denied);
 
-    std::string_view key = req.header("Sec-WebSocket-Key");
-    std::string_view ver = req.header("Sec-WebSocket-Version");
-    if (key.empty() || ver != "13") {
-      send_http_error(fd, "400 Bad Request");
-      ::close(fd);
-      return unexpected(std::make_error_code(std::errc::invalid_argument));
-    }
-    if (conns_.size() >= cfg_.max_connections) {
-      send_http_error(fd, "503 Service Unavailable");
-      ::close(fd);
-      return unexpected(std::make_error_code(std::errc::too_many_files_open));
-    }
-
-    set_nonblocking(fd);
+    if (net::set_nonblock_cloexec(fd) != 0) return refuse({}, std::errc::bad_file_descriptor);
+    net::no_sigpipe(fd);
     if (cfg_.tcp_nodelay) {
-      int one = 1;
-      ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+      const int on = 1;
+      ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
     }
+    std::string response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           "Sec-WebSocket-Accept: ";
+    response += WebSocketHandler::compute_accept_key(key);
+    if (!protocol.empty() && header_has_token(req.header("Sec-WebSocket-Protocol"), protocol))
+      response.append("\r\nSec-WebSocket-Protocol: ").append(protocol);
+    response += "\r\n\r\n";
 
-    auto conn = std::make_shared<WsConnection<Ctx>>(
-        typename WsConnection<Ctx>::PrivateTag{}, next_id_++, fd, r, this,
-        remote);
+    const Conn conn = std::make_shared<WsConnection<Ctx>>(typename WsConnection<Ctx>::PrivateTag{}, next_id_++, fd, r,
+                                                          this, remote);
     conns_.emplace(conn->id(), conn);
-
-    std::string accept = WebSocketHandler::compute_accept_key(key);
-    std::string response =
-        "HTTP/1.1 101 Switching Protocols\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
-
-    conn->queue_handshake(response, conn);
-    conn->start(conn);
-    dispatch_open(conn);
-    if (!early.empty()) conn->receive_early(early, conn);
+    if (handlers_.on_open) opening_ = conn->id();
+    conn->start(response);
+    opening_ = 0;
+    if (conn->state_ == WsConnection<Ctx>::State::Closed) return unexpected(std::make_error_code(std::errc::connection_reset));
+    if (handlers_.on_open) handlers_.on_open(conn);
+    if (!early.empty()) {
+      std::vector<uint8_t> bytes(early.begin(), early.end());
+      conn->receive(bytes);
+    }
     return {};
   }
 
   /**
-   * @brief Adapter for the `Http1Handler` upgrade callback.
-   *
-   * @code
-   * auto handler = std::make_unique<Http1Handler>(router, ws_server.upgrade_handler());
-   * @endcode
-   */
-  [[nodiscard]] Http1Handler::UpgradeCallback upgrade_handler() {
-    return [this](UpgradeRequest ureq) -> Task<void> {
-      (void)serve_connection(ureq.fd, ureq.original_request);
-      co_return;
-    };
-  }
-
-  /**
-   * @brief Bind, listen, accept, upgrade, and serve — a turnkey single-reactor
-   *        WebSocket server.
-   *
-   * Runs on the current reactor until `stop()` is called. Each accepted socket
-   * is read until its HTTP upgrade request is complete, then handed to
-   * `serve_connection()`. For multi-core scaling, run one `WsServer::listen()`
-   * per reactor thread on the same port (the listen socket uses SO_REUSEPORT).
-   *
-   * @param port IPv4 TCP port to listen on.
+   * @brief Accept connections on this thread until `stop()`. Port 0: any free one, see `port()`.
    */
   [[nodiscard]] Task<Result<void>> listen(uint16_t port) {
-    Reactor* r = Reactor::current();
-    if (r == nullptr)
-      co_return unexpected(std::make_error_code(std::errc::operation_not_permitted));
-
-    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0)
-      co_return unexpected(std::error_code(errno, std::system_category()));
-
-    int one = 1;
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-#ifdef SO_REUSEPORT
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port);
-    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-      std::error_code ec(errno, std::system_category());
-      ::close(lfd);
-      co_return unexpected(ec);
-    }
-    if (::listen(lfd, 1024) < 0) {
-      std::error_code ec(errno, std::system_category());
-      ::close(lfd);
-      co_return unexpected(ec);
-    }
-    set_nonblocking(lfd);
-    sockaddr_in bound{};
-    socklen_t bound_size = sizeof(bound);
-    if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&bound), &bound_size) == 0)
-      port_.store(ntohs(bound.sin_port), std::memory_order_release);
-
-    if (auto reg = r->register_event(lfd, EventType::Read, [this](int fd) { accept_all(fd); }); !reg) {
-      ::close(lfd);
-      co_return unexpected(reg.error());
-    }
-    listen_fd_ = lfd;
-    reactor_.store(r, std::memory_order_release);
-    if (!stop_requested_.load(std::memory_order_acquire)) co_await Stopped{this};
-    reactor_.store(nullptr, std::memory_order_release);
-    stop_requested_.store(false, std::memory_order_release);
-    stop_accepting();
-    co_return Result<void>{};
+    SocketAddr any;
+    any.port_ = port;
+    co_return co_await acceptor_.run(any, [this](int fd, SocketAddr remote) {
+      Task<void> t = handshake(this, fd, remote, cfg_.handshake_timeout_ms, std::weak_ptr(alive_));
+      const auto h = t.handle;
+      t.detach();
+      h.resume();
+    });
   }
 
   /**
@@ -968,250 +657,143 @@ public:
    *
    * From any thread. Called before `listen()`, it makes that return at once.
    */
-  void stop() {
-    stop_requested_.store(true, std::memory_order_release);
-    // What is posted may run after this object has gone, so it does not refer to it.
-    if (Reactor* r = reactor_.exchange(nullptr, std::memory_order_acq_rel))
-      r->post([waiting = waiting_] {
-        if (auto h = std::exchange(*waiting, nullptr)) h.resume();
-      });
-  }
+  void stop() { acceptor_.stop(); }
 
-  /** @brief The port `listen()` is bound to, 0 before. Of interest after `listen(0)`. */
-  [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
+  [[nodiscard]] uint16_t port() const noexcept { return acceptor_.port(); }
 
-  // ── Broadcast / rooms ───────────────────────────────────────────────────────
+  // ── Sending to many ───────────────────────────────────────────────────────
 
-  /** @brief Send a text message to every open connection. */
   void broadcast_text(std::string_view msg) {
-    for (auto& [id, c] : conns_)
-      if (c->is_open()) c->send_text(msg);
+    send_to(everyone(), WsFrame::Opcode::Text, std::as_bytes(std::span{msg.data(), msg.size()}));
   }
-  /** @brief Send a binary message to every open connection. */
-  void broadcast_binary(std::span<const std::byte> data) {
-    for (auto& [id, c] : conns_)
-      if (c->is_open()) c->send_binary(data);
-  }
+  void broadcast_binary(std::span<const std::byte> data) { send_to(everyone(), WsFrame::Opcode::Binary, data); }
 
-  /** @brief Add a connection to a named room (creates the room if needed). */
   void join_room(uint64_t conn_id, std::string_view room) {
-    auto it = conns_.find(conn_id);
-    if (it == conns_.end()) return;
-    std::string key{room};
-    rooms_[key].insert(conn_id);
-    it->second->rooms_.insert(std::move(key));
-  }
-  /** @brief Remove a connection from a named room. */
-  void leave_room(uint64_t conn_id, std::string_view room) {
-    std::string key{room};
-    auto rit = rooms_.find(key);
-    if (rit != rooms_.end()) {
-      rit->second.erase(conn_id);
-      if (rit->second.empty()) rooms_.erase(rit);
-    }
-    auto it = conns_.find(conn_id);
-    if (it != conns_.end()) it->second->rooms_.erase(key);
-  }
-  /** @brief Send a text message to every open connection in a room. */
-  void broadcast_room_text(std::string_view room, std::string_view msg) {
-    auto rit = rooms_.find(std::string{room});
-    if (rit == rooms_.end()) return;
-    for (uint64_t id : rit->second) {
-      auto it = conns_.find(id);
-      if (it != conns_.end() && it->second->is_open()) it->second->send_text(msg);
-    }
-  }
-  /** @brief Send a binary message to every open connection in a room. */
-  void broadcast_room_binary(std::string_view room,
-                             std::span<const std::byte> data) {
-    auto rit = rooms_.find(std::string{room});
-    if (rit == rooms_.end()) return;
-    for (uint64_t id : rit->second) {
-      auto it = conns_.find(id);
-      if (it != conns_.end() && it->second->is_open()) it->second->send_binary(data);
-    }
-  }
-  /** @brief Number of connections currently in a room. */
-  [[nodiscard]] size_t room_size(std::string_view room) const {
-    auto rit = rooms_.find(std::string{room});
-    return rit == rooms_.end() ? 0 : rit->second.size();
+    const Conn c = find(conn_id);
+    if (!c) return;
+    auto it = rooms_.find(room);
+    if (it == rooms_.end()) it = rooms_.emplace(std::string(room), std::unordered_set<uint64_t>{}).first;
+    if (it->second.insert(conn_id).second) c->rooms_.emplace_back(room);
   }
 
-  /** @brief Begin a graceful close on every connection. */
+  void leave_room(uint64_t conn_id, std::string_view room) {
+    remove_from(room, conn_id);
+    if (const Conn c = find(conn_id)) std::erase(c->rooms_, room);
+  }
+
+  void broadcast_room_text(std::string_view room, std::string_view msg) {
+    send_to(members(room), WsFrame::Opcode::Text, std::as_bytes(std::span{msg.data(), msg.size()}));
+  }
+  void broadcast_room_binary(std::string_view room, std::span<const std::byte> data) {
+    send_to(members(room), WsFrame::Opcode::Binary, data);
+  }
+
+  [[nodiscard]] size_t room_size(std::string_view room) const {
+    const auto it = rooms_.find(room);
+    return it == rooms_.end() ? 0 : it->second.size();
+  }
+
   void close_all(WsCloseCode code = WsCloseCode::GoingAway) {
-    // Copy the handles first: closing mutates conns_ via deregister().
-    std::vector<Conn> snapshot;
-    snapshot.reserve(conns_.size());
-    for (auto& [id, c] : conns_) snapshot.push_back(c);
-    for (auto& c : snapshot) c->close(code);
+    for (const Conn& c : everyone()) c->close(code);
   }
 
 private:
   friend class WsConnection<Ctx>;
 
-  struct Stopped {
-    WsServer* server;
-    [[nodiscard]] bool await_ready() const noexcept { return false; }
-    void await_suspend(std::coroutine_handle<> h) const noexcept { *server->waiting_ = h; }
-    void await_resume() const noexcept {}
-  };
-
-  void stop_accepting() {
-    if (listen_fd_ < 0) return;
-    if (Reactor* r = Reactor::current()) (void)r->unregister_event(listen_fd_, EventType::Read);
-    ::close(std::exchange(listen_fd_, -1));
+  // Callbacks may add and remove connections, so none of these lists is walked while they run.
+  std::vector<Conn> everyone() const {
+    std::vector<Conn> v;
+    v.reserve(conns_.size());
+    for (const auto& [id, c] : conns_) v.push_back(c);
+    return v;
   }
-
-  void accept_all(int lfd) {
-    for (;;) {
-#ifdef __linux__
-      const int fd = ::accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-#else
-      const int fd = ::accept(lfd, nullptr, nullptr);
-#endif
-      if (fd >= 0) {
-#ifndef __linux__
-        set_nonblocking(fd);
-        ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-#endif
-        begin_http_upgrade(fd);
-        continue;
-      }
-      if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;
-      if (detail::would_block(errno)) return;
-      // Out of descriptors. Those in the queue are not reported again: look for ourselves.
-      (void)Reactor::current()->register_timer(100, [this, lfd](int) {
-        if (listen_fd_ == lfd) accept_all(lfd);
-      });
-      return;
+  std::vector<Conn> members(std::string_view room) const {
+    std::vector<Conn> v;
+    if (const auto it = rooms_.find(room); it != rooms_.end()) {
+      v.reserve(it->second.size());
+      for (const uint64_t id : it->second)
+        if (Conn c = find(id)) v.push_back(std::move(c));
     }
+    return v;
   }
 
-  void dispatch_open(const Conn& c) {
-    if (handlers_.on_open) handlers_.on_open(c);
+  static void send_to(const std::vector<Conn>& conns, WsFrame::Opcode op, std::span<const std::byte> payload) {
+    std::array<uint8_t, WebSocketHandler::kMaxHeaderBytes> bytes{};
+    const auto header =
+        std::as_bytes(std::span(bytes).first(WebSocketHandler::encode_header(bytes.data(), op, payload.size())));
+    for (const Conn& c : conns)
+      if (c->is_open()) (void)c->send_parts(header, payload);
   }
+
+  void remove_from(std::string_view room, uint64_t id) {
+    const auto it = rooms_.find(room);
+    if (it == rooms_.end()) return;
+    it->second.erase(id);
+    if (it->second.empty()) rooms_.erase(it);
+  }
+
   void dispatch_message(const Conn& c, const WsMessage& m) {
     if (handlers_.on_message) handlers_.on_message(c, m);
   }
-  void dispatch_close(const Conn& c, uint16_t code) {
-    if (handlers_.on_close) handlers_.on_close(c, code);
-  }
   void dispatch_error(const Conn& c, std::error_code ec) {
-    if (handlers_.on_error) handlers_.on_error(c, ec);
+    if (handlers_.on_error && opening_ != c->id()) handlers_.on_error(c, ec);
+  }
+  void on_finished(const Conn& c, uint16_t code) {
+    conns_.erase(c->id());
+    for (const std::string& room : c->rooms_) remove_from(room, c->id());
+    c->rooms_.clear();
+    if (handlers_.on_close && opening_ != c->id()) handlers_.on_close(c, code);
   }
 
-  // Remove a connection from the registry and any rooms it joined.
-  void deregister(uint64_t id) {
-    auto it = conns_.find(id);
-    if (it == conns_.end()) return;
-    for (const auto& room : it->second->rooms_) {
-      auto rit = rooms_.find(room);
-      if (rit != rooms_.end()) {
-        rit->second.erase(id);
-        if (rit->second.empty()) rooms_.erase(rit);
-      }
-    }
-    conns_.erase(it);
-  }
-
-  // Per-accept HTTP upgrade reader: accumulate until the request parses, then
-  // hand off to serve_connection(). Uses a small heap state object kept alive
-  // by the reactor Read callback.
-  void begin_http_upgrade(int cfd) {
-    Reactor* r = Reactor::current();
-    auto state = std::make_shared<UpgradeState>();
-    WsServer* self = this;
-
-    // Drop a stuck/slow pre-upgrade connection (slowloris): the post-upgrade
-    // heartbeat doesn't cover this phase. `done` guards against the timer racing
-    // a successful upgrade or an earlier close on the same reactor thread.
-    if (cfg_.handshake_timeout_ms > 0) {
-      auto tr = r->register_timer(cfg_.handshake_timeout_ms, [r, cfd, state](int) {
-        if (state->done) return;
-        state->done = true;
-        r->unregister_event(cfd, EventType::Read);
-        ::close(cfd);
+  /// Reads the request of a connection from listen(). `server` may end before it does.
+  static Task<void> handshake(WsServer* server, int fd, SocketAddr remote, int timeout_ms, std::weak_ptr<int> alive) {
+    int timer = -1;
+    if (timeout_ms > 0) {
+      auto r = Reactor::current()->register_timer(timeout_ms, [fd, &timer](int) {
+        timer = -1;
+        ::shutdown(fd, SHUT_RDWR); // ends the read
       });
-      if (tr) state->timer_id = *tr;
+      if (r) timer = *r;
     }
-
-    r->register_event(cfd, EventType::Read, [self, r, cfd, state](int fd) {
-      if (state->done) return;
-      auto fail = [&] {
-        state->done = true;
-        if (state->timer_id != -1) r->unregister_timer(state->timer_id);
-        r->unregister_event(fd, EventType::Read);
-        ::close(fd);
-      };
-      std::array<char, 4096> tmp;
-      ssize_t n = ::read(fd, tmp.data(), tmp.size());
-      if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        fail();
-        return;
+    std::string in;
+    HttpParser parser;
+    Request req;
+    size_t size = 0;
+    for (std::array<char, 4096> buf; size == 0;) {
+      const IoResult n = co_await async_recv(fd, buf.data(), buf.size());
+      if (n.value <= 0) break;
+      in.append(buf.data(), static_cast<size_t>(n.value));
+      const auto r = parser.parse(in, req);
+      if (!r) break;
+      size = *r;
+    }
+    if (timer != -1) Reactor::current()->unregister_timer(timer);
+    if (size == 0 || alive.expired()) {
+      if (parser.error_status() != 0) {
+        static constexpr std::string_view kBad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        (void)::send(fd, kBad.data(), kBad.size(), MSG_DONTWAIT | detail::kNoSignal);
       }
-      state->buf.append(tmp.data(), static_cast<size_t>(n));
-      if (state->buf.size() > 64 * 1024) { // upgrade request DoS guard
-        fail();
-        return;
-      }
-      HttpParser parser;
-      Request req;
-      auto parsed = parser.parse(state->buf, req);
-      if (!parsed) {
-        fail();
-        return;
-      }
-      if (!parser.is_complete()) return; // need more bytes
-      // Full request available — stop this temporary reader and upgrade.
-      // Copy what we need into stack locals first: unregister_event destroys
-      // this callback (and its captures). In particular `req`'s header values
-      // are string_views into `state->buf`, so `state` must be kept alive on
-      // the stack across the serve_connection() call that reads those headers.
-      auto      keep_state = state; // NOLINT(performance-unnecessary-copy-initialization)
-      WsServer* s = self;
-      int       cf = cfd;
-      Reactor*  rr = r;
-      state->done = true;
-      if (state->timer_id != -1) rr->unregister_timer(state->timer_id);
-      rr->unregister_event(cf, EventType::Read);
-      (void)s->serve_connection(cf, req);
-    });
+      ::close(fd);
+      co_return;
+    }
+    (void)server->serve_connection(fd, req, remote, std::string_view(in).substr(size));
   }
 
-  static void set_nonblocking(int fd) {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-  }
-
-  static void send_http_error(int fd, std::string_view status_line) {
-    std::string resp = "HTTP/1.1 ";
-    resp += status_line;
-    resp += "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    // Best-effort, blocking, tiny write on a connection we are about to close.
-    [[maybe_unused]] ssize_t w = ::write(fd, resp.data(), resp.size());
-  }
-
-  struct UpgradeState {
-    std::string buf;
-    int  timer_id = -1;   ///< handshake-timeout timer (cancel on completion)
-    bool done     = false; ///< set once the connection is closed or upgraded
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
   };
 
   WsHandlers<Ctx> handlers_;
   WsServerConfig  cfg_;
   uint64_t        next_id_ = 1;
-  int             listen_fd_ = -1;
-  std::shared_ptr<std::coroutine_handle<>> waiting_ = // listen(), until stop()
-      std::make_shared<std::coroutine_handle<>>();
-  std::atomic<Reactor*>   reactor_{nullptr};
-  std::atomic<bool>       stop_requested_{false};
-  std::atomic<uint16_t>   port_{0};
-
+  uint64_t        opening_ = 0; // no callbacks before on_open
   std::unordered_map<uint64_t, Conn> conns_;
-  std::unordered_map<std::string, std::unordered_set<uint64_t>> rooms_;
+  std::unordered_map<std::string, std::unordered_set<uint64_t>, Hash, std::equal_to<>> rooms_;
+  std::shared_ptr<int> alive_ = std::make_shared<int>();
+  Acceptor        acceptor_; // last: its end resumes listen()
 };
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_ws_server
+/** @} */

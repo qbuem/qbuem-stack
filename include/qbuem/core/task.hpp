@@ -115,7 +115,7 @@ template <typename T = void> struct Task {
     }
 
     void unhandled_exception() {
-      if (capture)
+      if (capture || continuation) // whoever awaits the task gets it
         captured = std::current_exception();
       else if (g_unhandled_exception_handler)
         g_unhandled_exception_handler(std::current_exception());
@@ -162,7 +162,8 @@ template <typename T = void> struct Task {
    */
   void detach() {
     if (handle) {
-      handle.promise().detached = true;
+      if (handle.done()) handle.destroy(); // nothing will run that could do it later
+      else handle.promise().detached = true;
       handle = nullptr;
     }
   }
@@ -234,7 +235,7 @@ template <> struct Task<void> {
     }
 
     void unhandled_exception() {
-      if (capture)
+      if (capture || continuation) // whoever awaits the task gets it
         captured = std::current_exception();
       else if (g_unhandled_exception_handler)
         g_unhandled_exception_handler(std::current_exception());
@@ -281,7 +282,8 @@ template <> struct Task<void> {
    */
   void detach() {
     if (handle) {
-      handle.promise().detached = true;
+      if (handle.done()) handle.destroy(); // nothing will run that could do it later
+      else handle.promise().detached = true;
       handle = nullptr;
     }
   }

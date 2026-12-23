@@ -105,7 +105,9 @@ public:
    * @returns TcpListener on success, or an error code on failure.
    */
   [[nodiscard]] static Result<TcpListener> bind(SocketAddr addr) noexcept {
-    int domain = (addr.family() == SocketAddr::Family::IPv6) ? AF_INET6 : AF_INET;
+    const int domain = addr.family() == SocketAddr::Family::IPv6   ? AF_INET6
+                       : addr.family() == SocketAddr::Family::Unix ? AF_UNIX
+                                                                   : AF_INET;
     int fd = net::make_socket(domain, SOCK_STREAM, 0);
     if (fd < 0)
       return unexpected(std::error_code(errno, std::system_category()));
@@ -121,22 +123,6 @@ public:
       int opt = 1;
       ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     }
-
-#ifdef TCP_FASTOPEN
-    // TCP_FASTOPEN: send data on the first SYN when available
-    {
-      int qlen = 128;
-      ::setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen));
-    }
-#endif
-
-#ifdef TCP_DEFER_ACCEPT
-    // TCP_DEFER_ACCEPT: on Linux, return from accept only when data has arrived
-    {
-      int timeout = 1;
-      ::setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &timeout, sizeof(timeout));
-    }
-#endif
 
     sockaddr_storage ss{};
     socklen_t len{};
