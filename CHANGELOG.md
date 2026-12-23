@@ -85,7 +85,8 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - macOS puts off the timeouts of `kevent()` by a quarter of their length and `sleep_for()` by up to a half. The reactor and
   `MicroTicker` use timers that it may not put off (`ExactSleep` for threads of your own): 5 ms were late by 1.3 ms, now by
   0.05. On Linux the threads of a `Dispatcher` have a timer slack of 1 ns.
-- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and 3 times instead of 6 if it is (Linux).
+- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and once instead of 6 times if it is (Linux).
+  `SpanData::attributes` keeps all names and values in one piece of memory; `key` and `value` of an attribute are views.
   `compress()` and other asynchronous middlewares can be plain functions: `AsyncMiddleware` returns a `Step<bool>`.
 - `AcceptLoop`: a frame costs no allocation if its handler does not wait.
 - `SagaOrchestrator::run(input, env)` with an `ActionEnv` of yours allocates nothing (2 before) if no step waits, and makes

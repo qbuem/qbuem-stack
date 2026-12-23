@@ -17,13 +17,16 @@
 
 #include <qbuem/tracing/trace_context.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace qbuem::tracing {
 
@@ -38,15 +41,127 @@ enum class SpanStatus {
 /** @brief Which side of a call the span is. The numbers are those of OTLP. */
 enum class SpanKind : uint8_t { Internal = 1, Server = 2, Client = 3, Producer = 4, Consumer = 5 };
 
+/**
+ * @brief Names and values in the order in which they were set, all in one piece of memory.
+ *
+ * `for (const auto &[key, value] : attributes)`, `attributes[0].value`.
+ */
+class SpanAttributes {
+public:
+  struct Attribute {
+    std::string_view key;   ///< Valid until something is set.
+    std::string_view value;
+  };
+
+  class Iterator {
+  public:
+    using value_type = Attribute;
+    using difference_type = std::ptrdiff_t;
+    Iterator() = default;
+    explicit Iterator(const char *at) noexcept : at_(at) {}
+    Attribute operator*() const noexcept {
+      const Sizes n = sizes(at_);
+      return {{at_ + sizeof(Sizes), n.key}, {at_ + sizeof(Sizes) + n.key, n.value}};
+    }
+    Iterator &operator++() noexcept {
+      const Sizes n = sizes(at_);
+      at_ += sizeof(Sizes) + n.key + n.value;
+      return *this;
+    }
+    Iterator operator++(int) noexcept {
+      const Iterator old = *this;
+      ++*this;
+      return old;
+    }
+    bool operator==(const Iterator &) const noexcept = default;
+
+  private:
+    const char *at_ = nullptr;
+  };
+
+  SpanAttributes() = default;
+  SpanAttributes(std::initializer_list<Attribute> all) {
+    for (const auto &[key, value] : all) set(key, value);
+  }
+  SpanAttributes(const SpanAttributes &) = default;
+  SpanAttributes &operator=(const SpanAttributes &) = default;
+  SpanAttributes(SpanAttributes &&o) noexcept : bytes_(std::move(o.bytes_)), count_(std::exchange(o.count_, 0)) { o.bytes_.clear(); }
+  SpanAttributes &operator=(SpanAttributes &&o) noexcept {
+    if (this != &o) {
+      bytes_ = std::move(o.bytes_);
+      count_ = std::exchange(o.count_, 0);
+      o.bytes_.clear();
+    }
+    return *this;
+  }
+  ~SpanAttributes() = default;
+
+  [[nodiscard]] size_t size() const noexcept { return count_; }
+  [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+  [[nodiscard]] Iterator begin() const noexcept { return Iterator(bytes_.data()); }
+  [[nodiscard]] Iterator end() const noexcept { return Iterator(bytes_.data() + bytes_.size()); }
+  /** @param i Less than `size()`. Looks at those before it. */
+  [[nodiscard]] Attribute operator[](size_t i) const noexcept {
+    Iterator at = begin();
+    for (; i > 0; --i) ++at;
+    return *at;
+  }
+
+  /** @brief Replace the value of @p key. False if there is no such key. */
+  bool replace(std::string_view key, std::string_view value) {
+    for (const Attribute a : *this) {
+      if (a.key != key) continue;
+      const auto at = static_cast<size_t>(a.value.data() - bytes_.data());
+      const Sizes n = sizes_of(key, value);
+      bytes_.replace(at, a.value.size(), value); // may throw, or move the bytes
+      std::memcpy(bytes_.data() + at - key.size() - sizeof(n), &n, sizeof(n));
+      return true;
+    }
+    return false;
+  }
+  /** @brief Add @p key, or replace its value. */
+  void set(std::string_view key, std::string_view value) {
+    if (replace(key, value)) return;
+    const Sizes n = sizes_of(key, value);
+    const size_t size = bytes_.size() + sizeof(n) + key.size() + value.size();
+    const auto add = [&](std::string &to) { to.append(reinterpret_cast<const char *>(&n), sizeof(n)).append(key).append(value); };
+    if (size <= bytes_.capacity()) {
+      add(bytes_);
+    } else { // the old bytes stay until the end: key and value may be some of them
+      std::string more;
+      more.reserve(std::max({size, kFirst, 2 * bytes_.capacity()}));
+      add(more.append(bytes_));
+      bytes_ = std::move(more);
+    }
+    ++count_;
+  }
+
+private:
+  struct Sizes {
+    uint32_t key;
+    uint32_t value;
+  };
+  static constexpr size_t kFirst = 180; // for the attributes of a request
+  static Sizes sizes(const char *at) noexcept {
+    Sizes n; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    std::memcpy(&n, at, sizeof(n));
+    return n;
+  }
+  static Sizes sizes_of(std::string_view key, std::string_view value) {
+    if (key.size() > UINT32_MAX || value.size() > UINT32_MAX) throw std::length_error("attribute of a span");
+    return {static_cast<uint32_t>(key.size()), static_cast<uint32_t>(value.size())};
+  }
+
+  std::string bytes_; // for each: Sizes, the key, the value
+  size_t count_ = 0;
+};
+
 /** @brief All that is known about a span. */
 struct SpanData {
   /** @brief Most attributes of a span. */
   static constexpr size_t kMaxAttributes = 16;
 
-  struct Attribute {
-    std::string key;
-    std::string value;
-  };
+  using Attribute = SpanAttributes::Attribute;
 
   TraceId trace_id;
   SpanId span_id;
@@ -63,24 +178,14 @@ struct SpanData {
   /// The start plus the time that passed, even if the clock of the system was changed meanwhile.
   std::chrono::system_clock::time_point end_time;
 
-  std::vector<Attribute> attributes;
+  SpanAttributes attributes;
   uint32_t dropped_attributes = 0; ///< Those beyond `kMaxAttributes`.
 
   /** @brief Add an attribute or replace the one of the same key. An empty key is ignored. */
   void set_attribute(std::string_view key, std::string_view value) {
     if (key.empty()) return;
-    for (auto &a : attributes) {
-      if (a.key == key) {
-        a.value = value;
-        return;
-      }
-    }
-    if (attributes.size() == kMaxAttributes) {
-      ++dropped_attributes;
-      return;
-    }
-    if (attributes.empty()) attributes.reserve(4);
-    attributes.push_back({std::string(key), std::string(value)});
+    if (attributes.size() < kMaxAttributes) attributes.set(key, value);
+    else if (!attributes.replace(key, value)) ++dropped_attributes;
   }
 };
 

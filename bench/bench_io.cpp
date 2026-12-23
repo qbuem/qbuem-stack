@@ -30,6 +30,13 @@ constexpr size_t kRounds = 20'000;
 
 SocketAddr localhost(uint16_t port) { return *SocketAddr::from_ipv4("127.0.0.1", port); }
 
+/// False if it cannot listen. Several runs in a row use up the ports of macOS for half a minute.
+bool wait_for(const App &app, const std::atomic<bool> &ended) {
+  while (app.port() == 0 && !ended) std::this_thread::yield();
+  if (ended) std::println("  the server cannot listen");
+  return !ended;
+}
+
 /// `round` is called again and again on the dispatcher.
 template <typename F>
 Task<void> measure(const char *name, size_t rounds, F round) {
@@ -158,11 +165,12 @@ void connections() {
   }(*listener));
   App app(1, g_kind);
   app.get("/", [](const Request &, Response &res) { res.body("hello"); });
+  std::atomic<bool> ended{false};
   std::thread web([&] {
     take_next_cpu();
-    (void)app.listen(0);
+    if (!app.listen(0)) ended = true;
   });
-  while (app.port() == 0) std::this_thread::yield();
+  if (!wait_for(app, ended)) return web.join();
 
   run_on(client.dispatcher, [](uint16_t port, uint16_t http) -> Task<void> {
     co_await measure("TcpStream: connect, accept, one byte, close", 5000, [port]() -> Task<bool> {
@@ -296,11 +304,12 @@ void tracing_requests() {
     if (mode == 3) tracer.set_exporter(std::make_shared<tracing::NoopSpanExporter>());
     if (mode > 0) app.use_async(http::make_trace_middleware({.add_traceresponse = mode > 1, .tracer = &tracer}));
     app.get("/orders/latest", [](const Request &, Response &res) { res.body("hello"); });
+    std::atomic<bool> ended{false};
     std::thread server([&] {
       take_next_cpu();
-      (void)app.listen(0);
+      if (!app.listen(0)) ended = true;
     });
-    while (app.port() == 0) std::this_thread::yield();
+    if (!wait_for(app, ended)) return server.join();
     std::thread([&] {
       take_next_cpu();
       constexpr std::array kNames{"without it", "nobody records, no traceresponse", "nobody records", "recorded"};
@@ -370,7 +379,9 @@ void spans() {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc > 1 && std::string_view(argv[1]) == "uring") g_kind = ReactorKind::IoUring;
+  const auto has = [&](std::string_view word) { return std::find(argv + 1, argv + argc, word) != argv + argc; };
+  if (has("uring")) g_kind = ReactorKind::IoUring;
+  if (has("tracing")) return tracing_requests(), 0; // only this
   frames();
   connections();
   sending();

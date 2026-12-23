@@ -1,4 +1,6 @@
 // Tracing: headers from strangers, who is recorded, what arrives at exporters, and many threads at it.
+#include <algorithm>
+#include <random>
 #include <gtest/gtest.h>
 
 #include <qbuem/core/json_object.hpp>
@@ -337,6 +339,60 @@ TEST(TraceMiddleware, WhoDecides) {
   EXPECT_EQ(spans({.sampler = std::make_shared<NeverSampler>()}, ""), 0U);
   EXPECT_EQ(spans({.sampler = std::make_shared<NeverSampler>()}, kParent), 0U);
   EXPECT_EQ(spans({.sampler = std::make_shared<AlwaysSampler>()}, off), 1U);
+}
+
+TEST(SpanAttributes, LikeAMapThatKeepsItsOrder) {
+  std::mt19937 rng(1); // NOLINT(cert-msc51-cpp)
+  for (int round = 0; round < 300; ++round) {
+    SpanAttributes a;
+    std::vector<std::pair<std::string, std::string>> plain;
+    const auto same = [&](const SpanAttributes &x) {
+      size_t i = 0;
+      for (const auto &[key, value] : x) {
+        ASSERT_LT(i, plain.size());
+        EXPECT_EQ(key, plain[i].first);
+        EXPECT_EQ(value, plain[i].second);
+        EXPECT_EQ(x[i].value, value);
+        ++i;
+      }
+      EXPECT_EQ(i, plain.size());
+      EXPECT_EQ(x.size(), plain.size());
+      EXPECT_EQ(x.empty(), plain.empty());
+    };
+    for (int n = 0; n < 30; ++n) {
+      const std::string key(rng() % 4, static_cast<char>('a' + rng() % 3)); // some again, one empty
+      const std::string value(rng() % 5 == 0 ? rng() % 500 : rng() % 6, static_cast<char>(rng() % 256));
+      const auto it = std::ranges::find(plain, key, &std::pair<std::string, std::string>::first);
+      const bool known = it != plain.end();
+      if (n % 3 == 0) {
+        EXPECT_EQ(a.replace(key, value), known);
+        if (known) it->second = value;
+      } else {
+        a.set(key, value);
+        if (known) it->second = value;
+        else plain.emplace_back(key, value);
+      }
+      same(a);
+    }
+    if (!a.empty()) { // a value of its own
+      a.set("copy", a[0].value);
+      a.set("copy", a[a.size() - 1].value);
+      const auto known = std::ranges::find(plain, "copy", &std::pair<std::string, std::string>::first);
+      ASSERT_EQ(known, plain.end());
+      plain.emplace_back("copy", plain[0].second);
+      same(a);
+    }
+    SpanAttributes copy = a;
+    same(copy);
+    const SpanAttributes moved = std::move(a);
+    same(moved);
+    EXPECT_TRUE(a.empty() && a.begin() == a.end()); // NOLINT(bugprone-use-after-move)
+    copy = moved;
+    same(copy);
+  }
+  const SpanAttributes two{{"a", "1"}, {"b", "2"}, {"a", "3"}};
+  ASSERT_EQ(two.size(), 2U);
+  EXPECT_EQ(two[0].value, "3");
 }
 
 TEST(TraceMiddleware, AHandlerThatWaits) {
