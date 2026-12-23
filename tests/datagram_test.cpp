@@ -1,0 +1,330 @@
+// UDP, multicast and Unix domain sockets, with each reactor.
+
+#include "reactor_kinds.hpp"
+
+#include <gtest/gtest.h>
+#include <qbuem/core/cancel.hpp>
+#include <qbuem/net/udp_socket.hpp>
+#include <qbuem/net/unix_socket.hpp>
+
+#include <fstream>
+#include <ifaddrs.h>
+#include <memory>
+#include <net/if.h>
+#include <string>
+
+using namespace qbuem;
+using namespace std::chrono_literals;
+
+#define CO_ASSERT(x)       \
+  if (!(x)) {              \
+    ADD_FAILURE() << #x;   \
+    co_return;             \
+  }
+
+namespace {
+
+std::span<const std::byte> bytes(std::string_view s) { return std::as_bytes(std::span(s)); }
+std::string text(std::span<const std::byte> b) { return {reinterpret_cast<const char *>(b.data()), b.size()}; }
+
+class Net : public testing::TestWithParam<NamedReactor> {
+protected:
+  std::unique_ptr<Reactor> reactor = make_reactor(GetParam().second);
+  std::string path = "/tmp/qbuem_unix_" + std::to_string(::getpid()) + ".sock";
+  void SetUp() override { Reactor::set_current(reactor.get()); }
+  void TearDown() override {
+    ::unlink(path.c_str());
+    reactor.reset();
+    Reactor::set_current(nullptr);
+  }
+  template <typename T>
+  T run(Task<T> t) {
+    t.resume();
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (!t.await_ready() && std::chrono::steady_clock::now() < end) (void)reactor->poll(10);
+    EXPECT_TRUE(t.await_ready());
+    return t.await_resume();
+  }
+  static UdpSocket local() { return std::move(*UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0))); }
+};
+
+// ── UDP ──────────────────────────────────────────────────────────────────────
+
+TEST_P(Net, UdpOneAtATime) {
+  run([]() -> Task<void> {
+    auto a = local();
+    auto b = local();
+    const auto to = *b.local_address();
+    std::array<std::byte, 16> buffer{};
+    for (const std::string_view s : {"hello", "", "0123456789abcdef", "0123456789abcdefg"}) {
+      auto n = co_await a.send_to(bytes(s), to);
+      CO_ASSERT(n);
+      EXPECT_EQ(*n, s.size());
+      auto r = co_await b.recv_from(buffer);
+      CO_ASSERT(r);
+      EXPECT_EQ(text(std::span(buffer).first(r->size)), s.substr(0, 16));
+      EXPECT_EQ(r->truncated, s.size() > 16);
+      EXPECT_EQ(r->from.port(), a.local_address()->port());
+    }
+    // It waits for one that comes later.
+    Task<Result<UdpReceived>> later = b.recv_from(buffer);
+    later.resume();
+    co_await sleep(5);
+    EXPECT_FALSE(later.await_ready());
+    (void)co_await a.send_to(bytes("late"), to);
+    auto r = co_await later;
+    CO_ASSERT(r);
+    EXPECT_EQ(r->size, 4U);
+    EXPECT_EQ((co_await with_timeout(b.recv_from(buffer), 5ms)).error(), std::errc::timed_out);
+    EXPECT_EQ((co_await a.send_to(bytes("x"), *SocketAddr::from_unix("/tmp/x"))).error(), std::errc::address_family_not_supported);
+    const std::string big(70'000, 'x');
+    EXPECT_EQ((co_await a.send_to(bytes(big), to)).error(), std::errc::message_size);
+  }());
+}
+
+TEST_P(Net, UdpBatches) {
+  run([]() -> Task<void> {
+    auto a = local();
+    auto b = local();
+    const auto to = *b.local_address();
+    std::vector<std::string> texts;
+    for (int i = 0; i < 40; ++i) texts.push_back(std::string(static_cast<size_t>(i) * 3, static_cast<char>('A' + i)));
+    UdpSendBatch<40> out;
+    for (const auto &t : texts) EXPECT_TRUE(out.add(bytes(t), to));
+    EXPECT_FALSE(out.add(bytes("full"), to));
+    auto n = co_await a.send_batch(out);
+    CO_ASSERT(n);
+    EXPECT_EQ(*n, 40U);
+
+    auto in = std::make_unique<UdpRecvBatch<16, 100>>();
+    size_t got = 0;
+    while (got < 40) {
+      auto r = co_await with_timeout(b.recv_batch(*in), 2s);
+      CO_ASSERT(r);
+      EXPECT_EQ(*r, in->size());
+      EXPECT_FALSE(in->empty());
+      for (size_t i = 0; i < in->size(); ++i, ++got) {
+        EXPECT_EQ(text((*in)[i]), texts[got].substr(0, 100));
+        EXPECT_EQ(in->truncated(i), texts[got].size() > 100);
+        EXPECT_EQ(in->from(i).port(), a.local_address()->port());
+      }
+    }
+    out.clear();
+    EXPECT_TRUE(out.empty());
+    n = co_await a.send_batch(out);
+    CO_ASSERT(n);
+    EXPECT_EQ(*n, 0U);
+    EXPECT_FALSE(out.add(bytes("x"), *SocketAddr::from_unix("/tmp/x")));
+  }());
+}
+
+TEST(UdpSocket, APortBelongsToOneUnlessShared) {
+  auto a = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+  ASSERT_TRUE(a);
+  EXPECT_EQ(UdpSocket::bind(*a->local_address()).error(), std::errc::address_in_use);
+  auto b = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0), {.reuse_port = true, .receive_buffer = 1 << 18});
+  ASSERT_TRUE(b);
+  EXPECT_TRUE(UdpSocket::bind(*b->local_address(), {.reuse_port = true}));
+  const int fd = a->fd();
+  UdpSocket moved = std::move(*a);
+  EXPECT_EQ(moved.fd(), fd);
+  moved = UdpSocket{};
+  EXPECT_EQ(::fcntl(fd, F_GETFD), -1);
+}
+
+/// macOS does not give back what is sent to a group over lo0, so there it takes a real interface.
+/// Nothing leaves the machine: the hop limit is 0.
+std::string interface_for_multicast() {
+#ifdef __APPLE__
+  std::string name;
+  ifaddrs *all = nullptr;
+  if (::getifaddrs(&all) != 0) return name;
+  constexpr unsigned kNeeded = IFF_UP | IFF_RUNNING | IFF_MULTICAST;
+  for (const ifaddrs *i = all; i != nullptr && name.empty(); i = i->ifa_next)
+    if (i->ifa_addr != nullptr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & kNeeded) == kNeeded &&
+        (i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) == 0)
+      name = i->ifa_name;
+  ::freeifaddrs(all);
+  return name;
+#else
+  return "lo";
+#endif
+}
+
+TEST_P(Net, Multicast) {
+  const std::string interface = interface_for_multicast();
+  if (interface.empty()) GTEST_SKIP() << "no interface that can do it";
+  run([](std::string lo) -> Task<void> {
+    auto first = UdpSocket::multicast_receiver(*SocketAddr::from_ipv4("239.255.7.1", 0), lo);
+    CO_ASSERT(first);
+    const uint16_t port = first->local_address()->port();
+    const auto group = *SocketAddr::from_ipv4("239.255.7.1", port);
+    const auto other_group = *SocketAddr::from_ipv4("239.255.7.2", port);
+    auto second = UdpSocket::multicast_receiver(group, lo);
+    CO_ASSERT(second);
+    auto elsewhere = UdpSocket::multicast_receiver(other_group, lo);
+    CO_ASSERT(elsewhere);
+    auto sender = std::move(*UdpSocket::bind(*SocketAddr::from_ipv4("0.0.0.0", 0)));
+    EXPECT_TRUE(sender.set_multicast_interface(lo));
+    EXPECT_TRUE(sender.set_multicast_hops(0));
+    CO_ASSERT(co_await sender.send_to(bytes("tick"), group));
+    std::array<std::byte, 32> buffer{};
+    for (UdpSocket *s : {&*first, &*second}) {
+      auto r = co_await with_timeout(s->recv_from(buffer), 2s);
+      CO_ASSERT(r);
+      EXPECT_EQ(text(std::span(buffer).first(r->size)), "tick");
+    }
+    EXPECT_FALSE(co_await with_timeout(elsewhere->recv_from(buffer), 20ms)) << "it is in another group";
+    EXPECT_TRUE(second->leave(group, lo));
+    EXPECT_FALSE(second->leave(group, lo));
+    CO_ASSERT(co_await sender.send_to(bytes("tock"), group));
+    EXPECT_TRUE(co_await with_timeout(first->recv_from(buffer), 2s));
+    EXPECT_FALSE(co_await with_timeout(second->recv_from(buffer), 20ms));
+    EXPECT_TRUE(sender.set_multicast_loopback(false));
+    int on = -1;
+    socklen_t size = sizeof(on);
+    EXPECT_EQ(::getsockopt(sender.fd(), IPPROTO_IP, IP_MULTICAST_LOOP, &on, &size), 0);
+    EXPECT_EQ(on, 0);
+
+    EXPECT_EQ(first->join(other_group, "nosuchif0").error(), std::errc::no_such_device);
+    EXPECT_EQ(sender.set_multicast_interface("a-name-that-is-much-too-long").error(), std::errc::no_such_device);
+    EXPECT_FALSE(sender.set_multicast_hops(256));
+    EXPECT_FALSE(sender.set_multicast_hops(-1));
+    EXPECT_FALSE(first->join(*SocketAddr::from_ipv4("127.0.0.1", 0), lo)) << "no group";
+  }(interface));
+}
+
+TEST(UdpSocket, MulticastOptionsOfIpv6) {
+  auto s = UdpSocket::bind(*SocketAddr::from_ipv6("::", 0));
+  if (!s) GTEST_SKIP() << "no IPv6 here";
+  EXPECT_TRUE(s->set_multicast_hops(3));
+  EXPECT_TRUE(s->set_multicast_loopback(false));
+  int hops = 0;
+  socklen_t n = sizeof(hops);
+  ASSERT_EQ(::getsockopt(s->fd(), IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, &n), 0);
+  EXPECT_EQ(hops, 3);
+}
+
+// ── Unix domain sockets ──────────────────────────────────────────────────────
+
+TEST_P(Net, UnixStream) {
+  run([](std::string p) -> Task<void> {
+    auto listener = UnixSocket::bind(p);
+    CO_ASSERT(listener);
+    auto client = co_await UnixSocket::connect(p);
+    CO_ASSERT(client);
+    auto server = co_await listener->accept();
+    CO_ASSERT(server);
+    std::array<std::byte, 64> buffer{};
+    Task<Result<size_t>> read = server->read(buffer);
+    read.resume();
+    EXPECT_FALSE(read.await_ready());
+    CO_ASSERT(co_await client->write(bytes("over there")));
+    auto n = co_await read;
+    CO_ASSERT(n);
+    EXPECT_EQ(text(std::span(buffer).first(*n)), "over there");
+    auto who = server->peer();
+    CO_ASSERT(who);
+    EXPECT_EQ(who->uid, ::getuid());
+    EXPECT_EQ(who->gid, ::getgid());
+    EXPECT_EQ(who->pid, ::getpid());
+    *client = UnixSocket{};
+    n = co_await server->read(buffer);
+    CO_ASSERT(n);
+    EXPECT_EQ(*n, 0U);
+  }(path));
+}
+
+TEST_P(Net, UnixPaths) {
+  run([](std::string p) -> Task<void> {
+    EXPECT_EQ((co_await UnixSocket::connect(p)).error(), std::errc::no_such_file_or_directory);
+    {
+      auto one = UnixSocket::bind(p);
+      CO_ASSERT(one);
+      EXPECT_EQ(UnixSocket::bind(p).error(), std::errc::address_in_use) << "somebody listens there";
+      EXPECT_TRUE(co_await UnixSocket::connect(p)) << "and still does";
+    }
+    EXPECT_EQ((co_await UnixSocket::connect(p)).error(), std::errc::connection_refused);
+    EXPECT_TRUE(UnixSocket::bind(p)) << "it was abandoned";
+    ::unlink(p.c_str());
+    std::ofstream(p) << "a file of somebody";
+    EXPECT_EQ(UnixSocket::bind(p).error(), std::errc::address_in_use);
+    EXPECT_TRUE(std::ifstream(p).good()) << "it must not be deleted";
+    EXPECT_EQ(UnixSocket::bind(std::string(200, 'x')).error(), std::errc::filename_too_long);
+    EXPECT_EQ((co_await UnixSocket::connect(std::string(200, 'x'))).error(), std::errc::filename_too_long);
+    EXPECT_EQ(UnixSocket::bind("").error(), std::errc::invalid_argument);
+    const std::string name = "@qbuem.test." + std::to_string(::getpid());
+#ifdef __linux__
+    auto l = UnixSocket::bind(name);
+    CO_ASSERT(l);
+    EXPECT_EQ(UnixSocket::bind(name).error(), std::errc::address_in_use);
+    EXPECT_TRUE(co_await UnixSocket::connect(name));
+#else
+    EXPECT_EQ(UnixSocket::bind(name).error(), std::errc::not_supported);
+#endif
+  }(path));
+}
+
+TEST_P(Net, UnixPassesFds) {
+  run([](std::string p) -> Task<void> {
+    auto listener = UnixSocket::bind(p);
+    CO_ASSERT(listener);
+    auto a = co_await UnixSocket::connect(p);
+    auto b = co_await listener->accept();
+    CO_ASSERT(a && b);
+    int pipes[3][2];
+    std::array<int, 3> ends{};
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(::pipe(pipes[i]), 0);
+      ends[static_cast<size_t>(i)] = pipes[i][1];
+    }
+    std::array<int, 4> fds{-1, -1, -1, -1};
+    std::array<std::byte, 64> buffer{};
+    auto waiting = b->recv_fds(fds, buffer);
+    waiting.resume();
+    auto n = co_await a->send_fds(ends, bytes("three"));
+    CO_ASSERT(n);
+    EXPECT_EQ(*n, 5U);
+    auto r = co_await waiting;
+    CO_ASSERT(r);
+    EXPECT_EQ(r->bytes, 5U);
+    EXPECT_EQ(r->fds, 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_NE(::fcntl(fds[i], F_GETFD) & FD_CLOEXEC, 0);
+      EXPECT_EQ(::write(fds[i], "k", 1), 1);
+      char c = 0;
+      EXPECT_EQ(::read(pipes[i][0], &c, 1), 1);
+      EXPECT_EQ(c, 'k');
+      ::close(fds[i]);
+    }
+
+    // No room for two of them: they are closed, not leaked.
+    CO_ASSERT(co_await a->send_fds(ends, bytes("again")));
+    r = co_await b->recv_fds(std::span(fds).first(1), buffer);
+    CO_ASSERT(r);
+    EXPECT_EQ(r->fds, 1U);
+    ::close(fds[0]);
+    for (int i = 0; i < 3; ++i) { // when the last writer is gone a pipe is at its end
+      ::close(pipes[i][1]);
+      char c = 0;
+      EXPECT_EQ(::read(pipes[i][0], &c, 1), 0) << i;
+      ::close(pipes[i][0]);
+    }
+
+    CO_ASSERT(co_await a->write(bytes("plain")));
+    r = co_await b->recv_fds(fds, buffer);
+    CO_ASSERT(r);
+    EXPECT_EQ(r->bytes, 5U);
+    EXPECT_EQ(r->fds, 0U);
+    EXPECT_EQ((co_await a->send_fds({}, bytes("x"))).error(), std::errc::invalid_argument);
+    EXPECT_EQ((co_await a->send_fds(ends, {})).error(), std::errc::invalid_argument);
+    *a = UnixSocket{};
+    r = co_await b->recv_fds(fds, buffer);
+    CO_ASSERT(r);
+    EXPECT_EQ(r->bytes, 0U);
+  }(path));
+}
+
+INSTANTIATE_TEST_SUITE_P(, Net, testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });
+
+} // namespace

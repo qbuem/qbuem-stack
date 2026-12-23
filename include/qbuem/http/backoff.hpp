@@ -25,6 +25,7 @@
  * @{
  */
 
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -33,6 +34,7 @@
 #include <coroutine>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <thread>   // std::this_thread::sleep_for (off-reactor fallback)
 
@@ -46,6 +48,17 @@ using namespace std::chrono_literals;
  * Attempt 0 is the delay before the first retry (i.e., after the first failure).
  */
 using BackoffFn = std::function<std::chrono::milliseconds(int attempt)>;
+
+namespace detail {
+/// base * 2^attempt, but at most `cap`, whatever the numbers are.
+[[nodiscard]] inline std::chrono::milliseconds doubled(std::chrono::milliseconds base, int attempt,
+                                                       std::chrono::milliseconds cap) noexcept {
+    const int shift = std::max(attempt, 0);
+    if (base.count() <= 0) return std::chrono::milliseconds{0};
+    if (shift >= 62 || base.count() > (cap.count() >> shift)) return cap;
+    return std::min(base * (1LL << shift), cap);
+}
+} // namespace detail
 
 // ─── Backoff factories ────────────────────────────────────────────────────────
 
@@ -67,8 +80,9 @@ using BackoffFn = std::function<std::chrono::milliseconds(int attempt)>;
     std::chrono::milliseconds cap = 30s)
 {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
-        const long long val = base.count() * static_cast<long long>(attempt + 1);
-        return std::min(std::chrono::milliseconds{val}, cap);
+        const long long times = static_cast<long long>(std::max(attempt, 0)) + 1;
+        if (base.count() > 0 && times > cap.count() / base.count()) return cap;
+        return std::min(base * times, cap);
     };
 }
 
@@ -82,9 +96,7 @@ using BackoffFn = std::function<std::chrono::milliseconds(int attempt)>;
     std::chrono::milliseconds cap = 30s)
 {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
-        const int    shift = std::min(attempt, 62);
-        const long long val = base.count() * (1LL << shift);
-        return std::min(std::chrono::milliseconds{val}, cap);
+        return detail::doubled(base, attempt, cap);
     };
 }
 
@@ -104,8 +116,7 @@ using BackoffFn = std::function<std::chrono::milliseconds(int attempt)>;
     std::chrono::milliseconds cap  = 30s)
 {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
-        const int    shift  = std::min(attempt, 62);
-        const long long ceil = std::min<long long>(base.count() * (1LL << shift), cap.count());
+        const long long ceil = detail::doubled(base, attempt, cap).count();
         if (ceil <= 0) return std::chrono::milliseconds{0};
         thread_local std::mt19937_64 rng{std::random_device{}()};
         std::uniform_int_distribution<long long> dist{0, ceil};
@@ -161,31 +172,6 @@ struct RetryConfig {
 
 // ─── async_sleep ─────────────────────────────────────────────────────────────
 
-namespace detail {
-
-/**
- * @brief Reactor-integrated timer awaiter — suspends the coroutine without
- *        blocking the event-loop thread.
- *
- * Integrates with `Reactor::register_timer()` on whichever reactor is current.
- * Falls back to `std::this_thread::sleep_for` when called outside a reactor
- * context (e.g., unit tests).
- */
-struct TimerAwaiter {
-    int      timeout_ms;
-    Reactor *reactor;
-
-    bool await_ready() const noexcept { return timeout_ms <= 0; }
-
-    void await_suspend(std::coroutine_handle<> h) {
-        reactor->register_timer(timeout_ms, [h](int) mutable { h.resume(); });
-    }
-
-    void await_resume() noexcept {}
-};
-
-} // namespace detail
-
 /**
  * @brief Asynchronously sleep for `delay` without blocking the reactor thread.
  *
@@ -200,8 +186,7 @@ struct TimerAwaiter {
 inline Task<void> async_sleep(std::chrono::milliseconds delay) {
     if (delay.count() <= 0) co_return;
 
-    Reactor *reactor = Reactor::current();
-    if (!reactor) {
+    if (Reactor::current() == nullptr) {
         // Off-reactor context: fall back to a blocking sleep.
         std::this_thread::sleep_for(delay);
         co_return;
@@ -210,7 +195,7 @@ inline Task<void> async_sleep(std::chrono::milliseconds delay) {
     const int ms = static_cast<int>(
         std::min<long long>(delay.count(),
                  static_cast<long long>(std::numeric_limits<int>::max())));
-    co_await detail::TimerAwaiter{ms, reactor};
+    co_await sleep(ms);
 }
 
 } // namespace qbuem::backoff

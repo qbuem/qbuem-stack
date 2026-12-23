@@ -70,6 +70,7 @@ struct TaskPromise {
   const void *starter = nullptr;  ///< The thread in Task::await_suspend(), if that calls resume().
   enum class Meet : uint8_t { Nobody, First, Nested };
   std::atomic<Meet> meet{Meet::Nobody};
+  bool started = false; ///< By resume() or an await: must not happen twice.
   bool detached = false;
   bool capture = false; ///< See Task::capture_exceptions().
 
@@ -162,10 +163,11 @@ struct [[nodiscard]] Task {
     return *this;
   }
 
-  /// Start it, without anybody who waits for it. @returns False when it has finished.
+  /// Start it, without anybody who waits for it; it can be awaited later. Does nothing if it was
+  /// started before. @returns False when it has finished.
   bool resume() const { // NOLINT(modernize-use-nodiscard)
     if (!handle || handle.done()) return false;
-    handle.resume();
+    if (!std::exchange(handle.promise().started, true)) handle.resume();
     return !handle.done();
   }
 
@@ -187,6 +189,7 @@ struct [[nodiscard]] Task {
 #if defined(__clang__)
   [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) const noexcept {
     handle.promise().continuation = awaiting;
+    if (std::exchange(handle.promise().started, true)) return std::noop_coroutine(); // it is under way
     return handle;
   }
 #else
@@ -197,6 +200,7 @@ struct [[nodiscard]] Task {
     using Meet = detail::TaskPromise::Meet;
     auto &p = handle.promise();
     p.continuation = awaiting;
+    if (std::exchange(p.started, true)) return true; // it is under way
     p.starter = detail::this_thread();
     handle.resume();
     if (p.meet.load(std::memory_order_relaxed) == Meet::Nested) return false;

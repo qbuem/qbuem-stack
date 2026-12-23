@@ -10,6 +10,9 @@
  * Each registers an event with the Reactor, suspends the coroutine, then
  * resumes it on completion. All are non-blocking and access the current
  * thread's Reactor via `Reactor::current()`.
+ *
+ * A coroutine may be destroyed while it waits, on the thread of its reactor: the wait is taken
+ * back. `with_timeout()` in cancel.hpp makes use of that.
  * @{
  */
 
@@ -25,6 +28,7 @@
 #include <span>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 
@@ -58,12 +62,47 @@ int wait_for(Reactor *reactor, int fd, Io *io, std::coroutine_handle<> handle, u
   auto callback = [io, handle, reactor](int ready) {
     if (!io->attempt()) return;
     reactor->unregister_event(ready, Type);
+    io->waiting.reactor = nullptr;
     handle.resume(); // last: it may destroy the awaiter
   };
   const auto r = ticket != nullptr ? reactor->wait_event(fd, Type, callback, *ticket)
                                    : reactor->register_event(fd, Type, callback);
-  return r ? 0 : r.error().value();
+  if (!r) return r.error().value();
+  io->waiting.reactor = reactor;
+  io->waiting.fd = fd;
+  return 0;
 }
+
+/// Takes back a wait that is not over when the coroutine is destroyed.
+template <EventType Type>
+struct Waiting {
+  Reactor *reactor = nullptr;
+  int fd = -1; ///< Or -1: the reactor has been asked to call back soon.
+
+  Waiting() = default;
+  Waiting(const Waiting &) noexcept {} // of an awaiter that has not begun to wait
+  Waiting &operator=(const Waiting &) = delete;
+  ~Waiting() {
+    if (reactor != nullptr) [[unlikely]] cancel();
+  }
+  /// Let the others have a turn, then call `f`.
+  template <typename F>
+  void yield(Reactor *r, F f) {
+    reactor = r;
+    fd = -1;
+    r->post([this, r, f] {
+      if (r->was_cancelled(this)) return;
+      reactor = nullptr;
+      f();
+    });
+  }
+
+private:
+  [[gnu::noinline]] void cancel() {
+    if (fd >= 0) (void)reactor->unregister_event(fd, Type);
+    else reactor->cancel_posted(this);
+  }
+};
 
 } // namespace detail
 
@@ -115,8 +154,8 @@ public:
       return false;
     }
     if (yield_) {
-      reactor->post([this, handle, reactor] {
-        if (attempt() || !wait(reactor, handle)) handle.resume();
+      waiting.yield(reactor, [this, handle] {
+        if (attempt() || !wait(Reactor::current(), handle)) handle.resume();
       });
       return true;
     }
@@ -124,6 +163,8 @@ public:
   }
 
   IoResult await_resume() const noexcept { return result_; }
+  /// What else the call has left.
+  Op &op() noexcept { return op_; }
 
   /// Make the call. True if it is over, one way or the other.
   bool attempt() {
@@ -141,6 +182,10 @@ private:
     return error == 0;
   }
 
+public:
+  detail::Waiting<Type> waiting; ///< Internal.
+
+private:
   int fd_;
   bool yield_ = false;
   Op op_;
@@ -236,8 +281,8 @@ public:
       return false;
     }
     if (yield_) {
-      reactor->post([this, handle, reactor] {
-        if (attempt() || !wait(reactor, handle)) handle.resume();
+      waiting.yield(reactor, [this, handle] {
+        if (attempt() || !wait(Reactor::current(), handle)) handle.resume();
       });
       return true;
     }
@@ -272,6 +317,10 @@ private:
     return false;
   }
 
+public:
+  detail::Waiting<Type> waiting; ///< Internal.
+
+private:
   int fd_;
   bool yield_ = false;
   int error_ = EAGAIN;
@@ -316,6 +365,33 @@ using StreamRead = StreamIo<EventType::Read, detail::RecvOp>;
 using StreamWrite = StreamIo<EventType::Write, detail::SendOp>;
 using StreamReadv = StreamIo<EventType::Read, detail::MsgOp<EventType::Read>>;
 using StreamWritev = StreamIo<EventType::Write, detail::MsgOp<EventType::Write>>;
+
+namespace detail {
+
+/// Awaits `Result<Value>` from a system call that is repeated until it does not have to wait.
+/// `Op` has `ssize_t operator()(int fd)` and `Value value(ssize_t)`. No allocation.
+template <EventType Type, typename Op>
+class [[nodiscard]] SocketCall {
+public:
+  using Value = decltype(std::declval<Op &>().value(ssize_t{}));
+  SocketCall(int fd, Op op) : io_(fd, std::move(op)) {}
+
+  bool await_ready() { return io_.await_ready(); }
+  bool await_suspend(std::coroutine_handle<> h) { return io_.await_suspend(h); }
+  Result<Value> await_resume() {
+    const IoResult r = io_.await_resume();
+    if (r.error != 0) return std::unexpected(std::error_code(r.error, std::system_category()));
+    return io_.op().value(r.value);
+  }
+  operator Task<Result<Value>>() && { // NOLINT(google-explicit-constructor)
+    return [](SocketCall c) -> Task<Result<Value>> { co_return co_await c; }(std::move(*this));
+  }
+
+private:
+  AsyncIo<Type, IoStart::Try, Op> io_;
+};
+
+} // namespace detail
 
 /** @brief Receive from a socket: at once if there is data, else when there is. */
 inline auto async_recv(int fd, void *buf, size_t count) noexcept {
@@ -365,6 +441,7 @@ struct AsyncRead {
   size_t count;
   ssize_t result = -1;
   int error = 0;
+  detail::Waiting<EventType::Read> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
   bool await_suspend(std::coroutine_handle<> handle) { return detail::suspend<EventType::Read>(this, fd, handle); }
@@ -384,6 +461,7 @@ struct AsyncWrite {
   size_t count;
   ssize_t result = -1;
   int error = 0;
+  detail::Waiting<EventType::Write> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
   bool await_suspend(std::coroutine_handle<> handle) { return detail::suspend<EventType::Write>(this, fd, handle); }
@@ -452,17 +530,28 @@ using SendAll = detail::Everything<detail::CallSend>;
  */
 struct AsyncSleep {
   int timeout_ms;
+  Reactor *reactor = nullptr;
+  int timer = -1;
 
   [[nodiscard]] bool await_ready() const noexcept { return timeout_ms <= 0; }
 
   /// Goes on at once if there is no reactor or it cannot take another timer.
-  [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) const {
-    Reactor *reactor = Reactor::current();
-    return reactor != nullptr &&
-           reactor->register_timer(timeout_ms, [handle](int) { handle.resume(); }).has_value();
+  [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
+    reactor = Reactor::current();
+    if (reactor == nullptr) return false;
+    const auto id = reactor->register_timer(timeout_ms, [this, handle](int) {
+      timer = -1;
+      handle.resume();
+    });
+    if (id) timer = *id;
+    return id.has_value();
   }
 
   void await_resume() const noexcept {}
+
+  ~AsyncSleep() {
+    if (timer >= 0) [[unlikely]] (void)reactor->unregister_timer(timer);
+  }
 };
 
 /**
@@ -484,6 +573,7 @@ struct AsyncAccept {
   int client_fd = -1;
   int result = -1;
   int error = 0;
+  detail::Waiting<EventType::Read> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
   bool await_suspend(std::coroutine_handle<> handle) {

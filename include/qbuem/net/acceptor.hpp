@@ -61,15 +61,21 @@ public:
 
     on_accept_ = std::move(on_accept);
     fd_ = listener->fd();
+    struct End { // also if this coroutine is destroyed while it waits
+      Acceptor *me;
+      Reactor *reactor;
+      ~End() {
+        me->reactor_.store(nullptr, std::memory_order_release);
+        me->stop_requested_.store(false, std::memory_order_release);
+        if (me->fd_ >= 0) (void)reactor->unregister_event(std::exchange(me->fd_, -1), EventType::Read);
+      }
+    } end{this, reactor};
     if (auto r = reactor->register_event(fd_, EventType::Read, [this](int) { accept_all(); }); !r) {
       fd_ = -1;
       co_return std::unexpected(r.error());
     }
     reactor_.store(reactor, std::memory_order_release);
     if (!stop_requested_.load(std::memory_order_acquire)) co_await Stopped{waiting_.get()};
-    reactor_.store(nullptr, std::memory_order_release);
-    stop_requested_.store(false, std::memory_order_release);
-    (void)reactor->unregister_event(std::exchange(fd_, -1), EventType::Read);
     co_return Result<void>{};
   }
 
@@ -92,6 +98,7 @@ private:
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) const noexcept { *waiting = h; }
     void await_resume() const noexcept {}
+    ~Stopped() { *waiting = nullptr; }
   };
 
   void accept_all() {

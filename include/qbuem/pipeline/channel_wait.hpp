@@ -65,12 +65,20 @@ struct ChannelWaiter {
 /// First come, first served.
 class WaitList {
 public:
-  void add(ChannelWaiter *w) noexcept {
+  /// Put it in the list, unless `is_over()` then. After that nothing may touch it on behalf of
+  /// this call: without a reactor another thread may already have resumed and destroyed it.
+  template <typename IsOver>
+  bool add_unless(ChannelWaiter *w, IsOver is_over) noexcept {
     const std::lock_guard lock(mu_);
+    count_.fetch_add(1, std::memory_order_seq_cst);
+    if (is_over()) {
+      count_.fetch_sub(1, std::memory_order_relaxed);
+      return false;
+    }
     w->next = nullptr;
     (last_ != nullptr ? last_->next : first_) = w;
     last_ = w;
-    count_.fetch_add(1, std::memory_order_seq_cst);
+    return true;
   }
 
   /// False if somebody has taken it out and will wake it.
@@ -92,6 +100,13 @@ public:
     if (count_.load(std::memory_order_seq_cst) != 0) [[unlikely]] wake_first();
   }
 
+  // Under the lock, because the waiter may be destroyed as soon as nobody has it any more.
+  static void post(ChannelWaiter *w) {
+    w->reactor->post([w, r = w->reactor] {
+      if (!r->was_cancelled(w)) w->on_wake(w);
+    });
+  }
+
   void wake_all() {
     ChannelWaiter *w = nullptr;
     {
@@ -99,8 +114,17 @@ public:
       w = std::exchange(first_, nullptr);
       last_ = nullptr;
       count_.store(0, std::memory_order_relaxed);
+      ChannelWaiter **end = &w; // those without a reactor stay in the list, they are waited for
+      while (*end != nullptr) {
+        if ((*end)->reactor != nullptr) post(std::exchange(*end, (*end)->next));
+        else end = &(*end)->next;
+      }
     }
-    while (w != nullptr) wake(std::exchange(w, w->next)); // it may be gone afterwards
+    while (w != nullptr) {
+      ChannelWaiter *next = w->next; // it may be gone afterwards
+      w->on_wake(w);
+      w = next;
+    }
   }
 
 private:
@@ -113,13 +137,9 @@ private:
       first_ = w->next;
       if (first_ == nullptr) last_ = nullptr;
       count_.fetch_sub(1, std::memory_order_relaxed);
+      if (w->reactor != nullptr) return post(w);
     }
-    wake(w);
-  }
-
-  static void wake(ChannelWaiter *w) {
-    if (Reactor *r = w->reactor) r->post([w] { w->on_wake(w); });
-    else w->on_wake(w);
+    w->on_wake(w);
   }
 
   std::atomic<uint32_t> count_{0};
@@ -133,6 +153,7 @@ private:
  *   bool attempt()        try it; true when there is a result
  *   bool worth_trying()   sequentially consistent look whether attempt() could succeed now
  *   WaitList &list()
+ * and calls cancel() in its destructor.
  */
 template <typename Derived>
 struct ChannelAwaiter : ChannelWaiter {
@@ -143,25 +164,43 @@ struct ChannelAwaiter : ChannelWaiter {
     reactor = Reactor::current();
     on_wake = [](ChannelWaiter *w) {
       auto *me = static_cast<Derived *>(static_cast<ChannelAwaiter *>(w));
-      if (me->attempt() || !me->park()) me->handle.resume();
+      if (me->attempt() || !me->park()) me->go_on();
     };
-    return park();
+    is_waiting_ = reactor != nullptr; // else see add_unless()
+    if (park()) return true;
+    is_waiting_ = false;
+    return false;
   }
 
 protected:
+  /// If the coroutine is destroyed while it waits, on the thread of its reactor.
+  void cancel() noexcept {
+    if (is_waiting_) [[unlikely]] take_back();
+  }
+  void go_on() {
+    is_waiting_ = false;
+    this->handle.resume(); // last
+  }
   Derived &self() noexcept { return static_cast<Derived &>(*this); }
 
   /// False if there is a result after all.
   bool park() {
     Backoff wait;
-    for (;;) {
-      self().list().add(this);
-      // From here on somebody may wake it. With a reactor that happens on this thread, later.
-      if (!self().worth_trying() || !self().list().remove(this)) return true;
+    while (!self().list().add_unless(this, [this] { return self().worth_trying(); })) {
       if (self().attempt()) return false;
       wait(); // another thread has claimed a place and is still writing or reading it
     }
+    return true;
   }
+
+private:
+  [[gnu::noinline]] void take_back() noexcept {
+    if (self().list().remove(this)) return;
+    // It has been chosen to be woken: that is on the way, and was meant for whoever is next now.
+    this->reactor->cancel_posted(static_cast<ChannelWaiter *>(this));
+    self().list().wake_one();
+  }
+  bool is_waiting_ = false;
 };
 
 /// Awaits `std::optional<T>`: an item, or nothing once the channel is closed and empty.
@@ -170,6 +209,7 @@ class [[nodiscard]] ReceiveAwaiter : public ChannelAwaiter<ReceiveAwaiter<Channe
 public:
   using T = typename Channel::value_type;
   explicit ReceiveAwaiter(Channel &c) noexcept : channel_(&c) {}
+  ~ReceiveAwaiter() { this->cancel(); }
 
   std::optional<T> await_resume() { return std::move(item_); }
 
@@ -201,14 +241,19 @@ class [[nodiscard]] TimedReceiveAwaiter : public ChannelAwaiter<TimedReceiveAwai
 public:
   using T = typename Channel::value_type;
   TimedReceiveAwaiter(Channel &c, std::chrono::steady_clock::time_point until) noexcept : channel_(&c), until_(until) {}
+  ~TimedReceiveAwaiter() {
+    if (timer_ != kNoTimer) (void)this->reactor->unregister_timer(timer_);
+    this->cancel();
+  }
 
   bool await_suspend(std::coroutine_handle<> h) {
     using namespace std::chrono;
     const auto left = ceil<milliseconds>(until_ - steady_clock::now()).count();
     if (left <= 0) return false;
+    Reactor *r = Reactor::current();
     if (!Base::await_suspend(h)) return false;
     // What wakes this coroutine is run by this reactor, so not before it is back in its loop.
-    if (Reactor *r = this->reactor) {
+    if (r != nullptr) {
       if (auto id = r->register_timer(static_cast<int>(std::min<int64_t>(left, 1 << 30)), [this](int) { expire(); }))
         timer_ = *id;
     }
@@ -216,7 +261,7 @@ public:
   }
 
   std::optional<T> await_resume() {
-    if (timer_ != kNoTimer) (void)this->reactor->unregister_timer(timer_);
+    if (timer_ != kNoTimer) (void)this->reactor->unregister_timer(std::exchange(timer_, kNoTimer));
     return std::move(item_);
   }
 
@@ -233,7 +278,7 @@ private:
   void expire() {
     timer_ = kNoTimer;
     expired_ = true;
-    if (channel_->receivers().remove(this)) this->handle.resume(); // else it is being woken anyway
+    if (channel_->receivers().remove(this)) this->go_on(); // else it is being woken anyway
   }
 
   Channel *channel_;
@@ -248,6 +293,7 @@ class WorkerCount {
   struct [[nodiscard]] Idle : ChannelAwaiter<Idle> {
     WorkerCount *count;
     explicit Idle(WorkerCount &c) noexcept : count(&c) {}
+    ~Idle() { this->cancel(); }
     void await_resume() const noexcept {}
     [[nodiscard]] bool attempt() const noexcept { return count->size() == 0; }
     [[nodiscard]] bool worth_trying() const noexcept { return count->size() == 0; }
@@ -278,6 +324,7 @@ class [[nodiscard]] SendAwaiter : public ChannelAwaiter<SendAwaiter<Channel>> {
 public:
   using T = typename Channel::value_type;
   SendAwaiter(Channel &c, T item) : channel_(&c), item_(std::move(item)) {}
+  ~SendAwaiter() { this->cancel(); }
 
   Result<void> await_resume() const {
     if (!sent_) return std::unexpected(std::make_error_code(std::errc::broken_pipe));

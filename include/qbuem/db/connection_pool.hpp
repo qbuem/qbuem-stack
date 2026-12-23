@@ -131,10 +131,14 @@ private:
     Reactor *reactor = nullptr;
     int timer = -1;
     Grant grant;
-    void answer(Grant g) { // called once, by whoever took it out of the list
+    bool is_waiting = false;
+    /// Under the lock, once, by whoever took it out of the list.
+    void answer(Grant g) {
       grant = std::move(g);
-      reactor->post([this] {
-        if (timer >= 0) (void)reactor->unregister_timer(timer);
+      reactor->post([this, r = reactor] {
+        if (r->was_cancelled(this)) return;
+        if (timer >= 0) (void)reactor->unregister_timer(std::exchange(timer, -1));
+        is_waiting = false;
         handle.resume();
       });
     }
@@ -179,48 +183,41 @@ private:
       }
       const auto now = Clock::now();
       std::vector<Connection> old;
-      Waiter *w = nullptr;
       {
         const std::scoped_lock lock(mutex);
         if (closed) {
           if (total != 0) --total;
         } else if (!waiters.empty()) {
-          w = waiters.front();
+          Waiter *w = waiters.front();
           waiters.pop_front();
+          w->answer({.connection = std::move(c), .since = now, .error = {}});
         } else {
           idle.push_back({std::move(c), now});
           old = take_old(now);
           start_timer();
         }
       }
-      if (w != nullptr) w->answer({.connection = std::move(c), .since = now, .error = {}});
     }
     /// A connection is gone. The first in line may make another.
     void leave() noexcept {
-      Waiter *w = nullptr;
-      {
-        const std::scoped_lock lock(mutex);
-        if (waiters.empty()) {
-          --total;
-          return;
-        }
-        w = waiters.front();
-        waiters.pop_front();
+      const std::scoped_lock lock(mutex);
+      if (waiters.empty()) {
+        --total;
+        return;
       }
+      Waiter *w = waiters.front();
+      waiters.pop_front();
       w->answer({});
     }
     void close() noexcept {
       std::vector<Idle> old;
-      std::list<Waiter *> waiting;
-      {
-        const std::scoped_lock lock(mutex);
-        closed = true;
-        total -= idle.size();
-        old.swap(idle);
-        waiting.swap(waiters);
-      }
-      for (Waiter *w : waiting)
+      const std::scoped_lock lock(mutex);
+      closed = true;
+      total -= idle.size();
+      old.swap(idle);
+      for (Waiter *w : waiters)
         w->answer({.connection = nullptr, .since = {}, .error = std::make_error_code(std::errc::operation_canceled)});
+      waiters.clear();
     }
 
     /// Under the lock. What it returns is to be destroyed without.
@@ -279,6 +276,11 @@ private:
   class [[nodiscard]] Acquire : Waiter {
   public:
     explicit Acquire(State &s) noexcept : state_(s) {}
+    Acquire(const Acquire &) = delete;
+    Acquire &operator=(const Acquire &) = delete;
+    ~Acquire() {
+      if (this->is_waiting) [[unlikely]] take_back();
+    }
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     bool await_suspend(std::coroutine_handle<> h) {
       this->handle = h;
@@ -293,6 +295,7 @@ private:
       // An answer comes through this reactor, so not before it is back in its loop.
       if (auto t = this->reactor->register_timer(static_cast<int>(state_.config.acquire_timeout_ms), [this](int) { expire(); }))
         this->timer = *t;
+      this->is_waiting = true;
       return true;
     }
     Grant await_resume() noexcept { return std::move(this->grant); }
@@ -307,7 +310,23 @@ private:
         state_.waiters.erase(it);
       }
       this->grant.error = std::make_error_code(std::errc::timed_out);
+      this->is_waiting = false;
       this->handle.resume();
+    }
+    /// The coroutine is destroyed: leave the line, or pass on what it was given.
+    void take_back() noexcept {
+      if (this->timer >= 0) (void)this->reactor->unregister_timer(this->timer);
+      {
+        const std::scoped_lock lock(state_.mutex);
+        const auto it = std::ranges::find(state_.waiters, static_cast<Waiter *>(this));
+        if (it != state_.waiters.end()) {
+          state_.waiters.erase(it);
+          return;
+        }
+      }
+      this->reactor->cancel_posted(static_cast<Waiter *>(this));
+      if (this->grant.connection) state_.give_back(std::move(this->grant.connection));
+      else if (!this->grant.error) state_.leave();
     }
     State &state_;
   };

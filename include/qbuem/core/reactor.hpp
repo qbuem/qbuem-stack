@@ -38,8 +38,10 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/unique_function.hpp>
+#include <algorithm>
 #include <functional>
 #include <string_view>
+#include <vector>
 
 namespace qbuem {
 
@@ -280,6 +282,25 @@ public:
    * @param r Reactor pointer to associate with the current thread. nullptr is allowed.
    */
   static void set_current(Reactor *r);
+
+  /**
+   * @brief What was posted for `who` is not to run: `who` is being destroyed. On this reactor's
+   *        thread, once for each callback that is still to come, now or later.
+   *
+   * For awaiters, so that a coroutine can be destroyed while it waits. The callback has to ask
+   * `was_cancelled()` before it touches anything.
+   */
+  void cancel_posted(const void *who) { cancelled_.push_back(who); }
+  [[nodiscard]] bool was_cancelled(const void *who) noexcept {
+    if (cancelled_.empty()) [[likely]] return false;
+    const auto it = std::find(cancelled_.begin(), cancelled_.end(), who);
+    if (it == cancelled_.end()) return false;
+    cancelled_.erase(it);
+    return true;
+  }
+
+private:
+  std::vector<const void *> cancelled_;
 };
 
 } // namespace qbuem

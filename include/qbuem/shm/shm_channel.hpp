@@ -557,6 +557,14 @@ private:
   class [[nodiscard]] Wait final : private Sleeper {
   public:
     Wait(SHMChannel &c, Op op) noexcept : c_(c), op_(std::move(op)) {}
+    ~Wait() {
+      if (stage_ == Stage::Asleep) { // the coroutine is destroyed
+        (void)take_one(op_.waiting(c_));
+        get_up();
+      } else if (stage_ == Stage::Posted) {
+        this->reactor->cancel_posted(this);
+      }
+    }
 
     using Value = decltype(std::declval<Op &>().take());
     operator Task<Value>() && { // NOLINT(google-explicit-constructor)
@@ -577,7 +585,10 @@ private:
         return false;
       }
       if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) {
-        this->reactor->post([this] {
+        stage_ = Stage::Posted;
+        this->reactor->post([this, r = this->reactor] {
+          if (r->was_cancelled(this)) return;
+          stage_ = Stage::Awake;
           if (spin() || !sleep()) handle_.resume();
         });
         return true;
@@ -626,6 +637,7 @@ private:
         while (detail::WakeFifo::take(fd_))
           if (op_.attempt(c_) || announce()) return wake();
       });
+      stage_ = Stage::Asleep;
       if (!watched) look_after_ms_ = 1; // no more fds
       start_timer();
       return true;
@@ -645,10 +657,14 @@ private:
       if (timer_ < 0) start_timer();
     }
     void wake() {
+      get_up();
+      handle_.resume(); // last: it may destroy this
+    }
+    void get_up() {
+      stage_ = Stage::Awake;
       if (fd_ >= 0) (void)this->reactor->unregister_event(fd_, EventType::Read);
       if (timer_ >= 0) (void)this->reactor->unregister_timer(timer_);
       leave();
-      handle_.resume(); // last: it may destroy this
     }
     void leave() {
       if (fd_ >= 0) op_.fifo(c_).give_back(fd_);
@@ -671,6 +687,7 @@ private:
     int fd_ = -1;
     int timer_ = -1;
     int look_after_ms_ = kLookAnywayMs;
+    enum class Stage : uint8_t { Awake, Posted, Asleep } stage_ = Stage::Awake;
   };
 
   SHMSegment seg_;

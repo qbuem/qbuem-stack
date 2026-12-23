@@ -110,31 +110,18 @@ public:
           std::error_code(errno, std::system_category()));
     }
 
+    TcpStream stream(fd);
+
     sockaddr_storage ss{};
     socklen_t len{};
     auto r = addr.to_sockaddr(ss, len);
-    if (!r) {
-      ::close(fd);
-      co_return std::unexpected(r.error());
-    }
+    if (!r) co_return std::unexpected(r.error());
 
-    int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&ss), len);
-    if (rc == 0) {
-      co_return TcpStream(fd);
+    if (::connect(fd, reinterpret_cast<const sockaddr *>(&ss), len) != 0) {
+      const int error = errno == EINPROGRESS ? (co_await async_connected(fd)).error : errno;
+      if (error != 0) co_return std::unexpected(std::error_code(error, std::system_category()));
     }
-    if (errno != EINPROGRESS) {
-      auto ec = std::error_code(errno, std::system_category());
-      ::close(fd);
-      co_return std::unexpected(ec);
-    }
-
-    // EINPROGRESS: wait for a Reactor write event
-    const int so_err = (co_await async_connected(fd)).error;
-    if (so_err != 0) {
-      ::close(fd);
-      co_return std::unexpected(std::error_code(so_err, std::system_category()));
-    }
-    co_return TcpStream(fd);
+    co_return std::move(stream);
   }
 
   // ─── Asynchronous I/O ────────────────────────────────────────────────────

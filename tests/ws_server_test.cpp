@@ -305,6 +305,43 @@ TEST(WsServer, HandshakeEchoFragmentationControlClose) {
   EXPECT_EQ(messages[1], "foobar");
 }
 
+// The connection may end in the middle of on_message(): the message has to stay readable. It
+// arrives in two parts, so that it is in a buffer of the connection.
+TEST(WsServer, MessageOutlivesItsConnection) {
+  int sv[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+  const std::string text(5000, 'm');
+  std::atomic<bool> done{false};
+  std::string seen;
+  Dispatcher disp(1);
+  WsServerConfig cfg;
+  cfg.max_send_queue = 1000;
+  WsServer<> server({
+      .on_message = [&](auto conn, WsMessage m) {
+        EXPECT_FALSE(conn->send_text(std::string(2000, 'x'))); // too much: the connection is closed
+        EXPECT_FALSE(conn->is_open());
+        seen = m.text();
+        done = true;
+      },
+  }, cfg);
+  disp.spawn(serve_on_reactor(&server, sv[0], make_upgrade_request()));
+  std::jthread client([&] {
+    BlockingWsClient c(sv[1]);
+    std::string hs;
+    if (!c.read_handshake(hs)) return;
+    WsFrame f;
+    f.opcode = WsFrame::Opcode::Text;
+    f.payload.assign(text.begin(), text.end());
+    const auto bytes = WebSocketHandler::encode_frame(f, /*mask=*/true);
+    c.send_raw(std::span(bytes).first(1000));
+    std::this_thread::sleep_for(20ms);
+    c.send_raw(std::span(bytes).subspan(1000));
+    (void)c.recv(f);
+  });
+  EXPECT_TRUE(run_until(disp, done, 3s));
+  EXPECT_EQ(seen, text);
+}
+
 TEST(WsServer, RejectsUnmaskedClientFrame) {
   int sv[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);

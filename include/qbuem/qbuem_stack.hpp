@@ -34,11 +34,8 @@
 #include <qbuem/middleware/request_id.hpp>
 
 // Networking — UDS FD passing, DNS, UDP infrastructure
-#include <qbuem/net/uds_advanced.hpp>
 #include <qbuem/net/dns.hpp>
-#include <qbuem/net/udp_mmsg.hpp>
 #include <qbuem/net/rudp_socket.hpp>
-#include <qbuem/net/udp_multicast.hpp>
 
 // HTTP — curl-free fetch client + template engine
 #include <qbuem/http/fetch.hpp>

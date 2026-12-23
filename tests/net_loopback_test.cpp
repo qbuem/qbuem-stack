@@ -1,7 +1,6 @@
 /**
  * @file tests/net_loopback_test.cpp
- * @brief Loopback round-trip tests for TcpListener/TcpStream, UnixSocket, and
- *        UdpSocket driven through a single-threaded Dispatcher.
+ * @brief Loopback round-trip tests for TcpListener/TcpStream driven through a single-threaded Dispatcher.
  *
  * Each test:
  *   - binds a server-side socket,
@@ -24,8 +23,6 @@
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
-#include <qbuem/net/udp_socket.hpp>
-#include <qbuem/net/unix_socket.hpp>
 
 #include <array>
 #include <atomic>
@@ -220,146 +217,6 @@ TEST(NetLoopback, TcpWriteAllReadExact) {
   EXPECT_FALSE(client_failed.load()) << "write_all failed";
   // Every byte was 0x01, so the checksum must be exactly kBigLen.
   EXPECT_EQ(rt.len.load(), static_cast<size_t>(kBigLen));
-}
-
-// ─── Unix domain socket loopback ──────────────────────────────────────────────
-
-const char *const kUnixPath = "/tmp/qbuem_net_loopback_test.sock";
-
-Task<void> unix_server(UnixSocket &listener, RoundTrip &rt) {
-  auto client = co_await listener.accept();
-  if (!client) {
-    rt.error.store(true, std::memory_order_relaxed);
-    rt.done.store(true, std::memory_order_release);
-    co_return;
-  }
-
-  std::array<std::byte, 256> buf{};
-  auto n = co_await client->read(buf);
-  if (!n || *n == 0) {
-    rt.error.store(true, std::memory_order_relaxed);
-    rt.done.store(true, std::memory_order_release);
-    co_return;
-  }
-
-  const size_t got = *n;
-  std::memcpy(rt.payload.data(), buf.data(), got);
-  rt.len.store(got, std::memory_order_relaxed);
-  rt.done.store(true, std::memory_order_release);
-  co_return;
-}
-
-Task<void> unix_client(std::string_view payload,
-                       std::atomic<bool> &write_failed) {
-  auto conn = co_await UnixSocket::connect(kUnixPath);
-  if (!conn) {
-    write_failed.store(true, std::memory_order_relaxed);
-    co_return;
-  }
-  auto w = co_await conn->write(as_bytes_view(payload));
-  if (!w || *w != payload.size())
-    write_failed.store(true, std::memory_order_relaxed);
-  co_return;
-}
-
-TEST(NetLoopback, UnixSocketSendAndReadBack) {
-  ::unlink(kUnixPath); // remove any stale socket file
-
-  auto listener = UnixSocket::bind(kUnixPath);
-  ASSERT_TRUE(listener.has_value()) << "UnixSocket::bind failed";
-
-  constexpr std::string_view kMsg = "unix-domain-loopback-payload-abc";
-
-  Dispatcher disp(1);
-  RoundTrip rt;
-  std::atomic<bool> client_write_failed{false};
-
-  disp.spawn(unix_server(*listener, rt));
-
-  std::jthread spawn_client([&] {
-    std::this_thread::sleep_for(40ms);
-    disp.spawn(unix_client(kMsg, client_write_failed));
-  });
-
-  const bool completed = run_until(disp, rt.done, 3000ms);
-  spawn_client.join();
-  ::unlink(kUnixPath);
-
-  ASSERT_TRUE(completed) << "Unix socket round trip timed out";
-  EXPECT_FALSE(rt.error.load()) << "server-side accept/read failed";
-  EXPECT_FALSE(client_write_failed.load()) << "client connect/write failed";
-
-  const size_t n = rt.len.load();
-  EXPECT_EQ(n, kMsg.size());
-  EXPECT_EQ(to_string(rt.payload.data(), n), std::string(kMsg));
-}
-
-// ─── UDP loopback (send_to / recv_from) ───────────────────────────────────────
-
-constexpr uint16_t kUdpServerPort = 53921;
-
-Task<void> udp_receiver(UdpSocket &sock, RoundTrip &rt) {
-  std::array<std::byte, 256> buf{};
-  auto r = co_await sock.recv_from(buf);
-  if (!r) {
-    rt.error.store(true, std::memory_order_relaxed);
-    rt.done.store(true, std::memory_order_release);
-    co_return;
-  }
-  auto [n, from] = *r;
-  std::memcpy(rt.payload.data(), buf.data(), n);
-  rt.len.store(n, std::memory_order_relaxed);
-  rt.peer_port.store(from.port(), std::memory_order_relaxed);
-  rt.done.store(true, std::memory_order_release);
-  co_return;
-}
-
-Task<void> udp_sender(SocketAddr dest, std::string_view payload,
-                      std::atomic<bool> &send_failed) {
-  auto sock = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
-  if (!sock) {
-    send_failed.store(true, std::memory_order_relaxed);
-    co_return;
-  }
-  auto w = co_await sock->send_to(as_bytes_view(payload), dest);
-  if (!w || *w != payload.size())
-    send_failed.store(true, std::memory_order_relaxed);
-  co_return;
-}
-
-TEST(NetLoopback, UdpSendToRecvFrom) {
-  auto server_addr = SocketAddr::from_ipv4("127.0.0.1", kUdpServerPort);
-  ASSERT_TRUE(server_addr.has_value());
-
-  auto recv_sock = UdpSocket::bind(*server_addr);
-  ASSERT_TRUE(recv_sock.has_value()) << "UdpSocket::bind failed";
-
-  constexpr std::string_view kMsg = "udp-datagram-loopback-payload-77";
-
-  Dispatcher disp(1);
-  RoundTrip rt;
-  std::atomic<bool> send_failed{false};
-
-  disp.spawn(udp_receiver(*recv_sock, rt));
-
-  std::jthread spawn_sender([&] {
-    std::this_thread::sleep_for(40ms);
-    disp.spawn(udp_sender(*server_addr, kMsg, send_failed));
-  });
-
-  const bool completed = run_until(disp, rt.done, 3000ms);
-  spawn_sender.join();
-
-  ASSERT_TRUE(completed) << "UDP round trip timed out";
-  EXPECT_FALSE(rt.error.load()) << "receiver recv_from failed";
-  EXPECT_FALSE(send_failed.load()) << "sender bind/send_to failed";
-
-  const size_t n = rt.len.load();
-  EXPECT_EQ(n, kMsg.size());
-  EXPECT_EQ(to_string(rt.payload.data(), n), std::string(kMsg));
-  // The sender bound to an ephemeral port, so the observed source port must be
-  // a real, nonzero port assigned by the kernel.
-  EXPECT_NE(rt.peer_port.load(), 0u);
 }
 
 } // namespace

@@ -136,3 +136,38 @@ TEST(DispatcherEnd, LeftoversMayPostToOtherReactors) {
     ASSERT_EQ(alive.use_count(), 1);
   }
 }
+
+// Started first and awaited later: several tasks side by side.
+TEST(TaskStart, CanBeAwaitedWhileItIsUnderWay) {
+  struct Gate {
+    std::coroutine_handle<> waiting;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) noexcept { waiting = h; }
+    void await_resume() const noexcept {}
+  } gates[2];
+  int steps = 0;
+  const auto work = [](Gate &g, int &n, int value) -> qbuem::Task<int> {
+    ++n;
+    co_await g;
+    ++n;
+    co_return value;
+  };
+  int sum = 0;
+  auto all = [](auto f, Gate *g, int &n, int &out) -> qbuem::Task<void> {
+    auto a = f(g[0], n, 1);
+    auto b = f(g[1], n, 2);
+    a.resume();
+    b.resume();
+    b.resume(); // of no effect
+    out = co_await a;
+    out += co_await b;
+  }(work, gates, steps, sum);
+  all.resume();
+  EXPECT_EQ(steps, 2); // both have begun, none went on
+  gates[1].waiting.resume();
+  EXPECT_EQ(steps, 3);
+  EXPECT_EQ(sum, 0);
+  gates[0].waiting.resume();
+  EXPECT_EQ(steps, 4);
+  EXPECT_EQ(sum, 3);
+}

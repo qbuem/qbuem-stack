@@ -970,14 +970,22 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
     [[nodiscard]] bool await_ready() const noexcept {
       return !call->body.empty() || call->stream->complete || call->stream->closed;
     }
-    void await_suspend(std::coroutine_handle<> h) const noexcept { call->reader = h; }
-    void await_resume() const noexcept {}
+    void await_suspend(std::coroutine_handle<> h) noexcept { call->reader = handle = h; }
+    void await_resume() noexcept { handle = nullptr; }
+    ~WaitToRead() {
+      if (handle) call->reader = nullptr; // the handler gave up waiting
+    }
+    std::coroutine_handle<> handle{};
   };
   struct WaitToWrite {
     Call *call;
     [[nodiscard]] bool await_ready() const noexcept { return !call->stream->is_sending(); }
-    void await_suspend(std::coroutine_handle<> h) const noexcept { call->writer = h; }
-    void await_resume() const noexcept {}
+    void await_suspend(std::coroutine_handle<> h) noexcept { call->writer = handle = h; }
+    void await_resume() noexcept { handle = nullptr; }
+    ~WaitToWrite() {
+      if (handle) call->writer = nullptr;
+    }
+    std::coroutine_handle<> handle{};
   };
 
   Task<std::string_view> read() override;

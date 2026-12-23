@@ -2,17 +2,21 @@
 
 /**
  * @file qbuem/net/unix_socket.hpp
- * @brief Asynchronous AF_UNIX domain socket type.
+ * @brief Unix domain sockets: streams between processes of one machine, which can also carry fds.
+ * @defgroup qbuem_unix Unix domain sockets
  * @ingroup qbuem_net
  *
- * `UnixSocket` manages an AF_UNIX stream socket via RAII and provides
- * coroutine-based asynchronous bind/connect/accept/read/write.
+ * @code
+ * auto listener = UnixSocket::bind("/run/app.sock");      // or "@app": no file, Linux only
+ * while (auto client = co_await listener->accept()) {
+ *   if (client->peer()->uid != ::getuid()) continue;      // the kernel vouches for it
+ *   ...
+ * }
  *
- * ### Design Principles
- * - Move-only: non-copyable, fd is automatically closed in the destructor
- * - `bind()`: AF_UNIX SOCK_STREAM server socket (bind + listen)
- * - `connect()`: asynchronous client connection
- * - `accept()`: asynchronous client accept, returned as UnixSocket
+ * auto socket = co_await UnixSocket::connect("/run/app.sock");
+ * co_await socket->write(bytes);
+ * co_await socket->send_fds(std::span(&file, 1), bytes);  // the other process gets a copy of the fd
+ * @endcode
  * @{
  */
 
@@ -22,218 +26,283 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
-#include <coroutine>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
 #include <span>
+#include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <utility>
+
+#ifdef __APPLE__
+#include <sys/ucred.h>
+#endif
 
 namespace qbuem {
 
-/**
- * @brief Asynchronous AF_UNIX domain socket.
- *
- * Wraps an AF_UNIX SOCK_STREAM socket to provide a coroutine-based
- * asynchronous interface for IPC communication.
- * Move-only type; the socket is closed automatically on destruction.
- *
- * ### Usage Example (Server)
- * @code
- * auto server = UnixSocket::bind("/tmp/my.sock");
- * if (!server) { // error handling }
- *
- * auto client = co_await server->accept();
- * @endcode
- *
- * ### Usage Example (Client)
- * @code
- * auto conn = co_await UnixSocket::connect("/tmp/my.sock");
- * if (!conn) { // error handling }
- * @endcode
- */
+/** @brief The process at the other end, as it was when it connected. */
+struct UnixPeer {
+  uid_t uid;
+  gid_t gid;
+  pid_t pid;
+};
+
+/** @brief A connection, or what listens for them. Closed when it is destroyed. */
 class UnixSocket {
 public:
-  /** @brief Initialize with an invalid fd. */
-  UnixSocket() noexcept : fd_(-1) {}
+  /** @brief The most fds in one call. */
+  static constexpr size_t kMaxFds = 253;
 
-  /**
-   * @brief Construct a UnixSocket from an existing fd.
-   * @param fd Non-blocking AF_UNIX socket file descriptor.
-   */
+  UnixSocket() noexcept = default;
+  /// Takes over a non-blocking stream socket.
   explicit UnixSocket(int fd) noexcept : fd_(fd) {}
-
-  /** @brief Destructor: automatically closes the open socket. */
   ~UnixSocket() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
+    if (fd_ >= 0) ::close(fd_);
   }
-
-  /** @brief Copy constructor deleted (Move-only). */
   UnixSocket(const UnixSocket &) = delete;
-
-  /** @brief Copy assignment deleted (Move-only). */
   UnixSocket &operator=(const UnixSocket &) = delete;
-
-  /** @brief Move constructor. */
-  UnixSocket(UnixSocket &&other) noexcept : fd_(other.fd_), state_(other.state_) {
-    other.fd_ = -1;
-  }
-
-  /** @brief Move assignment operator. */
+  UnixSocket(UnixSocket &&other) noexcept : fd_(std::exchange(other.fd_, -1)), state_(other.state_) {}
   UnixSocket &operator=(UnixSocket &&other) noexcept {
     if (this != &other) {
       if (fd_ >= 0) ::close(fd_);
-      fd_ = other.fd_;
+      fd_ = std::exchange(other.fd_, -1);
       state_ = other.state_;
-      other.fd_ = -1;
     }
     return *this;
   }
 
-  // ─── Factory Methods ────────────────────────────────────────────────────────
-
   /**
-   * @brief Bind to the specified Unix domain path and start listening.
+   * @brief Listen.
    *
-   * If a socket file already exists, it is removed with `unlink(2)` before
-   * creating a new one.
+   * The file is left behind when the socket is closed. If there is one that nobody listens to any
+   * more, it is replaced; if somebody does, or it is no socket, the error is `address_in_use`.
    *
-   * @param path Unix domain socket file path. Must be 107 bytes or fewer.
-   * @returns UnixSocket (listen socket) on success, or an error code on failure.
+   * @param path At most 103 bytes on macOS and 107 on Linux, else `filename_too_long`. With '@'
+   *        in front it is a name that needs no file (Linux).
    */
-  [[nodiscard]] static Result<UnixSocket> bind(const char *path) noexcept {
-    int fd = net::make_socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0)
-      return unexpected(std::error_code(errno, std::system_category()));
-
-    // Remove any existing socket file (ignore errors)
-    ::unlink(path);
-
-    sockaddr_un sa{};
-    sa.sun_family = AF_UNIX;
-    ::strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
-    // Length from the (possibly truncated) sun_path, NOT strlen(path): a path
-    // >= sizeof(sun_path) would otherwise make len exceed sizeof(sockaddr_un)
-    // and the kernel read out of bounds of the on-stack address.
-    socklen_t len = static_cast<socklen_t>(
-        offsetof(sockaddr_un, sun_path) +
-        ::strnlen(sa.sun_path, sizeof(sa.sun_path)) + 1);
-
-    if (::bind(fd, reinterpret_cast<const sockaddr *>(&sa), len) != 0) {
-      auto ec = std::error_code(errno, std::system_category());
-      ::close(fd);
-      return unexpected(ec);
+  [[nodiscard]] static Result<UnixSocket> bind(std::string_view path) noexcept {
+    const auto a = Address::of(path);
+    if (!a) return std::unexpected(a.error());
+    UnixSocket s(net::make_socket(AF_UNIX, SOCK_STREAM, 0));
+    if (s.fd_ < 0) return std::unexpected(last_error());
+    if (::bind(s.fd_, a->get(), a->size) != 0) {
+      if (errno != EADDRINUSE || !a->is_abandoned()) return std::unexpected(last_error(EADDRINUSE));
+      if (::unlink(a->name.sun_path) != 0 || ::bind(s.fd_, a->get(), a->size) != 0) return std::unexpected(last_error());
     }
-
-    if (::listen(fd, SOMAXCONN) != 0) {
-      auto ec = std::error_code(errno, std::system_category());
-      ::close(fd);
-      return unexpected(ec);
-    }
-
-    return UnixSocket(fd);
+    if (::listen(s.fd_, SOMAXCONN) != 0) return std::unexpected(last_error());
+    return s;
   }
 
-  /**
-   * @brief Asynchronously connect to the specified Unix domain path.
-   *
-   * Calls non-blocking `connect(2)` and waits for a Reactor write event
-   * on EINPROGRESS.
-   *
-   * @param path Server socket file path to connect to.
-   * @returns Connected UnixSocket on success, or an error code on failure.
-   */
-  static Task<Result<UnixSocket>> connect(const char *path) {
-    int fd = net::make_socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
+  /** @brief Connect to who listens at `path`. If too many are waiting there it waits, too. */
+  [[nodiscard]] static Task<Result<UnixSocket>> connect(std::string_view path) {
+    const auto a = Address::of(path);
+    if (!a) co_return std::unexpected(a.error());
+    UnixSocket s(net::make_socket(AF_UNIX, SOCK_STREAM, 0));
+    if (s.fd_ < 0) co_return std::unexpected(last_error());
+    while (::connect(s.fd_, a->get(), a->size) != 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN && Reactor::current() != nullptr) { // Linux: nothing tells when there is room
+        co_await sleep(1);
+        continue;
+      }
+      if (errno != EINPROGRESS) co_return std::unexpected(last_error());
+      if (const int e = (co_await async_connected(s.fd_)).error; e != 0)
+        co_return std::unexpected(std::error_code(e, std::system_category()));
+      break;
     }
-
-    sockaddr_un sa{};
-    sa.sun_family = AF_UNIX;
-    ::strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
-    // Length from the (possibly truncated) sun_path, NOT strlen(path): a path
-    // >= sizeof(sun_path) would otherwise make len exceed sizeof(sockaddr_un)
-    // and the kernel read out of bounds of the on-stack address.
-    socklen_t len = static_cast<socklen_t>(
-        offsetof(sockaddr_un, sun_path) +
-        ::strnlen(sa.sun_path, sizeof(sa.sun_path)) + 1);
-
-    int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&sa), len);
-    if (rc == 0) {
-      co_return UnixSocket(fd);
-    }
-    if (errno != EINPROGRESS) {
-      auto ec = std::error_code(errno, std::system_category());
-      ::close(fd);
-      co_return unexpected(ec);
-    }
-
-    // EINPROGRESS: wait for a Reactor write event
-    const int so_err = (co_await async_connected(fd)).error;
-    if (so_err != 0) {
-      ::close(fd);
-      co_return unexpected(std::error_code(so_err, std::system_category()));
-    }
-    co_return UnixSocket(fd);
+    co_return s;
   }
 
-  // ─── Asynchronous accept ────────────────────────────────────────────────────
-
-  /**
-   * @brief Asynchronously accept a client connection.
-   *
-   * Waits for a Reactor read event until the listen socket becomes readable,
-   * then calls `accept(2)`.
-   *
-   * @returns Client UnixSocket on success, or an error code on failure.
-   */
-  Task<Result<UnixSocket>> accept() {
+  /** @brief The next connection. */
+  [[nodiscard]] Task<Result<UnixSocket>> accept() {
     const IoResult r = co_await async_accept(fd_);
     if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
     co_return UnixSocket(static_cast<int>(r.value));
   }
 
-  // ─── Asynchronous I/O ───────────────────────────────────────────────────────
+  /** @brief Up to `buf.size()` bytes, as `Result<size_t>`. 0: the other side has closed. */
+  StreamRead read(std::span<std::byte> buf) noexcept { return {fd_, {buf.data(), buf.size()}, buf.size(), state_}; }
+  /** @brief Write some of `buf`, `Result<size_t>` tells how much. */
+  StreamWrite write(std::span<const std::byte> buf) noexcept { return {fd_, {buf.data(), buf.size()}, buf.size(), state_}; }
+
+  // ── File descriptors ─────────────────────────────────────────────────────
 
   /**
-   * @brief Asynchronously read data into a buffer.
-   *
-   * @param buf Buffer to store received data.
-   * @returns Number of bytes read. 0 on EOF. error_code on failure.
+   * @brief Send copies of `fds` along with the first byte of `bytes`.
+   * @param bytes Not empty.
+   * @returns `Result<size_t>`: how many of the bytes were sent. Write the rest with `write()`.
    */
-  StreamRead read(std::span<std::byte> buf) noexcept {
-    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
+  auto send_fds(std::span<const int> fds, std::span<const std::byte> bytes) const noexcept {
+    return detail::SocketCall<EventType::Write, SendFds>(fd_, {fds, bytes});
   }
 
+  /** @brief What `recv_fds()` got. The fds belong to the caller, who has to close them. */
+  struct Received {
+    size_t bytes = 0; ///< 0: the other side has closed.
+    size_t fds = 0;
+  };
+
   /**
-   * @brief Asynchronously write data from a buffer.
+   * @brief Receive bytes, and the fds that came with them.
    *
-   * @param buf Buffer containing data to send.
-   * @returns Number of bytes sent. error_code on failure.
+   * Those `fds` has no room for are closed. The fds are lost if the bytes they came with are read
+   * with `read()`.
    */
-  StreamWrite write(std::span<const std::byte> buf) noexcept {
-    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
+  [[nodiscard]] Task<Result<Received>> recv_fds(std::span<int> fds, std::span<std::byte> bytes) {
+    size_t n = 0;
+    std::error_code lost;
+    const IoResult r = co_await async_try<EventType::Read>(fd_, [&](int fd) { return receive(fd, fds, bytes, n, lost); });
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    state_ = {}; // of read(): this was not one
+    if (lost) co_return std::unexpected(lost);
+    co_return Received{.bytes = static_cast<size_t>(r.value), .fds = n};
   }
 
-  // ─── Accessors ──────────────────────────────────────────────────────────────
+  /** @brief Who is at the other end. */
+  [[nodiscard]] Result<UnixPeer> peer() const noexcept {
+#ifdef __linux__
+    ucred c{};
+    socklen_t size = sizeof(c);
+    if (::getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &c, &size) != 0) return std::unexpected(last_error());
+    if (c.pid == 0 && c.uid == static_cast<uid_t>(-1)) return std::unexpected(std::make_error_code(std::errc::not_connected));
+    return UnixPeer{.uid = c.uid, .gid = c.gid, .pid = c.pid};
+#else
+    xucred c{};
+    socklen_t size = sizeof(c);
+    if (::getsockopt(fd_, SOL_LOCAL, LOCAL_PEERCRED, &c, &size) != 0) return std::unexpected(last_error());
+    pid_t pid = -1;
+    size = sizeof(pid);
+    if (::getsockopt(fd_, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0) return std::unexpected(last_error());
+    return UnixPeer{.uid = c.cr_uid, .gid = c.cr_gid, .pid = pid};
+#endif
+  }
 
-  /**
-   * @brief Returns the underlying file descriptor.
-   * @returns Socket fd. -1 if invalid.
-   */
-  int fd() const noexcept { return fd_; }
+  /** @brief -1 if there is none. */
+  [[nodiscard]] int fd() const noexcept { return fd_; }
 
 private:
-  /** @brief The managed AF_UNIX socket file descriptor. */
-  int fd_;
+  static std::error_code last_error(int instead_of_ok = EIO) noexcept {
+    return {errno != 0 ? errno : instead_of_ok, std::system_category()};
+  }
+
+  struct Address {
+    sockaddr_un name{};
+    socklen_t size = 0;
+
+    static Result<Address> of(std::string_view path) noexcept {
+      Address a;
+      a.name.sun_family = AF_UNIX;
+      if (path.empty()) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+      if (path.size() >= sizeof(a.name.sun_path)) return std::unexpected(std::make_error_code(std::errc::filename_too_long));
+      std::memcpy(a.name.sun_path, path.data(), path.size());
+      a.size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+      if (path[0] == '@') {
+#ifdef __linux__
+        a.name.sun_path[0] = '\0';
+        --a.size; // here the size counts, and no end
+#else
+        return std::unexpected(std::make_error_code(std::errc::not_supported));
+#endif
+      }
+      return a;
+    }
+    [[nodiscard]] const sockaddr *get() const noexcept { return reinterpret_cast<const sockaddr *>(&name); }
+    /// Whether there is a socket that nobody listens to. Leaves EADDRINUSE in errno if not.
+    [[nodiscard]] bool is_abandoned() const noexcept {
+      struct stat st{};
+      bool is = false;
+      if (name.sun_path[0] != '\0' && ::lstat(name.sun_path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+        const int fd = net::make_socket(AF_UNIX, SOCK_STREAM, 0);
+        is = fd >= 0 && ::connect(fd, get(), size) != 0 && errno == ECONNREFUSED;
+        if (fd >= 0) ::close(fd);
+      }
+      errno = EADDRINUSE;
+      return is;
+    }
+  };
+
+  union Control {
+    cmsghdr align;
+    std::array<char, CMSG_SPACE(kMaxFds * sizeof(int))> bytes;
+  };
+
+  struct SendFds {
+    std::span<const int> fds;
+    std::span<const std::byte> bytes;
+    ssize_t operator()(int fd) const noexcept {
+      if (fds.empty() || fds.size() > kMaxFds || bytes.empty()) {
+        errno = EINVAL;
+        return -1;
+      }
+      iovec v{const_cast<std::byte *>(bytes.data()), bytes.size()}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
+      Control control; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      std::memset(&control, 0, CMSG_SPACE(fds.size_bytes()));
+      msghdr m{};
+      m.msg_iov = &v;
+      m.msg_iovlen = 1;
+      m.msg_control = &control;
+      m.msg_controllen = static_cast<decltype(m.msg_controllen)>(CMSG_SPACE(fds.size_bytes()));
+      cmsghdr *c = CMSG_FIRSTHDR(&m);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_RIGHTS;
+      c->cmsg_len = static_cast<decltype(c->cmsg_len)>(CMSG_LEN(fds.size_bytes()));
+      std::memcpy(CMSG_DATA(c), fds.data(), fds.size_bytes());
+      return ::sendmsg(fd, &m, MSG_DONTWAIT | detail::kNoSignal);
+    }
+    static size_t value(ssize_t n) noexcept { return static_cast<size_t>(n); }
+  };
+
+  static ssize_t receive(int fd, std::span<int> fds, std::span<std::byte> bytes, size_t &n, std::error_code &lost) noexcept {
+    if (bytes.empty()) {
+      errno = EINVAL;
+      return -1;
+    }
+    iovec v{bytes.data(), bytes.size()};
+    Control control; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    msghdr m{};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = &control;
+    m.msg_controllen = sizeof(control);
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_CMSG_CLOEXEC
+    flags |= MSG_CMSG_CLOEXEC;
+#endif
+    const ssize_t got = ::recvmsg(fd, &m, flags);
+    if (got < 0) return got;
+    for (cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (size_t i = 0; i < count; ++i) {
+        int one = -1;
+        std::memcpy(&one, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
+        if (n == fds.size()) {
+          ::close(one);
+          continue;
+        }
+#ifndef MSG_CMSG_CLOEXEC
+        ::fcntl(one, F_SETFD, FD_CLOEXEC);
+#endif
+        fds[n++] = one;
+      }
+    }
+    if ((m.msg_flags & MSG_CTRUNC) != 0) { // some did not get here: this process may have too many open
+      for (; n > 0; --n) ::close(fds[n - 1]);
+      lost = std::make_error_code(std::errc::too_many_files_open);
+    }
+    return got;
+  }
+
+  int fd_ = -1;
   StreamState state_;
 };
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_net
+/** @} */

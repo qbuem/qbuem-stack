@@ -268,16 +268,15 @@ private:
       return;
     }
     // Not insert(): GCC 14 warns about it (-Wstringop-overflow), also in the user's code.
-    const size_t before = in_.size();
-    in_.resize(before + bytes.size());
-    std::memcpy(in_.data() + before, bytes.data(), bytes.size());
-    const size_t used = frames(in_);
-    if (used == in_.size() || state_ != State::Open) {
-      in_.clear();
-      if (in_.capacity() > kKeepBuffer) in_ = {};
-    } else {
-      in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(used));
-    }
+    // Out of finish()'s reach: the application may end the connection while it reads the message.
+    std::vector<uint8_t> all = std::exchange(in_, {});
+    const size_t before = all.size();
+    all.resize(before + bytes.size());
+    std::memcpy(all.data() + before, bytes.data(), bytes.size());
+    const size_t used = frames(all);
+    if (state_ != State::Open || (used == all.size() && all.capacity() > kKeepBuffer)) return;
+    all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(used));
+    in_ = std::move(all);
   }
 
   /// @returns How many bytes the complete frames have.
