@@ -1,6 +1,7 @@
 // Task: the stack does not grow, wherever and whenever the awaited coroutine ends.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -251,4 +252,88 @@ TEST(Step, ValueOrTask) {
     EXPECT_FALSE(co_await failed);
   }();
   EXPECT_FALSE(t.resume());
+}
+
+TEST(TaskErrors, WhatNobodyAwaits) {
+  std::vector<std::string> told;
+  set_unhandled_exception_handler([&](const std::exception_ptr &e) {
+    try {
+      std::rethrow_exception(e);
+    } catch (const std::exception &x) {
+      told.emplace_back(x.what());
+    }
+  });
+  {
+    auto t = []() -> Task<void> {
+      throw std::runtime_error("lost");
+      co_return;
+    }();
+    t.resume();
+    t.detach();
+  }
+  EXPECT_EQ(told, std::vector<std::string>{"lost"});
+  {
+    Dispatcher d(1);
+    d.spawn([]() -> Task<Result<void>> { throw std::runtime_error("spawned"); co_return Result<void>{}; }());
+    std::jthread t([&] { d.run(); });
+    EXPECT_EQ(d.drain(std::chrono::seconds(5)), 0U);
+    d.stop();
+  }
+  EXPECT_EQ(told, (std::vector<std::string>{"lost", "spawned"}));
+  set_unhandled_exception_handler(nullptr);
+}
+
+TEST(DispatcherSpawn, CountsWhateverIsGiven) {
+  Dispatcher d(2);
+  std::jthread t([&] { d.run(); });
+  std::atomic<int> ended{0};
+  struct Memory { // freed before the count says that it has ended
+    std::atomic<int> *n;
+    ~Memory() { ++*n; }
+  };
+  const auto work = [](std::shared_ptr<Memory> m, bool waits) -> Task<void> {
+    if (waits) co_await sleep(5);
+    (void)m;
+  };
+  const auto result = [](std::shared_ptr<Memory> m) -> Task<Result<void>> {
+    (void)m;
+    co_return std::unexpected(std::make_error_code(std::errc::io_error));
+  };
+  d.spawn(work(std::make_shared<Memory>(&ended), false));
+  d.spawn(work(std::make_shared<Memory>(&ended), true));
+  d.spawn(result(std::make_shared<Memory>(&ended)));
+  d.spawn_on(1, result(std::make_shared<Memory>(&ended)));
+  auto finished = work(std::make_shared<Memory>(&ended), false);
+  finished.resume();
+  d.spawn(std::move(finished));
+  auto ahead = work(std::make_shared<Memory>(&ended), false);
+  EXPECT_TRUE(ahead.start());
+  d.spawn(std::move(ahead));
+  d.spawn_on(2, work(std::make_shared<Memory>(&ended), false)); // there is none: it never begins
+  EXPECT_EQ(d.drain(std::chrono::seconds(5)), 0U);
+  EXPECT_EQ(ended, 7);
+}
+
+TEST(DispatcherEvents, Listeners) {
+  Dispatcher d(2);
+  std::array<int, 2> ends{};
+  ASSERT_EQ(::pipe(ends.data()), 0);
+  std::atomic<int> calls{0};
+  const auto callback = [&](int fd) {
+    char c = 0;
+    calls += static_cast<int>(::read(fd, &c, 1));
+    d.stop();
+  };
+  EXPECT_EQ(d.register_listener_at(ends[0], 2, callback).error(), std::errc::invalid_argument);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(i == 0 ? d.register_listener(ends[0], callback) : d.register_listener_at(ends[0], 1, callback));
+    ASSERT_EQ(::write(ends[1], "x", 1), 1);
+    d.run();
+    EXPECT_EQ(calls, i + 1);
+    d.post_to(static_cast<size_t>(i), [&, i] { (void)d.get_worker_reactor(i)->unregister_event(ends[0], EventType::Read); });
+    d.post_to(static_cast<size_t>(i), [&] { d.stop(); });
+    d.run();
+  }
+  ::close(ends[0]);
+  ::close(ends[1]);
 }

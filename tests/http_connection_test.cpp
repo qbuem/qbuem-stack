@@ -1206,6 +1206,109 @@ TEST_P(Server, PipeliningFlood) {
   EXPECT_TRUE(all.ends_with("hi"));
 }
 
+// More answers than the sockets take at once: they wait for the client, and none is lost.
+TEST_P(Server, PipelinedAnswersWaitForTheClient) {
+  const std::string text(20'000, 'x');
+  app.get("/big", [&](const Request &, Response &res) { res.body(text); });
+  run();
+  const int fd = connect();
+  std::string all;
+  for (int i = 0; i < 1000; ++i) all += "GET /big HTTP/1.1\r\n\r\n";
+  all += "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n";
+  put(fd, all);
+  std::this_thread::sleep_for(100ms);
+  const std::string answers = read_to_end(fd);
+  ::close(fd);
+  EXPECT_GT(answers.size(), 1000 * text.size());
+  EXPECT_TRUE(answers.ends_with("hi"));
+}
+
+// Answers so small that they are collected. When there are enough they have to wait for the client, too.
+TEST_P(Server, ManySmallAnswersWaitForTheClient) {
+  app.get("/small", [](const Request &, Response &res) { res.body(std::string(300, 'y')); });
+  run();
+  const int fd = connect();
+  std::thread asking([fd] {
+    std::string some;
+    for (int i = 0; i < 100; ++i) some += "GET /small HTTP/1.1\r\n\r\n";
+    for (int i = 0; i < 300; ++i) put(fd, some);
+    put(fd, "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  });
+  std::this_thread::sleep_for(200ms);
+  const std::string answers = read_to_end(fd);
+  asking.join();
+  ::close(fd);
+  size_t n = 0;
+  for (size_t at = 0; (at = answers.find(" 200 OK", at)) != std::string::npos; ++at) ++n;
+  EXPECT_EQ(n, 30'001U);
+  EXPECT_TRUE(answers.ends_with("hi"));
+}
+
+TEST_P(Server, AFileThatGetsShorterBreaksTheConnection) {
+  const std::string file = "/tmp/qbuem_shorter_" + std::to_string(::getpid());
+  constexpr size_t kSize = 50 << 20;
+  std::ofstream(file) << std::string(kSize, 'x');
+  app.get("/file", [&](const Request &, Response &res) { res.sendfile_path(file, kSize); });
+  run();
+  const int fd = connect();
+  put(fd, "GET /file HTTP/1.1\r\nConnection: close\r\n\r\n");
+  std::this_thread::sleep_for(50ms); // until the socket takes no more
+  ASSERT_EQ(::truncate(file.c_str(), 10), 0);
+  const std::string all = read_to_end(fd);
+  ::close(fd);
+  EXPECT_TRUE(has(all, "Content-Length: " + std::to_string(kSize))) << all.substr(0, 300);
+  EXPECT_LT(body_of(all).size(), kSize) << "it must not look complete";
+  EXPECT_EQ(body_of(ask("GET /file")).size(), 10U) << "the size is that of the file, not what the handler says";
+  ::unlink(file.c_str());
+}
+
+// The body and the next request came with the header: nothing had to be copied or read.
+TEST_P(Server, ARequestRightBehindAnUpload) {
+  app.stream(Method::Post, "/up", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    std::string all;
+    for (std::string_view part; !(part = co_await req.read()).empty();) all += part;
+    res.body("<" + all + ">");
+  }));
+  run();
+  const int fd = connect();
+  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 4\r\n\r\nbodyPOST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "3\r\nabc\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  const std::string all = read_to_end(fd);
+  ::close(fd);
+  EXPECT_TRUE(has(all, "<body>") && has(all, "<abc>") && all.ends_with("hi")) << all;
+}
+
+// Larger than what is kept for other handlers, and there at once all the same.
+TEST_P(Server, ALargeUploadThatIsThereAtOnce) {
+  app.set_max_body_size(10);
+  app.stream(Method::Post, "/up", AsyncHandler([](const Request &req, Response &res) -> Task<void> {
+    size_t n = 0;
+    for (std::string_view part; !(part = co_await req.read()).empty();) n += part.size();
+    res.body(std::to_string(n));
+  }));
+  run();
+  const int fd = connect();
+  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\n" + std::string(100, 'x') + "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  const std::string all = read_to_end(fd);
+  ::close(fd);
+  EXPECT_TRUE(has(all, "\r\n\r\n100HTTP/1.1 200") && all.ends_with("hi")) << all;
+}
+
+TEST_P(Server, HeartbeatsOfEventStreams) {
+  app.get("/sse", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    SseStream sse(res);
+    co_await sse.heartbeat_async();
+    EXPECT_TRUE(sse.is_open());
+    co_await sse.send_async("1");
+    co_await sse.close_async();
+    EXPECT_FALSE(sse.is_open());
+    co_await sse.heartbeat_async(); // too late
+  }));
+  run();
+  const std::string all = ask("GET /sse");
+  EXPECT_TRUE(has(all, ": ping\n\n") && has(all, "data: 1\n") && all.ends_with("\r\n0\r\n\r\n")) << all;
+}
+
 TEST_P(Server, StopLetsRequestsFinish) {
   run();
   const int busy = connect();

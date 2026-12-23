@@ -694,6 +694,32 @@ TEST_P(Http2Server, FilesArriveWhole) {
   std::remove(path.c_str());
 }
 
+TEST_P(Http2Server, AFileThatGetsShorterEndsTheStream) {
+  const std::string path = "/tmp/qbuem_h2_shorter_" + std::to_string(::getpid());
+  constexpr size_t kSize = 5 << 20;
+  std::ofstream(path) << std::string(kSize, 'x');
+  app.get("/file", [&](const Request &, Response &res) { res.sendfile_path(path, kSize); });
+  app.get("/fine", [](const Request &, Response &res) { res.body("ok"); });
+  Client c(run());
+  const uint32_t id = c.send(get("/file"));
+  while (c.answers[id].body.empty() && c.step()) {} // the window is small, so there is much to come
+  ASSERT_EQ(::truncate(path.c_str(), 10), 0);
+  const Answer a = c.wait(id);
+  EXPECT_EQ(a[":status"], "200");
+  EXPECT_EQ(a.reset, code(Http2Error::InternalError)) << "it must not look complete";
+  EXPECT_LT(a.body.size(), kSize);
+  EXPECT_EQ(c.ask(get("/fine")).body, "ok") << "the connection goes on";
+  std::remove(path.c_str());
+}
+
+// The first bytes may come one by one, and then it is a connection that has not asked for anything yet.
+TEST_P(Http2Server, ThePrefaceMayComeInParts) {
+  app.get("/fine", [](const Request &, Response &res) { res.body("ok"); });
+  const uint16_t port = run();
+  Client c(port, 65535, 0, 2);
+  EXPECT_EQ(c.ask(get("/fine")).body, "ok");
+}
+
 TEST_P(Http2Server, IdleConnectionsAreClosedAndStopLetsRequestsFinish) {
   app.set_timeouts({.idle = 150, .read = 5000, .write = 5000});
   const uint16_t port = run();

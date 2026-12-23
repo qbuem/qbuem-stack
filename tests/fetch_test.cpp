@@ -369,6 +369,39 @@ TEST_P(Fetch, KeepsConnections) {
   }());
 }
 
+TEST_P(Fetch, MethodsAndSettingsOfAClient) {
+  run([]() -> Task<void> {
+    Script s({ok("1"), ok("2"), ok("3"), ok("4"), "HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n"});
+    FetchClient client;
+    const auto url = s.url();
+    CO_ASSERT(co_await client.request(url).put().body("x").get().send());
+    CO_ASSERT(co_await client.request(url).put().body("x").send());
+    CO_ASSERT(co_await client.request(url).del().send());
+    CO_ASSERT(co_await client.request(url).patch().body("y").send());
+    EXPECT_TRUE(s.requests[0].starts_with("GET /"));
+    EXPECT_TRUE(s.requests[1].starts_with("PUT /"));
+    EXPECT_TRUE(s.requests[2].starts_with("DELETE /"));
+    EXPECT_TRUE(s.requests[3].starts_with("PATCH /"));
+    client.set_max_redirects(0);
+    const auto r = co_await client.request(url).send();
+    EXPECT_TRUE(r ? r->status() == 302 : r.error() != std::error_code{}) << "not followed";
+    client.set_idle_timeout(1ms);
+    co_await sleep(1100); // it looks for old ones once a second
+    EXPECT_LE(client.idle_count(), 1U);
+  }());
+}
+
+TEST_P(Fetch, AClientHasATimeLimit) {
+  run([]() -> Task<void> {
+    const auto silent = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+    CO_ASSERT(silent);
+    FetchClient client;
+    client.set_timeout(30ms);
+    const auto url = "http://127.0.0.1:" + std::to_string(silent->local_address()->port());
+    EXPECT_EQ((co_await client.request(url).send()).error(), std::errc::timed_out);
+  }());
+}
+
 TEST_P(Fetch, ConnectionsThatWereClosed) {
   run([]() -> Task<void> {
     Script s({ok("1"), ok("2"), "", ok("3"), "", "", ok("x")});

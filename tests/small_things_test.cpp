@@ -3,15 +3,19 @@
 #include <gtest/gtest.h>
 #include <qbuem/buf/grid_bitset.hpp>
 #include <qbuem/buf/simd_erasure.hpp>
+#include <qbuem/core/arena.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/exact_sleep.hpp>
 #include <qbuem/core/numa.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/thread.hpp>
 #include <qbuem/crypto/hkdf.hpp>
+#include <qbuem/crypto/base64.hpp>
 #include <qbuem/crypto/jwt.hpp>
+#include <qbuem/crypto/pbkdf2.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/http/backoff.hpp>
+#include <qbuem/http/response.hpp>
 #include <qbuem/io/socket_opts.hpp>
 #include <qbuem/net/acceptor.hpp>
 #include <qbuem/http/template_engine.hpp>
@@ -23,6 +27,7 @@
 #include <qbuem/tracing/sampler.hpp>
 
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <future>
@@ -159,6 +164,56 @@ TEST(CryptoHelpers, RandomNumbersOfThreadsAreTheirOwn) {
   for (const int n : seen) EXPECT_NEAR(n, 1000, 250);
   EXPECT_EQ(crypto::pooled_random_up_to(0), 0U);
   (void)crypto::pooled_random_up_to(UINT64_MAX);
+}
+
+// The same function for text, for bytes, into an array or a buffer.
+TEST(CryptoHelpers, EveryFormOfAFunctionSaysTheSame) {
+  const auto bytes = [](std::string_view s) { return std::span(reinterpret_cast<const uint8_t *>(s.data()), s.size()); };
+  std::array<uint8_t, 40> a{};
+  std::array<uint8_t, 40> b{};
+  ASSERT_TRUE(crypto::hkdf_sha256("key", "salt", "info", a));
+  ASSERT_TRUE(crypto::hkdf_sha256(bytes("key"), bytes("salt"), bytes("info"), b));
+  EXPECT_EQ(a, b);
+  crypto::pbkdf2_hmac_sha256("pass", "salt", 3, a);
+  EXPECT_EQ(a, crypto::pbkdf2_hmac_sha256<40>(bytes("pass"), bytes("salt"), 3));
+  EXPECT_EQ(a, crypto::pbkdf2_hmac_sha256<40>("pass", "salt", 3));
+  crypto::pbkdf2_hmac_sha512("pass", "salt", 3, b);
+  EXPECT_EQ(b, crypto::pbkdf2_hmac_sha512<40>(bytes("pass"), bytes("salt"), 3));
+  EXPECT_EQ(b, crypto::pbkdf2_hmac_sha512<40>("pass", "salt", 3));
+  EXPECT_NE(a, b);
+
+  std::array<char, 8> text{};
+  EXPECT_EQ(crypto::base64_encode(bytes("abcd"), text), 8U);
+  EXPECT_EQ(std::string_view(text.data(), 8), crypto::base64_encode("abcd"));
+  EXPECT_EQ(crypto::base64_encode(bytes("abcd"), std::span(text).first(7)), 0U) << "too short";
+
+  const std::string token = crypto::encode_jwt_hs256(R"({"sub":"x"})", "a secret of the two of us, 32 ch");
+  const auto r = crypto::verify_jwt_hs256(token, bytes("a secret of the two of us, 32 ch"));
+  ASSERT_TRUE(r);
+  EXPECT_EQ(*r, R"({"sub":"x"})");
+  EXPECT_FALSE(crypto::verify_jwt_hs256(token, bytes("another")));
+}
+
+TEST(SystemHelpers, AnArenaTakesOverAnother) {
+  Arena a;
+  Arena b;
+  char *p = static_cast<char *>(b.allocate(100, 1));
+  std::memset(p, 'x', 100);
+  (void)a.allocate(10'000, 8);
+  a = std::move(b);
+  EXPECT_EQ(p[99], 'x');
+  EXPECT_NE(a.allocate(50, 1), nullptr);
+  b = Arena(); // one that was moved from can be used again
+  EXPECT_NE(b.allocate(50, 1), nullptr);
+}
+
+TEST(SystemHelpers, TheTextOfAResponse) {
+  Response r;
+  r.header("X-A", "one");
+  r.header("X-B", r.get_header("X-A")); // of its own
+  r.chunk("abc").chunk("de").end_chunks().trailer("X-End", "1");
+  EXPECT_EQ(r.serialize(), "HTTP/1.1 200 OK\r\nX-A: one\r\nX-B: one\r\nTrailer: X-End\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           "3\r\nabc\r\n2\r\nde\r\n0\r\nX-End: 1\r\n\r\n");
 }
 
 TEST(CryptoHelpers, PartsOfTokens) {

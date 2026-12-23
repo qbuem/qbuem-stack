@@ -94,12 +94,13 @@ class SourceStage final : public AnyStage {
   struct State {
     Source source;
     std::shared_ptr<ItemChannel<T>> out;
+    ItemErrorFn on_error;
     WorkerCount running;
   };
 
 public:
-  SourceStage(Source s, std::shared_ptr<ItemChannel<T>> out)
-      : state_(std::make_shared<State>(std::move(s), std::move(out))) {}
+  SourceStage(Source s, std::shared_ptr<ItemChannel<T>> out, ItemErrorFn on_error)
+      : state_(std::make_shared<State>(std::move(s), std::move(out), std::move(on_error))) {}
   Result<void> start(Dispatcher &d) override {
     if (auto r = state_->source.init(); !r) return unexpected(r.error());
     state_->running.enter();
@@ -123,7 +124,8 @@ private:
         if (!item || *item == nullptr) break;
         if (!co_await st->out->send(ContextualItem<T>{**item, {}})) break;
       }
-    } catch (...) { // the end of the source, like any other
+    } catch (...) { // the end of the source, but not like any other
+      if (st->on_error) st->on_error(error_of(std::current_exception()), {});
     }
     st->out->close();
     st->running.leave();
@@ -301,21 +303,22 @@ public:
    *
    * It has `Result<void> init()`, `Step<std::optional<const T *>> next()`, which gives nothing at
    * the end, and optionally `void close()`, after which next() must come back. The item is
-   * copied before next() is called again.
+   * copied before next() is called again. If next() throws, that is the end as well, and
+   * @p on_error is told.
    */
   template <typename Source>
     requires std::same_as<OrigIn, CurOut>
-  PipelineBuilder with_source(Source source, size_t cap = 256) && {
+  PipelineBuilder with_source(Source source, size_t cap = 256, ItemErrorFn on_error = {}) && {
     tail_ = std::make_shared<detail::Link<CurOut>>();
     tail_->capacity = cap;
     head_ = tail_;
-    stages_.push_back(std::make_shared<detail::SourceStage<CurOut, Source>>(std::move(source), tail_->get()));
+    stages_.push_back(std::make_shared<detail::SourceStage<CurOut, Source>>(std::move(source), tail_->get(), std::move(on_error)));
     return std::move(*this);
   }
   template <typename Source>
     requires std::same_as<OrigIn, CurOut>
-  PipelineBuilder with_source(Source source, size_t cap = 256) & {
-    return std::move(*this).with_source(std::move(source), cap);
+  PipelineBuilder with_source(Source source, size_t cap = 256, ItemErrorFn on_error = {}) & {
+    return std::move(*this).with_source(std::move(source), cap, std::move(on_error));
   }
 
   /**

@@ -104,6 +104,10 @@ protected:
   /// `kMaxEvents` times. Returns 0 or an errno value.
   virtual int wait(int64_t timeout_ns) = 0;
 
+  /// Call back for what is no event of an fd, after `has_finished_` was set. Returns how many.
+  virtual int run_finished() { return 0; }
+  bool has_finished_ = false;
+
   /// End a `wait()`, the current or the next. From any thread and from signal handlers.
   virtual void wake() noexcept = 0;
 
@@ -159,7 +163,7 @@ private:
   int busy_poll(int64_t ns);
   void look_around();
   [[nodiscard]] bool has_work() const noexcept {
-    return posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
+    return has_finished_ || posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
   }
 
   const bool keeps_interest_;

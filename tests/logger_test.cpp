@@ -258,6 +258,28 @@ struct Collect final : tracing::ILogSink {
   void flush() noexcept override { ++flushes; }
 };
 
+struct NotToBeWritten {};
+} // namespace
+template <>
+struct std::formatter<NotToBeWritten> : std::formatter<int> {
+  static auto format(const NotToBeWritten & /*x*/, std::format_context &c) -> decltype(c.out()) { throw std::runtime_error("no"); }
+};
+namespace {
+
+TEST(TraceLogger, NothingIsThrownAtTheCaller) {
+  Collect sink;
+  const auto ctx = tracing::TraceContext::generate();
+  {
+    tracing::TraceLogger l("s", &sink);
+    l.start();
+    l.warn(ctx, "careful");
+    l.infof(ctx, "{}", NotToBeWritten{});
+  }
+  ASSERT_EQ(sink.records.size(), 2U);
+  EXPECT_EQ(sink.records[0].level, tracing::LogLevel::Warn);
+  EXPECT_EQ(sink.records[1].message(), "(a message that cannot be formatted)");
+}
+
 TEST(TraceLogger, KeepsTheTrace) {
   Collect sink;
   const auto ctx = tracing::TraceContext::generate();

@@ -73,7 +73,7 @@ public:
 /**
  * @brief Remembers tokens that another verifier has accepted.
  *
- * Checking an RS256 signature takes some 40 µs, looking a token up well under one. That pays
+ * Checking an RS256 signature takes some 25 µs, looking a token up well under one. That pays
  * if clients come back with the same token; HS256 is about as fast as the cache itself.
  *
  * A token is forgotten when it expires, and after `max_age` at the latest: for that long, a

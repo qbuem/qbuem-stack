@@ -229,6 +229,30 @@ TEST(Compress, RunsAfterTheHandler) {
   EXPECT_EQ(d->res.get_body().size(), 1000U);
 }
 
+TEST(Compress, AHandlerThatWaits) {
+  Half half;
+  const AsyncMiddleware m = compress(half);
+  auto a = ask("Accept-Encoding: half\r\n");
+  std::coroutine_handle<> waiting;
+  struct Wait {
+    std::coroutine_handle<> *h;
+    bool await_ready() const { return false; }
+    void await_suspend(std::coroutine_handle<> c) const { *h = c; }
+    void await_resume() const {}
+  };
+  auto step = m(a->req, a->res, [&]() -> Task<void> {
+    return [](std::coroutine_handle<> *h, Response &r) -> Task<void> { // the function is gone by then
+      co_await Wait{h};
+      r.header("Content-Type", "text/plain").body(std::string(1000, 'a'));
+    }(&waiting, a->res);
+  });
+  EXPECT_FALSE(step.start());
+  waiting.resume();
+  ASSERT_TRUE(step.await_ready());
+  EXPECT_TRUE(step.await_resume());
+  EXPECT_EQ(a->res.get_body().size(), 500U);
+}
+
 // ─── The rest ────────────────────────────────────────────────────────────────
 
 TEST(ContentType, IsComparedAsAWhole) {

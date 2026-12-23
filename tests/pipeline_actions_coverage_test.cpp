@@ -446,10 +446,9 @@ TEST(MessageBusCoverageTest, HandlersThatAreBusyMissMessages) {
     EXPECT_TRUE(bus.try_publish("t", 2));
     EXPECT_FALSE(bus.try_publish("t", 3)) << "two are waiting already";
     std::jthread t([&] { dispatcher.run(); });
-    EXPECT_EQ(dispatcher.drain(std::chrono::seconds(5)), 0U);
+    for (int i = 0; i < 5000 && dispatcher.in_flight() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     EXPECT_TRUE(bus.try_publish("t", 4)) << "even if it threw";
     EXPECT_EQ(dispatcher.drain(std::chrono::seconds(5)), 0U);
-    dispatcher.stop();
     t.join();
     EXPECT_EQ(calls, 3);
 }

@@ -179,18 +179,10 @@ TEST_P(ReactorTest, TimersAroundASlotOfTheWheelFireInOrderAndOnTime) {
 }
 
 TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
-  // Some virtual machines cannot do it: then a plain sleep is late as well.
+  // Some virtual machines cannot do it, or not all the time: so a plain sleep takes turns with it.
   const ExactSleep sleep_exactly;
-  std::vector<std::chrono::nanoseconds> system;
-  for (int i = 0; i < 41; ++i) {
-    const auto start = Clock::now();
-    sleep_exactly(1ms);
-    system.push_back(Clock::now() - start - 1ms);
-  }
-  std::ranges::sort(system);
-  const bool exact = system[system.size() / 2] < 300us;
-
   for (const auto delay : {50us, 250us, 1000us, 1300us, 7100us}) {
+    auto system = std::chrono::nanoseconds::max();
     auto least = std::chrono::nanoseconds::max(); // others may be late because of whatever else runs here
     for (int i = 0; i < 40; ++i) {
       const auto start = Clock::now();
@@ -199,8 +191,11 @@ TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
       while (took.count() == 0) ASSERT_TRUE(r->poll(-1));
       EXPECT_GE(took, delay) << "never early";
       least = std::min(least, took - delay);
+      const auto slept = Clock::now();
+      sleep_exactly(delay);
+      system = std::min<std::chrono::nanoseconds>(system, Clock::now() - slept - delay);
     }
-    if (exact) { EXPECT_LT(least, 400us) << "after " << delay.count() << " us"; }
+    EXPECT_LT(least, std::max<std::chrono::nanoseconds>(system, 0us) + 400us) << "after " << delay.count() << " us";
   }
 }
 
@@ -725,6 +720,71 @@ TEST_P(ReactorTest, PollInsideACallbackIsRefused) {
   EXPECT_TRUE(refused);
 }
 
+TEST_P(ReactorTest, SignalsHaveOneOwner) {
+  int first = 0;
+  int second = 0;
+  EXPECT_EQ(r->register_signal(0, [](int) {}).error(), std::errc::invalid_argument);
+  EXPECT_FALSE(r->register_signal(SIGKILL, [](int) {}));
+  EXPECT_FALSE(r->register_signal(SIGKILL, [](int) {})) << "it does not remember the failure as success";
+  ASSERT_TRUE(r->register_signal(SIGUSR1, [&](int) { ++first; }));
+  ASSERT_TRUE(r->register_signal(SIGUSR1, [&](int) { ++second; })) << "replaces it";
+  {
+    const auto other = make_reactor(kind());
+    EXPECT_EQ(other->register_signal(SIGUSR1, [](int) {}).error(), std::errc::device_or_resource_busy);
+  }
+  ASSERT_EQ(::kill(::getpid(), SIGUSR1), 0);
+  EXPECT_TRUE(pump([&] { return second == 1; }));
+  EXPECT_EQ(first, 0);
+  EXPECT_TRUE(r->unregister_signal(SIGUSR1));
+}
+
+TEST_P(ReactorTest, WaitingForRoomEndsAfterATime) {
+  Pair p;
+  const std::string much(1 << 16, 'x');
+  while (write(p.a, much.data(), much.size()) > 0) {}
+  int ready = 0;
+  int late = 0;
+  ASSERT_TRUE(r->register_event(p.a, EventType::Write, [&](int) { ++ready; }));
+  ASSERT_TRUE(r->register_write_timeout(p.a, 20, [&](int fd) { late += fd == p.a ? 1 : 100; }));
+  EXPECT_TRUE(pump([&] { return late != 0; }));
+  EXPECT_EQ(late, 1);
+  drain(p.b);
+  pump_for(20);
+  EXPECT_EQ(ready, 0) << "nobody waits any more";
+}
+
+// What an own reactor has to have, and what comes with it.
+TEST(ReactorInterface, LeavesOutWhatItCan) {
+  struct Own final : Reactor {
+    std::vector<int> delays;
+    using Reactor::register_timer;
+    Result<void> register_event(int, EventType, EventCallback) override { return {}; }
+    Result<void> unregister_event(int, EventType) override { return {}; }
+    Result<int> register_timer(int ms, EventCallback) override { return delays.push_back(ms), 1; }
+    Result<void> unregister_timer(int) override { return {}; }
+    Result<void> register_signal(int, EventCallback) override { return {}; }
+    Result<void> unregister_signal(int) override { return {}; }
+    Result<int> poll(int) override { return 0; }
+    void stop() override {}
+    bool is_running() const override { return false; }
+    void post(PostCallback) override {}
+    void set_busy_poll(std::chrono::nanoseconds) noexcept override {}
+    void add_poller(Poller *) noexcept override {}
+    void remove_poller(Poller *) noexcept override {}
+  } own;
+  Reactor &r = own;
+  EXPECT_EQ(r.name(), "custom");
+  EXPECT_EQ(r.run_leftovers(), 0U);
+  uint64_t ticket = 5;
+  EXPECT_TRUE(r.wait_event(0, EventType::Read, [](int) {}, ticket));
+  EXPECT_EQ(ticket, 0U);
+  EXPECT_FALSE(r.is_watching(0, EventType::Read, 0));
+  EXPECT_TRUE(r.register_timer(1500us, [](int) {}));
+  EXPECT_TRUE(r.register_timer(-5s, [](int) {}));
+  EXPECT_TRUE(r.register_timer(std::chrono::nanoseconds::max(), [](int) {}));
+  EXPECT_EQ(own.delays, (std::vector<int>{2, 0, std::numeric_limits<int>::max()}));
+}
+
 TEST_P(ReactorTest, SignalSentToTheProcess) {
   int got = 0;
   ASSERT_TRUE(r->register_signal(SIGUSR1, [&](int s) { got += s == SIGUSR1; }));
@@ -900,6 +960,42 @@ TEST_P(ReactorTest, AwaiterReportsABadFd) {
   (void)t.resume();
   EXPECT_TRUE(pump([&] { return t.handle.done(); }));
   EXPECT_EQ(error, EBADF);
+}
+
+// The three that wait first, and then do it.
+TEST_P(ReactorTest, WaitThenDo) {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t n = sizeof(a);
+  ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&a), n), 0);
+  ASSERT_EQ(::listen(listener, 4), 0);
+  ::getsockname(listener, reinterpret_cast<sockaddr *>(&a), &n);
+  ::fcntl(listener, F_SETFL, O_NONBLOCK);
+  std::string got;
+  auto t = [](int from, std::string &out) -> Task<void> {
+    const int fd = co_await AsyncAccept{from};
+    EXPECT_GE(fd, 0);
+    EXPECT_EQ((co_await AsyncWrite{fd, "hello", 5}), 5);
+    char c = 0;
+    while (co_await AsyncRead{fd, &c, 1} == 1) out += c;
+    ::close(fd);
+  }(listener, got);
+  (void)t.resume();
+  EXPECT_FALSE(t.handle.done());
+  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr *>(&a), n), 0);
+  EXPECT_FALSE(pump([&] { return t.handle.done(); }, 20));
+  std::array<char, 5> hello{};
+  EXPECT_EQ(::recv(client, hello.data(), 5, MSG_WAITALL), 5);
+  EXPECT_EQ(std::string_view(hello.data(), 5), "hello");
+  put(client, "bye");
+  ::shutdown(client, SHUT_WR);
+  EXPECT_TRUE(pump([&] { return t.handle.done(); }));
+  EXPECT_EQ(got, "bye");
+  ::close(client);
+  ::close(listener);
 }
 
 TEST_P(ReactorTest, BusyConnectionDoesNotStarveATimer) {

@@ -400,6 +400,9 @@ target_compile_definitions(qbuem_coverage_tests PRIVATE QBUEM_ROUTER_TEST_LINK_L
 add_test(NAME qbuem_coverage_tests COMMAND qbuem_coverage_tests)
 
 # What every reactor of the platform must do, whichever it is.
+add_executable(qbuem_io_uring_transfer_tests io_uring_transfer_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_io_uring_transfer_tests PRIVATE qbuem GTest::gtest_main)
+add_test(NAME qbuem_io_uring_transfer_tests COMMAND qbuem_io_uring_transfer_tests)
 add_executable(qbuem_reactor_conformance_tests reactor_conformance_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_reactor_conformance_tests PRIVATE qbuem GTest::gtest_main)
 add_test(NAME qbuem_reactor_conformance_tests COMMAND qbuem_reactor_conformance_tests)

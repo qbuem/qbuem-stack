@@ -113,7 +113,8 @@ struct Answer {
 
 class Client {
 public:
-  explicit Client(uint16_t port, uint32_t window = 65535, int receive_buffer = 0) {
+  /// @param in_parts Send the preface in small pieces, with a pause of so many milliseconds in between.
+  explicit Client(uint16_t port, uint32_t window = 65535, int receive_buffer = 0, int in_parts = 0) {
     fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (receive_buffer > 0) setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     const int one = 1;
@@ -128,7 +129,12 @@ public:
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons(port);
     EXPECT_EQ(::connect(fd_, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
-    put(std::string(Http2Session::kPreface) + frame(kSettings, 0, 0, setting(4, window)));
+    std::string_view preface = Http2Session::kPreface;
+    for (; in_parts > 0 && !preface.empty(); preface.remove_prefix(std::min<size_t>(preface.size(), 5))) {
+      put(preface.substr(0, 5));
+      ::usleep(static_cast<useconds_t>(in_parts) * 1000);
+    }
+    put(std::string(preface) + frame(kSettings, 0, 0, setting(4, window)));
   }
   ~Client() { close(); }
   Client(const Client &) = delete;

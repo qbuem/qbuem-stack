@@ -103,6 +103,22 @@ struct Loop {
 
 } // namespace
 
+TEST(ConnectionPool, EverythingGoesToTheConnection) {
+  Server s;
+  ConnectionPool pool(factory(s), {.min_size = 0, .max_size = 1});
+  Loop loop;
+  loop.run([&]() -> Task<void> {
+    auto c = co_await PooledConnection::acquire(pool);
+    EXPECT_TRUE(c && c->valid());
+    if (!c) co_return;
+    // What Fake says to all three, and not what one says that has ended.
+    EXPECT_EQ((co_await (*c)->prepare("x")).error(), std::errc::not_supported);
+    EXPECT_EQ((co_await (*c)->query("x", {})).error(), std::errc::not_supported);
+    EXPECT_EQ((co_await (*c)->begin(IsolationLevel::Serializable)).error(), std::errc::not_supported);
+    EXPECT_EQ(&std::as_const(*c).get(), &c->get());
+  });
+}
+
 TEST(ConnectionPool, WaitersAreServedInOrder) {
   Server s;
   ConnectionPool pool(factory(s), {.min_size = 0, .max_size = 1});

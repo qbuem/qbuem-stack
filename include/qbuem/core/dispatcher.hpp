@@ -182,8 +182,9 @@ public:
   /**
    * @brief Run a coroutine Task as fire-and-forget on a round-robin worker.
    *
-   * Calls `task.detach()` then passes the coroutine handle to a worker thread
-   * via `post()`. The frame self-destructs when the coroutine completes.
+   * The coroutine begins on a worker thread, through `post()`, and destroys itself when it ends. Beyond
+   * its own frame nothing is allocated. What it throws goes to the handler of
+   * `set_unhandled_exception_handler()`; without one the program ends.
    *
    * @warning To wake another Reactor thread from within a coroutine, do NOT
    *          call `handle.resume()` directly. Always delegate via the target
@@ -191,19 +192,14 @@ public:
    *
    * @param task Task<void> to run as fire-and-forget. Ownership is transferred.
    */
-  void spawn(Task<void> task);
+  void spawn(Task<void> task) { spawn_on(next_worker(), std::move(task)); }
 
   /**
    * @brief Task<Result<void>> overload — ignores the result and runs fire-and-forget.
    *
-   * Converts Task<Result<void>> to Task<void> and spawns it.
    * Errors inside the coroutine are silently discarded (handle them explicitly if logging is needed).
    */
-  void spawn(Task<Result<void>> task) {
-    spawn([](Task<Result<void>> t) -> Task<void> {
-        co_await std::move(t);
-    }(std::move(task)));
-  }
+  void spawn(Task<Result<void>> task) { spawn_on(next_worker(), std::move(task)); }
 
   /**
    * @brief Run a coroutine Task as fire-and-forget on a specific worker.
@@ -212,12 +208,13 @@ public:
    * @param task        Task<void> to run as fire-and-forget.
    */
   void spawn_on(size_t reactor_idx, Task<void> task);
+  void spawn_on(size_t reactor_idx, Task<Result<void>> task); ///< @overload Ignores the result.
 
   /**
    * @brief Number of spawned coroutines that have not yet completed.
    *
-   * Every `spawn()` / `spawn_on()` increments this; the count drops back as
-   * each coroutine runs to completion. Useful for observability and for
+   * Every `spawn()` / `spawn_on()` increments this; the count drops back when
+   * a coroutine has ended, also with an exception, and its memory is free. Useful for observability and for
    * implementing graceful shutdown (see `drain()`).
    */
   [[nodiscard]] size_t in_flight() const noexcept {
@@ -245,6 +242,13 @@ public:
   size_t drain(std::chrono::milliseconds timeout = std::chrono::seconds{5});
 
 private:
+  size_t next_worker() noexcept {
+    const size_t n = next_post_idx_.fetch_add(1, std::memory_order_relaxed);
+    return reactors_.empty() ? 0 : n % reactors_.size();
+  }
+  template <typename T>
+  void spawn_at(size_t reactor_idx, Task<T> task);
+
   /** @brief Set by `stop()`, also before `run()`, which then returns at once. */
   std::atomic<bool> stopped_{false};
 

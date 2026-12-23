@@ -100,7 +100,8 @@ inline void end_span(tracing::Span &span, const Response &res) {
   span.set_attribute("http.response.status_code", {text.data(), end});
   if (res.status_code() >= 500) span.set_status(tracing::SpanStatus::Error);
 }
-inline Task<bool> end_later(tracing::Span span, Step<void> rest, const Response &res) {
+inline Task<bool> end_later(tracing::Span begun, Step<void> rest, const Response &res) {
+  tracing::Span span = std::move(begun); // ends with co_return, a parameter only with the coroutine
   try {
     co_await rest;
   } catch (...) {

@@ -226,6 +226,7 @@ OpenSSL on the same machine is faster or equal: 8.4 GB/s for AES-128-GCM, 1.8 fo
 | `with_timeout()` around a task that does not wait | 11 ns | 15 ns |
 | `with_timeout()` around one that does | 80 ns | 58 ns |
 | `with_stop()` around one that waits | 24 ns | 48 ns |
+| `Dispatcher::spawn()` on its own thread, and run it | 55 ns | 31 ns |
 | `LifecycleTracer`: a span, sent and taken out | 130–210 ns | 139 ns |
 | `ConfigManager::get<int>()` | 26 ns | 10 ns |
 | A tracing span without exporter | | 35 ns |

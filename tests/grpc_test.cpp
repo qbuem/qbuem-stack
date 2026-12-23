@@ -67,6 +67,12 @@ protected:
           call.add_metadata("x-seen", call.metadata("x-sent"));
           return Number{n.value * 2};
         })
+        .unary<Number, Number>("Left", [](const Number &, grpc::Call &call) -> Outcome<Number> { // ms, and what was sent
+          const auto until = call.deadline();
+          if (!until) return Number{-1};
+          EXPECT_EQ(call.request().header("te"), "trailers");
+          return Number{static_cast<int>(std::chrono::ceil<std::chrono::seconds>(*until - std::chrono::steady_clock::now()).count())};
+        })
         .server_stream<Number, Number>("First", [](const Number &n, grpc::Writer<Number> &out) -> Step<Status> {
           if (n.value == 0) return Status(Code::NotFound);
           return [](Number first, grpc::Writer<Number> &to) -> Task<Status> {
@@ -255,4 +261,26 @@ TEST_P(Grpc, Deadline) {
   EXPECT_EQ(T::parse_timeout("99999999n"), 99999999ns);
   EXPECT_GT(T::parse_timeout("99999999H"), 24h * 365);
   for (const char *bad : {"", "5", "m", "123456789m", "-1m", "1x", "1 m"}) EXPECT_FALSE(T::parse_timeout(bad)) << bad;
+}
+
+TEST_P(Grpc, WhatAMethodKnowsOfItsCall) {
+  EXPECT_EQ(call("Left", message("1")), "0 |" + message("-1"));
+  EXPECT_EQ(call("Left", message("1"), {{"grpc-timeout", "50S"}}), "0 |" + message("50"));
+}
+
+TEST_P(Grpc, OnlyWithHttp2) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(app.port());
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+  constexpr std::string_view ask = "POST /test.Maths/Double HTTP/1.1\r\nHost: x\r\nContent-Type: application/grpc\r\n"
+                                   "Content-Length: 0\r\nConnection: close\r\n\r\n";
+  ASSERT_EQ(::send(fd, ask.data(), ask.size(), 0), static_cast<ssize_t>(ask.size()));
+  std::string got;
+  std::array<char, 512> part{};
+  for (ssize_t n = 0; (n = ::read(fd, part.data(), part.size())) > 0;) got.append(part.data(), static_cast<size_t>(n));
+  ::close(fd);
+  EXPECT_TRUE(got.starts_with("HTTP/1.1 505 ")) << got;
 }

@@ -120,9 +120,6 @@ public:
   /// The handler of the path, or nullptr. `params` is only meaningful with a handler.
   [[nodiscard]] const HandlerVariant *find(std::string_view path, RouteParams &params) const noexcept;
 
-  HandlerVariant search(std::string_view path,
-                        std::unordered_map<std::string, std::string> &params) const;
-
 private:
   struct Node {
     std::string text;                             // literal text from the parent to here

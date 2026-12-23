@@ -85,6 +85,34 @@ TEST(ActionLifetime, BatchDestroyWhileRunning) {
     SUCCEED();
 }
 
+TEST(ActionLifetime, ABatchThatFailsIsReportedAndTheNextOneRuns) {
+    RunGuard guard;
+    std::atomic<int> failed{0};
+    std::error_code error;
+    BatchAction<int, int> action(
+        [](std::vector<int> v, ActionEnv) -> Task<Result<std::vector<int>>> {
+            if (v[0] == 1) throw std::system_error(std::make_error_code(std::errc::io_error));
+            co_return v;
+        },
+        {.max_batch_size = 1, .max_wait_ms = 5, .workers = 1, .channel_cap = 64,
+         .on_error = [&](std::error_code e, const Context &) {
+             error = e;
+             ++failed;
+         }});
+    action.start(guard.dispatcher);
+    EXPECT_TRUE(action.try_push(1));
+    EXPECT_TRUE(action.try_push(2));
+    const auto out = action.output();
+    std::optional<ContextualItem<int>> item;
+    for (int i = 0; i < 5000 && !(item = out->try_recv()); ++i) std::this_thread::sleep_for(1ms);
+    ASSERT_TRUE(item);
+    EXPECT_EQ(item->value, 2);
+    EXPECT_EQ(failed, 1);
+    EXPECT_EQ(error, std::errc::io_error);
+    guard.run_and_wait([&]() -> Task<void> { co_await action.drain(); });
+    guard.shutdown();
+}
+
 // ─── DebounceAction ──────────────────────────────────────────────────────────
 TEST(ActionLifetime, DebounceDestroyWhileRunning) {
     RunGuard guard;

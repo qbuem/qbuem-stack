@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/checkpoint.hpp>
@@ -284,6 +285,22 @@ TEST(SagaOrchestratorTest, AllStepsSucceed) {
         auto r = co_await saga.run(5);
         EXPECT_TRUE(r.has_value());
         EXPECT_EQ(*r, 11);  // (5 * 2) + 1 = 11
+    });
+}
+
+// With nothing to undo the caller gets what the first step has thrown, also if the step does not wait.
+TEST(SagaOrchestratorTest, TheFirstStepThrows) {
+    RunGuard rg;
+    rg.run_and_wait([]() -> Task<void> {
+        for (const bool waits : {false, true}) {
+            SagaOrchestrator<int> saga;
+            const auto undo = [](int) -> Task<void> { ADD_FAILURE(); co_return; };
+            if (waits) saga.add_step({.name = "1", .execute = [](int) -> Task<Result<int>> { co_await qbuem::sleep(1); throw std::runtime_error("no"); co_return 1; }, .compensate = undo});
+            else saga.add_step({.name = "1", .execute = [](int) -> int { throw std::runtime_error("no"); }, .compensate = undo});
+            std::string what;
+            try { (void)co_await saga.run(1); } catch (const std::runtime_error& e) { what = e.what(); }
+            EXPECT_EQ(what, "no") << waits;
+        }
     });
 }
 

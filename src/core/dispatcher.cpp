@@ -13,17 +13,6 @@
 
 namespace qbuem {
 
-namespace {
-// Wrap a spawned task so the in-flight counter drops when it completes. NO
-// captures: the task is owned by the coroutine frame as a parameter, so this is
-// not the use-after-scope-prone capturing-IIFE pattern (and passes
-// tool/check_coro_spawn.sh, which only flags `[capture]` spawn lambdas).
-Task<void> tracked_spawn(Task<void> task, std::atomic<size_t> *counter) {
-  co_await std::move(task);
-  counter->fetch_sub(1, std::memory_order_acq_rel);
-}
-} // namespace
-
 std::unique_ptr<Reactor> make_reactor([[maybe_unused]] ReactorKind kind) {
 #ifdef QBUEM_HAS_IOURING
   if (kind == ReactorKind::IoUring) {
@@ -113,26 +102,23 @@ void Dispatcher::post_to(size_t reactor_idx, PostCallback fn) {
     reactors_[reactor_idx]->post(std::move(fn));
 }
 
-void Dispatcher::spawn(Task<void> task) {
-  if (reactors_.empty())
-    return;
-  in_flight_.fetch_add(1, std::memory_order_relaxed);
-  Task<void> wrapped = tracked_spawn(std::move(task), &in_flight_);
-  auto h = wrapped.handle;
-  wrapped.detach();
-  size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
-               reactors_.size();
-  reactors_[idx]->post([h]() mutable { h.resume(); });
+void Dispatcher::spawn_on(size_t reactor_idx, Task<void> task) {
+  spawn_at(reactor_idx, std::move(task));
+}
+void Dispatcher::spawn_on(size_t reactor_idx, Task<Result<void>> task) {
+  spawn_at(reactor_idx, std::move(task));
 }
 
-void Dispatcher::spawn_on(size_t reactor_idx, Task<void> task) {
-  if (reactor_idx >= reactors_.size())
-    return;
+template <typename T>
+void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
+  if (reactor_idx >= reactors_.size() || !task.handle) return;
+  std::coroutine_handle<> h = task.release_counted(in_flight_);
+  if (!h) { // it is under way: only a coroutine can wait for its end
+    Task<void> rest = [](Task<T> t) -> Task<void> { (void)co_await std::move(t); }(std::move(task));
+    h = rest.release_counted(in_flight_);
+  }
   in_flight_.fetch_add(1, std::memory_order_relaxed);
-  Task<void> wrapped = tracked_spawn(std::move(task), &in_flight_);
-  auto h = wrapped.handle;
-  wrapped.detach();
-  reactors_[reactor_idx]->post([h]() mutable { h.resume(); });
+  reactors_[reactor_idx]->post([h] { h.resume(); });
 }
 
 size_t Dispatcher::drain(std::chrono::milliseconds timeout) {

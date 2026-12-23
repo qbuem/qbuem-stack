@@ -230,6 +230,8 @@ TEST_P(Tls, MuchInBothDirectionsAtOnce) {
       EXPECT_TRUE(co_await writing);
       EXPECT_TRUE(got == sent);
       EXPECT_TRUE((*t)->is_quiet());
+      EXPECT_TRUE((*t)->version().starts_with("TLSv1.")) << (*t)->version();
+      EXPECT_EQ((*t)->negotiated_protocol(), ""); // this server does not know of any
       EXPECT_TRUE(co_await (*t)->close());
       EXPECT_FALSE((*t)->is_quiet());
       std::byte b{};

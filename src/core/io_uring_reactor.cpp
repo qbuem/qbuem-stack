@@ -1,5 +1,6 @@
 #include <qbuem/core/io_uring_reactor.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -47,6 +48,7 @@ struct IOUringReactor::Impl {
     EventCallback done;
     BufferCallback received;
     uint16_t group = 0;
+    uint32_t ring_number = 0; // a group may be registered again
   };
   struct Completion {
     uint32_t index;
@@ -57,7 +59,14 @@ struct IOUringReactor::Impl {
     io_uring_buf_ring *ring = nullptr;
     size_t size = 0;
     size_t count = 0;
+    uint32_t number = 0;
     std::unique_ptr<std::byte[]> memory; // NOLINT(modernize-avoid-c-arrays)
+    std::vector<bool> lent; // to callbacks, until they give them back
+
+    void add(uint16_t id, int place) noexcept {
+      io_uring_buf_ring_add(ring, memory.get() + id * size, static_cast<unsigned>(size), id,
+                            io_uring_buf_ring_mask(static_cast<uint32_t>(count)), place);
+    }
   };
 
   io_uring ring{};
@@ -69,7 +78,10 @@ struct IOUringReactor::Impl {
   bool wake_armed = false;
   std::vector<Poll> polls; // asked for since the last wait
   detail::Slab<Transfer> transfers;
+  std::vector<Completion> finished; // their callbacks have not run yet
+  size_t next_finished = 0;
   std::unordered_map<uint16_t, BufferRing> buffers;
+  uint32_t last_ring_number = 0;
   std::vector<iovec> fixed_buffers;
 
   io_uring_sqe *sqe() noexcept {
@@ -131,13 +143,24 @@ struct IOUringReactor::Impl {
       t.done(c.result);
     } else if (t.received) {
       const auto it = buffers.find(t.group);
-      if (c.result < 0 || (c.flags & IORING_CQE_F_BUFFER) == 0 || it == buffers.end()) {
+      const auto id = static_cast<uint16_t>(c.flags >> IORING_CQE_BUFFER_SHIFT);
+      if ((c.flags & IORING_CQE_F_BUFFER) == 0) {
+        t.received(c.result, 0, nullptr);
+      } else if (it == buffers.end() || it->second.number != t.ring_number) {
+        t.received(-ECANCELED, 0, nullptr); // unregistered in the meantime, and the bytes with it
+      } else if (c.result <= 0) {
+        give_back(it->second, id);
         t.received(c.result, 0, nullptr);
       } else {
-        const auto id = static_cast<uint16_t>(c.flags >> IORING_CQE_BUFFER_SHIFT);
+        it->second.lent[id] = true;
         t.received(c.result, id, it->second.memory.get() + id * it->second.size);
       }
     }
+  }
+
+  static void give_back(BufferRing &b, uint16_t id) noexcept {
+    b.add(id, 0);
+    io_uring_buf_ring_advance(b.ring, 1);
   }
 
   void release(uint16_t group, BufferRing &b) noexcept {
@@ -172,11 +195,10 @@ struct IOUringReactor::Impl {
     int rc = 0;
     b.ring = io_uring_setup_buf_ring(&ring, static_cast<unsigned>(b.count), group, 0, &rc);
     if (b.ring == nullptr) return -rc;
-    const int mask = io_uring_buf_ring_mask(static_cast<uint32_t>(b.count));
+    int n = 0;
     for (size_t i = 0; i < b.count; ++i)
-      io_uring_buf_ring_add(b.ring, b.memory.get() + i * b.size, static_cast<unsigned>(b.size),
-                            static_cast<uint16_t>(i), mask, static_cast<int>(i));
-    io_uring_buf_ring_advance(b.ring, static_cast<int>(b.count));
+      if (!b.lent[i]) b.add(static_cast<uint16_t>(i), n++);
+    io_uring_buf_ring_advance(b.ring, n);
     return 0;
   }
 
@@ -232,12 +254,13 @@ int IOUringReactor::wait(int64_t timeout_ns) {
       arm_all_again();
       // Reads and writes that were under way went with the old ring.
       for (uint32_t i = 0; i < impl_->transfers.capacity(); ++i)
-        if (impl_->transfers.used(i)) impl_->finish({.index = i, .result = -ECANCELED, .flags = 0});
+        if (impl_->transfers.used(i) && std::ranges::find(impl_->finished, i, &Impl::Completion::index) == impl_->finished.end())
+          impl_->finished.push_back({.index = i, .result = -ECANCELED, .flags = 0});
     }
     impl_->owner = self;
   }
   if (const int e = impl_->enable(); e != 0) return e;
-  if (!impl_->flush_polls()) timeout_ns = 0;
+  if (!impl_->flush_polls() || !impl_->finished.empty()) timeout_ns = 0;
 
   io_uring_cqe *cqe = nullptr;
   int rc = 0;
@@ -250,8 +273,6 @@ int IOUringReactor::wait(int64_t timeout_ns) {
   // EBUSY and EAGAIN: completions must be taken first, which happens now.
   if (rc < 0 && rc != -ETIME && rc != -EINTR && rc != -EBUSY && rc != -EAGAIN) return -rc;
 
-  std::array<Impl::Completion, kMaxEvents> finished; // NOLINT(cppcoreguidelines-pro-type-member-init)
-  size_t finished_count = 0;
   unsigned head = 0;
   unsigned seen = 0;
   io_uring_for_each_cqe(ring, head, cqe) {
@@ -264,7 +285,7 @@ int IOUringReactor::wait(int64_t timeout_ns) {
     if (tag == kWake) {
       impl_->wake_armed = more;
     } else if (generation == kOther) {
-      finished[finished_count++] = {.index = low, .result = cqe->res, .flags = cqe->flags};
+      impl_->finished.push_back({.index = low, .result = cqe->res, .flags = cqe->flags});
     } else if ((low & kRemoveBit) != 0) {
       // Something happened to the fd at that moment, and the poll has stayed. It would for ever,
       // and with it the file, also after close().
@@ -278,8 +299,20 @@ int IOUringReactor::wait(int64_t timeout_ns) {
     }
   }
   io_uring_cq_advance(ring, seen);
-  for (size_t i = 0; i < finished_count; ++i) impl_->finish(finished[i]);
+  has_finished_ = !impl_->finished.empty();
   return rc == -EINTR && seen == 0 ? EINTR : 0;
+}
+
+int IOUringReactor::run_finished() {
+  int n = 0;
+  while (impl_->next_finished < impl_->finished.size()) { // one may throw: the others come in the next round
+    ++n;
+    impl_->finish(impl_->finished[impl_->next_finished++]);
+  }
+  impl_->finished.clear();
+  impl_->next_finished = 0;
+  has_finished_ = false;
+  return n;
 }
 
 void IOUringReactor::wake() noexcept {
@@ -327,10 +360,12 @@ Result<void> IOUringReactor::write_fixed(int fd, int buf_idx, std::span<const st
 
 Result<void> IOUringReactor::register_buf_ring(uint16_t bgid, size_t buf_size, size_t buf_count) {
   if (impl_->buffers.contains(bgid)) return failure(EEXIST);
-  if (buf_size == 0 || !std::has_single_bit(buf_count) || buf_count > 32768) return failure(EINVAL);
+  if (buf_size == 0 || buf_size > std::numeric_limits<uint32_t>::max() || !std::has_single_bit(buf_count) || buf_count > 32768) return failure(EINVAL);
   Impl::BufferRing b;
   b.size = buf_size;
   b.count = buf_count;
+  b.number = ++impl_->last_ring_number;
+  b.lent.resize(buf_count);
   b.memory = std::make_unique_for_overwrite<std::byte[]>(buf_size * buf_count); // NOLINT(modernize-avoid-c-arrays)
   if (const int e = impl_->provide(bgid, b); e != 0) return failure(e);
   impl_->buffers.emplace(bgid, std::move(b));
@@ -351,6 +386,7 @@ Result<void> IOUringReactor::recv_buffered(int fd, uint16_t bgid, BufferCallback
   if (e == nullptr) return failure(EAGAIN);
   impl_->transfers[i].received = std::move(callback);
   impl_->transfers[i].group = bgid;
+  impl_->transfers[i].ring_number = it->second.number;
   io_uring_prep_recv(e, fd, nullptr, it->second.size, 0);
   e->flags |= IOSQE_BUFFER_SELECT;
   e->buf_group = bgid;
@@ -362,9 +398,9 @@ void IOUringReactor::return_buf_to_ring(uint16_t bgid, uint16_t buf_id) noexcept
   const auto it = impl_->buffers.find(bgid);
   if (it == impl_->buffers.end() || buf_id >= it->second.count) return;
   Impl::BufferRing &b = it->second;
-  io_uring_buf_ring_add(b.ring, b.memory.get() + buf_id * b.size, static_cast<unsigned>(b.size), buf_id,
-                        io_uring_buf_ring_mask(static_cast<uint32_t>(b.count)), 0);
-  io_uring_buf_ring_advance(b.ring, 1);
+  if (!b.lent[buf_id]) return; // twice: the kernel would write into it for two
+  b.lent[buf_id] = false;
+  Impl::give_back(b, buf_id);
 }
 
 } // namespace qbuem

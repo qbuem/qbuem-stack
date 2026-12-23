@@ -507,6 +507,7 @@ Result<int> ReactorBase::poll(int timeout_ms) {
       }
     }
     n += dispatch_events();
+    if (has_finished_) n += run_finished();
     // What these post in turn comes next, without asking the kernel in between, but not for ever.
     for (int round = 0; round < 16; ++round) {
       const int ran = run_posted();

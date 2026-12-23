@@ -339,6 +339,41 @@ TEST(TraceMiddleware, WhoDecides) {
   EXPECT_EQ(spans({.sampler = std::make_shared<AlwaysSampler>()}, off), 1U);
 }
 
+TEST(TraceMiddleware, AHandlerThatWaits) {
+  auto got = std::make_shared<Collected>();
+  Tracer tracer(got);
+  const AsyncMiddleware m = http::make_trace_middleware({.tracer = &tracer});
+  for (const bool fails : {false, true}) {
+    Request req;
+    Response res;
+    const std::string raw = "GET /a HTTP/1.1\r\n\r\n";
+    HttpParser().parse(raw, req);
+    std::coroutine_handle<> waiting;
+    struct Wait {
+      std::coroutine_handle<> *h;
+      bool await_ready() const { return false; }
+      void await_suspend(std::coroutine_handle<> c) const { *h = c; }
+      void await_resume() const {}
+    };
+    Step<bool> step = m(req, res, [&]() -> Task<void> {
+      return [](std::coroutine_handle<> *h, bool broken, Response &r) -> Task<void> { // the function is gone by then
+        co_await Wait{h};
+        if (broken) throw std::runtime_error("x");
+        r.status(500);
+      }(&waiting, fails, res);
+    });
+    EXPECT_FALSE(step.start());
+    EXPECT_EQ(got->spans.size(), fails ? 1U : 0U);
+    waiting.resume();
+    ASSERT_TRUE(step.await_ready());
+    if (fails) EXPECT_THROW((void)step.await_resume(), std::runtime_error);
+    else EXPECT_TRUE(step.await_resume());
+    ASSERT_EQ(got->spans.size(), fails ? 2U : 1U);
+    EXPECT_EQ(got->spans.back().status, SpanStatus::Error);
+    EXPECT_EQ(got->spans.back().error_message, fails ? "exception" : "");
+  }
+}
+
 TEST(TraceMiddleware, ZipkinHeaders) {
   auto got = std::make_shared<Collected>();
   Tracer tracer(got);

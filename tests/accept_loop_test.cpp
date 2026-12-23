@@ -229,6 +229,28 @@ TEST_P(AcceptLoopTest, ClientsThatVanish) {
   EXPECT_EQ(loop->connection_count(), 0U);
 }
 
+TEST_P(AcceptLoopTest, MoreThanAreAllowed) {
+  start();
+  std::vector<int> all;
+  for (int i = 0; i < 64; ++i) {
+    all.push_back(dial());
+    EXPECT_EQ(get(all.back(), 7), "hello\r\n");
+  }
+  for (int i = 0; i < 3; ++i) {
+    const int fd = dial();
+    EXPECT_EQ(get(fd), "") << "closed at once";
+    ::close(fd);
+  }
+  EXPECT_EQ(loop->connection_count(), 64U);
+  ::close(all.back());
+  EXPECT_TRUE(wait_disconnected(1));
+  for (int i = 0; i < 3000 && loop->connection_count() != 63; ++i) std::this_thread::sleep_for(1ms);
+  all.back() = dial(); // there is room again
+  EXPECT_EQ(get(all.back(), 7), "hello\r\n");
+  for (const int fd : all) ::close(fd);
+  EXPECT_TRUE(wait_disconnected(65));
+}
+
 INSTANTIATE_TEST_SUITE_P(Threads, AcceptLoopTest, ::testing::Values(size_t{1}, size_t{4}));
 
 // ─── Task ───────────────────────────────────────────────────────────────────

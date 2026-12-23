@@ -11,6 +11,9 @@
 #include <qbuem/shm/shm_bus.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 
+#include <fcntl.h>
+#include <future>
+#include <sys/resource.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -281,6 +284,64 @@ TEST_P(SHMWaiting, WakesQuickly) {
   RecordProperty("median_us", std::to_string(us[25]));
   EXPECT_GE(us[0], 0);
   EXPECT_LT(us[25], 900.0); // not found by looking every millisecond or second
+}
+
+// Somebody takes the byte that is to wake a receiver, and dies: the message is found nevertheless.
+TEST_P(SHMWaiting, AWakeUpThatIsStolen) {
+  const Name name;
+  auto c = made(name, 4);
+  auto peer = opened(name);
+  const int thief = ::open(shm::detail::fifo_path(std::string(name), 'r').c_str(), O_RDWR | O_NONBLOCK);
+  ASSERT_GE(thief, 0);
+  std::atomic<bool> stop{false};
+  std::thread stealing([&] {
+    char b = 0;
+    while (!stop) (void)!::read(thief, &b, 1);
+  });
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  Loop loop(1, kind);
+  loop.d.spawn(receive_all(*c, sum, bad, done));
+  for (uint64_t i = 1; i <= 2; ++i) {
+    std::this_thread::sleep_for(20ms); // it sleeps
+    ASSERT_TRUE(peer->try_send(Msg::make(0, i)));
+    EXPECT_TRUE(eventually([&] { return sum == i * (i + 1) / 2; }, 5s)) << i;
+  }
+  stop = true;
+  stealing.join();
+  ::close(thief);
+  c->close();
+  EXPECT_TRUE(eventually([&] { return done == 1; }));
+  EXPECT_EQ(bad, 0);
+}
+
+// Without a descriptor to wait with it looks every millisecond.
+TEST_P(SHMWaiting, WithoutDescriptors) {
+  const Name name;
+  auto c = made(name, 4);
+  auto peer = opened(name);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  Loop loop(1, kind);
+  std::promise<void> runs;
+  loop.d.post([&] { runs.set_value(); });
+  runs.get_future().wait();
+  rlimit before{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+  const int next = ::dup(0); // the lowest that is free
+  ::close(next);
+  const rlimit tight{static_cast<rlim_t>(next), before.rlim_max};
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &tight), 0);
+  loop.d.spawn(receive_all(*c, sum, bad, done));
+  std::this_thread::sleep_for(20ms);
+  EXPECT_TRUE(peer->try_send(Msg::make(0, 7)));
+  EXPECT_TRUE(eventually([&] { return sum == 7; }, 500ms));
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+  c->close();
+  EXPECT_TRUE(eventually([&] { return done == 1; }));
+  EXPECT_EQ(bad, 0);
 }
 
 TEST_P(SHMWaiting, ManySendersAndReceivers) {

@@ -1,5 +1,7 @@
 #include <qbuem/pipeline/pipeline.hpp>
 #include <gtest/gtest.h>
+#include <mutex>
+#include <system_error>
 
 #include <atomic>
 #include <chrono>
@@ -378,4 +380,63 @@ TEST(StaticPipelineIntegration, ContextPropagationThroughStages) {
   EXPECT_EQ(captured_value.load(),
             static_cast<int>(kReqId.size()))
       << "value propagated via Context differs from expected";
+}
+
+// ─── Sources and sinks that fail ─────────────────────────────────────────────
+
+namespace {
+struct Three { // and then it breaks
+  int at = 0;
+  Result<void> init() { return {}; }
+  Step<std::optional<const int *>> next() {
+    if (++at > 3) throw std::system_error(std::make_error_code(std::errc::io_error));
+    return std::optional<const int *>(&at);
+  }
+};
+struct NoTwo {
+  std::atomic<int> *sum;
+  Result<void> init() { return {}; }
+  Step<Result<void>> sink(const int &n) {
+    if (n == 2) throw 1;
+    *sum += n;
+    return Result<void>{};
+  }
+  Task<Result<void>> finish() {
+    throw std::bad_alloc();
+    co_return Result<void>{};
+  }
+};
+} // namespace
+
+TEST(StaticPipelineIntegration, WhatEndsThrowIsReported) {
+  std::mutex mutex;
+  std::vector<std::error_code> of_source;
+  std::vector<std::error_code> of_sink;
+  std::atomic<int> sum{0};
+  Dispatcher d(1);
+  auto p = PipelineBuilder<int, int>{}
+               .with_source(Three{}, 16, [&](std::error_code e, const Context &) {
+                 const std::scoped_lock lock(mutex);
+                 of_source.push_back(e);
+               })
+               .add<int>([](int n) { return n; })
+               .with_sink(NoTwo{&sum}, [&](std::error_code e, const Context &) {
+                 const std::scoped_lock lock(mutex);
+                 of_sink.push_back(e);
+               })
+               .build();
+  ASSERT_TRUE(p.start(d));
+  std::jthread t([&] { d.run(); });
+  const auto count = [&] {
+    const std::scoped_lock lock(mutex);
+    return of_sink.size();
+  };
+  for (int i = 0; i < 5000 && count() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_EQ(d.drain(std::chrono::seconds(5)), 0U);
+  d.stop();
+  t.join();
+  EXPECT_EQ(sum, 1 + 3);
+  EXPECT_EQ(of_source, std::vector<std::error_code>{std::make_error_code(std::errc::io_error)});
+  EXPECT_EQ(of_sink, (std::vector<std::error_code>{std::make_error_code(std::errc::state_not_recoverable),
+                                                   std::make_error_code(std::errc::not_enough_memory)}));
 }

@@ -1,12 +1,15 @@
 /**
  * @file bench/bench_more.cpp
- * @brief `bench_more [uring] [busy]`: giving up, transports, fixed ticks, spans in shared memory, settings.
+ * @brief `bench_more [uring] [busy]`: giving up, spawning, transports, fixed ticks, spans in shared memory, settings.
  */
 #include "bench_loop.hpp"
 
 #include <qbuem/config/config_manager.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/tick_loop.hpp>
+#ifdef QBUEM_HAS_IOURING
+#include <qbuem/core/io_uring_reactor.hpp>
+#endif
 #include <qbuem/io/iovec.hpp>
 #include <qbuem/io/scattered_span.hpp>
 #include <qbuem/net/tcp_stream.hpp>
@@ -69,6 +72,24 @@ void giving_up() {
     co_await each_later("  with_stop()", [&]() -> Task<void> { (void)co_await with_stop(soon(), token); });
     co_await each_later("  both", [&]() -> Task<void> { (void)co_await with_timeout(with_stop(soon(), token), 1s); });
   }(stop.get_token()));
+}
+
+void spawning() {
+  bench::section("Dispatcher::spawn(): a coroutine that nobody awaits, from the thread it runs on");
+  Loop loop(1, g_busy);
+  run_on(loop.dispatcher, [](Dispatcher &d) -> Task<void> {
+    static uint64_t ended = 0;
+    co_await each_later("spawn() 100, and go on when they have run, per 100", [&]() -> Task<void> {
+      ended = 0;
+      for (int i = 0; i < 100; ++i) d.spawn([]() -> Task<void> { ++ended; co_return; }());
+      while (ended < 100) co_await NextRound{};
+    }, 5'000);
+    co_await each_later("  of coroutines with a Result, per 100", [&]() -> Task<void> {
+      ended = 0;
+      for (int i = 0; i < 100; ++i) d.spawn([]() -> Task<Result<void>> { ++ended; co_return Result<void>{}; }());
+      while (ended < 100) co_await NextRound{};
+    }, 5'000);
+  }(loop.dispatcher));
 }
 
 template <typename S>
@@ -191,6 +212,67 @@ void spans() {
   each("get<std::string_view>()", [&] { bench::do_not_optimize(c.get<std::string_view>("server.name")); });
 }
 
+#ifdef QBUEM_HAS_IOURING
+/// One thread: a message of 64 bytes through a pair of sockets, or a part of a file that is in memory.
+void transfers() {
+  bench::section("IOUringReactor: with buffers the kernel knows, and as usual");
+  IOUringReactor r;
+  Reactor::set_current(&r);
+  std::array<int, 2> s{};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, s.data()) != 0) return;
+  std::vector<std::byte> memory(1 << 16);
+  const std::array<iovec, 1> known{{{memory.data(), memory.size()}}};
+  if (!r.register_buf_ring(1, 64, 64) || !r.register_fixed_buffers(known)) return std::println("  not possible here");
+  const std::array<char, 64> message{};
+  bool done = false;
+  const auto until_done = [&] {
+    while (!done) (void)r.poll(-1);
+    done = false;
+  };
+  const auto send = [&] { (void)!::send(s[1], message.data(), message.size(), 0); };
+  const auto usual = [&](bool sent_before) {
+    if (sent_before) send();
+    auto t = [](int fd, bool &end) -> Task<void> {
+      std::array<char, 64> b; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      (void)co_await AsyncRead{fd, b.data(), b.size()};
+      end = true;
+    }(s[0], done);
+    (void)t.resume();
+    if (!sent_before) (void)r.poll(0), send();
+    until_done();
+  };
+  const auto buffered = [&](bool sent_before) {
+    if (sent_before) send();
+    (void)r.recv_buffered(s[0], 1, [&](int, uint16_t id, void *) {
+      r.return_buf_to_ring(1, id);
+      done = true;
+    });
+    if (!sent_before) (void)r.poll(0), send();
+    until_done();
+  };
+  each("a message that is there, AsyncRead", [&] { usual(true); }, 100'000);
+  each("  recv_buffered()", [&] { buffered(true); }, 100'000);
+  each("a message that comes later, AsyncRead", [&] { usual(false); }, 100'000);
+  each("  recv_buffered()", [&] { buffered(false); }, 100'000);
+
+  std::array<char, 24> path{"/tmp/qbuem_bench_XXXXXX"};
+  const int file = ::mkstemp(path.data());
+  ::unlink(path.data());
+  (void)!::write(file, memory.data(), memory.size());
+  for (const size_t n : {size_t{4096}, memory.size()}) {
+    each(n == 4096 ? "4 KiB of a file, pread()" : "64 KiB of a file, pread()",
+         [&] { bench::do_not_optimize(::pread(file, memory.data(), n, 0)); }, 30'000);
+    each("  read_fixed()", [&] {
+      (void)r.read_fixed(file, 0, std::span(memory).first(n), 0, [&](int) { done = true; });
+      until_done();
+    }, 30'000);
+  }
+  ::close(file);
+  for (const int fd : s) ::close(fd);
+  Reactor::set_current(nullptr);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -198,7 +280,11 @@ int main(int argc, char **argv) {
   if (has("uring")) g_kind = ReactorKind::IoUring;
   if (has("busy")) g_busy = std::chrono::milliseconds(1);
   giving_up();
+  spawning();
   transports();
   ticks();
   spans();
+#ifdef QBUEM_HAS_IOURING
+  if (has("uring")) transfers();
+#endif
 }

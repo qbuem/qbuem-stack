@@ -133,6 +133,18 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - Fixed: the server crashed if an HTTP/2 client took a request back while its handler called `flush()` in another
   thread. `ParsedUrl` accepted an IPv6 address with a zero byte and anything after it.
 
+- `Dispatcher::spawn()` puts no coroutine around what it is given. One, begun by the thread it runs on: 52 → 31 ns and 2 → 1
+  allocations (macOS), 78 → 55 ns (Linux); of a `Task<Result<void>>` 74 → 32 and 104 → 55 ns, 3 → 1 allocations.
+- Fixed: `Dispatcher::in_flight()` and `drain()` counted a task for ever if it had thrown.
+- `IOUringReactor`: `poll()` returns after the callback of a transfer, `recv_buffered()` for one; without a limit it went on
+  waiting. A buffer given back twice is not handed out twice, and one that is lent stays so if another thread takes over
+  the loop. Receiving 64 bytes that are there with `recv_buffered()`: 0.57 µs, with `AsyncRead` 0.77.
+- `StackController::run()` returns the error if one of its servers cannot listen, and ends the others; it went on without
+  that one. It can be run again.
+- `SocketAddr` knows the scope of link-local addresses, `from_ipv6("fe80::1%en0")`, which cannot be reached without.
+- Rates of errors, of `PipelineMetrics` and `BackpressureMonitor`, are errors / (errors + processed), so never above 1.
+- `with_source(source, cap, on_error)` reports what `next()` of the source throws.
+
 ### Upgrading from 2.x
 
 **HTTP and server**
@@ -142,6 +154,7 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   `AsyncHandler(...)` around it still work.
 - `NextFn` returns a `Step<void>` and can be moved, but not copied. The rest of the chain begins with the call of
   `next()`; `co_await` it as before.
+- `RadixTree::search()` is gone; the router uses `find()`.
 - Middlewares also run before WebSockets are opened and for paths without a route (404, 405).
 - `compress()` is an asynchronous middleware: `app.use_async(compress(...))`.
 - Claims of a token are attributes of the request, `req.attribute("X-Auth-Sub")`, and no longer headers.

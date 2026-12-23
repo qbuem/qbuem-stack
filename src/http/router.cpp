@@ -77,15 +77,6 @@ const HandlerVariant *RadixTree::find(std::string_view path, RouteParams &params
   return found != nullptr ? &found->handler : nullptr;
 }
 
-HandlerVariant RadixTree::search(std::string_view path,
-                                 std::unordered_map<std::string, std::string> &params) const {
-  RouteParams found;
-  const HandlerVariant *handler = find(path, found);
-  if (handler == nullptr) return std::monostate{};
-  for (const auto &[name, value] : found) params[std::string(name)] = value;
-  return *handler;
-}
-
 // ─── Router ──────────────────────────────────────────────────────────────────
 
 void Router::add_route(Method method, std::string_view path, HandlerVariant handler) {

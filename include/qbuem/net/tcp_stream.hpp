@@ -109,11 +109,16 @@ public:
     const int fd = stream.fd();
     if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
     const auto *peer = reinterpret_cast<const sockaddr *>(&to);
-    int error = ::connect(fd, peer, size) == 0 ? 0 : errno;
-    // On this machine it is done by now, and asking again takes less than waiting for the reactor.
-    if (error == EINPROGRESS) error = ::connect(fd, peer, size) == 0 ? 0 : errno;
-    if (error == EALREADY || error == EINPROGRESS || error == EINTR) return wait_for(std::move(stream));
-    if (error != 0 && error != EISCONN) return std::unexpected(std::error_code(error, std::system_category()));
+    const int error = ::connect(fd, peer, size) == 0 ? 0 : errno;
+    if (error == EINPROGRESS || error == EINTR) {
+      // On this machine it is done by now, and asking takes less than waiting for the reactor.
+      // Not with connect(): macOS then says EISCONN of a connection that was refused, too.
+      sockaddr_storage other; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      socklen_t n = sizeof(other);
+      if (::getpeername(fd, reinterpret_cast<sockaddr *>(&other), &n) != 0) return wait_for(std::move(stream));
+      return Result<TcpStream>(std::move(stream));
+    }
+    if (error != 0) return std::unexpected(std::error_code(error, std::system_category()));
     return Result<TcpStream>(std::move(stream));
   }
 

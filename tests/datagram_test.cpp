@@ -292,6 +292,20 @@ TEST_P(Net, TcpListenersAndStreamsMove) {
   }());
 }
 
+// Refused at any moment, also while connect() is still at it.
+TEST_P(Net, RefusedIsNeverTakenForConnected) {
+  run([]() -> Task<void> {
+    int connected = 0;
+    for (int i = 0; i < 3000; ++i) {
+      const auto nobody = *TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0))->local_address(); // closed again
+      const auto s = co_await TcpStream::connect(nobody);
+      if (s) ++connected;
+      else EXPECT_EQ(s.error(), std::errc::connection_refused);
+    }
+    EXPECT_EQ(connected, 0);
+  }());
+}
+
 TEST_P(Net, PlainTransportEndsTheConnection) {
   run([]() -> Task<void> {
     std::array<int, 2> ends{};

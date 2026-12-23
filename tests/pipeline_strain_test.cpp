@@ -706,6 +706,26 @@ TEST(PipelineStrain, CanaryNeedsEnoughResultsToDecide) {
   EXPECT_EQ(rollout(500, 100), 1);
 }
 
+TEST(PipelineStrain, ASlowCanaryIsTakenBack) {
+  Threads t(1);
+  CanaryRouter<int> router;
+  std::atomic<bool> stop{false};
+  std::string why;
+  router.set_stable([](int) { std::this_thread::sleep_for(100us); return true; });
+  router.set_canary([](int) { std::this_thread::sleep_for(3ms); return true; });
+  std::thread pusher([&] {
+    while (!stop) router.push(0);
+  });
+  EXPECT_TRUE(t.run([&]() -> Task<void> {
+    co_await router.start_gradual_rollout({.steps = {50}, .step_duration = 10s, .min_samples = 10,
+                                           .on_rollback = [&](std::string_view reason) { why = reason; }});
+  }));
+  stop = true;
+  pusher.join();
+  EXPECT_TRUE(why.starts_with("latency_ratio exceeded")) << why;
+  EXPECT_EQ(router.canary_percent(), 0U);
+}
+
 TEST(PipelineStrain, RetryWaitsWithinLimits) {
   Threads t(1);
   int tries = 0;

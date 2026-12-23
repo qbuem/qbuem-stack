@@ -3,6 +3,9 @@
 
 #include "reactor_kinds.hpp"
 
+#include <cerrno>
+#include <dlfcn.h>
+#include <sys/socket.h>
 #include <gtest/gtest.h>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/net/rudp_socket.hpp>
@@ -257,6 +260,12 @@ TEST(RudpHeader, RoundTripAndRubbish) {
   EXPECT_EQ(g.decode(b), 0U);
 }
 
+// ── A system without room ─────────────────────────────────────────────────────
+// Linux never lets one wait for datagrams to the same machine, so this program refuses itself.
+
+int g_refuse_every = 0; // 0: never
+int g_refused = 0;
+
 // ── Sockets ──────────────────────────────────────────────────────────────────
 
 int g_echoes = 0; // that run; a coroutine that nobody owns has to end before its reactor does
@@ -390,6 +399,57 @@ TEST_P(RudpSockets, ASenderWaitsForItsReader) {
     }
     co_await sender;
     EXPECT_TRUE(sent);
+  });
+}
+
+TEST_P(RudpSockets, TheSystemHasNoRoom) {
+  run([]() -> Task<void> {
+    auto listener = listen();
+    auto client = co_await RudpSocket::connect(*listener.local_address());
+    CO_ASSERT(client);
+    auto server = co_await listener.accept();
+    CO_ASSERT(server);
+    start(echo(std::move(*server)));
+    g_refused = 0;
+    for (const int every : {2, 3, 7}) {
+      g_refuse_every = every;
+      for (uint32_t i = 0; i < 20; ++i) {
+        const auto m = numbered(i, 20'000);
+        EXPECT_TRUE(co_await client->send(m));
+        const auto back = co_await client->recv();
+        CO_ASSERT(back && *back);
+        EXPECT_TRUE(**back == m);
+      }
+    }
+    g_refuse_every = 0;
+    EXPECT_GT(g_refused, 100);
+    EXPECT_TRUE(co_await client->close());
+  });
+  g_refuse_every = 0;
+}
+
+TEST_P(RudpSockets, TheOtherSideDoesNotWantToConnect) {
+  run([]() -> Task<void> {
+    auto other = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+    CO_ASSERT(other);
+    start([](UdpSocket &s) -> Task<void> {
+      ++g_echoes;
+      std::array<std::byte, 2000> b{};
+      const auto got = co_await s.recv_from(b);
+      Header h;
+      EXPECT_TRUE(got && h.decode(std::span<const std::byte>(b).first(got->size)) != 0 && (h.flags & rudp::Syn) != 0);
+      Header no;
+      no.flags = rudp::Rst;
+      for (const uint32_t to : {h.from + 1, h.from}) { // only the second one is meant for it
+        no.to = to;
+        (void)co_await s.send_to(std::span<const std::byte>(b).first(no.encode(b.data())), got->from);
+      }
+      --g_echoes;
+    }(*other));
+    const auto t = Clock::now();
+    const auto r = co_await RudpSocket::connect(*other->local_address(), {.connect_timeout = 10s});
+    EXPECT_EQ(r.error(), std::errc::connection_refused);
+    EXPECT_LT(Clock::now() - t, 5s);
   });
 }
 
@@ -632,3 +692,18 @@ TEST_P(RudpSockets, StrangersGetNothing) {
 INSTANTIATE_TEST_SUITE_P(, RudpSockets, testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });
 
 } // namespace
+
+extern "C" ssize_t sendto(int fd, const void *data, size_t n, int flags, const sockaddr *to, socklen_t size) {
+  using Send = ssize_t (*)(int, const void *, size_t, int, const sockaddr *, socklen_t);
+  static const auto real = reinterpret_cast<Send>(::dlsym(RTLD_NEXT, "sendto"));
+  static int count = 0;
+  static int refused_fd = -1;
+  // Not twice in a row: there is room at once, and a system that says no once more tells when that changes.
+  if (g_refuse_every != 0 && ++count % g_refuse_every == 0 && std::exchange(refused_fd, fd) != fd) {
+    ++g_refused;
+    errno = EAGAIN;
+    return -1;
+  }
+  if (refused_fd == fd) refused_fd = -1;
+  return real(fd, data, n, flags, to, size);
+}

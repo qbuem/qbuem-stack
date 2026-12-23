@@ -453,3 +453,47 @@ TEST(StackController, OneThatCannotListenEndsTheOthers) {
   again.stop();
   t.join();
 }
+
+TEST_P(AppTest, AnErrorHandlerThatFailsToo) {
+  app.on_error([](std::exception_ptr, const Request &, Response &res) {
+    res.body("half a page");
+    throw std::runtime_error("again");
+  });
+  app.get("/now", [](const Request &, Response &) { throw std::runtime_error("x"); });
+  app.get("/later", [](const Request &, Response &) -> Task<void> {
+    co_await sleep(1);
+    throw std::runtime_error("x");
+  });
+  const uint16_t port = run();
+  for (const char *path : {"GET /now", "GET /later"}) {
+    const std::string all = ask(port, path);
+    EXPECT_TRUE(all.starts_with("HTTP/1.1 500 ")) << all;
+    EXPECT_FALSE(has(all, "half a page"));
+  }
+}
+
+// Requests may finish, but not for ever.
+TEST_P(AppTest, StopHasALimit) {
+  for (const int limit : {100, 0}) {
+    App one(1, GetParam().second);
+    one.set_signal_handling(false);
+    std::atomic<bool> reading{false};
+    one.stream(Method::Post, "/up", [&](const Request &req, Response &) -> Task<void> {
+      reading = true;
+      while (!(co_await req.read()).empty()) {}
+    });
+    std::thread runs([&] { EXPECT_TRUE(one.listen(0)); });
+    while (one.port() == 0) std::this_thread::sleep_for(1ms);
+    const int fd = connect_to(one.port());
+    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc");
+    while (!reading) std::this_thread::sleep_for(1ms);
+    const auto begin = std::chrono::steady_clock::now();
+    one.stop(limit);
+    one.stop(60'000); // the first one counts
+    runs.join();
+    const auto took = std::chrono::steady_clock::now() - begin;
+    EXPECT_GE(took, std::chrono::milliseconds(limit));
+    EXPECT_LT(took, 5s);
+    ::close(fd);
+  }
+}

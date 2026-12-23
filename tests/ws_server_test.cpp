@@ -762,6 +762,69 @@ TEST_F(WsStrain, BroadcastSurvivesClientsThatDoNotRead) {
   for (const int fd : stuck) ::close(fd);
 }
 
+// What the client does not take at once is kept, and arrives in order; Close comes last.
+TEST_F(WsStrain, ASlowClientGetsEverything) {
+  std::shared_ptr<WsConnection<>> kept;
+  start({.on_open = [&](auto c) { kept = c; }, .on_message = {}, .on_close = {}});
+  const int fd = dial(4096);
+  put(fd, hello());
+  for (int i = 0; i < 2000 && !on_loop([&] { return kept != nullptr; }); ++i) std::this_thread::sleep_for(1ms);
+  const auto text = [](int i) { return std::to_string(i) + std::string(20'000, static_cast<char>('a' + i % 26)); };
+  constexpr int kMany = 200;
+  const size_t queued = on_loop([&] {
+    for (int i = 0; i < kMany; ++i) EXPECT_TRUE(kept->send_text(text(i)));
+    return kept->send_queue_size();
+  });
+  EXPECT_GT(queued, 0U);
+  std::this_thread::sleep_for(20ms);
+  BlockingWsClient c(fd);
+  std::string head;
+  ASSERT_TRUE(c.read_handshake(head));
+  WsFrame f;
+  for (int i = 0; i < kMany; ++i) {
+    ASSERT_TRUE(c.recv(f)) << i;
+    ASSERT_TRUE(frame_text(f) == text(i)) << i;
+    if (i == kMany / 2) // while a part waits: goes behind it
+      on_loop([&] {
+        EXPECT_TRUE(kept->send_text("behind"));
+        kept->close();
+        return 0;
+      });
+  }
+  ASSERT_TRUE(c.recv(f));
+  EXPECT_EQ(frame_text(f), "behind");
+  EXPECT_EQ(close_code(c), 1000);
+  on_loop([&] {
+    EXPECT_EQ(kept->send_queue_size(), 0U);
+    kept.reset();
+    return 0;
+  });
+  ::close(fd);
+}
+
+// One that is full does not even look at the request.
+TEST_F(WsStrain, MoreThanAreAllowed) {
+  WsServerConfig cfg;
+  cfg.max_connections = 1;
+  start(echo(), cfg);
+  const int first = dial();
+  put(first, hello());
+  BlockingWsClient c(first);
+  std::string head;
+  ASSERT_TRUE(c.read_handshake(head));
+  const int second = dial();
+  put(second, hello());
+  BlockingWsClient d(second);
+  ASSERT_TRUE(d.read_handshake(head));
+  EXPECT_TRUE(head.starts_with("HTTP/1.1 503 ")) << head;
+  ::close(second);
+  c.send(WsFrame::Opcode::Text, "still here");
+  WsFrame f;
+  ASSERT_TRUE(c.recv(f));
+  EXPECT_EQ(frame_text(f), "still here");
+  ::close(first);
+}
+
 TEST_F(WsStrain, SilentClientsAreDropped) {
   std::atomic<int> code{0};
   std::atomic<int> errors{0};

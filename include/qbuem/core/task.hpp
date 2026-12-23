@@ -66,7 +66,10 @@ namespace detail {
 
 /// What the promises of all tasks have in common.
 struct TaskPromise {
-  std::coroutine_handle<> continuation;
+  union {
+    std::coroutine_handle<> continuation = {};
+    std::atomic<std::size_t> *running; ///< If `counted`: nobody awaits it, but its end is counted here.
+  };
   std::exception_ptr captured;    ///< For whoever awaits the task.
   const void *starter = nullptr;  ///< The thread in start() or await_suspend(), if that calls resume().
   enum class Meet : uint8_t { Nobody, First, Nested };
@@ -75,6 +78,7 @@ struct TaskPromise {
   bool split = false;   ///< By start(): whoever awaits it may be anywhere. Not changed afterwards.
   bool ahead = false;   ///< The same, and not awaited so far. Of no concern to the coroutine.
   bool detached = false;
+  bool counted = false; ///< See Task::release_counted().
   bool capture = false; ///< See Task::capture_exceptions().
 
   // Not left to the compiler: GCC would put frames on the stack that are used after it is gone.
@@ -89,6 +93,12 @@ struct TaskPromise {
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> h) noexcept {
       TaskPromise &p = h.promise();
       if (p.starter == nullptr) {
+        if (p.counted) {
+          std::atomic<std::size_t> &n = *p.running;
+          h.destroy();
+          n.fetch_sub(1, std::memory_order_acq_rel); // last: what is counted may go away with that
+          return std::noop_coroutine();
+        }
         if (p.continuation) return p.continuation;
         if (p.detached) h.destroy();
         return std::noop_coroutine();
@@ -111,7 +121,7 @@ struct TaskPromise {
   Final final_suspend() noexcept { return {}; }
 
   void unhandled_exception() {
-    if (capture || continuation) captured = std::current_exception();
+    if (capture || (!counted && continuation)) captured = std::current_exception();
     else if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
     else std::terminate();
   }
@@ -198,6 +208,19 @@ struct [[nodiscard]] Task {
     if (handle.done()) handle.destroy(); // nothing will run that could do it later
     else handle.promise().detached = true;
     handle = nullptr;
+  }
+
+  /**
+   * Internal, for Dispatcher::spawn(): like detach(), and `running` becomes one less when it has ended,
+   * in whatever way. @returns What to resume, or null, and nothing has changed, if it was started before.
+   */
+  [[nodiscard]] std::coroutine_handle<> release_counted(std::atomic<std::size_t> &running) noexcept {
+    if (!handle || handle.promise().started || handle.promise().detached) return nullptr;
+    auto &p = handle.promise();
+    p.started = p.detached = p.counted = true;
+    p.capture = false;
+    p.running = &running;
+    return std::exchange(handle, nullptr);
   }
 
   /// Keep an exception for whoever awaits the task later, although nobody does now.

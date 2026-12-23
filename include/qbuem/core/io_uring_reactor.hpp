@@ -40,123 +40,64 @@ public:
   ~IOUringReactor() override;
   [[nodiscard]] std::string_view name() const noexcept override { return "io_uring"; }
 
-  // -------------------------------------------------------------------------
-  // Fixed Buffer API  (io_uring_register_buffers — direct DMA writes)
-  // -------------------------------------------------------------------------
+  /**
+   * @name Reading and writing without waiting for readiness
+   *
+   * All of these belong on the reactor's thread, like the callbacks. What was started goes along
+   * with the next wait. A callback is called exactly once, unless the reactor is destroyed before.
+   * If another thread goes on with the loop, what was under way ends with `-ECANCELED`.
+   * @{
+   */
 
   /**
-   * @brief Register an `iovec` array as fixed buffers with the kernel.
-   *
-   * Registered buffers are pinned in the page table, allowing DMA operations
-   * to use them directly without copying. Reference them by buffer index in
-   * `read_fixed()` / `write_fixed()` calls.
-   *
-   * @param iovecs iovec array to register. Must remain valid until
-   *               `unregister_fixed_buffers()` is called.
-   * @returns `ok()` or an error code.
-   *
-   * @note If buffers are already registered, call `unregister_fixed_buffers()` first.
+   * @brief Tell the kernel about buffers that are used again and again, so that it need not look
+   *        up and pin their pages each time. For `O_DIRECT`: other files and sockets copy as usual,
+   *        and what a file has in memory `AsyncFile::read_at()` gets several times faster.
+   * @param iovecs The buffers must stay until `unregister_fixed_buffers()`. Their index is the
+   *               `buf_idx` of the transfers.
+   * @returns EBUSY if there are some already; ENOMEM where `ulimit -l` is too low.
    */
   Result<void> register_fixed_buffers(std::span<const iovec> iovecs);
-
-  /**
-   * @brief Unregister all currently registered fixed buffers.
-   */
   void unregister_fixed_buffers() noexcept;
-
-  /**
-   * @brief Return the number of currently registered fixed buffers.
-   */
   [[nodiscard]] size_t fixed_buffer_count() const noexcept;
 
   /**
-   * @brief `IORING_OP_READ_FIXED` — asynchronous read into a fixed buffer.
-   *
-   * Unlike a regular read(), the kernel already knows the buffer, so no copy occurs.
-   *
-   * @param fd          File descriptor to read from.
-   * @param buf_idx     Buffer index specified at `register_fixed_buffers()` time.
-   * @param buf         Slice within the buffer (address + length must be within
-   *                    the registered range).
-   * @param file_offset -1 for streaming fds; actual offset for file fds.
-   * @param callback    Called on completion. Positive = bytes read, negative = errno.
+   * @brief Read into a part of a registered buffer.
+   * @param buf         Must stay until the callback, as must the fd.
+   * @param file_offset -1: at the current position, and for what has none.
+   * @param callback    `callback(bytes or -errno)`.
    */
-  Result<void> read_fixed(int fd, int buf_idx, std::span<std::byte> buf,
-                          int64_t file_offset,
-                          EventCallback callback);
-
-  /**
-   * @brief `IORING_OP_WRITE_FIXED` — asynchronous write from a fixed buffer.
-   *
-   * @param fd          File descriptor to write to.
-   * @param buf_idx     Registered buffer index.
-   * @param buf         Buffer slice.
-   * @param file_offset -1 for streaming fds.
-   * @param callback    Called on completion. Positive = bytes written, negative = errno.
-   */
-  Result<void> write_fixed(int fd, int buf_idx, std::span<const std::byte> buf,
-                           int64_t file_offset,
+  Result<void> read_fixed(int fd, int buf_idx, std::span<std::byte> buf, int64_t file_offset, EventCallback callback);
+  /** @brief The same for writing. Fewer bytes than asked for are possible, as with `write()`. */
+  Result<void> write_fixed(int fd, int buf_idx, std::span<const std::byte> buf, int64_t file_offset,
                            EventCallback callback);
 
-  // -------------------------------------------------------------------------
-  // Buffer Ring API  (IORING_OP_PROVIDE_BUFFERS — kernel automatic buffer selection)
-  // -------------------------------------------------------------------------
-
   /**
-   * @brief Register a Buffer Ring that lets the kernel automatically select
-   *        recv buffers.
-   *
-   * Passes a buffer pool to the kernel via `IORING_OP_PROVIDE_BUFFERS`.
-   * On `recv_buffered()` calls the kernel picks an available buffer and
-   * includes the chosen buffer ID in the CQE flags.
-   *
-   * @param bgid         Buffer group ID (0~65535). Must be unique within the ring.
-   * @param buf_size     Size of each individual buffer (bytes).
-   * @param buf_count    Number of buffers. Powers of two are recommended.
-   * @returns `ok()` or an error code.
-   *
-   * @note Requires Linux 5.19+ / liburing 2.2+.
+   * @brief Make a group of buffers of which the kernel takes one when something arrives. Many idle
+   *        connections so need no memory for receiving.
+   * @param buf_count A power of two, up to 32768.
+   * @returns EEXIST if there is this group already. Needs Linux 5.19.
    */
-  Result<void> register_buf_ring(uint16_t bgid, size_t buf_size,
-                                 size_t buf_count);
-
-  /**
-   * @brief Unregister a Buffer Ring.
-   *
-   * @param bgid Group ID specified at `register_buf_ring()` time.
-   */
+  Result<void> register_buf_ring(uint16_t bgid, size_t buf_size, size_t buf_count);
+  /** @brief Its memory is gone after this, also that of buffers which were not given back. */
   void unregister_buf_ring(uint16_t bgid) noexcept;
 
   /**
-   * @brief Asynchronous recv using a Buffer Ring.
-   *
-   * The kernel automatically selects a free buffer from the `bgid` group and
-   * fills it with received data. On completion, invokes
-   * `callback(bytes_received, buf_id, buf_ptr)`. After consuming the buffer
-   * inside the callback, `return_buf_to_ring(bgid, buf_id)` must be called.
-   *
-   * @param fd       Socket to receive from.
-   * @param bgid     Buffer group ID.
-   * @param callback Completion callback. bytes < 0 indicates error; buf_ptr == nullptr.
+   * @brief Receive once into a buffer of the group.
+   * @param callback `callback(bytes, buffer id, buffer)`. The buffer is yours until
+   *                 `return_buf_to_ring()`, also after the callback. Without one, `nullptr`:
+   *                 0 at the end, `-ENOBUFS` if all are taken, or another `-errno`.
    */
-  Result<void> recv_buffered(int fd, uint16_t bgid,
-                             BufferCallback callback);
-
-  /**
-   * @brief Return a consumed buffer back to the Buffer Ring.
-   *
-   * Must be called after processing the buffer inside a `recv_buffered()` callback.
-   * Failure to return a buffer exhausts the pool and prevents reuse.
-   *
-   * @param bgid   Buffer group ID.
-   * @param buf_id Buffer ID to return (passed to the recv callback).
-   */
+  Result<void> recv_buffered(int fd, uint16_t bgid, BufferCallback callback);
+  /** @brief Done with a buffer. Does nothing if it was given back before. */
   void return_buf_to_ring(uint16_t bgid, uint16_t buf_id) noexcept;
+  /** @} */
 
 private:
   std::error_code arm(const Request &r, uint8_t &changed) override;
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
   int wait(int64_t timeout_ns) override;
+  int run_finished() override;
   void wake() noexcept override;
 
   struct Impl; // keeps <liburing.h> out of this header
