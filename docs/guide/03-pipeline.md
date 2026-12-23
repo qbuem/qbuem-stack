@@ -2,9 +2,9 @@
 struct Raw { std::string text; };
 struct Order { int id = 0; int qty = 0; int priority = 0; std::string shop; };
 struct Receipt { int id = 0; };
-inline Task<Result<Order>> parse(Raw r) { co_return Order{.shop = r.text}; }
-inline Task<Result<Order>> check(Order o) { co_return o; }
-inline Task<Result<Receipt>> store(Order o) { co_return Receipt{o.id}; }
+inline Task<Result<Order>> parse_order(Raw r) { co_return Order{.shop = r.text}; }
+inline Task<Result<Order>> check_order(Order o) { co_return o; }
+inline Task<Result<Receipt>> store_order(Order o) { co_return Receipt{o.id}; }
 inline Task<Result<Order>> reserve(Order o) { co_return o; }
 inline Task<void> release(Order) { co_return; }
 inline Task<Result<int>> charge(int n) { co_return n; }
@@ -49,9 +49,9 @@ A step is a function from `In` to `Task<Result<Out>>`. An error ends the way of 
 ```cpp
 Task<void> run(Dispatcher &threads) {
   auto shop = PipelineBuilder<Raw>{}
-                  .add<Order>(parse)
-                  .add<Order>(check)
-                  .add<Receipt>(store, {.min_workers = 4})
+                  .add<Order>(parse_order)
+                  .add<Order>(check_order)
+                  .add<Receipt>(store_order, {.min_workers = 4})
                   .build();
   shop.start(threads);
   co_await shop.push(Raw{"..."});
@@ -77,7 +77,7 @@ removed while it runs. It is slower: use it if you need that.
 ```cpp
 Task<void> branches(Dispatcher &threads) {
   PipelineGraph<Order> g;
-  g.node("check", check).node("small", check).node("large", check, 4)
+  g.node("check", check_order).node("small", check_order).node("large", check_order, 4)
       .edge_if("check", "large", [](const Order &o) { return o.qty > 1000; })
       .edge_if("check", "small", [](const Order &o) { return o.qty <= 1000; })
       .source("check").sink("small").sink("large");
@@ -112,7 +112,7 @@ Task<void> careful(Dispatcher &threads) {
 Task<Result<Order>> buy(Order o) {
   SagaOrchestrator<Order> saga;
   saga.add_step(SagaStep<Order, Order>{.name = "reserve", .execute = reserve, .compensate = release});
-  saga.add_step(SagaStep<Order, Order>{.name = "check", .execute = check, .compensate = {}});
+  saga.add_step(SagaStep<Order, Order>{.name = "check", .execute = check_order, .compensate = {}});
   co_return co_await saga.run(o, Context{});
 }
 ```

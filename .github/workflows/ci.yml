@@ -68,6 +68,8 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 300 -j2
+      - name: The examples in the documentation compile
+        run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
       - name: Install it and use it, static and shared
         run: |
           tool/test_package.sh -G Ninja

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every C++ example in the documentation must compile.
+"""Every C++ example in the documentation must compile, and every link to a file or heading must lead there.
 
     CXX=g++-14 tool/check_docs.py [--json path/to/qbuem-json/include] [file.md ...]
 
@@ -72,8 +72,28 @@ def check(job):
 
 
 files = [pathlib.Path(f) for f in opt.files] or [
-    ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md")), *sorted((ROOT / "examples").rglob("*.md"))]
+    ROOT / "README.md", ROOT / "CLAUDE.md", ROOT / "llms.txt", *sorted((ROOT / "docs").rglob("*.md")), *sorted((ROOT / "examples").rglob("*.md"))]
 files = [f for f in files if "node_modules" not in f.parts]
+
+
+def headings(text):
+    """What GitHub makes of the headings."""
+    for h in re.findall(r"^#+ (.*)$", re.sub(r"^```.*?^```", "", text, flags=re.S | re.M), re.M):
+        h = re.sub(r"\[([^]]*)\]\([^)]*\)", r"\1", h).strip().lower()
+        yield re.sub(r"[^\w\- ]", "", h).replace(" ", "-")
+
+
+dead = 0
+for file in files:
+    text = re.sub(r"^```.*?^```", "", file.read_text(), flags=re.S | re.M)
+    for link in re.findall(r"\]\(([^)\s]+)\)", text):
+        if re.match(r"\w+:", link):
+            continue
+        path, _, anchor = link.partition("#")
+        target = file.parent / path if path else file
+        if not target.exists() or anchor and anchor not in headings(target.read_text()):
+            dead += 1
+            print(f"✗ {file}: {link} leads nowhere")
 failed = skipped = 0
 with tempfile.TemporaryDirectory() as directory:
     headers = sorted(p.relative_to(ROOT / "include").as_posix() for p in (ROOT / "include").rglob("*.hpp"))
@@ -109,5 +129,5 @@ with tempfile.TemporaryDirectory() as directory:
                 print(f"✗ {result[0]}")
                 for e in result[1][:4]:
                     print("    " + re.sub(r"(: )?/\S*?error: |^\S*?error: ", ": ", e))
-print(f"{len(jobs)} examples, {failed} do not compile, {skipped} skipped")
-sys.exit(1 if failed else 0)
+print(f"{len(jobs)} examples, {failed} do not compile, {skipped} skipped, {dead} dead links")
+sys.exit(1 if failed or dead else 0)

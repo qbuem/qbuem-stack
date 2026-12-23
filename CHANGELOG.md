@@ -10,32 +10,96 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
-## [Unreleased]
+## [3.0.0] — Correct first, then fast
+
+Nearly every module was checked against what its documentation promised, and much of it was wrong: data races, lost
+wake-ups, wrong results, and features that were not connected to anything. They were repaired or written anew, which
+was not possible without changing interfaces. Numbers: [docs/performance.md](docs/performance.md).
+
+### Upgrading from 2.x
+
+**HTTP and server**
+- `Http1Handler`, `Http2Handler` and `GrpcHandler` are gone. `App` serves HTTP/2 on the same port and routes;
+  gRPC services are made with `grpc::Service`.
+- `App::get()` and the others take any function that returns `void` or `Task<void>`; `Handler(...)` and
+  `AsyncHandler(...)` around it still work.
+- Middlewares also run before WebSockets are opened and for paths without a route (404, 405).
+- `compress()` is an asynchronous middleware: `app.use_async(compress(...))`.
+- Claims of a token are attributes of the request, `req.attribute("X-Auth-Sub")`, and no longer headers.
+- `rate_limit()` and `quota()` count the address of the connection. Behind proxies set `trusted_proxies`.
+- `fetch_client.hpp` is part of `http/fetch.hpp`. `FetchClient::request(url)...send()` returns a `Result`.
+- Templates report errors when they are compiled, and escape quotes too.
+
+**Tasks and threads**
+- A `Task` starts when it is awaited or spawned. `detach()` does not start it.
+- epoll is the default on Linux; io_uring is chosen with `ReactorKind::IoUring`. Both are in one build.
+- Waiting can be given up: `with_timeout()`, `with_stop()`.
+
+**Pipelines**
+- Stages, graphs, retry, circuit breaker, dead letters and windows are written anew on one kind of stage. All take the
+  same functions: `f(item)`, `f(item, stop_token)` or `f(item, ActionEnv)`.
+- Sinks may have `finish()`, called after the last item.
+- `JwtAuthAction` and `SIMDJwtParser` are gone: `require_token<T>()`.
+
+**Network, files, shared memory**
+- `UdpMmsgSocket` and `MulticastSocket` are part of `UdpSocket`, `uds_advanced.hpp` of `UnixSocket`.
+- `RudpSocket` speaks another protocol: both ends have to be upgraded.
+- `DirectFile` is `AsyncFile::open_direct()`.
+- Shared memory has another layout: all processes have to be upgraded together. `futex_sync.hpp` is gone.
+
+**Cryptography**
+- `hkdf_*` and `seal()` return a `Result` that must be looked at.
+- `Sha256Wrapper`, `Sha512Wrapper`, `hw_random_*` and `kMaxPbkdf2Iterations` are gone.
+- Base64 decoding refuses what is not canonical.
+
+**Data structures**
+- `LockFreeHashMap` is `ConcurrentHashMap`; `KqueueBufferPool` is gone.
+- `ErasureCoder` uses another matrix: **parity made by 2.x cannot be read**.
+- `ConfigManager::get<T>()` returns a `Result`. Values that are not numbers are errors, not 0.
+- Codecs start again by themselves after a message; `LengthPrefixedCodec` takes the largest message.
+
+**Build**
+- Tests, examples, benchmarks and install rules are only switched on if the library is built by itself.
+- The components `epoll`, `iouring` and `kqueue` are part of `reactor`.
 
 ### Security
-- **Request smuggling:** header names are now matched case-insensitively
-  (RFC 9110). A lowercase `content-length` was ignored, so the body was executed
-  as the next request. Repeated `Content-Length` / `Transfer-Encoding`, whitespace
-  before `:`, bare LF and header lines without `:` are rejected (400), unsupported
-  transfer codings get 501, and more than 64 headers get 431 instead of being
-  silently dropped.
-- **Remote crash:** an exception escaping an async route handler or middleware
-  terminated the process. App now contains it and answers 500 (new opt-in
-  `Task::capture_exceptions()`; the default Task policy is unchanged).
+- **Request smuggling:** a lowercase `content-length` was ignored, so a body was executed as the next request.
+  Repeated lengths, a space before `:`, bare LF and unknown transfer codings are refused.
+- **Remote crash:** an exception in an asynchronous handler ended the process.
+- **Use after free** in the server when a client left while its handler ran, and when requests followed each other
+  without waiting for the answers.
+- SHA-256 with the instructions of x86 gave **wrong digests**.
+- JSON of tokens was searched for text. It is parsed now: a claim inside another one could be taken for the real one.
+- WebSocket, HTTP/2 and gRPC limit what a client can make the server keep.
+
+### Added
+- HTTP/2 without TLS, HPACK with dynamic table and Huffman codes; gRPC with all four kinds of methods.
+- `App::stream()`: request bodies of any size, read as they arrive. Responses in parts wait for slow clients.
+- `UnixSocket`, `UdpSocket` with many datagrams per call, `AcceptLoop` with timeouts and limits.
+- AES-GCM on ARM. SHA-2 and AES instructions are found at run time.
+- `LengthPrefixedViewCodec`, `CachingTokenVerifier`, `require_token()`, `PrometheusTextExporter`.
+- `seal_easy()` for text.
 
 ### Fixed
-- The receive buffer was consumed before the handler ran: a pipelined request
-  overwrote the one being handled. Requests now own their bytes, route params and
-  chunked body, also across suspension.
-- Requests on one connection are served strictly in order; a client leaving
-  mid-handler no longer closes the fd under it. Timers are cancelled on close.
-- macOS: the server stopped accepting under concurrency. kqueue changes are applied
-  independently, and accept / read / WebSocket reads drain edge-triggered fds.
-- A middleware rejecting in an async chain now gets its response sent.
-- HTTP/1.0 connections close unless keep-alive was requested; `/x`-style
-  two-character paths are no longer answered with 400; chunked trailers are
-  consumed completely.
-- `listen_unix()` shares the TCP connection loop (async handlers, pipelining).
+- Installed shared libraries find each other. The version is in one place. Without a build type the library is
+  optimized.
+- `ErasureCoder` could not restore some of the losses it promised to: 146 of 10,626 patterns with 20 + 4 pieces.
+- macOS: the server stopped accepting connections under load.
+- Lost wake-ups in channels, pools and shared memory.
+- Many smaller ones; see the history of each file.
+
+### Performance
+Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, one server thread):
+- HTTP/1.1 with 64 connections 134,000 → 384,000 requests/s, one connection p50 7.8 → 3.2 µs, 17 → 0 allocations
+- Shared memory, waking a receiver: 3022 → 40 µs
+- AES-128-GCM on Apple silicon: 14 MB/s → 7.3 GB/s
+- Slower than before: `try_send()` with `try_recv()` on one thread (3.7 → 6.6 ns), channels between two threads
+  that never pause (11–13 → 23–27 ns), `SmartCache` with one thread (17–22 → 24 ns), numbers from `ConfigManager`
+  (5.6 → 9.3 ns). The old versions were quicker because they lacked a check or had a race.
+
+### Documentation
+- Written anew and much shorter. The examples are compiled by CI; before, 233 of 306 did not compile. Pages that
+  described features which do not exist, and numbers that could not be reproduced, are gone.
 
 ---
 
