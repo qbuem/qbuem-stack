@@ -20,7 +20,9 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -60,7 +62,6 @@ public:
      */
     struct Config {
         size_t max_size   = 10000; ///< Maximum number of entries (oldest entry dropped when exceeded)
-        bool   persist_log = false; ///< If true, each entry is written to AsyncLogger
     };
 
     /**
@@ -82,6 +83,7 @@ public:
         // Drop the oldest entry (front) when max_size is exceeded
         if (cfg_.max_size > 0 && queue_.size() >= cfg_.max_size) {
             queue_.pop_front();
+            ++dropped_;
         }
         queue_.push_back(std::move(letter));
     }
@@ -119,21 +121,17 @@ public:
         return result;
     }
 
-    /**
-     * @brief Inspects dead letters without consuming them.
-     *
-     * @param max_n Maximum number of entries to inspect (default 100).
-     * @returns Vector of const pointers to dead letters.
-     */
-    std::vector<const DeadLetter<T>*> peek(size_t max_n = 100) const {
+    /// Copies of the oldest letters, which stay in the queue.
+    std::vector<DeadLetter<T>> peek(size_t max_n = 100) const {
         std::lock_guard lock(mtx_);
-        std::vector<const DeadLetter<T>*> result;
-        size_t n = std::min(max_n, queue_.size());
-        result.reserve(n);
-        auto it = queue_.begin();
-        for (size_t i = 0; i < n; ++i, ++it)
-            result.push_back(&(*it));
-        return result;
+        const auto n = static_cast<std::ptrdiff_t>(std::min(max_n, queue_.size()));
+        return {queue_.begin(), queue_.begin() + n};
+    }
+
+    /// How many letters were thrown away because the queue was full.
+    size_t dropped() const noexcept {
+        std::lock_guard lock(mtx_);
+        return dropped_;
     }
 
     /**
@@ -182,6 +180,11 @@ public:
             std::lock_guard lock(mtx_);
             for (auto it = failed.rbegin(); it != failed.rend(); ++it)
                 queue_.push_front(std::move(*it));
+            // New ones may have come in the meantime.
+            while (cfg_.max_size > 0 && queue_.size() > cfg_.max_size) {
+                queue_.pop_front();
+                ++dropped_;
+            }
         }
 
         co_return success_count;
@@ -215,6 +218,7 @@ private:
     Config                    cfg_;
     mutable std::mutex        mtx_;
     std::deque<DeadLetter<T>> queue_;
+    size_t                    dropped_ = 0;
 };
 
 /**

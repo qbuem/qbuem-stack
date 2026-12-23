@@ -14,6 +14,11 @@
  * - `InMemoryCheckpointStore`: In-memory reference implementation
  * - `CheckpointedPipeline<T>`: Checkpoint-aware pipeline wrapping DynamicPipeline<T>
  *
+ * The offset counts the items the pipeline has **accepted**, not those it has finished. What was
+ * still in its stages when the process died is before the saved offset and will not be repeated.
+ * If that must not happen, call `pipeline().drain()` before save_checkpoint(), or keep offsets
+ * where the results are written.
+ *
  * @{
  */
 

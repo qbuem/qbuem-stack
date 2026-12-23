@@ -2,718 +2,445 @@
 
 /**
  * @file qbuem/pipeline/message_bus.hpp
- * @brief Topic-based publish/subscribe message bus — MessageBus, SubpipelineAction
+ * @brief Publish and subscribe by topic, within one process.
  * @defgroup qbuem_message_bus MessageBus
  * @ingroup qbuem_pipeline
  *
- * MessageBus supports topic-based pub/sub patterns and streaming.
- * Four patterns are supported:
- * - Unary (1→1): single publisher → single subscriber (round-robin)
- * - ServerStream (1→N): single publish, stream channel receive
- * - ClientStream (N→1): accumulate from channel then produce single result
- * - Bidi: bidirectional streaming
- *
- * ## Usage example
- * ```cpp
+ * @code
  * MessageBus bus;
  * bus.start(dispatcher);
- *
- * auto sub = bus.subscribe("events", [](MessageBus::Msg msg, Context) -> Task<Result<void>> {
- *     auto& ev = std::any_cast<MyEvent&>(msg);
- *     co_return Result<void>{};
+ * auto orders = bus.subscribe_stream<Order>("orders");     // an AsyncChannel<Order>
+ * auto log = bus.subscribe("orders", [](MessageBus::Msg m, Context) -> Task<Result<void>> {
+ *   write(std::any_cast<const Order &>(m));
+ *   co_return Result<void>{};
  * });
+ * co_await bus.publish("orders", order);
+ * @endcode
  *
- * co_await bus.publish("events", MyEvent{...});
- * ```
+ * All functions can be called by any thread. A stream gets only messages of its type.
  * @{
  */
 
-#include <qbuem/pipeline/action.hpp>
-#include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
-#include <qbuem/pipeline/service_registry.hpp>
+#include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 
 #include <algorithm>
 #include <any>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <typeinfo>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
 
-/// @brief Transparent hash for std::string_view — prevents temporary
-///        `std::string(topic)` construction during publish/subscribe topic lookup.
+/// Lets a map with string keys be searched with a string_view.
 struct StringHash {
-    using is_transparent = void;
-    std::size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
-    }
+  using is_transparent = void;
+  size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
 };
 
-/**
- * @brief Topic-based publish/subscribe message bus.
- *
- * Messages are type-erased via std::any for delivery.
- * The subscription handle (Subscription) destructor automatically cancels the subscription.
- */
 class MessageBus {
+  struct Topic;
+
 public:
-    /// @brief Type-erased message type.
-    using Msg = std::any;
+  using Msg = std::any;
+  using Handler = std::function<Task<Result<void>>(Msg, Context)>;
 
-    /// @brief Message handler type.
-    using Handler = std::function<Task<Result<void>>(Msg, Context)>;
-
-    // -------------------------------------------------------------------------
-    // Subscription handle
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Subscription handle — automatically cancels subscription on destruction.
-     *
-     * Manages subscription lifetime in RAII fashion.
-     * Movable but not copyable.
-     */
-    class Subscription {
-    public:
-        Subscription() = default;
-
-        /**
-         * @brief Constructs a subscription handle.
-         * @param topic Subscription topic.
-         * @param id    Subscription ID.
-         * @param bus   Owning MessageBus pointer.
-         */
-        Subscription(std::string topic, size_t id, MessageBus* bus)
-            : topic_(std::move(topic))
-            , id_(id)
-            , bus_(bus)
-            , active_(true)
-        {}
-
-        ~Subscription() { cancel(); }
-
-        Subscription(const Subscription&) = delete;
-        Subscription& operator=(const Subscription&) = delete;
-
-        Subscription(Subscription&& o) noexcept
-            : topic_(std::move(o.topic_))
-            , id_(o.id_)
-            , bus_(o.bus_)
-            , active_(o.active_)
-        {
-            o.active_ = false;
-            o.bus_    = nullptr;
-        }
-
-        Subscription& operator=(Subscription&& o) noexcept {
-            if (this != &o) {
-                cancel();
-                topic_   = std::move(o.topic_);
-                id_      = o.id_;
-                bus_     = o.bus_;
-                active_  = o.active_;
-                o.active_ = false;
-                o.bus_    = nullptr;
-            }
-            return *this;
-        }
-
-        /// @brief Explicitly cancels the subscription.
-        void cancel() {
-            if (active_ && bus_) {
-                bus_->unsubscribe(topic_, id_);
-                active_ = false;
-                bus_    = nullptr;
-            }
-        }
-
-        /// @brief Returns whether the subscription is active.
-        [[nodiscard]] bool is_active() const noexcept { return active_; }
-
-    private:
-        std::string  topic_;
-        size_t       id_     = 0;
-        MessageBus*  bus_    = nullptr;
-        bool         active_ = false;
-    };
-
-    // -------------------------------------------------------------------------
-    // Constructor / Destructor
-    // -------------------------------------------------------------------------
-
-    MessageBus() = default;
-    ~MessageBus() = default;
-
-    MessageBus(const MessageBus&) = delete;
-    MessageBus& operator=(const MessageBus&) = delete;
-
-    // -------------------------------------------------------------------------
-    // Subscribe
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Unary pattern subscription — message is delivered directly to the handler.
-     *
-     * If multiple subscribers exist on the same topic, fan-out (all receive).
-     *
-     * @param topic    Topic to subscribe to.
-     * @param handler  Message handler function.
-     * @param chan_cap Internal channel capacity.
-     * @returns Subscription handle (automatically cancelled on destruction).
-     */
-    Subscription subscribe(std::string topic, Handler handler,
-                           size_t /*chan_cap*/ = 64) {
-        auto state = get_or_create_topic(topic);
-        size_t id = state->next_id.fetch_add(1, std::memory_order_relaxed);
-
-        Sub sub;
-        sub.id      = id;
-        sub.handler = std::move(handler);
-        // No internal channel: handlers are dispatched directly via invoke_handler.
-
-        state->add_sub(std::move(sub));
-
-        return Subscription(topic, id, this);
+  /// Ends the subscription when it is destroyed. May outlive the bus.
+  class Subscription {
+  public:
+    Subscription() = default;
+    ~Subscription() { cancel(); }
+    Subscription(const Subscription &) = delete;
+    Subscription &operator=(const Subscription &) = delete;
+    Subscription(Subscription &&o) noexcept : topic_(std::exchange(o.topic_, {})), id_(o.id_) {}
+    Subscription &operator=(Subscription &&o) noexcept {
+      if (this != &o) {
+        cancel();
+        topic_ = std::exchange(o.topic_, {});
+        id_ = o.id_;
+      }
+      return *this;
     }
 
-    /**
-     * @brief Publishes a message to all subscribers of a topic (fan-out, backpressure).
-     *
-     * @tparam T Message type.
-     * @param topic Topic to publish to.
-     * @param msg   Message to publish.
-     * @param ctx   Message context.
-     * @returns Result<void>{} or an error.
-     */
-    template <typename T>
-    Task<Result<void>> publish(std::string_view topic, T msg, Context ctx = {}) {
-        std::shared_ptr<TopicState> state;
-        {
-            std::shared_lock lock(topics_mtx_);
-            auto it = topics_.find(topic);
-            if (it == topics_.end())
-                co_return Result<void>{};
-            state = it->second;
-        }
-
-        if (state->closed.load(std::memory_order_acquire))
-            co_return unexpected(std::make_error_code(std::errc::broken_pipe));
-
-        Msg any_msg = std::move(msg);
-
-        // O(1) snapshot: no per-handler copy, no per-publish vector allocation.
-        // The snapshot keeps the subscriber list alive across the co_awaits below
-        // even if a concurrent subscribe/unsubscribe COWs a new list.
-        auto snap = state->snapshot();
-
-        // Direct (subscribe_stream) senders first — non-blocking to avoid deadlock.
-        for (const auto& sub : *snap)
-            if (sub.direct_sender) sub.direct_sender(any_msg);
-
-        // Then co_await each handler so publish() provides backpressure and the
-        // caller knows handlers have run before publish() returns.
-        for (const auto& sub : *snap)
-            if (!sub.direct_sender && sub.handler)
-                co_await invoke_handler(sub.handler, any_msg, ctx);
-        co_return Result<void>{};
+    /// A message that is being delivered may still arrive.
+    void cancel() {
+      if (const auto t = std::exchange(topic_, {}).lock()) t->remove(id_);
     }
+    [[nodiscard]] bool is_active() const noexcept { return !topic_.expired(); }
 
-    /**
-     * @brief Non-blocking publish (drops if channel is full).
-     *
-     * @tparam T Message type.
-     * @param topic Topic to publish to.
-     * @param msg   Message to publish.
-     * @param ctx   Message context.
-     * @returns true if successfully sent to all subscribers.
-     */
-    template <typename T>
-    bool try_publish(std::string_view topic, T msg, Context /*ctx*/ = {}) {
-        std::shared_ptr<TopicState> state;
-        {
-            std::shared_lock lock(topics_mtx_);
-            auto it = topics_.find(topic);
-            if (it == topics_.end())
-                return true; // no subscribers, silently drop
-            state = it->second;
-        }
+  private:
+    friend class MessageBus;
+    Subscription(std::weak_ptr<Topic> t, size_t id) : topic_(std::move(t)), id_(id) {}
+    std::weak_ptr<Topic> topic_;
+    size_t id_ = 0;
+  };
 
-        if (state->closed.load(std::memory_order_acquire))
-            return false;
+  MessageBus() = default;
+  MessageBus(const MessageBus &) = delete;
+  MessageBus &operator=(const MessageBus &) = delete;
 
-        Msg any_msg = std::move(msg);
-        bool all_ok = true;
-
-        auto snap = state->snapshot();
-        for (const auto& sub : *snap) {
-            if (sub.direct_sender) {
-                if (!sub.direct_sender(any_msg)) all_ok = false;
-            } else if (sub.channel) {
-                if (!sub.channel->try_send(any_msg)) all_ok = false;
-            }
-        }
-        return all_ok;
-    }
-
-    /**
-     * @brief ServerStream subscription — receives a stream via a channel.
-     *
-     * The returned channel streams messages published to the topic.
-     * When the topic is closed, the channel is also closed.
-     *
-     * @tparam T Message type.
-     * @param topic Topic to subscribe to.
-     * @param cap   Channel capacity.
-     * @returns Message stream channel.
-     */
-    template <typename T>
-    std::shared_ptr<AsyncChannel<T>> subscribe_stream(std::string topic,
-                                                       size_t cap = 256) {
-        auto stream_ch = std::make_shared<AsyncChannel<T>>(cap);
-
-        // Subscribe with a handler that forwards typed messages to stream_ch
-        auto state = get_or_create_topic(topic);
-        size_t id = state->next_id.fetch_add(1, std::memory_order_relaxed);
-
-        Sub sub;
-        sub.id = id;
-        // Use direct_sender to forward type-erased Msg into the typed stream_ch.
-        // This bypasses the handler indirection (which requires a dispatcher worker)
-        // and makes subscribe_stream work without any background workers.
-        sub.direct_sender = [typed_ch = stream_ch](const Msg& m) -> bool {
-            if (const T* p = std::any_cast<T>(&m)) {
-                return typed_ch->try_send(*p);
-            }
-            return false;
-        };
-
-        state->add_sub(std::move(sub));
-
-        return stream_ch;
-    }
-
-    /**
-     * @brief ClientStream subscription — accumulates from a channel and produces a single result.
-     *
-     * @tparam In  Input message type.
-     * @tparam Out Output result type.
-     * @param topic  Topic to subscribe to.
-     * @param fn     Accumulation function: AsyncChannel<In> -> Task<Result<Out>>.
-     * @param cap    Internal channel capacity.
-     * @returns Subscription handle.
-     */
-    template <typename In, typename Out>
-    Subscription subscribe_accumulate(
-        std::string topic,
-        std::function<Task<Result<Out>>(std::shared_ptr<AsyncChannel<In>>)> fn,
-        size_t cap = 256)
+  /// For subscribe_accumulate(), and for handlers when try_publish() is used.
+  void start(Dispatcher &dispatcher) {
+    std::vector<Task<void>> waiting;
     {
-        auto accumulate_ch = std::make_shared<AsyncChannel<In>>(cap);
-
-        // The handler feeds into the accumulate channel
-        Handler handler = [accumulate_ch](Msg m, Context) -> Task<Result<void>> {
-            if (const In* p = std::any_cast<In>(&m)) {
-                co_await accumulate_ch->send(*p);
-            }
-            co_return Result<void>{};
-        };
-
-        // Spawn the accumulation coroutine via the dispatcher (if started)
-        if (dispatcher_) {
-            auto run_accumulator =
-                [fn2 = std::move(fn), ch = accumulate_ch]() mutable -> Task<void> {
-                    co_await fn2(ch);
-                };
-            dispatcher_->spawn(run_accumulator());
-        }
-
-        return subscribe(std::move(topic), std::move(handler), cap);
+      const std::lock_guard lock(mu_);
+      dispatcher_ = &dispatcher;
+      waiting.swap(waiting_);
     }
+    for (auto &t : waiting) dispatcher.spawn(std::move(t));
+  }
 
-    /**
-     * @brief Closes a topic — propagates EOS to all subscribers.
-     *
-     * @param topic Name of the topic to close.
-     */
-    void close_topic(std::string_view topic) {
-        std::shared_ptr<TopicState> state;
-        {
-            std::shared_lock lock(topics_mtx_);
-            auto it = topics_.find(topic);
-            if (it == topics_.end())
-                return;
-            state = it->second;
-        }
-        state->closed.store(true, std::memory_order_release);
-        auto snap = state->snapshot();
-        for (const auto& sub : *snap) {
-            if (sub.channel)
-                sub.channel->close();
-        }
+  /**
+   * @brief Call `handler` for every message.
+   * @param cap With try_publish() so many calls may be running before messages are dropped.
+   */
+  Subscription subscribe(std::string topic, Handler handler, size_t cap = 64) {
+    auto s = std::make_shared<Subscriber>();
+    s->handler = std::move(handler);
+    s->cap = std::max<size_t>(cap, 1);
+    return add(std::move(topic), std::move(s));
+  }
+
+  /// A channel that gets the messages of type `T`. The subscription ends when nobody has the
+  /// channel any more or it is closed.
+  template <typename T>
+  std::shared_ptr<AsyncChannel<T>> subscribe_stream(std::string topic, size_t cap = 256) {
+    auto channel = std::make_shared<AsyncChannel<T>>(cap);
+    auto s = std::make_shared<Subscriber>();
+    s->stream = std::make_unique<StreamOf<T>>(channel);
+    (void)add(std::move(topic), std::move(s)).release();
+    return channel;
+  }
+
+  /// Run `fn` once, with a channel that gets the messages of type `In`. The channel is closed
+  /// when the subscription ends. `fn` starts with start(), or at once if that has been called.
+  template <typename In, typename Out>
+  Subscription subscribe_accumulate(std::string topic,
+                                    std::function<Task<Result<Out>>(std::shared_ptr<AsyncChannel<In>>)> fn,
+                                    size_t cap = 256) {
+    auto channel = std::make_shared<AsyncChannel<In>>(cap);
+    auto s = std::make_shared<Subscriber>();
+    s->stream = std::make_unique<StreamOf<In>>(channel);
+    s->keep = std::shared_ptr<void>(channel.get(), [channel](void *) { channel->close(); });
+    auto run = [](auto f, auto ch) -> Task<void> { (void)co_await f(ch); }(std::move(fn), channel);
+    {
+      const std::lock_guard lock(mu_);
+      if (dispatcher_ != nullptr) dispatcher_->spawn(std::move(run));
+      else waiting_.push_back(std::move(run));
     }
+    return add(std::move(topic), std::move(s));
+  }
 
-    // -------------------------------------------------------------------------
-    // Statistics
-    // -------------------------------------------------------------------------
+  /**
+   * @brief Give the message to all subscribers, one after the other.
+   *
+   * Waits for streams that are full and for handlers to finish, so a slow subscriber slows down
+   * the publisher. Without subscribers the message is dropped.
+   * @returns The first error of a handler; the others were called nevertheless. `broken_pipe`
+   *          after close_topic().
+   */
+  template <typename T>
+  Task<Result<void>> publish(std::string_view topic, T msg, Context ctx = {}) {
+    return publish_to(find(topic), std::move(msg), std::move(ctx));
+  }
 
-    /**
-     * @brief Returns the number of subscribers for a given topic.
-     */
-    [[nodiscard]] size_t subscriber_count(std::string_view topic) const {
-        std::shared_lock outer(topics_mtx_);
-        auto it = topics_.find(topic);
-        if (it == topics_.end())
-            return 0;
-        return it->second->snapshot()->size();
+  /**
+   * @brief Give the message to all subscribers without waiting.
+   *
+   * Handlers run on the dispatcher given to start(). @returns False if any did not get it: a
+   * stream is full or has another type, a handler has too much to do, or the topic is closed.
+   */
+  template <typename T>
+  bool try_publish(std::string_view topic, T msg, Context ctx = {}) {
+    const auto t = find(topic);
+    if (!t) return true;
+    if (t->closed.load(std::memory_order_acquire)) return false;
+    bool all = true;
+    const auto subscribers = t->list(); // keeps it while others change the topic
+    for (const auto &s : *subscribers) {
+      if (s->stream) all &= t->try_send(*s, typeid(T), &msg);
+      else all &= call_later(s, msg, ctx);
     }
+    return all;
+  }
 
-    /**
-     * @brief Returns the names of all currently existing topics.
-     */
-    [[nodiscard]] std::vector<std::string> topics() const {
-        std::shared_lock lock(topics_mtx_);
-        std::vector<std::string> result;
-        result.reserve(topics_.size());
-        for (const auto& [name, _] : topics_)
-            result.push_back(name);
-        return result;
-    }
+  /// Publishing fails from now on, and the streams end when they are empty.
+  void close_topic(std::string_view topic) {
+    if (const auto t = find(topic)) t->close();
+  }
 
-    // -------------------------------------------------------------------------
-    // Lifecycle
-    // -------------------------------------------------------------------------
+  [[nodiscard]] size_t subscriber_count(std::string_view topic) const {
+    const auto t = find(topic);
+    return t ? static_cast<size_t>(std::ranges::count_if(*t->list(), [](const auto &s) { return s->alive(); })) : 0;
+  }
 
-    /**
-     * @brief Starts the MessageBus.
-     *
-     * @param dispatcher Dispatcher used to run internal workers.
-     */
-    void start(Dispatcher& dispatcher) {
-        dispatcher_ = &dispatcher;
-    }
+  /// Every topic that has ever been subscribed to.
+  [[nodiscard]] std::vector<std::string> topics() const {
+    const std::shared_lock lock(mu_);
+    std::vector<std::string> names;
+    names.reserve(topics_.size());
+    for (const auto &[name, t] : topics_) names.push_back(name);
+    return names;
+  }
 
-    /**
-     * @brief Closes and drains all topics.
-     */
-    Task<void> drain() {
-        std::vector<std::string> topic_names;
-        {
-            std::shared_lock lock(topics_mtx_);
-            for (const auto& [name, _] : topics_)
-                topic_names.push_back(name);
-        }
-        for (const auto& t : topic_names)
-            close_topic(t);
-        co_return;
-    }
+  /// close_topic() for all.
+  Task<void> drain() {
+    for (const auto &name : topics()) close_topic(name);
+    co_return;
+  }
 
 private:
-    // -------------------------------------------------------------------------
-    // Internal structs
-    // -------------------------------------------------------------------------
+  /// A stream without its type.
+  class AnyStream {
+  public:
+    AnyStream() = default;
+    AnyStream(const AnyStream &) = delete;
+    AnyStream &operator=(const AnyStream &) = delete;
+    virtual ~AnyStream() = default;
+    enum class Sent { Yes, Full, Gone, OtherType };
+    virtual Sent try_send(const std::type_info &type, const void *msg) = 0;
+    virtual Task<void> send(const void *msg) = 0;
+    virtual void close() = 0;
+    [[nodiscard]] virtual bool alive() const = 0;
+  };
 
-    struct Sub {
-        size_t                                   id;
-        Handler                                  handler;
-        std::shared_ptr<AsyncChannel<Msg>>       channel;
-        // For subscribe_stream: bypass the handler indirection and directly
-        // try_send the type-erased message into a typed channel.
-        // Set instead of channel when subscribe_stream is used.
-        std::function<bool(const Msg&)>          direct_sender;
-    };
-
-    struct TopicState {
-        // The subscriber list is an immutable snapshot behind a shared_ptr (RCU):
-        // readers (publish/try_publish/close) grab the current snapshot in O(1)
-        // (one refcount bump — NO per-handler std::function copy and NO per-publish
-        // vector allocation), and can iterate it without holding the lock across a
-        // co_await. Writers (subscribe/unsubscribe) copy-on-write under the lock.
-        mutable std::shared_mutex                       mtx;  // guards subs swaps
-        std::shared_ptr<const std::vector<Sub>>         subs{
-            std::make_shared<const std::vector<Sub>>()};
-        std::atomic<size_t>                             next_id{1};
-        std::atomic<bool>                               closed{false};
-
-        // O(1) read snapshot; safe to iterate after the lock is released (and
-        // across coroutine suspension) because the pointed-to vector is immutable.
-        std::shared_ptr<const std::vector<Sub>> snapshot() const {
-            std::shared_lock lock(mtx);
-            return subs;
-        }
-        // Copy-on-write append (writers are rare relative to publishes).
-        void add_sub(Sub s) {
-            std::unique_lock lock(mtx);
-            auto next = std::make_shared<std::vector<Sub>>(*subs);
-            next->push_back(std::move(s));
-            subs = std::move(next);
-        }
-        // Copy-on-write remove by id.
-        void remove_sub(size_t id) {
-            std::unique_lock lock(mtx);
-            auto next = std::make_shared<std::vector<Sub>>(*subs);
-            next->erase(std::remove_if(next->begin(), next->end(),
-                            [id](const Sub& s) { return s.id == id; }),
-                        next->end());
-            subs = std::move(next);
-        }
-    };
-
-    // -------------------------------------------------------------------------
-    // Internal helpers
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Returns the topic state, creating it if it does not exist.
-     */
-    std::shared_ptr<TopicState> get_or_create_topic(const std::string& topic) {
-        {
-            std::shared_lock lock(topics_mtx_);
-            auto it = topics_.find(topic);
-            if (it != topics_.end())
-                return it->second;
-        }
-        std::unique_lock lock(topics_mtx_);
-        // Double-checked locking
-        auto it = topics_.find(topic);
-        if (it != topics_.end())
-            return it->second;
-        auto state = std::make_shared<TopicState>();
-        topics_[topic] = state;
-        return state;
+  template <typename T>
+  class StreamOf final : public AnyStream {
+  public:
+    explicit StreamOf(std::weak_ptr<AsyncChannel<T>> c) : channel_(std::move(c)) {}
+    Sent try_send(const std::type_info &type, const void *msg) override {
+      const auto c = channel_.lock();
+      if (!c || c->is_closed()) return Sent::Gone;
+      if (type != typeid(T)) return Sent::OtherType;
+      if (c->try_send(*static_cast<const T *>(msg))) return Sent::Yes;
+      return c->is_closed() ? Sent::Gone : Sent::Full;
+    }
+    Task<void> send(const void *msg) override {
+      if (const auto c = channel_.lock()) (void)co_await c->send(*static_cast<const T *>(msg));
+    }
+    void close() override {
+      if (const auto c = channel_.lock()) c->close();
+    }
+    [[nodiscard]] bool alive() const override {
+      const auto c = channel_.lock();
+      return c && !c->is_closed();
     }
 
-    // Named coroutine — prevents HALO from placing the frame on publish()'s stack.
-    static Task<void> invoke_handler(Handler h, Msg msg, Context ctx) {
-        co_await h(std::move(msg), std::move(ctx));
+  private:
+    std::weak_ptr<AsyncChannel<T>> channel_;
+  };
+
+  /// Either a handler or a stream.
+  struct Subscriber {
+    size_t id = 0;
+    Handler handler;
+    size_t cap = 0;
+    std::atomic<size_t> running{0};
+    std::unique_ptr<AnyStream> stream;
+    std::shared_ptr<void> keep;
+    [[nodiscard]] bool alive() const { return !stream || stream->alive(); }
+  };
+
+  struct Topic {
+    using List = std::vector<std::shared_ptr<Subscriber>>;
+
+    std::shared_ptr<const List> list() const {
+      const std::shared_lock lock(mu);
+      return subscribers;
+    }
+    /// The list is replaced, not changed: publishers go on with the one they have.
+    template <typename F>
+    void change(F &&f) {
+      std::shared_ptr<const List> old;
+      const std::lock_guard lock(mu);
+      auto next = std::make_shared<List>(*subscribers);
+      std::forward<F>(f)(*next);
+      old = std::exchange(subscribers, std::move(next));
+    }
+    void remove(size_t id) {
+      change([&](List &l) { std::erase_if(l, [&](const auto &s) { return s->id == id; }); });
+    }
+    bool try_send(const Subscriber &s, const std::type_info &type, const void *msg) {
+      const auto r = s.stream->try_send(type, msg);
+      if (r == AnyStream::Sent::Gone) remove(s.id);
+      return r == AnyStream::Sent::Yes || r == AnyStream::Sent::Gone;
+    }
+    void close() {
+      closed.store(true, std::memory_order_release);
+      const auto now = list();
+      for (const auto &s : *now)
+        if (s->stream) s->stream->close();
     }
 
-    /**
-     * @brief Removes the subscription with the given ID from the specified topic.
-     */
-    void unsubscribe(std::string_view topic, size_t id) {
-        std::shared_ptr<TopicState> state;
-        {
-            std::shared_lock lock(topics_mtx_);
-            auto it = topics_.find(topic);
-            if (it == topics_.end())
-                return;
-            state = it->second;
-        }
-        state->remove_sub(id);
-    }
+    mutable std::shared_mutex mu;
+    std::shared_ptr<const List> subscribers = std::make_shared<const List>();
+    std::atomic<size_t> next_id{1};
+    std::atomic<bool> closed{false};
+  };
 
-    // -------------------------------------------------------------------------
-    // Data members
-    // -------------------------------------------------------------------------
-    mutable std::shared_mutex                                                   topics_mtx_;
-    std::unordered_map<std::string, std::shared_ptr<TopicState>,
-                       StringHash, std::equal_to<>>                             topics_;
-    Dispatcher*                                                  dispatcher_ = nullptr;
+  struct Added {
+    std::shared_ptr<Topic> topic;
+    size_t id;
+    operator Subscription() const { return Subscription(topic, id); } // NOLINT(google-explicit-constructor)
+    size_t release() const { return id; }
+  };
+
+  Added add(std::string name, std::shared_ptr<Subscriber> s) {
+    std::shared_ptr<Topic> t;
+    {
+      const std::lock_guard lock(mu_);
+      auto &place = topics_[std::move(name)];
+      if (!place) place = std::make_shared<Topic>();
+      t = place;
+    }
+    s->id = t->next_id.fetch_add(1, std::memory_order_relaxed);
+    const size_t id = s->id;
+    t->change([&](auto &l) {
+      std::erase_if(l, [](const auto &old) { return !old->alive(); });
+      l.push_back(std::move(s));
+    });
+    return {std::move(t), id};
+  }
+
+  std::shared_ptr<Topic> find(std::string_view name) const {
+    const std::shared_lock lock(mu_);
+    const auto it = topics_.find(name);
+    return it != topics_.end() ? it->second : nullptr;
+  }
+
+  template <typename T>
+  static Task<Result<void>> publish_to(std::shared_ptr<Topic> t, T msg, Context ctx) {
+    if (!t) co_return Result<void>{};
+    if (t->closed.load(std::memory_order_acquire)) co_return unexpected(std::make_error_code(std::errc::broken_pipe));
+    Result<void> result;
+    const auto subscribers = t->list();
+    for (const auto &s : *subscribers) {
+      if (s->stream) {
+        const auto r = s->stream->try_send(typeid(T), &msg);
+        if (r == AnyStream::Sent::Full) co_await s->stream->send(&msg);
+        else if (r == AnyStream::Sent::Gone) t->remove(s->id);
+        continue;
+      }
+      try {
+        if (auto r = co_await s->handler(Msg(msg), ctx); !r && result) result = std::move(r);
+      } catch (...) {
+        if (result) result = unexpected(detail::error_of(std::current_exception()));
+      }
+    }
+    co_return result;
+  }
+
+  template <typename T>
+  bool call_later(const std::shared_ptr<Subscriber> &s, const T &msg, const Context &ctx) {
+    Dispatcher *d = nullptr;
+    {
+      const std::shared_lock lock(mu_);
+      d = dispatcher_;
+    }
+    if (d == nullptr) return false;
+    if (s->running.fetch_add(1, std::memory_order_relaxed) >= s->cap) {
+      s->running.fetch_sub(1, std::memory_order_relaxed);
+      return false;
+    }
+    d->spawn([](std::shared_ptr<Subscriber> sub, Msg m, Context c) -> Task<void> {
+      try {
+        (void)co_await sub->handler(std::move(m), std::move(c));
+      } catch (...) { // there is nobody to tell
+      }
+      sub->running.fetch_sub(1, std::memory_order_relaxed);
+    }(s, Msg(msg), ctx));
+    return true;
+  }
+
+  mutable std::shared_mutex mu_;
+  std::unordered_map<std::string, std::shared_ptr<Topic>, StringHash, std::equal_to<>> topics_;
+  Dispatcher *dispatcher_ = nullptr;
+  std::vector<Task<void>> waiting_; ///< Accumulating functions before start().
 };
 
-// =============================================================================
-// SubpipelineAction
-// =============================================================================
-
-/**
- * @brief Wraps a StaticPipeline<In,Out> as a single Action<In,Out>.
- *
- * Used to embed a StaticPipeline as a stage inside a DynamicPipeline.
- *
- * @tparam In  Input type.
- * @tparam Out Output type.
- */
+/// A StaticPipeline with the interface of an Action.
 template <typename In, typename Out>
 class SubpipelineAction {
 public:
-    /**
-     * @brief Constructs a SubpipelineAction from a StaticPipeline.
-     *
-     * @param pipeline A StaticPipeline with stages already added.
-     */
-    explicit SubpipelineAction(StaticPipeline<In, Out> pipeline)
-        : pipeline_(std::move(pipeline))
-    {}
+  explicit SubpipelineAction(StaticPipeline<In, Out> pipeline) : pipeline_(std::move(pipeline)) {}
 
-    /**
-     * @brief Sends an item to the internal pipeline (with backpressure).
-     */
-    Task<Result<void>> push(In item, Context ctx = {}) {
-        return pipeline_.push(std::move(item), std::move(ctx));
-    }
+  Task<Result<void>> push(In item, Context ctx = {}) { return pipeline_.push(std::move(item), std::move(ctx)); }
+  bool try_push(In item, Context ctx = {}) { return pipeline_.try_push(std::move(item), std::move(ctx)); }
 
-    /**
-     * @brief Non-blocking push.
-     */
-    bool try_push(In item, Context ctx = {}) {
-        return pipeline_.try_push(std::move(item), std::move(ctx));
+  /// With `out` the results go there, and it is closed after the last one.
+  Result<void> start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
+    if (out) {
+      out_ = out;
+      dispatcher.spawn([](auto from, auto to) -> Task<void> {
+        while (auto item = co_await from->recv())
+          if (!co_await to->send(std::move(*item))) from->close();
+        to->close();
+      }(pipeline_.output(), std::move(out)));
     }
-
-    /**
-     * @brief Starts the internal pipeline.
-     *
-     * @param dispatcher Dispatcher used to run workers.
-     * @param out        Output channel (if nullptr, the pipeline uses its own internal output).
-     */
-    void start(Dispatcher& dispatcher,
-               std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
-        (void)out; // StaticPipeline manages its own tail channel
-        pipeline_.start(dispatcher);
-    }
-
-    /**
-     * @brief Drain: closes input and waits until all processing is complete.
-     */
-    Task<void> drain() {
-        return pipeline_.drain();
-    }
-
-    /**
-     * @brief Stops immediately.
-     */
-    void stop() {
-        pipeline_.stop();
-    }
-
-    /**
-     * @brief Returns the output channel of the internal pipeline.
-     */
-    [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const {
-        return pipeline_.output();
-    }
+    return pipeline_.start(dispatcher);
+  }
+  Task<void> drain() { return pipeline_.drain(); }
+  void stop() { pipeline_.stop(); }
+  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const {
+    return out_ ? out_ : pipeline_.output();
+  }
 
 private:
-    StaticPipeline<In, Out> pipeline_;
+  StaticPipeline<In, Out> pipeline_;
+  std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out_;
 };
 
-// =============================================================================
-// MessageBusSource<T> — MessageBus subscription → Pipeline Source bridge
-// =============================================================================
-
-/**
- * @brief Adapter that connects a MessageBus topic subscription as a Pipeline Source.
- *
- * Used with `PipelineBuilder::with_source()` to feed messages published to a
- * MessageBus topic directly into a pipeline's input.
- *
- * ### Usage example
- * ```cpp
- * auto pipeline = PipelineBuilder<OrderEvent, OrderEvent>{}
- *     .with_source(MessageBusSource<OrderEvent>(bus, "orders"))
- *     .add<ProcessedOrder>(process_fn)
- *     .build();
- * pipeline.start(dispatcher);
- * ```
- *
- * @tparam T Message type.
- */
+/// For PipelineBuilder::with_source(): the messages of a topic. The bus has to outlive the pipeline.
 template <typename T>
 class MessageBusSource {
 public:
-    /**
-     * @brief Constructs a MessageBusSource.
-     *
-     * @param bus   MessageBus instance to connect to (must outlive this Source).
-     * @param topic Topic name to subscribe to.
-     * @param cap   Internal stream channel capacity (default 256).
-     */
-    MessageBusSource(MessageBus& bus, std::string topic, size_t cap = 256)
-        : bus_(bus), topic_(std::move(topic)), cap_(cap) {}
+  MessageBusSource(MessageBus &bus, std::string topic, size_t cap = 256)
+      : bus_(&bus), topic_(std::move(topic)), cap_(cap) {}
 
-    /**
-     * @brief Calls subscribe_stream<T>() to initialize the stream channel.
-     * @returns Always `Result<void>{}`.
-     */
-    Result<void> init() noexcept {
-        stream_ch_ = bus_.subscribe_stream<T>(topic_, cap_);
-        return Result<void>{};
-    }
-
-    /**
-     * @brief Reads the next message from the stream channel.
-     *
-     * @returns A message pointer, or nullopt if the channel is closed.
-     *          The returned pointer is only valid until the next call to next().
-     */
-    Task<std::optional<const T*>> next() {
-        auto val = co_await stream_ch_->recv();
-        if (!val) co_return std::nullopt;
-        buf_ = std::move(*val);
-        co_return &buf_;
-    }
-
-    /**
-     * @brief Closes the stream channel to terminate the pipeline pump.
-     */
-    void close() {
-        if (stream_ch_) stream_ch_->close();
-    }
+  Result<void> init() {
+    stream_ = bus_->subscribe_stream<T>(topic_, cap_);
+    return {};
+  }
+  Task<std::optional<const T *>> next() {
+    item_ = co_await stream_->recv();
+    if (!item_) co_return std::nullopt;
+    co_return &*item_;
+  }
+  void close() {
+    if (stream_) stream_->close();
+  }
 
 private:
-    MessageBus&                      bus_;
-    std::string                      topic_;
-    size_t                           cap_;
-    std::shared_ptr<AsyncChannel<T>> stream_ch_;
-    T                                buf_{};  ///< Buffer holding the received value (for pointer return)
+  MessageBus *bus_;
+  std::string topic_;
+  size_t cap_;
+  std::shared_ptr<AsyncChannel<T>> stream_;
+  std::optional<T> item_;
 };
 
-// =============================================================================
-// MessageBusSink<T> — Pipeline tail → MessageBus publish bridge
-// =============================================================================
-
-/**
- * @brief Sink adapter that publishes pipeline output to a MessageBus topic.
- *
- * Used with `PipelineBuilder::with_sink()` to automatically publish the last
- * stage's output to a MessageBus topic.
- *
- * ### Usage example
- * ```cpp
- * auto pipeline = PipelineBuilder<RawEvent, ProcessedEvent>{}
- *     .add<ProcessedEvent>(process_fn)
- *     .with_sink(MessageBusSink<ProcessedEvent>(bus, "processed_events"))
- *     .build();
- * pipeline.start(dispatcher);
- * ```
- *
- * @tparam T Message type.
- */
+/// For PipelineBuilder::with_sink(): publishes everything. The bus has to outlive the pipeline.
 template <typename T>
 class MessageBusSink {
 public:
-    /**
-     * @brief Constructs a MessageBusSink.
-     *
-     * @param bus   MessageBus instance to publish to (must outlive this Sink).
-     * @param topic Topic name to publish to.
-     */
-    MessageBusSink(MessageBus& bus, std::string topic)
-        : bus_(bus), topic_(std::move(topic)) {}
-
-    /** @brief Initialization (no-op). */
-    Result<void> init() noexcept { return Result<void>{}; }
-
-    /**
-     * @brief Publishes a message received from the pipeline to the MessageBus topic.
-     *
-     * @param msg Message to publish.
-     * @returns Whether the publish succeeded.
-     */
-    Task<Result<void>> sink(const T& msg) {
-        return bus_.publish(topic_, msg);
-    }
+  MessageBusSink(MessageBus &bus, std::string topic) : bus_(&bus), topic_(std::move(topic)) {}
+  Result<void> init() noexcept { return {}; }
+  Task<Result<void>> sink(const T &msg) { return bus_->publish(topic_, msg); }
 
 private:
-    MessageBus&  bus_;
-    std::string  topic_;
+  MessageBus *bus_;
+  std::string topic_;
 };
 
 } // namespace qbuem

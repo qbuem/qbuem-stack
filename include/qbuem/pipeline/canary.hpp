@@ -119,6 +119,10 @@ public:
     /// Roll back if the canary average latency exceeds stable by this multiplier
     double max_latency_ratio{1.5};
 
+    /// Nothing is decided before the canary (for the latency: both) has so many results in this
+    /// step. A step in which they do not come together counts as passed.
+    uint64_t min_samples{100};
+
     /// Callback invoked on rollback
     std::function<void(std::string_view reason)> on_rollback;
 
@@ -267,15 +271,16 @@ private:
   [[nodiscard]] std::optional<std::string> check_rollback_condition() const {
     double s_err = stable_metrics_.error_rate();
     double c_err = canary_metrics_.error_rate();
-    if (c_err - s_err > cfg_.max_error_delta) {
+    if (canary_metrics_.total.load() >= cfg_.min_samples && c_err - s_err > cfg_.max_error_delta) {
       return "error_delta exceeded: canary=" + std::to_string(c_err) +
              " stable=" + std::to_string(s_err);
     }
 
     uint64_t s_lat = stable_metrics_.avg_latency_us();
     uint64_t c_lat = canary_metrics_.avg_latency_us();
-    if (s_lat > 0 &&
-        static_cast<double>(c_lat) / s_lat > cfg_.max_latency_ratio) {
+    if (s_lat > 0 && stable_metrics_.latency_count.load() >= cfg_.min_samples &&
+        canary_metrics_.latency_count.load() >= cfg_.min_samples &&
+        static_cast<double>(c_lat) / static_cast<double>(s_lat) > cfg_.max_latency_ratio) {
       return "latency_ratio exceeded: canary=" + std::to_string(c_lat) +
              "us stable=" + std::to_string(s_lat) + "us";
     }

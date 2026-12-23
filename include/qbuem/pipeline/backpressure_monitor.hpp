@@ -38,11 +38,14 @@
 
 #include <qbuem/common.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -99,7 +102,9 @@ public:
   alignas(64) std::atomic<uint64_t> bytes_total_{0};    ///< Total bytes processed (optional)
 
   // ── Capacity watermark ────────────────────────────────────────────────────
-  uint64_t capacity_{256}; ///< Channel capacity (set once at construction)
+  uint64_t capacity_{256};
+  /// Creation, or the last BackpressureMonitor::reset().
+  std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now(); ///< Channel capacity (set once at construction)
 
   // ── Constructor ───────────────────────────────────────────────────────────
   explicit StageMetrics(uint64_t capacity = 256) noexcept : capacity_(capacity) {
@@ -165,34 +170,27 @@ public:
 
   /** @brief Return current monotonic time in nanoseconds (for latency measurement). */
   [[nodiscard]] static uint64_t now_ns() noexcept {
-    return static_cast<uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count());
   }
 
   /**
-   * @brief Compute the approximate Pth-percentile latency from the histogram.
+   * @brief The upper bound of the bucket in which the percentile is: the true value is at most this.
    *
-   * @param p  Percentile in [0, 100] (e.g., 99 → p99).
-   * @return   Lower bound of the bucket containing the Pth percentile, in ns.
-   *           Returns 0 if no samples recorded.
+   * Above 1 ms it is only known to be more; the result is then UINT64_MAX. 0 without any data.
    */
   [[nodiscard]] uint64_t percentile_ns(double p) const noexcept {
     uint64_t total = 0;
     std::array<uint64_t, kBuckets> counts{};
-    for (size_t i = 0; i < kBuckets; ++i) {
-      counts[i] = hist_[i].load(std::memory_order_relaxed);
-      total += counts[i];
-    }
+    for (size_t i = 0; i < kBuckets; ++i) total += counts[i] = hist_[i].load(std::memory_order_relaxed);
     if (total == 0) return 0;
-
-    const uint64_t target = static_cast<uint64_t>(total * p / 100.0);
-    uint64_t cumulative = 0;
+    const auto rank = std::max<uint64_t>(static_cast<uint64_t>(std::ceil(static_cast<double>(total) * p / 100.0)), 1);
+    uint64_t seen = 0;
     for (size_t i = 0; i < kBuckets; ++i) {
-      cumulative += counts[i];
-      if (cumulative >= target)
-        return (i > 0) ? kBucketBounds[i - 1] : 0;
+      seen += counts[i];
+      if (seen >= rank) return kBucketBounds[i];
     }
-    return kBucketBounds[kBuckets - 1];
+    return kBucketBounds.back();
   }
 
   /** @brief Return the fill ratio [0.0, 1.0] of the backing channel. */
@@ -223,7 +221,7 @@ struct StagePressure {
   uint64_t      latency_p50_ns  = 0; ///< Approx. P50 processing latency (ns)
   uint64_t      latency_p99_ns  = 0; ///< Approx. P99 processing latency (ns)
   uint64_t      latency_p999_ns = 0; ///< Approx. P99.9 processing latency (ns)
-  double        throughput_per_sec = 0.0; ///< Estimated throughput (items/sec)
+  double        throughput_per_sec = 0.0; ///< Items per second since the start or the last reset()
   bool          is_saturated = false; ///< True if fill_ratio >= saturation threshold
 };
 
@@ -379,6 +377,7 @@ public:
   void reset() {
     std::lock_guard lock(mu_);
     for (auto& [name, m] : stages_) {
+      m->since_ = std::chrono::steady_clock::now();
       m->queue_depth_.store(0, std::memory_order_relaxed);
       m->enqueue_total_.store(0, std::memory_order_relaxed);
       m->dequeue_total_.store(0, std::memory_order_relaxed);
@@ -410,8 +409,8 @@ private:
     s.latency_p999_ns = m.percentile_ns(99.9);
     s.is_saturated    = (s.fill_ratio >= 0.80);
 
-    // Simple throughput estimate: dequeue_total / 1 (snapshot-relative, use externally with timing)
-    s.throughput_per_sec = 0.0; // Set by caller with delta measurements if needed
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - m.since_).count();
+    s.throughput_per_sec = seconds > 0 ? static_cast<double>(s.dequeue_total) / seconds : 0.0;
     return s;
   }
 };

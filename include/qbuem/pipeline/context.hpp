@@ -12,8 +12,7 @@
  * ## Key properties
  * - **Immutable**: `put()` returns a new Context; the original is unchanged
  * - **O(1) copy**: only the shared_ptr head is copied
- * - **O(1) put()**: prepends a new node at the head (linked-list prepend)
- * - **Type-indexed**: slot lookup is based on `std::type_index`
+ * - **put()**: one allocation; get() goes through the list from the newest entry
  * - **Coroutine-safe**: stored in the frame rather than thread_local, so valid after thread switches
  *
  * ## Usage example
@@ -28,12 +27,12 @@
  * @{
  */
 
-#include <array>
 #include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
-#include <typeindex>
+#include <typeinfo>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -52,116 +51,52 @@ struct SagaId;        ///< Saga distributed transaction ID
 struct IdempotencyKey; ///< Idempotency key
 
 /**
- * @brief Pipeline item metadata container (immutable persistent linked-list).
+ * @brief Values that travel with an item, found by their type.
  *
- * ### Ownership rules
- * Context is a value type. A Context derived via `put()` shares nodes with the original.
- * It is safe for multiple Actions to own the same Context during fan-out.
- *
- * ### Storage pattern
- * ```
- * [head] → TraceCtx → RequestId → AuthSubject → nullptr
- * ```
- * Calling `get<T>()` performs a linear scan of the linked list.
- * Fewer slots means faster lookup (typically fewer than 5).
+ * put() gives a new Context and leaves this one as it is, so copies can be given to other
+ * threads. Copying costs one reference count, a lookup goes through the values put last first.
  */
 class Context {
 public:
   Context() noexcept = default;
 
-  /**
-   * @brief Returns a new Context with an additional slot.
-   *
-   * If a slot of the same type already exists, it is shadowed at the head by the new value.
-   * (shadowing — the original node is preserved)
-   *
-   * @tparam T Type of the value to store.
-   * @param  value Value to copy or move in.
-   * @returns Context with the new slot added.
-   */
+  /// This context plus `value`. An earlier value of the same type is hidden.
   template <typename T>
   [[nodiscard]] Context put(T value) const {
-    auto node = std::make_shared<Node>();
-    node->type_key = std::type_index(typeid(T));
-    node->value    = std::make_shared<T>(std::move(value));
-    node->next     = head_;
-    Context result;
-    result.head_   = std::move(node);
-    return result;
+    return Context(std::make_shared<const Holder<T>>(head_, std::move(value)));
   }
 
-  /**
-   * @brief Returns a copy of the slot value.
-   *
-   * @tparam T Type to look up.
-   * @returns `std::optional<T>` if a value exists, `std::nullopt` otherwise.
-   */
   template <typename T>
-  [[nodiscard]] std::optional<T> get() const noexcept {
-    const T *ptr = get_ptr<T>();
-    if (!ptr)
-      return std::nullopt;
-    return *ptr;
+  [[nodiscard]] std::optional<T> get() const {
+    const T *p = get_ptr<T>();
+    return p != nullptr ? std::optional<T>(*p) : std::nullopt;
   }
 
-  /**
-   * @brief Returns a pointer to the slot value (no copy).
-   *
-   * @tparam T Type to look up.
-   * @returns `const T*` if the slot exists, `nullptr` otherwise.
-   */
+  /// Null if there is none. Valid for as long as this context or a copy exists.
   template <typename T>
   [[nodiscard]] const T *get_ptr() const noexcept {
-    const std::type_index key(typeid(T));
-    // Fast path: check inline cache (up to 4 most-recently-looked-up types).
-    for (uint8_t i = 0; i < cache_size_; ++i) {
-      if (cache_[i].key == key)
-        return static_cast<const T *>(cache_[i].ptr);
-    }
-    // Slow path: linear scan of linked list.
-    for (const Node *n = head_.get(); n; n = n->next.get()) {
-      if (n->type_key == key) {
-        const void *ptr = n->value.get();
-        // Populate cache (evict oldest entry when full via FIFO shift).
-        if (cache_size_ < kCacheCapacity) {
-          cache_[cache_size_++] = {key, ptr};
-        } else {
-          for (uint8_t i = 0; i + 1 < kCacheCapacity; ++i)
-            cache_[i] = cache_[i + 1];
-          cache_[kCacheCapacity - 1] = {key, ptr};
-        }
-        return static_cast<const T *>(ptr);
-      }
-    }
+    for (const Node *n = head_.get(); n != nullptr; n = n->next.get())
+      if (n->type == typeid(T)) return &static_cast<const Holder<T> *>(n)->value;
     return nullptr;
   }
 
-  /**
-   * @brief Returns true if the Context is empty.
-   */
   [[nodiscard]] bool empty() const noexcept { return !head_; }
 
 private:
   struct Node {
-    std::type_index              type_key{typeid(void)};
-    std::shared_ptr<void>        value;
-    std::shared_ptr<const Node>  next;
+    const std::type_info &type;
+    std::shared_ptr<const Node> next;
+  };
+  template <typename T>
+  struct Holder : Node {
+    T value;
+    Holder(std::shared_ptr<const Node> n, T v) : Node{typeid(T), std::move(n)}, value(std::move(v)) {}
   };
 
+  explicit Context(std::shared_ptr<const Node> head) noexcept : head_(std::move(head)) {}
+
   std::shared_ptr<const Node> head_;
-
-  // Inline lookup cache: stores up to 4 most-recently-accessed (type, ptr) pairs.
-  // Mutable so const get_ptr<T>() can populate it.
-  // std::type_index has no default constructor; initialize slots with typeid(void).
-  struct CacheEntry { std::type_index key{typeid(void)}; const void *ptr = nullptr; };
-  static constexpr uint8_t kCacheCapacity = 4;
-  mutable std::array<CacheEntry, kCacheCapacity> cache_{};
-  mutable uint8_t cache_size_ = 0;
 };
-
-// ---------------------------------------------------------------------------
-// Built-in slot definitions
-// ---------------------------------------------------------------------------
 
 /** @brief W3C Trace Context (W3C traceparent standard). */
 struct TraceCtx {

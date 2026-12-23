@@ -31,7 +31,11 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/context.hpp>
 
+#include <exception>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,77 +121,55 @@ public:
      * @param ctx   Saga execution context (may include a `SagaId` slot).
      * @returns `Task<Result<T>>` with the final output on success, or an error on failure.
      */
-    Task<Result<T>> run(T input, Context ctx = {}) {
-        // Record the input passed to each step for use during compensation.
-        std::vector<T> step_inputs;
-        step_inputs.reserve(steps_.size());
-
+    Task<Result<T>> run(T input, [[maybe_unused]] Context ctx = {}) {
+        std::vector<T> inputs; // of the steps done, for compensation
+        inputs.reserve(steps_.size());
         T current = std::move(input);
-
-        for (size_t i = 0; i < steps_.size(); ++i) {
-            step_inputs.push_back(current);
-
-            Result<T> result = co_await steps_[i].execute(current);
-
-            if (!result.has_value()) {
-                // Step i failed — perform reverse compensation from i-1 down to 0
-                co_await compensate_steps_(step_inputs, i);
-                co_return result;
+        for (const auto& step : steps_) {
+            inputs.push_back(current);
+            std::optional<Result<T>> result;
+            std::exception_ptr thrown;
+            try {
+                result.emplace(co_await step.execute(std::move(current)));
+            } catch (...) {
+                thrown = std::current_exception();
             }
-
-            current = std::move(result.value());
+            if (thrown || !*result) {
+                co_await compensate(inputs);
+                if (thrown) std::rethrow_exception(thrown);
+                co_return std::move(*result);
+            }
+            current = std::move(**result);
         }
-
         co_return current;
     }
 
-    /**
-     * @brief Returns the list of compensation failures.
-     *
-     * If an exception occurs during compensation, the name of the failed step
-     * is recorded in this list (acting as a dead-letter queue).
-     *
-     * @returns List of step names where compensation failed.
-     */
-    const std::vector<std::string>& compensation_failures() const {
-        return compensation_failures_;
+    /// Names of the steps whose compensation threw, over all runs: these need to be looked after by hand.
+    [[nodiscard]] std::vector<std::string> compensation_failures() const {
+        const std::lock_guard lock(failures_->mu);
+        return failures_->names;
     }
 
 private:
-    /** @brief List of registered Saga steps. */
-    std::vector<SagaStep<T, T>> steps_;
-
-    /**
-     * @brief Compensation failure record (dead-letter queue).
-     *
-     * Stores the names of steps whose compensation function failed.
-     * Subsequent compensation steps continue to execute even when a failure occurs.
-     */
-    std::vector<std::string> compensation_failures_;
-
-    /**
-     * @brief Compensates the specified range of steps in reverse order.
-     *
-     * Calls `compensate` on each step from `failed_idx - 1` down to 0.
-     * If an exception occurs during compensation, the step name is recorded in
-     * `compensation_failures_` and the remaining compensation steps continue.
-     *
-     * @param step_inputs List of original input values received by each step.
-     * @param failed_idx  Index of the failed step (this step is not compensated).
-     */
-    Task<void> compensate_steps_(const std::vector<T>& step_inputs, size_t failed_idx) {
-        // The step at failed_idx does not need compensation since its execute failed.
-        // Compensate the preceding steps (failed_idx - 1 down to 0) in reverse order.
-        for (size_t j = failed_idx; j-- > 0; ) {
+    /// Undo the steps before the last one in `inputs`, the latest first.
+    Task<void> compensate(const std::vector<T>& inputs) {
+        for (size_t i = inputs.size() - 1; i-- > 0;) {
+            if (!steps_[i].compensate) continue;
             try {
-                co_await steps_[j].compensate(step_inputs[j]);
+                co_await steps_[i].compensate(inputs[i]);
             } catch (...) {
-                // Record the compensation failure in the dead-letter queue and continue.
-                compensation_failures_.push_back(steps_[j].name);
+                const std::lock_guard lock(failures_->mu);
+                failures_->names.push_back(steps_[i].name);
             }
         }
-        co_return;
     }
+
+    std::vector<SagaStep<T, T>> steps_;
+    struct Failures {
+        std::mutex mu;
+        std::vector<std::string> names;
+    };
+    std::shared_ptr<Failures> failures_ = std::make_shared<Failures>(); // so that this can be moved
 };
 
 } // namespace qbuem

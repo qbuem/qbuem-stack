@@ -18,16 +18,17 @@
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/reactor.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 
+#include <algorithm>
 #include <chrono>
-#include <coroutine>
+#include <cstdint>
 #include <functional>
 #include <random>
+#include <stop_token>
 #include <system_error>
-#include <thread>
 
 namespace qbuem {
 
@@ -96,8 +97,7 @@ public:
 
             // Apply delay if not the first attempt
             if (attempt > 0) {
-                auto delay = compute_delay(attempt - 1);
-                co_await sleep_async(delay);
+                co_await wait(delay_after(attempt), env.stop);
 
                 if (env.stop.stop_requested()) {
                     co_return unexpected(std::make_error_code(std::errc::operation_canceled));
@@ -125,97 +125,23 @@ private:
     InnerFn    fn_;
     RetryConfig cfg_;
 
-    /**
-     * @brief Asynchronous sleep using the Reactor timer.
-     *
-     * Falls back to std::this_thread::sleep_for if no Reactor is running on the current thread.
-     *
-     * @param delay Duration to wait.
-     */
-    Task<void> sleep_async(std::chrono::milliseconds delay) {
-        auto *reactor = Reactor::current();
-        if (!reactor) {
-            std::this_thread::sleep_for(delay);
-            co_return;
-        }
-
-        // Async wait via Reactor::register_timer
-        struct TimerAwaiter {
-            Reactor* reactor;
-            int timeout_ms;
-            bool ready = false;
-            std::coroutine_handle<> handle;
-
-            bool await_ready() const noexcept { return false; }
-
-            void await_suspend(std::coroutine_handle<> h) {
-                handle = h;
-                reactor->register_timer(timeout_ms, [this](int) {
-                    ready = true;
-                    if (handle)
-                        handle.resume();
-                });
-            }
-
-            void await_resume() noexcept {}
-        };
-
-        int ms = static_cast<int>(std::min(
-            static_cast<long long>(delay.count()),
-            static_cast<long long>(std::numeric_limits<int>::max())
-        ));
-        co_await TimerAwaiter{reactor, ms};
-        co_return;
+    /// In pieces, to notice a request to stop. Does not wait without a reactor.
+    static Task<void> wait(std::chrono::milliseconds time, std::stop_token stop) {
+        for (int64_t left = time.count(); left > 0 && !stop.stop_requested(); left -= 100)
+            co_await sleep(static_cast<int>(std::min<int64_t>(left, 100)));
     }
 
-    /**
-     * @brief Computes the delay for the given attempt number.
-     *
-     * @param attempt 0-based attempt index (first retry = 0).
-     * @returns Computed delay duration.
-     */
-    std::chrono::milliseconds compute_delay(size_t attempt) const {
-        using ms = std::chrono::milliseconds;
-
-        ms delay = cfg_.base_delay;
-
-        switch (cfg_.strategy) {
-            case BackoffStrategy::Fixed:
-                delay = cfg_.base_delay;
-                break;
-
-            case BackoffStrategy::Exponential: {
-                // delay = base * 2^attempt
-                long long factor = 1LL << std::min(attempt, size_t{62});
-                long long val = cfg_.base_delay.count() * factor;
-                delay = ms{val};
-                break;
-            }
-
-            case BackoffStrategy::Jitter: {
-                // delay = base * 2^attempt + random(0, base * 2^attempt * 0.1)
-                long long factor = 1LL << std::min(attempt, size_t{62});
-                long long base_val = cfg_.base_delay.count() * factor;
-
-                // Jitter: random value in the range [0, base_val * 0.1]
-                long long jitter_range = static_cast<long long>(base_val * 0.1);
-                long long jitter = 0;
-                if (jitter_range > 0) {
-                    thread_local std::mt19937 rng{std::random_device{}()};
-                    std::uniform_int_distribution<long long> dist(0, jitter_range);
-                    jitter = dist(rng);
-                }
-
-                delay = ms{base_val + jitter};
-                break;
-            }
+    /// Before the next try after `failed` ones, at least 1.
+    [[nodiscard]] std::chrono::milliseconds delay_after(size_t failed) const {
+        const int64_t limit = std::max<int64_t>(cfg_.max_delay.count(), 0);
+        int64_t ms = std::clamp<int64_t>(cfg_.base_delay.count(), 0, limit);
+        if (cfg_.strategy != BackoffStrategy::Fixed)
+            for (size_t i = 1; i < failed && ms < limit; ++i) ms = ms > limit / 2 ? limit : ms * 2;
+        if (cfg_.strategy == BackoffStrategy::Jitter) {
+            thread_local std::minstd_rand rng{std::random_device{}()};
+            ms = std::min(ms + std::uniform_int_distribution<int64_t>(0, ms / 10)(rng), limit);
         }
-
-        // Apply max_delay cap
-        if (delay > cfg_.max_delay)
-            delay = cfg_.max_delay;
-
-        return delay;
+        return std::chrono::milliseconds{ms};
     }
 };
 

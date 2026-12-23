@@ -18,8 +18,11 @@
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <coroutine>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -145,7 +148,7 @@ struct ChannelAwaiter : ChannelWaiter {
     return park();
   }
 
-private:
+protected:
   Derived &self() noexcept { return static_cast<Derived &>(*this); }
 
   /// False if there is a result after all.
@@ -187,6 +190,88 @@ private:
   std::optional<T> item_;
 };
 
+/**
+ * Awaits an item for a limited time: also nothing if the time is over; `Channel::is_closed()` and
+ * the clock tell the difference. Without a reactor there is no timer and it waits for an item.
+ */
+template <typename Channel>
+class [[nodiscard]] TimedReceiveAwaiter : public ChannelAwaiter<TimedReceiveAwaiter<Channel>> {
+  using Base = ChannelAwaiter<TimedReceiveAwaiter<Channel>>;
+
+public:
+  using T = typename Channel::value_type;
+  TimedReceiveAwaiter(Channel &c, std::chrono::steady_clock::time_point until) noexcept : channel_(&c), until_(until) {}
+
+  bool await_suspend(std::coroutine_handle<> h) {
+    using namespace std::chrono;
+    const auto left = ceil<milliseconds>(until_ - steady_clock::now()).count();
+    if (left <= 0) return false;
+    if (!Base::await_suspend(h)) return false;
+    // What wakes this coroutine is run by this reactor, so not before it is back in its loop.
+    if (Reactor *r = this->reactor) {
+      if (auto id = r->register_timer(static_cast<int>(std::min<int64_t>(left, 1 << 30)), [this](int) { expire(); }))
+        timer_ = *id;
+    }
+    return true;
+  }
+
+  std::optional<T> await_resume() {
+    if (timer_ != kNoTimer) (void)this->reactor->unregister_timer(timer_);
+    return std::move(item_);
+  }
+
+  bool attempt() {
+    item_ = channel_->try_recv();
+    return item_.has_value() || expired_ || channel_->is_drained();
+  }
+  [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_receive(); }
+  WaitList &list() noexcept { return channel_->receivers(); }
+
+private:
+  static constexpr int kNoTimer = -1;
+
+  void expire() {
+    timer_ = kNoTimer;
+    expired_ = true;
+    if (channel_->receivers().remove(this)) this->handle.resume(); // else it is being woken anyway
+  }
+
+  Channel *channel_;
+  std::chrono::steady_clock::time_point until_;
+  std::optional<T> item_;
+  int timer_ = kNoTimer;
+  bool expired_ = false;
+};
+
+/// Counts coroutines that belong together, and lets others wait until all have ended.
+class WorkerCount {
+  struct [[nodiscard]] Idle : ChannelAwaiter<Idle> {
+    WorkerCount *count;
+    explicit Idle(WorkerCount &c) noexcept : count(&c) {}
+    void await_resume() const noexcept {}
+    [[nodiscard]] bool attempt() const noexcept { return count->size() == 0; }
+    [[nodiscard]] bool worth_trying() const noexcept { return count->size() == 0; }
+    [[nodiscard]] WaitList &list() const noexcept { return count->waiting_; }
+  };
+
+public:
+  void enter(size_t n = 1) noexcept { n_.fetch_add(n, std::memory_order_seq_cst); }
+  /// Whatever owns this must survive the call: somebody may be waiting to destroy it.
+  /// @returns true for the last one.
+  bool leave() {
+    if (n_.fetch_sub(1, std::memory_order_seq_cst) != 1) return false;
+    waiting_.wake_all();
+    return true;
+  }
+  /// `co_await` it.
+  Idle idle() noexcept { return Idle(*this); }
+  [[nodiscard]] size_t size() const noexcept { return n_.load(std::memory_order_seq_cst); }
+
+private:
+  std::atomic<size_t> n_{0};
+  WaitList waiting_;
+};
+
 /// Awaits `Result<void>`: `errc::broken_pipe` if the channel is closed.
 template <typename Channel>
 class [[nodiscard]] SendAwaiter : public ChannelAwaiter<SendAwaiter<Channel>> {
@@ -207,9 +292,10 @@ public:
   }
 
   bool attempt() {
-    sent_ = channel_->push(item_);
-    return sent_ || channel_->is_closed();
+    return attempt_once() || channel_->is_closed();
   }
+  /// Send without waiting.
+  bool attempt_once() { return sent_ = channel_->push(item_); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_send(); }
   WaitList &list() noexcept { return channel_->senders(); }
 

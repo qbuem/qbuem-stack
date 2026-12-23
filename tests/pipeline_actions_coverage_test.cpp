@@ -519,15 +519,7 @@ TEST(ServiceRegistryCoverageTest, GlobalRegistryIsSingleton) {
 }
 
 // =============================================================================
-// DynamicRouter<T>
-//
-// NOTE: add_route() instantiates std::vector<RouteEntry<T>>::emplace_back, whose
-// growth path requires RouteEntry to be Cpp17MoveInsertable. RouteEntry embeds a
-// RouterStats with std::atomic members (non-movable), so under libc++ the vector
-// reallocation static_asserts at compile time. We therefore exercise only the
-// route-free surface (construction, empty route_count, evaluate_batch on an empty
-// router, stats lookup, and route() falling through to a default channel) which
-// does not instantiate the failing emplace_back path.
+// DynamicRouter<T>: without routes (with routes: pipeline_strain_test.cpp)
 // =============================================================================
 
 TEST(DynamicRouterCoverageTest, EmptyRouterRouteCountAndStats) {
@@ -638,12 +630,13 @@ TEST(StageMetricsCoverageTest, PercentileWithSamples) {
     StageMetrics m;
     // All samples land in bucket 0 (< 1µs).
     for (int i = 0; i < 100; ++i) m.observe_latency(500);
-    // p50 of all-small samples: lower bound of bucket containing it = 0.
-    EXPECT_EQ(m.percentile_ns(50.0), 0u);
+    // The upper bound of the bucket: at most 1 µs.
+    EXPECT_EQ(m.percentile_ns(50.0), 1'000u);
     // Add a large sample (>=1ms => last bucket).
     m.observe_latency(2'000'000);
-    // p99.9 should reflect the histogram, not crash.
-    EXPECT_GE(m.percentile_ns(99.9), 0u);
+    // The highest of 101 is above 1 ms: more than that is not known.
+    EXPECT_EQ(m.percentile_ns(99.0), 1'000u);
+    EXPECT_EQ(m.percentile_ns(99.9), UINT64_MAX);
 }
 
 TEST(BackpressureMonitorCoverageTest, RegisterStageAndSnapshot) {

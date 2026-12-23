@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -67,6 +68,11 @@ public:
     return detail::ReceiveAwaiter<SpscChannel>(*this);
   }
 
+  /// The same, but gives up at `until`, to the millisecond. Needs a reactor.
+  [[nodiscard]] detail::TimedReceiveAwaiter<SpscChannel> recv_until(std::chrono::steady_clock::time_point until) noexcept {
+    return {*this, until};
+  }
+
   /**
    * @brief Sending fails from now on. What has been sent can still be received.
    *
@@ -89,6 +95,7 @@ public:
 
 private:
   friend class detail::ReceiveAwaiter<SpscChannel>;
+  friend class detail::TimedReceiveAwaiter<SpscChannel>;
   friend class detail::SendAwaiter<SpscChannel>;
 
   struct Slot {

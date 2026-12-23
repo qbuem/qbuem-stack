@@ -104,7 +104,7 @@ concept BatchActionFn =
 template <typename Pipeline, typename In>
 concept PipelineInputFor =
     requires(Pipeline &p, In item) {
-      { p.push(std::move(item)) } -> std::same_as<Task<Result<void>>>;
+      { p.push(std::move(item)) } -> std::convertible_to<Task<Result<void>>>;
     };
 
 // ---------------------------------------------------------------------------

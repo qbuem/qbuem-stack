@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -166,6 +167,11 @@ public:
     return detail::ReceiveAwaiter<AsyncChannel>(*this);
   }
 
+  /// The same, but gives up at `until`, to the millisecond. Needs a reactor.
+  [[nodiscard]] detail::TimedReceiveAwaiter<AsyncChannel> recv_until(std::chrono::steady_clock::time_point until) noexcept {
+    return {*this, until};
+  }
+
   /// Receive what is there, up to `out.size()` items, or `max_n` if that is less and not 0.
   size_t try_recv_batch(std::span<T> out, size_t max_n = 0) {
     if (max_n == 0 || max_n > out.size()) max_n = out.size();
@@ -200,6 +206,7 @@ public:
 
 private:
   friend class detail::ReceiveAwaiter<AsyncChannel>;
+  friend class detail::TimedReceiveAwaiter<AsyncChannel>;
   friend class detail::SendAwaiter<AsyncChannel>;
 
   bool push(T &value) {

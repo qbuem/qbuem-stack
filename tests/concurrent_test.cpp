@@ -192,6 +192,8 @@ TEST(Channels, PriorityWakesForEveryLevel) {
   EXPECT_TRUE(eventually([&] { return got == 7; }, 5s));
   EXPECT_TRUE(c.try_send(8, Priority::Normal));
   EXPECT_TRUE(eventually([&] { return got == 8; }, 5s));
+  c.close(); // or it would wait for ever
+  EXPECT_TRUE(eventually([&] { return t.dispatcher.in_flight() == 0; }, 5s));
 }
 
 TEST(Pools, NoBufferIsGivenOutTwice) {

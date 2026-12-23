@@ -266,7 +266,7 @@ static void scenario_shipping_failure() {
     std::println("");
     std::println("[result] stock={} (10 restored)", g_stock.load());
     // Check compensation failures
-    const auto& cf = saga.compensation_failures();
+    const auto cf = saga.compensation_failures();
     std::println("[compensation_failures] {} items", cf.size());
 }
 

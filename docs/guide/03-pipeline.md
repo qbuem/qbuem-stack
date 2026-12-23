@@ -1,10 +1,10 @@
 # Pipeline System
 
-`include/qbuem/pipeline/` is the largest module in qbuem-stack. It turns the async core (`Dispatcher`, `Task<T>`, `Reactor`) into a complete dataflow toolkit: compile-time typed chains, runtime hot-swappable pipelines, DAG fan-out/fan-in graphs, a family of lock-free channels, resilience wrappers (retry / circuit breaker / DLQ / saga), throughput shapers (batching / windowing / throttle / debounce), Rx-style stream combinators, structured concurrency, and an in-process message bus.
+`include/qbuem/pipeline/` is the largest module in qbuem-stack. It turns the async core (`Dispatcher`, `Task<T>`, `Reactor`) into a complete dataflow toolkit: compile-time typed chains, runtime hot-swappable pipelines, DAG fan-out/fan-in graphs, a family of channels, resilience wrappers (retry / circuit breaker / DLQ / saga), throughput shapers (batching / windowing / throttle / debounce), Rx-style stream combinators, structured concurrency, and an in-process message bus.
 
-Everything is header-only, zero-dependency (C++23 stdlib + arch intrinsics), and follows the no-exceptions rule: errors are returned as `Result<T>` (`= std::expected<T, std::error_code>`), never thrown. Stage functions are coroutines returning `Task<Result<Out>>`.
+Everything is header-only and needs only the C++23 standard library. Errors are returned as `Result<T>` (`= std::expected<T, std::error_code>`). If a stage function throws nevertheless, only that item is lost: the exception becomes an error for `on_error`, and the worker goes on. Stage functions are coroutines returning `Task<Result<Out>>`.
 
-Platforms: Linux x86_64, ARM64 boards (Jetson-class), Mac aarch64. The pipeline layer itself contains no platform-specific syscalls — it builds on the portable `AsyncChannel` / `Dispatcher` / `Reactor` primitives. `DynamicRouter` has an AVX2/SSE4.2/NEON fast path with an automatic scalar fallback on any platform.
+Platforms: Linux x86_64, ARM64 boards (Jetson-class), Mac aarch64. The pipeline layer itself contains no platform-specific syscalls — it builds on the portable `AsyncChannel` / `Dispatcher` / `Reactor` primitives. 
 
 Umbrella include: `#include <qbuem/pipeline/pipeline.hpp>` pulls the core (action, channel, concepts, context, registry, static_pipeline, stream, task_group). The advanced modules (graph, dynamic, resilience, windowing, etc.) are included individually.
 
@@ -38,9 +38,9 @@ Task<Result<Out>> stage(In item, std::stop_token stop);
 Task<Result<Out>> stage(In item);
 ```
 
-Internally all three are normalized to the Full signature by `to_full_action_fn<Fn,In,Out>` (`concepts.hpp:127`). There is also a separate batch form validated by `BatchActionFn`: `Task<Result<void>>(std::span<In>, std::span<Out>, ActionEnv)` — but note `BatchAction` (below) actually uses a `vector`-based signature, not the span form.
+Internally all three are normalized to the Full signature by `to_full_action_fn<Fn,In,Out>` (`concepts.hpp`). There is also a separate batch form validated by `BatchActionFn`: `Task<Result<void>>(std::span<In>, std::span<Out>, ActionEnv)` — but note `BatchAction` (below) actually uses a `vector`-based signature, not the span form.
 
-### `ActionEnv` (`action_env.hpp:42`)
+### `ActionEnv` (`action_env.hpp`)
 
 The Full signature receives an `ActionEnv` by value:
 
@@ -53,11 +53,11 @@ struct ActionEnv {
 };
 ```
 
-**Rule (zero-latency, L5/L8):** check `env.stop.stop_requested()` before every suspension point in long stages. `thread_local` is forbidden inside stages — a coroutine can resume on a different thread after `co_await`; use `ctx` slots for per-item state and `WorkerLocal<T>` for per-worker state.
+Check `env.stop.stop_requested()` in stages that take long. `thread_local` is forbidden inside stages — a coroutine can resume on a different thread after `co_await`; use `ctx` slots for per-item state and `WorkerLocal<T>` for per-worker state.
 
-### `Context` (`context.hpp:68`) — immutable per-item metadata
+### `Context` (`context.hpp`) — immutable per-item metadata
 
-`Context` is an immutable persistent linked list with an inline 4-entry lookup cache. `put<T>()` returns a *new* Context (O(1), shared_ptr prepend); the original is untouched, which makes fan-out safe (`ContextualItem` copies share nodes).
+`Context` is an immutable linked list; a lookup goes through it from the newest entry. `put<T>()` returns a *new* Context (one allocation); the original is untouched, which makes fan-out safe (`ContextualItem` copies share nodes).
 
 ```cpp
 Context ctx;
@@ -69,18 +69,18 @@ if (const RequestId* rid = ctx.get_ptr<RequestId>())  // no copy
 std::optional<TraceCtx> tc = ctx.get<TraceCtx>();      // copy
 ```
 
-Built-in slot types (`context.hpp:166+`): `TraceCtx`, `RequestId`, `AuthSubject`, `AuthRoles`, `Deadline`, `ActiveSpan`, `EventTime`, `SagaId`, `IdempotencyKey`. You can `put<>` any of your own types too. Several actions read specific slots: `WindowedAction` reads `EventTime`, `IdempotencyFilter` reads `IdempotencyKey`.
+Built-in slot types (`context.hpp`): `TraceCtx`, `RequestId`, `AuthSubject`, `AuthRoles`, `Deadline`, `ActiveSpan`, `EventTime`, `SagaId`, `IdempotencyKey`. You can `put<>` any of your own types too. Several actions read specific slots: `WindowedAction` reads `EventTime`, `IdempotencyFilter` reads `IdempotencyKey`.
 
-### `ContextualItem<T>` (`action_env.hpp:60`)
+### `ContextualItem<T>` (`action_env.hpp`)
 
-The element type that flows *inside* channels — `{ T value; Context ctx; }`. Stage functions receive only `T` (via the channel-pump machinery) and reach the context through `ActionEnv::ctx`.
+The element type that flows *inside* channels — `{ T value; Context ctx; }`. Stage functions receive only `T` and reach the context through `ActionEnv::ctx`.
 
-### `WorkerLocal<T>` (`action_env.hpp:92`) — lock-free per-worker state
+### `WorkerLocal<T>` (`action_env.hpp`) — per-worker state
 
 `alignas(64)` slots indexed by `env.worker_idx`, so no mutex is needed. Use for per-worker RNGs, scratch buffers, or connection handles. Do **not** use it for per-item state (use `Context`) or pipeline-global state (use `ServiceRegistry`).
 
 ```cpp
-WorkerLocal<std::mt19937> rngs(dispatcher.thread_count());
+WorkerLocal<std::mt19937> rngs(max_workers);   // as many as the stage's Config::max_workers
 // inside a stage:
 auto& rng = rngs[env.worker_idx];
 ```
@@ -97,29 +97,33 @@ if (!r) {                       // r.has_value() == false
 }
 ```
 
-When a `StaticPipeline`/`DynamicPipeline`/`PipelineGraph` *worker* gets an errored result from a stage, the item is silently dropped (the inline comment in `action.hpp:267` notes DLQ integration is opt-in via `DlqAction`, not automatic). If you need failed items captured, wrap the stage in `DlqAction` (§5.3).
+An item whose stage function gives an error (or throws) goes no further. Set `on_error` to hear of it (`Action::Config`, also per stage of a `StaticPipeline`; `DynamicPipeline::Config`; `PipelineGraph::on_error()`), or keep the failed items with `DlqAction` (§5.3).
 
 ---
 
 ## 2. `Action<In, Out>` — the worker-pool stage
 
-`Action<In,Out>` (`action.hpp:58`) is the building block under `StaticPipeline`. It owns an input `AsyncChannel<ContextualItem<In>>`, spawns a pool of worker coroutines on a `Dispatcher`, applies the stage function, and forwards results to an output channel.
+`Action<In,Out>` (`action.hpp`) is the building block under `StaticPipeline`. It owns an input `AsyncChannel<ContextualItem<In>>`, spawns a pool of worker coroutines on a `Dispatcher`, applies the stage function, and forwards results to an output channel.
 
 **When to use directly:** rarely — `PipelineBuilder` constructs `Action`s for you. Use it standalone when you want a single autoscaling stage with manual wiring, or via `make_dynamic_action` to embed it in a `DynamicPipeline`.
 
-**`Action::Config`** (`action.hpp:67`):
+**`Action::Config`** (`action.hpp`):
 
 | Field | Default | Meaning |
 |---|---|---|
 | `min_workers` | `1` | workers spawned at `start()` |
 | `max_workers` | `4` | ceiling for autoscale |
 | `channel_cap` | `256` | input channel capacity (rounded up to pow2) |
-| `auto_scale` | `true` | load-based scaling flag |
-| `keyed_ordering` | `false` | preserve ordering per key |
+| `auto_scale` | `false` | start another worker whenever the input is more than half full, up to `max_workers`; those above `min_workers` leave when the input is empty |
 | `registry` | `nullptr` | overrides `global_registry()` |
-| `slo` | `std::nullopt` | optional `SloConfig` (§7.2) |
+| `name` | | for the observer and `on_violation` |
+| `slo` | `std::nullopt` | optional `SloConfig` (§10.2), checked after every 1024 items |
+| `observer` | `nullptr` | a `PipelineObserver` (§10.3), called by the workers |
+| `on_error` | `nullptr` | called with the error and the `Context` of every item that failed |
 
-Lifecycle: `start(dispatcher, out_channel)` → `push()`/`try_push()` → `drain()` (closes input, waits for all workers, then closes output) or `stop()` (request_stop + close input immediately). `scale_to(n, dispatcher)`, `scale_out(dispatcher)`, `scale_in()` adjust the pool live.
+Lifecycle: `start(dispatcher, out_channel)` → `push()`/`try_push()` → `drain()` (no more input; returns when everything is done) or `stop()` (what is still in the input is lost). Either way the last worker closes the output. `scale_to(n)`, `scale_out()` and `scale_in()` change the number of workers while it runs.
+
+**Order:** with one worker items leave in the order in which they came. With more they do not, and there is no option for order per key: use one `Action` per group of keys if you need that.
 
 ```cpp
 Action<int, int> doubler(
@@ -132,7 +136,7 @@ co_await doubler.push(21);
 auto item = co_await out->recv();   // std::optional<ContextualItem<int>>
 ```
 
-**Gotchas:** `Action` is move-only (non-copyable). The output channel is closed automatically only after `drain()`; `stop()` closes the *input* but relies on the last worker to close the output. Errored results are dropped (no DLQ unless wrapped).
+**Gotchas:** `Action` is move-only, and its destructor stops it. Workers wait while the output is full, so somebody has to read it.
 
 ---
 
@@ -140,8 +144,8 @@ auto item = co_await out->recv();   // std::optional<ContextualItem<int>>
 
 | Kind | Topology | Type model | Stages change at runtime? | Pick when |
 |---|---|---|---|---|
-| **`StaticPipeline`** | linear chain | compile-time typed (`In`→…→`Out`) | no | the chain and its types are known at build time; you want max type-safety and zero runtime type-erasure |
-| **`DynamicPipeline<T>`** | linear chain | single homogeneous `T` (std::any erasure) | yes (add/remove/hot-swap/enable) | stages must be reconfigured live, config-driven, or A/B-swapped without restart |
+| **`StaticPipeline`** | linear chain | compile-time typed (`In`→…→`Out`) | no | the chain and its types are known at build time; types are checked by the compiler |
+| **`DynamicPipeline<T>`** | linear chain | single homogeneous `T` | yes (add/remove/hot-swap/enable) | stages must be reconfigured live, config-driven, or A/B-swapped without restart |
 | **`PipelineGraph<T>`** | DAG | single homogeneous `T` | no (built before `start`) | fan-out (1→N), fan-in (N→1), conditional/A-B routing |
 
 All three expose the same surface: `start(Dispatcher&)`, `push(T, Context)` → `Task<Result<void>>`, `try_push(...)`, `drain()` → `Task<void>`, `stop()`, and `output()` → `shared_ptr<AsyncChannel<ContextualItem<...>>>`.
@@ -190,11 +194,11 @@ p.start(dispatcher);
 
 A *source* type must provide `init() -> Result<void>` and `next() -> Task<std::optional<const Out*>>`; a *sink* must provide `init() -> Result<void>` and `sink(const Out&) -> Task<Result<void>>`. `MessageBusSource`/`MessageBusSink` (§9.2) implement these. See `examples/06-ipc-messaging/ipc_pipeline/` for SHMSource→pipeline→MessageBusSink wiring.
 
-**Gotchas:** `with_source()` must precede `add()`; `with_sink()` follows the `add` chain and precedes `build()`. The builder spawns internal pump coroutines lazily at `start()`. A source whose `init()` fails is silently skipped.
+**Gotchas:** `with_source()` must precede `add()`; `with_sink()` follows the `add` chain and precedes `build()`. `start()` returns the error of a source or sink whose `init()` fails, and the pipeline is then `Stopped`. Stages are connected directly, without coroutines in between.
 
 ### 3.2 `DynamicPipeline<T>` (`dynamic_pipeline.hpp`)
 
-A linear chain of homogeneous-`T` stages you can mutate at runtime. Type erasure is via `std::any`, so all stages are `T → T`.
+A linear chain of `T → T` stages you can change while it runs. No item is lost or processed twice by a change: new items go past a stage that is removed at once, and it finishes what is still in its channel. The two may overtake each other.
 
 ```cpp
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
@@ -212,15 +216,15 @@ dp.set_enabled("double", false);   // disabled stage = pass-through
 dp.remove_stage("double");         // bypass + rewire
 ```
 
-`StageFn` is `std::function<Task<Result<T>>(T, ActionEnv)>`. `add_stage(name, fn, workers=0, chan_cap=0)` (0 = use config defaults). `hot_swap` signals existing workers to stop and installs the new function for next spawn. `set_enabled(name,false)` turns a stage into a pass-through. Channels are auto-rewired so `stage[i].out == stage[i+1].in`.
+`StageFn` is `std::function<Task<Result<T>>(T, ActionEnv)>`. `add_stage(name, fn, workers=0, chan_cap=0)` (0 = use config defaults). `hot_swap` replaces the function; items that are already being processed finish with the old one. `set_enabled(name,false)` turns a stage into a pass-through. With more than one worker items may overtake each other.
 
-**When to use over StaticPipeline:** only when you genuinely need runtime mutation (config-driven assembly, live A/B). Otherwise prefer `StaticPipeline` for type-safety and lower overhead. **Gotchas:** all stages must share one type `T`; `push()` on an empty pipeline returns `errc::no_such_process`; `hot_swap`'s `timeout_ms` parameter is currently ignored.
+**When to use over StaticPipeline:** only when you genuinely need runtime mutation (config-driven assembly, live A/B). Otherwise prefer `StaticPipeline` for type-safety and lower overhead. **Gotchas:** all stages must share one type `T`; `push()` returns `errc::broken_pipe` if there is no stage and after `drain()` or `stop()`. Before `start()` items wait in the first channel.
 
-To embed a fully-typed `StaticPipeline<In,Out>` as a single `T→T` dynamic stage where `In==Out`, use `make_dynamic_action` (`dynamic_pipeline.hpp:489`).
+To embed a fully-typed `StaticPipeline<In,Out>` as a single `T→T` dynamic stage where `In==Out`, use `make_dynamic_action`.
 
 ### 3.3 `PipelineGraph<T>` (`pipeline_graph.hpp`)
 
-A DAG over homogeneous `T`. Construction is fluent: `node()`, `edge()`/`edge_if()`, `source()`, `sink()`. `start()` topo-sorts (Kahn's algorithm) and returns `false` on a cycle.
+A DAG over homogeneous `T`. Construction is fluent: `node()`, `edge()`/`edge_if()`, `source()`, `sink()`. `start()` topo-sorts (Kahn's algorithm) and returns `false` on a cycle, an unknown node, or without a source or sink.
 
 ```cpp
 #include <qbuem/pipeline/pipeline_graph.hpp>
@@ -256,14 +260,14 @@ All channels are EOS-aware: `close()` propagates end-of-stream so `recv()` retur
 
 | Channel | Concurrency | `co_await` send/recv | Allocation | Use when |
 |---|---|---|---|---|
-| **`AsyncChannel<T>`** | MPMC (Vyukov ring) | yes | heap slots at construction | cross-reactor / multi-producer-consumer — the default everywhere in this layer |
-| **`SpscChannel<T>`** | 1 producer, 1 consumer | yes | vector buffer | exactly one writer + one reader; faster than MPMC |
+| **`AsyncChannel<T>`** | MPMC (Vyukov ring) | yes | one allocation at construction | cross-reactor / multi-producer-consumer — the default everywhere in this layer |
+| **`SpscChannel<T>`** | 1 producer, 1 consumer | yes | one allocation at construction | exactly one writer + one reader; less work per item than MPMC, measure whether it matters for you |
 | **`ArenaChannel<T>`** | single reactor, no locks | **no** (sync `push`/`pop`) | one pool alloc, then O(1) free-list | producers+consumers on the *same* reactor thread; zero per-message heap |
 | **`PriorityChannel<T>`** | MPMC, 3 levels | yes | 3× `AsyncChannel` | High/Normal/Low ordering needed |
 
-### 4.1 `AsyncChannel<T>` (`async_channel.hpp:59`)
+### 4.1 `AsyncChannel<T>` (`async_channel.hpp`)
 
-The workhorse. Lock-free `try_send`/`try_recv` (wait-free fast path), `co_await send()`/`recv()` with backpressure, batch `try_recv_batch(span)` / `send_batch(span)`, `size_approx()`, `capacity()`, `is_closed()`. `head_`/`tail_` are on separate cache lines (`alignas(64)`) to avoid false sharing; waiters are resumed on their owning reactor (cross-reactor safe).
+The workhorse. `try_send`/`try_recv` take no lock (they retry if another thread was faster), only waiting does. `co_await send()`/`recv()` with backpressure, batch `try_recv_batch(span)` / `send_batch(span)`, `size_approx()`, `capacity()`, `is_closed()`. `head_`/`tail_` are on separate cache lines (`alignas(64)`) to avoid false sharing; waiters are resumed on their owning reactor (cross-reactor safe).
 
 ```cpp
 AsyncChannel<int> ch(1024);
@@ -273,13 +277,13 @@ if (!ch.try_send(7)) { /* full or closed */ }
 ch.close();
 ```
 
-### 4.2 `SpscChannel<T>` (`spsc_channel.hpp:48`)
+### 4.2 `SpscChannel<T>` (`spsc_channel.hpp`)
 
-Lamport SPSC ring. Use only with a single producer and single consumer — there's exactly one waiter slot. Same `send/recv/try_send/try_recv/close` surface as `AsyncChannel`.
+Use only with a single producer and a single consumer. Same `send/recv/try_send/try_recv/close` surface as `AsyncChannel`.
 
-### 4.3 `ArenaChannel<T>` (`arena_channel.hpp:77`)
+### 4.3 `ArenaChannel<T>` (`arena_channel.hpp`)
 
-Reactor-local, zero-heap-after-construction queue built on `FixedPoolResource`. **Synchronous only** (`push`/`pop`/`emplace`/`pop_batch`) — no `co_await`. Safe only within a single reactor thread; for cross-reactor use `AsyncChannel`. This is the zero-allocation choice (pillar A) for hot intra-reactor handoff.
+Reactor-local, zero-heap-after-construction queue built on `FixedPoolResource`. **Synchronous only** (`push`/`pop`/`emplace`/`pop_batch`) — no `co_await`. Safe only within a single reactor thread; for cross-reactor use `AsyncChannel`. 
 
 ```cpp
 ArenaChannel<int> ch(256);           // 256 slots heap-allocated ONCE
@@ -288,7 +292,7 @@ ch.emplace(/*ctor args*/);
 if (auto v = ch.pop()) process(*v);
 ```
 
-### 4.4 `PriorityChannel<T>` (`priority_channel.hpp:51`)
+### 4.4 `PriorityChannel<T>` (`priority_channel.hpp`)
 
 Three internal `AsyncChannel`s (`Priority::High/Normal/Low`); `recv()` drains High→Normal→Low. `send(item, Priority::High)`, `try_send(item, prio)`, `size_approx(Priority)`.
 
@@ -307,9 +311,9 @@ auto job = co_await q.recv();                  // High first
 
 These wrap a stage function (`std::function<Task<Result<Out>>(In, ActionEnv)>`) and are themselves callables you can drop into any pipeline `add<Out>(...)`. See `examples/07-resilience/`.
 
-### 5.1 `RetryAction<In, Out>` (`retry_policy.hpp:64`)
+### 5.1 `RetryAction<In, Out>` (`retry_policy.hpp`)
 
-Retries a stage on failure per `RetryConfig`. Async backoff uses the reactor timer (`Reactor::register_timer`), falling back to a thread sleep only if no reactor is running.
+Retries a stage on failure per `RetryConfig`. Waits with a timer of the reactor; needs one to be running, otherwise it does not wait at all.
 
 ```cpp
 RetryConfig cfg{
@@ -328,7 +332,7 @@ auto p = PipelineBuilder<Req>{}.add<Resp>(retried).build();
 
 ### 5.2 `CircuitBreaker` + `CircuitBreakerAction<In,Out>` (`circuit_breaker.hpp`)
 
-Three-state, **consecutive-failure** breaker (`Closed → Open → HalfOpen → Closed`). Any success in Closed resets the failure streak, so alternating success/failure traffic won't trip it.
+Three-state, **consecutive-failure** breaker (`Closed → Open → HalfOpen → Closed`). Any success in Closed resets the failure streak, so alternating success/failure traffic won't trip it. While it is half-open only `success_threshold` requests go through as a test. An exception counts as a failure.
 
 ```cpp
 auto cb = std::make_shared<CircuitBreaker>(CircuitBreakerConfig{
@@ -345,7 +349,7 @@ Share one `CircuitBreaker` (via `shared_ptr`) across stages that hit the same de
 
 ### 5.3 `DeadLetterQueue<T>` + `DlqAction<In,Out>` (`dead_letter.hpp`)
 
-`DlqAction` retries up to `max_attempts`; on final failure it pushes a `DeadLetter<T>` (item + ctx + error + attempt count + timestamp) into the queue. The queue is thread-safe, bounded (`Config::max_size`, oldest dropped), and supports `peek()`, `drain()`, and async `reprocess(fn, max_n)` (re-enqueues entries that fail again).
+`DlqAction` retries up to `max_attempts`; on final failure it pushes a `DeadLetter<T>` (item + ctx + error + attempt count + timestamp) into the queue. The queue is thread-safe, bounded (`Config::max_size`, oldest dropped), and supports `peek()` (copies), `drain()`, `dropped()`, and async `reprocess(fn, max_n)` (re-enqueues entries that fail again).
 
 ```cpp
 auto dlq = std::make_shared<DeadLetterQueue<Order>>(
@@ -357,7 +361,7 @@ size_t recovered = co_await dlq->reprocess(
     [](Order o, Context) -> Task<Result<void>> { co_return Result<void>{}; });
 ```
 
-This is the explicit mechanism for capturing failed items — bare pipeline workers drop errored results.
+The queue is in memory: its contents are gone when the process ends.
 
 ### 5.4 `SagaOrchestrator<T>` (`saga.hpp`)
 
@@ -372,11 +376,11 @@ saga.add_step({.name="reserve",
 auto r = co_await saga.run(order, ctx);   // Result<Order>
 ```
 
-> Saga is the one place exceptions are caught (in `compensate_steps_`), because compensation must not abort midway. Your `execute`/`compensate` bodies should still prefer returning errors.
+If `execute` throws, the steps before are compensated and the exception is passed on. The state is in memory: after a crash in the middle nothing is compensated.
 
 ### 5.5 `IdempotencyFilter<T>` (`idempotency.hpp`)
 
-De-duplicates at-least-once delivery by reading `IdempotencyKey` from `env.ctx`. `process(item, env)` returns `Result<optional<T>>`: the item on first-seen, `nullopt` on duplicate, and passes through unchanged if no key slot is present. `InMemoryIdempotencyStore` is the default backing store (lazy TTL expiry); implement `IIdempotencyStore` (`set_if_absent`, `get`) for Redis/DB.
+De-duplicates at-least-once delivery by reading `IdempotencyKey` from `env.ctx`. `process(item, env)` returns `Result<optional<T>>`: the item on first-seen, `nullopt` on duplicate, and passes through unchanged if no key slot is present. `InMemoryIdempotencyStore` is the default backing store (at most `max_entries` keys, one million by default; the oldest is forgotten first); implement `IIdempotencyStore` (`set_if_absent`, `get`) for Redis/DB.
 
 ```cpp
 auto store = std::make_shared<InMemoryIdempotencyStore>();
@@ -393,7 +397,7 @@ auto item = std::move(**r);
 
 These manage their own worker loop and channels; lifecycle mirrors `Action`: `start(dispatcher, out)` → `push/try_push` → `drain()`/`stop()`, with `input()`/`output()` accessors.
 
-### 6.1 `BatchAction<In, Out>` (`batch_action.hpp:48`)
+### 6.1 `BatchAction<In, Out>` (`batch_action.hpp`)
 
 Collects up to `max_batch_size` items or until `max_wait_ms` elapses, then calls one batch function. Signature: `Task<Result<std::vector<Out>>>(std::vector<In>, ActionEnv)`. Every output item inherits the **first** input item's `Context`.
 
@@ -410,9 +414,9 @@ co_await inserter.push(row);
 
 Ideal for DB bulk inserts, batched HW dispatch, or batched ML inference. See `examples/05-pipeline/hardware_batching/`.
 
-### 6.2 `WindowedAction<T, Key, Acc, Out>` (`windowed_action.hpp:226`)
+### 6.2 `WindowedAction<T, Key, Acc, Out>` (`windowed_action.hpp`)
 
-Event-time, keyed windowed aggregation with watermarks. Window types: `Tumbling`, `Sliding` (step < size), `Session` (gap timeout). Reads `EventTime` from `ctx` (falls back to wall clock). An input worker accumulates; a ticker advances the watermark and emits windows whose end ≤ watermark.
+Event-time, keyed windowed aggregation with watermarks. Window types: `Tumbling`, `Sliding` (step < size), `Session` (gap timeout). Reads `EventTime` from `ctx` (falls back to wall clock). One worker accumulates and emits the windows that are over. With event times the watermark follows the items; without them it follows the clock, so the last window is emitted although nothing else comes.
 
 ```cpp
 WindowedAction<Click, std::string, uint64_t, std::pair<std::string,uint64_t>> w({
@@ -440,9 +444,9 @@ ThrottleAction<Event> thr({.rate_per_sec = 1000, .burst = 100});
 deb.start(dispatcher, mid); thr.start(dispatcher, out);
 ```
 
-### 6.5 `ScatterGatherAction<In, SubIn, SubOut, Out>` (`event_actions.hpp:453`)
+### 6.5 `ScatterGatherAction<In, SubIn, SubOut, Out>` (`event_actions.hpp`)
 
-Splits one input into many `SubIn`, processes them in parallel (batched by `max_parallel`), and gathers `SubOut`s into one `Out`.
+Splits one input into many `SubIn`, processes up to `max_parallel` of them at a time, and gathers `SubOut`s into one `Out`.
 
 ```cpp
 ScatterGatherAction<Query, Shard, ShardResult, Merged> sg(
@@ -455,9 +459,9 @@ sg.start(dispatcher, out);
 
 Only successful `SubOut`s reach `gather` (failed sub-tasks are dropped). See `examples/07-resilience/scatter_gather/`. (There is also a streaming-style `scatter_gather` over `Stream` combinators — see §8.)
 
-### 6.6 `DynamicRouter<T>` (`dynamic_router.hpp:131`)
+### 6.6 `DynamicRouter<T>` (`dynamic_router.hpp`)
 
-Channel-level fan-out by predicate, with SIMD-friendly batch evaluation (AVX2/SSE4.2 fast paths, scalar/NEON fallback). Modes: `FirstMatch`, `AllMatch` (fan-out), `LoadBalance` (round-robin, ignores predicates).
+Channel-level fan-out by predicate. Modes: `FirstMatch`, `AllMatch` (fan-out), `LoadBalance` (round-robin, ignores predicates).
 
 ```cpp
 AsyncChannel<Order> high(1024), normal(1024), dlq(64);
@@ -472,7 +476,7 @@ size_t n = co_await router.route(order, env.stop);   // # channels sent to
 auto [routed, dropped] = router.stats("high");
 ```
 
-Per-route `blocking` flag chooses `co_await send()` (backpressure) vs `try_send()` (drop-on-full). `evaluate_batch(span)` returns per-item bitmasks for offline routing decisions. Channels are referenced non-owning — they must outlive the router. **DynamicRouter vs PipelineGraph:** use the router for pure channel routing with no per-branch transform; use `PipelineGraph` when each branch is a processing node.
+Per-route `blocking` flag chooses `co_await send()` (backpressure) vs `try_send()` (drop-on-full). `evaluate_batch(span)` returns per-item bitmasks of the first 64 routes, without sending. Channels are referenced non-owning — they must outlive the router. **DynamicRouter vs PipelineGraph:** use the router for pure channel routing with no per-branch transform; use `PipelineGraph` when each branch is a processing node.
 
 ---
 
@@ -480,7 +484,7 @@ Per-route `blocking` flag chooses `co_await send()` (backpressure) vs `try_send(
 
 ### 7.1 `Stream<T>` + combinators (`stream.hpp`)
 
-`Stream<T>` is a lazy pull view over an `AsyncChannel<T>`: `co_await stream.next()` yields `std::optional<T>` (`nullopt` = EOS). Combinators use `operator|` and spawn detached pump coroutines (a reactor must be running to drive them).
+`Stream<T>` reads an `AsyncChannel<T>`: `co_await stream.next()` yields `std::optional<T>` (`nullopt` = EOS). Every combinator (`operator|`) is a coroutine with a channel of its own on the current reactor, so a chain costs one hand-over per step. When the last reader goes, the steps before it end too.
 
 ```cpp
 auto [stream, chan] = make_stream<int>();     // {Stream<int>, shared_ptr<AsyncChannel<int>>}
@@ -494,7 +498,7 @@ auto batch = co_await result.next();
 
 Operators: `stream_map` (`T → Task<Result<U>>`), `stream_filter`, `stream_chunk(n)` (→ `vector<T>`), `stream_take_while`, `stream_scan(init, fn)` (stateful), `stream_map_filter(map, pred)` (fused — no intermediate channel), `stream_flat_map` (`T → Stream<U>`), `stream_zip(a, b)`, `stream_merge(vec)` / `stream_merge(a, b)`, plus `Stream::tee()`.
 
-**When NOT to use streams:** for high-throughput multi-worker stages, the `Action`/pipeline path autoscales and is more efficient. Streams shine for single-consumer transform chains and Rx-style composition. (For throttle/debounce/windowing as pipeline stages, use `ThrottleAction`/`DebounceAction` (§6.3) and `WindowedAction` (§6.2).)
+**When NOT to use streams:** for high-throughput multi-worker stages, use `Action`s, which can have several workers. Streams shine for single-consumer transform chains and Rx-style composition. (For throttle/debounce/windowing as pipeline stages, use `ThrottleAction`/`DebounceAction` (§6.3) and `WindowedAction` (§6.2).)
 
 ---
 
@@ -522,7 +526,7 @@ auto results = co_await tg2.join_all<int>();   // Result<std::vector<int>>
 
 ### 9.1 `ServiceRegistry` (`service_registry.hpp`) — scoped DI
 
-Hierarchical DI container (Global → Pipeline → Action). `get<T>()` = weak (nullptr if absent); `require<T>()` = strong (calls `std::terminate()` if absent — fail-fast); `get_or_create<T>()` for default-constructible types. `register_singleton<T>(ptr)` / `register_factory<T>(fn)` (lazy, cached). Reachable inside any stage via `env.registry`.
+Hierarchical DI container (Global → Pipeline → Action). `get<T>()` = weak (nullptr if absent); `require<T>()` = strong (throws `std::out_of_range` if absent); `get_or_create<T>()` for default-constructible types. `register_singleton<T>(ptr)` / `register_factory<T>(fn)` (called once, at the first use). Reachable inside any stage via `env.registry`.
 
 ```cpp
 global_registry().register_singleton<ILogger>(make_logger());
@@ -530,7 +534,7 @@ ServiceRegistry pipe_reg(&global_registry());
 pipe_reg.register_singleton<IMetrics>(make_metrics());
 
 // inside a stage:
-auto log = env.registry->require<ILogger>();   // terminates if missing
+auto log = env.registry->require<ILogger>();   // throws if missing
 auto m   = env.registry->get<IMetrics>();       // nullptr if missing
 ```
 
@@ -538,7 +542,7 @@ Pass a registry into a pipeline via the relevant `Config::registry` (e.g. `Actio
 
 ### 9.2 `MessageBus` (`message_bus.hpp`) — in-process pub/sub
 
-Topic-based, type-erased (`std::any`) pub/sub with RAII subscriptions. Patterns: unary handler (`subscribe`), server-stream (`subscribe_stream<T>` → typed `AsyncChannel<T>`), client-stream accumulate (`subscribe_accumulate<In,Out>`). `publish<T>()` fans out to all subscribers with backpressure; `try_publish<T>()` drops on full.
+Topic-based, type-erased (`std::any`) pub/sub with RAII subscriptions. Patterns: unary handler (`subscribe`), server-stream (`subscribe_stream<T>` → typed `AsyncChannel<T>`), client-stream accumulate (`subscribe_accumulate<In,Out>`). `publish<T>()` waits for streams that are full and for handlers to finish, and returns the first error of a handler. `try_publish<T>()` waits for nobody; it returns false if a subscriber did not get the message. A stream gets only messages of its type.
 
 ```cpp
 MessageBus bus;
@@ -546,7 +550,7 @@ bus.start(dispatcher);
 auto stream_ch = bus.subscribe_stream<Order>("orders");      // AsyncChannel<Order>
 co_await bus.publish("orders", Order{...});
 auto sub = bus.subscribe("alerts", [](MessageBus::Msg m, Context) -> Task<Result<void>> {
-    auto& a = std::any_cast<Alert&>(m); co_return Result<void>{};
+    const auto& a = std::any_cast<const Alert&>(m); co_return Result<void>{};
 });  // sub auto-unsubscribes on destruction
 ```
 
@@ -574,11 +578,11 @@ for (auto& s : mon.all_snapshots())
     std::println("{} depth={}/{} p99={}ns", s.name, s.queue_depth, s.capacity, s.latency_p99_ns);
 ```
 
-Snapshot/alert calls are cold-path — run them from a monitoring thread, not the reactor. See `examples/05-pipeline/backpressure_monitor/`.
+The percentiles are the upper bounds of 8 buckets between 1 µs and 1 ms, not exact values; `UINT64_MAX` means more than 1 ms. Throughput is the average since the last `reset()`. Take snapshots in a monitoring thread, not the reactor. See `examples/05-pipeline/backpressure_monitor/`.
 
 ### 10.2 SLO tracking (`slo.hpp`)
 
-`SloConfig` (p99/p999 targets, `error_budget`, `on_violation`) can be attached to an `Action` via `Action::Config::slo`. Standalone: `ErrorBudgetTracker` records `record_success(latency)` / `record_error()`, exposes `error_rate()`, `budget_exhausted()`, and `check_slo()` (fires the callback on breach). `LatencyHistogram` gives `p99()`/`p999()` over a 1024-sample rolling window. For event hooks, implement `PipelineObserver` (`observability.hpp`).
+`SloConfig` (p99/p999 targets, `error_budget`, `on_violation`) can be attached to an `Action` via `Action::Config::slo`. Standalone: `ErrorBudgetTracker` records `record_success(latency)` / `record_error()`, exposes `error_rate()`, `budget_exhausted()`, and `check_slo()` (fires the callback on breach). `LatencyHistogram` gives `p99()`/`p999()` of the last 1024 samples, and the error rate is of the last 1024 results. With so few samples p99.9 is the second highest value. For event hooks, implement `PipelineObserver` (`observability.hpp`).
 
 ```cpp
 Action<Req,Resp> a(handle, {.slo = SloConfig{
@@ -593,7 +597,7 @@ Event-hook interface: `on_item_start/on_item_done/on_error/on_scale_event/on_sta
 
 ### 10.4 `CanaryRouter<T>` (`canary.hpp`)
 
-Splits traffic between a stable and a canary pipeline by percentage, with automatic gradual rollout and metric-based rollback.
+Splits traffic between a stable and a canary pipeline by percentage, with automatic gradual rollout and metric-based rollback. Conditions are checked only after `min_samples` results of the canary.
 
 ```cpp
 CanaryRouter<Order> router;
@@ -622,7 +626,7 @@ cp.pipeline().start(dispatcher);
 co_await cp.push_counted(item);
 ```
 
-See `examples/07-resilience/checkpoint/` and `examples/07-resilience/idempotency_slo/`.
+The offset counts items **accepted**, not finished: what was still in the stages at a crash is not repeated. Call `drain()` before saving if that matters. See `examples/07-resilience/checkpoint/` and `examples/07-resilience/idempotency_slo/`.
 
 ### 10.6 health (`health.hpp`)
 
@@ -632,9 +636,9 @@ See `examples/07-resilience/checkpoint/` and `examples/07-resilience/idempotency
 
 ## 11. Cross-cutting rules (pillar compliance)
 
-- **Zero allocation (pillar A):** stage bodies on the hot path must avoid `new`/`std::vector`/`std::string`/`std::format`/`std::function`/`std::shared_ptr`. Use `WorkerLocal<T>` scratch, `Arena`, and `ArenaChannel` for intra-reactor handoff. `Context::put` is O(1) but does allocate a node — build contexts at the edge, not per-item in tight loops.
-- **Zero copy (pillar C):** prefer `const&`/`std::span`/`std::string_view` in stage signatures; `std::move` ownership out of a stage. Fan-out in `PipelineGraph`/`DynamicRouter` must copy the value per branch (unavoidable), but `Context` copies are O(1) shared-pointer prepends.
-- **Zero latency (pillar L):** check `env.stop.stop_requested()` before each `co_await`; never block a reactor thread (`RetryAction` uses the reactor timer, falling back to a thread sleep only when no reactor is present — keep one running).
-- **No exceptions:** return `std::unexpected(...)`. The one intentional, cold-path exception is `SagaOrchestrator` catching inside compensation.
+- **Allocations:** a stage function is a coroutine, and its frame is allocated for every item. `Context::put` allocates too. Channels allocate only when they are made. Avoid further allocations in stages that run millions of times per second, or do such work in one plain function instead of a stage.
+- **Copies:** items are moved from stage to stage. Fan-out in `PipelineGraph` and `DynamicRouter` copies the value for every branch but the last.
+- **Blocking:** never block a reactor thread; everything else on it waits too.
+- **Shutdown:** `drain()` loses nothing, `stop()` and destructors lose what is still waiting. The dispatcher has to run until `drain()` has returned.
 - **Lifetime:** channels passed to `DynamicRouter` / `MessageBusSource` must outlive their consumers. `IOVec`/`scattered_span` (io module) lifetime rules apply when bridging to sockets.
 - **Threading:** `AsyncChannel`/`PriorityChannel`/`SpscChannel` resume waiters on their owning reactor (cross-reactor safe). `ArenaChannel` is single-reactor only. Never call `handle.resume()` across reactor threads — use `reactor->post(...)`.

@@ -27,18 +27,29 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <format>
 #include <functional>
 #include <optional>
 #include <shared_mutex>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace qbuem {
+
+namespace detail {
+/// With quotes.
+inline std::string json_string(std::string_view s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    if (c == '"' || c == '\\') (out += '\\') += c;
+    else if (static_cast<unsigned char>(c) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned>(c));
+    else out += c;
+  }
+  return out += '"';
+}
+} // namespace detail
 
 // ---------------------------------------------------------------------------
 // PipelineVersion
@@ -95,10 +106,10 @@ struct ActionHealth {
   /// @brief Serialize to a JSON string.
   [[nodiscard]] std::string to_json() const {
     return std::format(
-        "{{\"name\":\"{}\",\"circuit_state\":\"{}\","
+        "{{\"name\":{},\"circuit_state\":{},"
         "\"error_rate_1m\":{},\"p99_us\":{},\"queue_depth\":{},"
         "\"items_processed\":{}}}",
-        name, circuit_state, error_rate_1m, p99_us, queue_depth, items_processed);
+        detail::json_string(name), detail::json_string(circuit_state), error_rate_1m, p99_us, queue_depth, items_processed);
   }
 };
 
@@ -149,8 +160,8 @@ struct PipelineHealth {
       if (i) actions_json += ',';
       actions_json += actions[i].to_json();
     }
-    return std::format("{{\"name\":\"{}\",\"status\":\"{}\",\"actions\":[{}]}}",
-                       name, to_string(status), actions_json);
+    return std::format("{{\"name\":{},\"status\":\"{}\",\"actions\":[{}]}}",
+                       detail::json_string(name), to_string(status), actions_json);
   }
 };
 
@@ -249,74 +260,19 @@ private:
 // GraphTopologyExporter — to_json() for PipelineGraph
 // ---------------------------------------------------------------------------
 
-/**
- * @brief Exports pipeline graph topology in various formats.
- *
- * PipelineGraph already provides to_dot() / to_mermaid(); this helper adds JSON export.
- *
- * ## Usage
- * ```cpp
- * PipelineGraph<int> graph;
- * // ... add nodes and edges ...
- * std::string json = GraphTopologyExporter::to_json(graph);
- * ```
- */
+/// The nodes and edges of a PipelineGraph as JSON: `{"nodes":["a","b"],"edges":[["a","b"]]}`.
 struct GraphTopologyExporter {
-  /**
-   * @brief Serialize a PipelineGraph topology to JSON.
-   *
-   * Uses the graph's to_dot() output to extract nodes and edges.
-   *
-   * @tparam Graph  PipelineGraph<T> type.
-   * @param  graph  Graph to serialize.
-   * @returns JSON string.
-   */
   template <typename Graph>
   static std::string to_json(const Graph &graph) {
-    // Parse DOT output to extract nodes and edges.
-    std::string dot = graph.to_dot();
-    return dot_to_json(dot);
-  }
-
-private:
-  // Extract nodes/edges from a DOT string and convert to JSON.
-  static std::string dot_to_json(const std::string &dot) {
-    std::vector<std::string> nodes;
-    std::vector<std::pair<std::string, std::string>> edges;
-
-    std::istringstream ss(dot);
-    std::string line;
-    while (std::getline(ss, line)) {
-      // Edge line: "  A -> B;"
-      auto arrow = line.find("->");
-      if (arrow != std::string::npos) {
-        auto from_raw = line.substr(0, arrow);
-        auto to_raw   = line.substr(arrow + 2);
-        auto trim = [](std::string s) -> std::string {
-          size_t a = s.find_first_not_of(" \t\"[];");
-          size_t b = s.find_last_not_of(" \t\"[];");
-          return (a == std::string::npos) ? "" : s.substr(a, b - a + 1);
-        };
-        edges.push_back({trim(from_raw), trim(to_raw)});
-        // Auto-collect nodes from edges.
-        for (auto &n : {edges.back().first, edges.back().second}) {
-          if (std::find(nodes.begin(), nodes.end(), n) == nodes.end())
-            nodes.push_back(n);
-        }
-      }
-    }
-
-    std::string nodes_json;
-    for (size_t i = 0; i < nodes.size(); ++i) {
-      if (i) nodes_json += ',';
-      nodes_json += std::format("\"{}\"", nodes[i]);
-    }
-    std::string edges_json;
-    for (size_t i = 0; i < edges.size(); ++i) {
-      if (i) edges_json += ',';
-      edges_json += std::format("[\"{}\",\"{}\"]", edges[i].first, edges[i].second);
-    }
-    return std::format("{{\"nodes\":[{}],\"edges\":[{}]}}", nodes_json, edges_json);
+    std::string nodes;
+    std::string edges;
+    graph.for_each_node([&](std::string_view name, bool, bool) {
+      nodes += (nodes.empty() ? "" : ",") + detail::json_string(name);
+    });
+    graph.for_each_edge([&](std::string_view from, std::string_view to, bool) {
+      edges += (edges.empty() ? "[" : ",[") + detail::json_string(from) + "," + detail::json_string(to) + "]";
+    });
+    return "{\"nodes\":[" + nodes + "],\"edges\":[" + edges + "]}";
   }
 };
 
