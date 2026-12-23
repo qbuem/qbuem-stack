@@ -121,6 +121,9 @@
 #elif defined(__ARM_NEON)
 #  include <arm_neon.h>
 #  define QBUEM_GRID_SIMD_NEON   1
+#elif defined(__SSE2__)
+#  include <emmintrin.h>
+#  define QBUEM_GRID_SIMD_SSE2   1
 #endif
 
 #if defined(__BMI2__)
@@ -226,22 +229,38 @@ inline void morton2d_decode(uint32_t m, uint32_t& x, uint32_t& y) noexcept {
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #elif defined(QBUEM_GRID_SIMD_AVX2)
     const __m256i vmask = _mm256_set1_epi64x(static_cast<long long>(mask));
+    const auto load = [row](uint32_t k) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k)); };
     uint32_t i = 0u;
-    for (; i + 4u <= len; i += 4u) {
-        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + i));
-        __m256i r = _mm256_and_si256(v, vmask);
-        if (!_mm256_testz_si256(r, r)) return true;
+    for (; i + 16u <= len; i += 16u) {
+        const __m256i v = _mm256_or_si256(_mm256_or_si256(load(i), load(i + 4u)), _mm256_or_si256(load(i + 8u), load(i + 12u)));
+        if (!_mm256_testz_si256(v, vmask)) return true;
     }
+    for (; i + 4u <= len; i += 4u)
+        if (!_mm256_testz_si256(load(i), vmask)) return true;
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #elif defined(QBUEM_GRID_SIMD_NEON)
     const uint64x2_t vmask = vdupq_n_u64(mask);
+    const auto load = [row](uint32_t k) { return vld1q_u64(reinterpret_cast<const uint64_t*>(row + k)); };
+    const auto hits = [&vmask](uint64x2_t v) { return vmaxvq_u32(vreinterpretq_u32_u64(vandq_u64(v, vmask))) != 0u; };
     uint32_t i = 0u;
-    for (; i + 2u <= len; i += 2u) {
-        uint64x2_t v = vld1q_u64(reinterpret_cast<const uint64_t*>(row + i));
-        uint64x2_t r = vandq_u64(v, vmask);
-        if (vmaxvq_u32(vreinterpretq_u32_u64(r))) return true;
-    }
+    for (; i + 8u <= len; i += 8u) // to look at the result takes longer than to load
+        if (hits(vorrq_u64(vorrq_u64(load(i), load(i + 2u)), vorrq_u64(load(i + 4u), load(i + 6u))))) return true;
+    for (; i + 2u <= len; i += 2u)
+        if (hits(load(i))) return true;
+    for (; i < len; ++i)
+        if (row[i].load(std::memory_order_relaxed) & mask) return true;
+#elif defined(QBUEM_GRID_SIMD_SSE2)
+    const __m128i vmask = _mm_set1_epi64x(static_cast<long long>(mask));
+    const auto load = [row](uint32_t k) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + k)); };
+    const auto hits = [&vmask](__m128i v) {
+        return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, vmask), _mm_setzero_si128())) != 0xFFFF;
+    };
+    uint32_t i = 0u;
+    for (; i + 8u <= len; i += 8u)
+        if (hits(_mm_or_si128(_mm_or_si128(load(i), load(i + 2u)), _mm_or_si128(load(i + 4u), load(i + 6u))))) return true;
+    for (; i + 2u <= len; i += 2u)
+        if (hits(load(i))) return true;
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #else
@@ -288,13 +307,17 @@ inline void morton2d_decode(uint32_t m, uint32_t& x, uint32_t& y) noexcept {
         if (row[i].load(std::memory_order_relaxed) & mask) ++count;
 #elif defined(QBUEM_GRID_SIMD_NEON)
     const uint64x2_t vmask = vdupq_n_u64(mask);
+    // vtstq gives all ones, which is -1, for each cell that has one of the bits.
+    const auto hits = [row, &vmask](uint32_t k) { return vtstq_u64(vld1q_u64(reinterpret_cast<const uint64_t*>(row + k)), vmask); };
+    uint64x2_t a = vdupq_n_u64(0u);
+    uint64x2_t b = vdupq_n_u64(0u);
     uint32_t i = 0u;
-    for (; i + 2u <= len; i += 2u) {
-        uint64x2_t v = vld1q_u64(reinterpret_cast<const uint64_t*>(row + i));
-        uint64x2_t r = vandq_u64(v, vmask);
-        count += static_cast<uint32_t>(vgetq_lane_u64(r, 0) != 0u)
-               + static_cast<uint32_t>(vgetq_lane_u64(r, 1) != 0u);
+    for (; i + 4u <= len; i += 4u) {
+        a = vsubq_u64(a, hits(i));
+        b = vsubq_u64(b, hits(i + 2u));
     }
+    for (; i + 2u <= len; i += 2u) a = vsubq_u64(a, hits(i));
+    count = static_cast<uint32_t>(vaddvq_u64(vaddq_u64(a, b)));
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) ++count;
 #else

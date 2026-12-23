@@ -1,5 +1,6 @@
 // The spatial structures, the list and the erasure coder against plain models with random input.
 
+#include <array>
 #include <gtest/gtest.h>
 #include <qbuem/buf/grid_bitset.hpp>
 #include <qbuem/buf/intrusive_list.hpp>
@@ -344,8 +345,32 @@ TEST(Gf256, IsAField) {
       const auto y = static_cast<uint8_t>(b);
       ASSERT_EQ(gf256::mul(x, y), gf256::fast_mul(x, y));
       ASSERT_EQ(gf256::mul(x, y), gf256::mul(y, x));
-      if (a != 0) ASSERT_EQ(gf256::mul(gf256::mul(x, y), gf256::inv(x)), y);
+      if (a != 0) {
+        ASSERT_EQ(gf256::mul(gf256::mul(x, y), gf256::inv(x)), y);
+      }
     }
+}
+
+// Every length, and a single cell at every place in it and just outside.
+TEST(GridModel, RowsOfEveryLength) {
+  constexpr uint32_t kMost = 70;
+  constexpr uint64_t kBits = uint64_t{1} << 63U | 1U << 5U;
+  std::array<std::atomic<uint64_t>, kMost + 2> cells{};
+  for (uint32_t len = 0; len <= kMost; ++len) {
+    const std::atomic<uint64_t> *row = cells.data() + 1;
+    for (uint32_t at = 0; at <= len + 1; ++at) { // 0 is before the row, len + 1 behind it
+      for (const uint64_t cell : {uint64_t{1} << 63U, uint64_t{1} << 5U, ~kBits}) {
+        cells[at] = cell;
+        const bool expected = at != 0 && at != len + 1 && (cell & kBits) != 0;
+        ASSERT_EQ(qbuem::detail::scan_row_any(row, len, kBits), expected) << len << ' ' << at;
+        ASSERT_EQ(qbuem::detail::scan_row_count(row, len, kBits), expected ? 1U : 0U) << len << ' ' << at;
+      }
+      cells[at] = 0;
+    }
+    for (auto &c : cells) c = ~uint64_t{0};
+    ASSERT_EQ(qbuem::detail::scan_row_count(row, len, kBits), len);
+    for (auto &c : cells) c = 0;
+  }
 }
 
 } // namespace
