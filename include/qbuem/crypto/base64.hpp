@@ -340,12 +340,17 @@ inline size_t encode(std::span<const uint8_t> data, char *dst, const Alphabet &a
   return n;
 }
 
+/// `data` must not be a part of `out`.
+inline void append(std::string &out, std::span<const uint8_t> data, const Alphabet &a, bool pad) {
+  const size_t before = out.size();
+  out.resize_and_overwrite(before + (pad ? base64_encoded_size(data.size()) : base64_encoded_size_nopad(data.size())),
+                           [&](char *p, size_t) noexcept { return before + encode(data, p + before, a, pad); });
+}
+
 [[nodiscard]] inline std::string encode_string(std::span<const uint8_t> data, const Alphabet &a,
                                                bool pad) {
   std::string out;
-  out.resize_and_overwrite(pad ? base64_encoded_size(data.size())
-                               : base64_encoded_size_nopad(data.size()),
-                           [&](char *p, size_t) noexcept { return encode(data, p, a, pad); });
+  append(out, data, a, pad);
   return out;
 }
 

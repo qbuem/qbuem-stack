@@ -58,6 +58,8 @@ static T sync_await(Task<T>&& t) {
     // After one resume the coroutine has run to its co_return (no real suspend).
     return std::move(*t.handle.promise().value);
 }
+template <typename T>
+static T sync_await(Step<T> s) { return sync_await(Task<T>(std::move(s))); }
 
 static void sync_await_void(Task<void>&& t) {
     t.handle.resume();

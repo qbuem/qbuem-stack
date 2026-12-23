@@ -161,7 +161,10 @@ private:
   }
 
 public:
-  Task<Result<void>> handshake() override {
+  Step<Result<void>> handshake() override { return shake_hands(); }
+
+private:
+  Task<Result<void>> shake_hands() {
     while (true) {
       const auto step = co_await wait([this](SSL *ssl) -> ssize_t {
         const int r = SSL_do_handshake(ssl);
@@ -174,33 +177,47 @@ public:
     }
   }
 
-  Task<Result<size_t>> read(std::span<std::byte> buf) override {
-    if (buf.empty()) co_return size_t{0};
-    const auto n = co_await wait([this, buf](SSL *ssl) { return result(SSL_read(ssl, buf.data(), cut(buf.size()))); });
-    if (!n) co_return std::unexpected(fail(n.error()));
-    co_return *n;
+  auto read_some(std::span<std::byte> buf) {
+    return wait([this, buf](SSL *ssl) { return result(SSL_read(ssl, buf.data(), cut(buf.size()))); });
+  }
+  Result<size_t> checked(Result<size_t> n) {
+    if (!n) return std::unexpected(fail(n.error()));
+    return n;
+  }
+  Task<Result<size_t>> read_later(std::span<std::byte> buf) { co_return checked(co_await read_some(buf)); }
+  /// After `n` bytes have been encrypted.
+  Task<Result<size_t>> flush_after(size_t n) {
+    if (const auto sent = co_await flush(); !sent) co_return std::unexpected(sent.error());
+    co_return n;
+  }
+
+public:
+  Step<Result<size_t>> read(std::span<std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    auto now = read_some(buf);
+    if (now.await_ready()) return checked(now.await_resume());
+    return read_later(buf);
   }
 
   /** @brief When it returns, all that was taken is in the hands of the system. */
-  Task<Result<size_t>> write(std::span<const std::byte> buf) override {
-    if (buf.empty()) co_return size_t{0};
-    if (broken_) co_return std::unexpected(broken_);
+  Step<Result<size_t>> write(std::span<const std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    if (broken_) return std::unexpected(broken_);
     ERR_clear_error();
     // Never has to wait: what the socket does not take goes to `out_`. A record is 16 KB at most.
     const ssize_t n = result(SSL_write(ssl_.get(), buf.data(), cut(std::min(buf.size(), kMaxAtOnce))));
-    if (n < 0) co_return std::unexpected(fail(std::error_code(errno, std::system_category())));
-    if (!out_.empty())
-      if (const auto sent = co_await flush(); !sent) co_return std::unexpected(sent.error());
-    co_return static_cast<size_t>(n);
+    if (n < 0) return std::unexpected(fail(std::error_code(errno, std::system_category())));
+    if (!out_.empty()) return flush_after(static_cast<size_t>(n));
+    return Result<size_t>(static_cast<size_t>(n));
   }
 
   /** @brief Tell the server, without waiting, and close. */
-  Task<Result<void>> close() override {
+  Step<Result<void>> close() override {
     if (!broken_ && SSL_is_init_finished(ssl_.get()) == 1) (void)SSL_shutdown(ssl_.get());
     ERR_clear_error();
     broken_ = std::make_error_code(std::errc::not_connected);
     tcp_ = TcpStream{};
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /** @brief Whether nothing has arrived and the server has not closed: it can be used for another request. */

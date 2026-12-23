@@ -66,25 +66,16 @@ public:
     while (default_.size() > 1) default_.pop_front();
   }
 
-  /// @returns How many channels took the item.
-  [[nodiscard]] Task<size_t> route(T item, std::stop_token stop = {}) {
-    if (stop.stop_requested()) co_return 0;
-    Route *to = nullptr;
-    size_t sent = 0;
+  /// @returns How many channels took the item. No coroutine if none of them is full.
+  [[nodiscard]] Step<size_t> route(T item, const std::stop_token &stop = {}) {
+    if (stop.stop_requested()) return size_t{0};
+    Way way{.item = std::move(item)};
     if (mode_ == RoutingMode::LoadBalance) {
-      if (!routes_.empty()) to = &routes_[next_.fetch_add(1, std::memory_order_relaxed) % routes_.size()];
-    } else {
-      for (Route &r : routes_) {
-        if (!r.matches(item)) continue;
-        if (to != nullptr) sent += co_await send(*to, item) ? 1 : 0;
-        to = &r;
-        if (mode_ == RoutingMode::FirstMatch) break;
-        if (stop.stop_requested()) co_return sent;
-      }
+      way.at = routes_.size();
+      if (!routes_.empty()) way.to = &routes_[next_.fetch_add(1, std::memory_order_relaxed) % routes_.size()];
     }
-    if (to == nullptr && !default_.empty()) to = &default_.front();
-    if (to != nullptr) sent += co_await send(*to, std::move(item)) ? 1 : 0; // the last one needs no copy
-    co_return sent;
+    if (go(way, stop)) return way.sent;
+    return wait(std::move(way), stop);
   }
 
   /// For every item the routes whose condition holds: bit `i` for the route added as number `i`, up to 64.
@@ -119,24 +110,56 @@ private:
     [[nodiscard]] bool matches(const T &item) const { return !when || when(item); }
   };
 
-  /// Awaits whether the channel took it, and counts.
-  struct Send {
-    Route &route;
-    decltype(std::declval<AsyncChannel<T> &>().send(std::declval<T>())) inner;
-    bool ok = false;
-    bool await_ready() {
-      if (route.blocking) return inner.await_ready();
-      ok = inner.attempt_once();
-      return true;
-    }
-    bool await_suspend(std::coroutine_handle<> h) { return inner.await_suspend(h); }
-    bool await_resume() {
-      if (route.blocking) ok = inner.await_resume().has_value();
-      (ok ? route.routed : route.dropped).fetch_add(1, std::memory_order_relaxed);
-      return ok;
-    }
+  /// How far an item has come.
+  struct Way {
+    T item;
+    size_t at = 0;         ///< The next route to look at.
+    Route *to = nullptr;   ///< Gets it, but has not got it yet.
+    Route *next = nullptr; ///< The one after that; if there is none, `to` needs no copy.
+    size_t sent = 0;
   };
-  static Send send(Route &r, T item) { return {r, r.channel->send(std::move(item))}; }
+
+  /// False if somebody has to wait for `to`.
+  bool go(Way &w, const std::stop_token &stop) {
+    for (; w.at < routes_.size() || w.next != nullptr;) {
+      if (w.next == nullptr) {
+        Route &r = routes_[w.at++];
+        if (!r.matches(w.item)) continue;
+        w.next = &r;
+      }
+      if (w.to != nullptr) {
+        T copy = w.item;
+        if (!put(w, copy)) return false;
+      }
+      w.to = std::exchange(w.next, nullptr);
+      if (mode_ == RoutingMode::FirstMatch) w.at = routes_.size();
+      else if (stop.stop_requested()) return true;
+    }
+    if (w.to == nullptr && !default_.empty()) w.to = &default_.front();
+    return w.to == nullptr || put(w, w.item);
+  }
+  /// Without waiting. False, and nothing has happened, if one has to.
+  static bool put(Way &w, T &item) {
+    Route &r = *w.to;
+    const bool ok = r.channel->send_batch({&item, 1}) == 1;
+    if (!ok && r.blocking && !r.channel->is_closed()) return false;
+    count(w, ok);
+    return true;
+  }
+  static void count(Way &w, bool ok) noexcept {
+    (ok ? w.to->routed : w.to->dropped).fetch_add(1, std::memory_order_relaxed);
+    w.sent += ok ? 1 : 0;
+    w.to = nullptr;
+  }
+  Task<size_t> wait(Way w, std::stop_token stop) {
+    do {
+      const bool last = w.next == nullptr;
+      const auto r = co_await w.to->channel->send(last ? std::move(w.item) : T(w.item));
+      count(w, r.has_value());
+      if (last) break;
+    } while (!go(w, stop));
+    co_return w.sent;
+  }
 
   RoutingMode mode_;
   std::deque<Route> routes_;

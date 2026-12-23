@@ -50,7 +50,7 @@ public:
    * @returns Number of bytes read. 0 on EOS (EOF/connection closed).
    *          On error, an `errc::*` code.
    */
-  virtual Task<Result<size_t>> read(std::span<std::byte> buf) = 0;
+  virtual Step<Result<size_t>> read(std::span<std::byte> buf) = 0;
 
   /**
    * @brief Transmit data from `buf`: at least one byte, not necessarily all.
@@ -58,7 +58,7 @@ public:
    * @param buf Send buffer. Returns 0 immediately if empty.
    * @returns Number of bytes sent.
    */
-  virtual Task<Result<size_t>> write(std::span<const std::byte> buf) = 0;
+  virtual Step<Result<size_t>> write(std::span<const std::byte> buf) = 0;
 
   /**
    * @brief Perform the TLS handshake.
@@ -68,7 +68,7 @@ public:
    *
    * @returns `ok()` on success. TLS alert code on failure.
    */
-  virtual Task<Result<void>> handshake() = 0;
+  virtual Step<Result<void>> handshake() = 0;
 
   /**
    * @brief Close the transport layer.
@@ -78,7 +78,7 @@ public:
    *
    * Calling this on an already-closed transport is a no-op.
    */
-  virtual Task<Result<void>> close() = 0;
+  virtual Step<Result<void>> close() = 0;
 
   /**
    * @brief Whether an unused connection can be used once more: nothing has arrived, not even its end.

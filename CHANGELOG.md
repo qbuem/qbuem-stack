@@ -53,6 +53,31 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - Asynchronous middlewares cost one allocation each, that of their own coroutine: an HTTP/2 request through two of them
   has 2 instead of 10, and takes 3.4 µs instead of 3.6 (Linux, client and server on one CPU).
 - Handlers can return `Step<void>` too.
+- The same for whatever wraps something: a coroutine, and with it an allocation, only if something has to wait. Medians of
+  five runs, Linux arm64 in a container, one thread:
+
+  | | before | now |
+  |---|---|---|
+  | `RetryAction`, the first try succeeds | 47.5 ns | 8.7 ns |
+  | `CircuitBreakerAction` | 28.3 ns | 6.8 ns |
+  | `DlqAction`, the first try succeeds | 45.7 ns | 8.5 ns |
+  | `SHMBus`, publish and receive | 76.9 ns | 14.3 ns |
+  | `BufferedReader::read_line()`, 32 bytes | 30.9 ns | 10.6 ns |
+  | `PipelineGraph::push()`, three nodes | 113 ns | 92 ns |
+  | `DynamicRouter::route()`, two routes | 34.6 ns | 30.7 ns |
+  | `ConnectionPool`, acquire and give back | 156 ns | 135 ns, 2 → 1 allocations |
+
+  Also `chain()` of coroutines, `RudpSocket` (6 → 4 allocations there and back; the time is the same), `TcpStream::write_all()`
+  and `read_exact()`, `DnsResolver` for numeric addresses, `accept()` and `zero_copy`.
+- **Changed interfaces**: `ITransport`, `ISubscription::recv()` and `IConnectionPool::acquire()` return a `Step`. Own
+  classes that return a `Task<...>` have to change the return type; the coroutine can stay as a function they call.
+  `step.await_ready()`, `co_await step` and `Task<T>(std::move(step))` work; `RetryAction`, `CircuitBreakerAction` and
+  `DlqAction` take the `ActionEnv` by reference, so it has to stay until they are done.
+- URLs, JSON strings, logs, HS256 tokens and OTLP batches are written in runs and without strings in between. macOS:
+  `url_encode` 266 → 75 ns, `encode_jwt_hs256` 295 → 217 ns and 5 → 1 allocations, an OTLP batch of 512 spans 179 → 89 µs
+  and 513 → 1 allocations.
+- Fixed: what a function throws did not get into the dead letter queue; `RetryAction` did not try again after it.
+- Fixed: a `ConnectionPool` that was destroyed while a connection was being made used memory that was gone.
 - `AsyncFile::read_at()` does not need another thread for what the system has in memory, on any file system: 4 KB in
   0.54 µs instead of 19 in a container (overlayfs), 1.1 instead of 4 to 5 on macOS. Reads of more than 256 KB always go
   to a thread.

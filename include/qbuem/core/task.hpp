@@ -184,7 +184,8 @@ struct [[nodiscard]] Task {
     using Meet = detail::TaskPromise::Meet;
     if (!handle) return true;
     auto &p = handle.promise();
-    if (std::exchange(p.started, true)) return handle.done();
+    if (p.started) return await_ready();
+    p.started = true;
     p.capture = p.split = p.ahead = true;
     p.starter = detail::this_thread();
     handle.resume();
@@ -247,7 +248,7 @@ struct [[nodiscard]] Task {
 
 private:
   /// After start(): false if it has finished in the meantime.
-  bool meet() const noexcept {
+  bool meet() const noexcept { // NOLINT(modernize-use-nodiscard)
     using Meet = detail::TaskPromise::Meet;
     auto &p = handle.promise();
     p.ahead = false; // not read by the coroutine
@@ -279,6 +280,10 @@ public:
 
   [[nodiscard]] bool await_ready() const { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
   auto await_suspend(std::coroutine_handle<> h) { return std::get<1>(state_).await_suspend(h); }
+  /// See Task::start().
+  bool start() const { return state_.index() == 0 || std::get<1>(state_).start(); } // NOLINT(modernize-use-nodiscard)
+  /// See Task::resume().
+  bool resume() const { return state_.index() == 1 && std::get<1>(state_).resume(); } // NOLINT(modernize-use-nodiscard)
   T await_resume() {
     return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
   }
@@ -302,6 +307,10 @@ public:
 
   [[nodiscard]] bool await_ready() const noexcept { return task_.await_ready(); }
   auto await_suspend(std::coroutine_handle<> h) noexcept { return task_.await_suspend(h); }
+  /// See Task::start().
+  bool start() const { return task_.start(); } // NOLINT(modernize-use-nodiscard)
+  /// See Task::resume().
+  bool resume() const { return task_.resume(); } // NOLINT(modernize-use-nodiscard)
   void await_resume() { task_.await_resume(); }
 
   operator Task<void>() && { // NOLINT(google-explicit-constructor)
@@ -312,6 +321,15 @@ public:
 private:
   Task<void> task_;
 };
+
+namespace detail {
+/// What an awaiter gives, if it is there already. A coroutine, in which it is asked once more, only to wait.
+template <typename A>
+auto step_of(A awaiter) -> Step<std::remove_cvref_t<decltype(awaiter.await_resume())>> {
+  if (awaiter.await_ready()) return awaiter.await_resume();
+  return [](A a) -> Task<std::remove_cvref_t<decltype(a.await_resume())>> { co_return co_await a; }(std::move(awaiter));
+}
+} // namespace detail
 
 } // namespace qbuem
 

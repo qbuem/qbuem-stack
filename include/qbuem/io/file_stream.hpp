@@ -37,16 +37,6 @@ inline Result<AsyncFile> open_now(const std::string &path, int flags) {
   if (!f.is_open()) return std::unexpected(std::error_code(errno, std::system_category()));
   return f;
 }
-
-/// Awaits a task only if there is something to do, so that most records cost no coroutine.
-template <typename R>
-struct MaybeTask {
-  std::optional<Task<R>> task;
-  R now{};
-  bool await_ready() const noexcept { return !task || task->await_ready(); }
-  auto await_suspend(std::coroutine_handle<> h) { return task->await_suspend(h); }
-  R await_resume() { return task ? task->await_resume() : std::move(now); }
-};
 } // namespace detail
 
 /** @brief For `PipelineBuilder::with_sink()`. */
@@ -73,10 +63,10 @@ public:
   }
 
   /** @brief Take a record. An error concerns the whole batch, which is lost. */
-  detail::MaybeTask<Result<void>> sink(const T &record) {
+  Step<Result<void>> sink(const T &record) {
     batch_.push_back(record);
-    if (batch_.size() < detail::kFileBatch<T>) return {};
-    return {.task = flush()};
+    if (batch_.size() < detail::kFileBatch<T>) return Result<void>{};
+    return flush();
   }
 
   /** @brief Write what is left. */
@@ -122,9 +112,9 @@ public:
   }
 
   /** @brief The next record, valid until the next call. Null at the end. */
-  detail::MaybeTask<Result<const T *>> next() {
-    if (at_ < batch_.size()) return {.task = {}, .now = &batch_[at_++]};
-    return {.task = fill()};
+  Step<Result<const T *>> next() {
+    if (at_ < batch_.size()) return Result<const T *>(&batch_[at_++]);
+    return fill();
   }
 
 private:

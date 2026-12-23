@@ -27,6 +27,9 @@
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
+#include <exception>
+#include <new>
+#include <system_error>
 #include <functional>
 #include <optional>
 #include <span>
@@ -221,6 +224,50 @@ private:
   std::function<StageStep<Out>(In &&, const ActionEnv &)> call_;
 };
 
+namespace detail {
+/// For whoever wraps a stage's function. What it throws becomes an error, as in a stage.
+inline std::error_code error_of(const std::exception_ptr &e) {
+  try {
+    std::rethrow_exception(e);
+  } catch (const std::system_error &s) {
+    return s.code();
+  } catch (const std::bad_alloc &) {
+    return std::make_error_code(std::errc::not_enough_memory);
+  } catch (...) {
+    return std::make_error_code(std::errc::state_not_recoverable);
+  }
+}
+template <typename In, typename Out>
+StageStep<Out> try_stage(const StageFn<In, Out> &fn, In in, const ActionEnv &env) {
+  try {
+    return fn(std::move(in), env);
+  } catch (...) {
+    return Result<Out>(unexpected(error_of(std::current_exception())));
+  }
+}
+/// Of a step that is ready.
+template <typename Out>
+Result<Out> result_of(StageStep<Out> &step) {
+  try {
+    return step.await_resume();
+  } catch (...) {
+    return unexpected(error_of(std::current_exception()));
+  }
+}
+/// Awaits a step, and does not throw.
+template <typename Out>
+struct Settled {
+  StageStep<Out> step;
+  bool await_ready() { return step.await_ready(); }
+  auto await_suspend(std::coroutine_handle<> h) { return step.await_suspend(h); }
+  Result<Out> await_resume() { return result_of(step); }
+};
+template <typename Out>
+Settled<Out> settled(Step<Result<Out>> step) {
+  return {std::move(step)};
+}
+} // namespace detail
+
 // ---------------------------------------------------------------------------
 // chain()
 // ---------------------------------------------------------------------------
@@ -266,20 +313,31 @@ private:
       return run_sync<I + 1>(std::move(*r), env);
     }
   }
-  /// Only what waits, and what comes before it, is in a coroutine. This object and `env` stay until it has ended.
+  /// As far as nothing waits; the rest is in a coroutine. This object and `env` stay until it has ended.
   template <size_t I, typename In>
-  auto run(In in, const ActionEnv &env) -> Task<Result<typename Rest<I, In>::Out>> {
+  auto run(In in, const ActionEnv &env) -> StageStep<typename Rest<I, In>::Out> {
     using Here = Rest<I, In>;
-    std::optional<Result<typename Here::Mid>> r;
-    if constexpr (Here::sync_here) r.emplace(detail::call_stage(std::get<I>(fns_), std::move(in), env));
-    else r.emplace(co_await detail::call_stage(std::get<I>(fns_), std::move(in), env));
-    if constexpr (I + 1 == sizeof...(Fns)) {
-      co_return std::move(*r);
+    if constexpr (Here::sync_here) {
+      return go_on<I, In>(detail::call_stage(std::get<I>(fns_), std::move(in), env), env);
     } else {
-      if (!*r) co_return unexpected(r->error());
-      if constexpr (Rest<I + 1, typename Here::Mid>::all_sync()) co_return run_sync<I + 1>(std::move(**r), env);
-      else co_return co_await run<I + 1>(std::move(**r), env);
+      StageStep<typename Here::Mid> step = detail::call_stage(std::get<I>(fns_), std::move(in), env);
+      if (!step.start()) return wait<I, In>(std::move(step), env);
+      return go_on<I, In>(step.await_resume(), env);
     }
+  }
+  /// With what function `I` has given.
+  template <size_t I, typename In>
+  auto go_on(Result<typename Rest<I, In>::Mid> r, const ActionEnv &env) -> StageStep<typename Rest<I, In>::Out> {
+    if constexpr (I + 1 == sizeof...(Fns)) {
+      return r;
+    } else {
+      if (!r) return unexpected(r.error());
+      return run<I + 1>(std::move(*r), env);
+    }
+  }
+  template <size_t I, typename In>
+  auto wait(StageStep<typename Rest<I, In>::Mid> step, const ActionEnv &env) -> Task<Result<typename Rest<I, In>::Out>> {
+    co_return co_await go_on<I, In>(co_await step, env);
   }
 
   std::tuple<Fns...> fns_;

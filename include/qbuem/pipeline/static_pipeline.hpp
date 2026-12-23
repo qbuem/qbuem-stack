@@ -160,7 +160,7 @@ private:
     while (auto item = co_await in->recv()) {
       std::error_code error;
       try {
-        if constexpr (std::is_same_v<decltype(st->sink.sink(item->value)), Task<void>>) {
+        if constexpr (std::is_void_v<decltype(st->sink.sink(item->value).await_resume())>) {
           co_await st->sink.sink(item->value);
         } else {
           if (auto r = co_await st->sink.sink(item->value); !r) error = r.error();
@@ -299,7 +299,7 @@ public:
   /**
    * @brief Begin with a source instead of push().
    *
-   * It has `Result<void> init()`, `Task<std::optional<const T *>> next()`, which gives nothing at
+   * It has `Result<void> init()`, `Step<std::optional<const T *>> next()`, which gives nothing at
    * the end, and optionally `void close()`, after which next() must come back. The item is
    * copied before next() is called again.
    */
@@ -321,8 +321,8 @@ public:
   /**
    * @brief End with a sink instead of output().
    *
-   * It has `Result<void> init()` and `Task<Result<void>> sink(const T &)`, and may have
-   * `Task<Result<void>> finish()` for after the last item.
+   * It has `Result<void> init()` and `Step<Result<void>> sink(const T &)`, and may have
+   * `Task<Result<void>> finish()` for after the last item. A `Task` will do in place of a `Step`.
    */
   template <typename Sink>
   PipelineBuilder with_sink(Sink sink, ItemErrorFn on_error = {}) && {

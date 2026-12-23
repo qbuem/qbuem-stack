@@ -162,17 +162,15 @@ public:
    * @returns empty Result on success; an error code (or connection_reset on a
    *          0-byte write) on failure.
    */
-  [[nodiscard]] Task<Result<void>> write_all(std::span<const std::byte> buf) {
-    size_t off = 0;
-    while (off < buf.size()) {
-      auto n = co_await write(buf.subspan(off));
-      if (!n) co_return std::unexpected(n.error());
-      if (*n == 0)
-        co_return std::unexpected(
-            std::make_error_code(std::errc::connection_reset));
-      off += *n;
+  [[nodiscard]] Step<Result<void>> write_all(std::span<const std::byte> buf) {
+    while (!buf.empty()) {
+      auto now = write(buf);
+      if (!now.await_ready()) return write_rest(buf);
+      const auto n = now.await_resume();
+      if (const auto e = no_progress(n)) return std::unexpected(e);
+      buf = buf.subspan(*n);
     }
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**
@@ -182,17 +180,15 @@ public:
    * @returns empty Result on success; connection_reset if EOF arrives before
    *          the buffer is full, or the underlying read error.
    */
-  [[nodiscard]] Task<Result<void>> read_exact(std::span<std::byte> buf) {
-    size_t off = 0;
-    while (off < buf.size()) {
-      auto n = co_await read(buf.subspan(off));
-      if (!n) co_return std::unexpected(n.error());
-      if (*n == 0)
-        co_return std::unexpected(
-            std::make_error_code(std::errc::connection_reset));
-      off += *n;
+  [[nodiscard]] Step<Result<void>> read_exact(std::span<std::byte> buf) {
+    while (!buf.empty()) {
+      auto now = read(buf);
+      if (!now.await_ready()) return read_rest(buf);
+      const auto n = now.await_resume();
+      if (const auto e = no_progress(n)) return std::unexpected(e);
+      buf = buf.subspan(*n);
     }
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**
@@ -257,6 +253,27 @@ public:
   [[nodiscard]] int fd() const noexcept { return fd_; }
 
 private:
+  static std::error_code no_progress(const Result<size_t> &n) noexcept {
+    if (!n) return n.error();
+    return *n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code{};
+  }
+  Task<Result<void>> write_rest(std::span<const std::byte> buf) {
+    while (!buf.empty()) {
+      const auto n = co_await write(buf);
+      if (const auto e = no_progress(n)) co_return std::unexpected(e);
+      buf = buf.subspan(*n);
+    }
+    co_return Result<void>{};
+  }
+  Task<Result<void>> read_rest(std::span<std::byte> buf) {
+    while (!buf.empty()) {
+      const auto n = co_await read(buf);
+      if (const auto e = no_progress(n)) co_return std::unexpected(e);
+      buf = buf.subspan(*n);
+    }
+    co_return Result<void>{};
+  }
+
   /** @brief The managed TCP socket file descriptor. */
   int fd_;
   StreamState state_;

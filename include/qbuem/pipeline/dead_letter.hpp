@@ -253,40 +253,41 @@ public:
         , max_attempts_(max_attempts) {}
 
     /**
-     * @brief Executes the action under DLQ protection.
+     * @brief Call the function, at most `max_attempts` times. What has failed that often goes to the queue.
      *
-     * If still failing after max_attempts, sends the item to the DLQ.
+     * An exception counts as an error. No coroutine if the function does not wait.
      *
-     * @param item Item to process.
-     * @param env  Execution environment.
-     * @returns Task<Result<Out>>
+     * @param env Has to stay until the step is over.
+     * @returns The result, the last error, or `errc::operation_canceled` when `env.stop` is requested.
      */
-    Task<Result<Out>> operator()(In item, ActionEnv env) {
-        Result<Out> last_result = unexpected(std::make_error_code(std::errc::operation_not_permitted));
-
-        for (size_t attempt = 0; attempt < max_attempts_; ++attempt) {
-            if (env.stop.stop_requested()) {
-                co_return unexpected(std::make_error_code(std::errc::operation_canceled));
-            }
-
-            auto result = co_await fn_(item, env);
-
-            if (result.has_value()) {
-                co_return result;
-            }
-
-            last_result = std::move(result);
+    StageStep<Out> operator()(In item, const ActionEnv &env) {
+        Result<Out> last = unexpected(std::make_error_code(std::errc::operation_not_permitted));
+        for (size_t tries = 0; tries < max_attempts_; ++tries) {
+            if (env.stop.stop_requested()) return unexpected(std::make_error_code(std::errc::operation_canceled));
+            auto step = detail::try_stage(fn_, In(item), env); // a copy: it may be needed again
+            if (!step.start()) return rest(std::move(item), env, std::move(step), tries + 1);
+            last = detail::result_of(step);
+            if (last) return last;
         }
-
-        // Maximum attempt count exceeded — send to DLQ
-        if (dlq_) {
-            dlq_->push(std::move(item), env.ctx, last_result.error(), max_attempts_);
-        }
-
-        co_return last_result;
+        return give_up(std::move(item), env, std::move(last));
     }
 
 private:
+    /// From the end of the try number `tries` on.
+    Task<Result<Out>> rest(In item, const ActionEnv &env, StageStep<Out> step, size_t tries) {
+        for (;; ++tries) {
+            auto result = co_await detail::settled(std::move(step));
+            if (result) co_return result;
+            if (tries >= max_attempts_) co_return give_up(std::move(item), env, std::move(result));
+            if (env.stop.stop_requested()) co_return unexpected(std::make_error_code(std::errc::operation_canceled));
+            step = detail::try_stage(fn_, In(item), env);
+        }
+    }
+    Result<Out> give_up(In item, const ActionEnv &env, Result<Out> last) {
+        if (dlq_) dlq_->push(std::move(item), env.ctx, last.error(), max_attempts_);
+        return last;
+    }
+
     InnerFn                              fn_;
     std::shared_ptr<DeadLetterQueue<In>> dlq_;
     size_t                               max_attempts_;

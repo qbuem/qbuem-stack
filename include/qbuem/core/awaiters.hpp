@@ -391,6 +391,26 @@ private:
   AsyncIo<Type, IoStart::Try, Op> io_;
 };
 
+/// Awaits `io` and gives what `make(io)` makes of it. No allocation.
+template <typename Io, typename Make>
+class [[nodiscard]] MappedIo {
+public:
+  using Value = std::invoke_result_t<Make &, Io &>;
+  MappedIo(Io io, Make make) : io_(std::move(io)), make_(std::move(make)) {}
+
+  bool await_ready() { return io_.await_ready(); }
+  bool await_suspend(std::coroutine_handle<> h) { return io_.await_suspend(h); }
+  Value await_resume() { return make_(io_); }
+  operator Task<Value>() && { // NOLINT(google-explicit-constructor)
+    return [](MappedIo io) -> Task<Value> { co_return co_await io; }(std::move(*this));
+  }
+
+private:
+  Io io_;
+  Make make_;
+};
+inline std::error_code error_of_io(int e) noexcept { return {e, std::system_category()}; }
+
 } // namespace detail
 
 /** @brief Receive from a socket: at once if there is data, else when there is. */

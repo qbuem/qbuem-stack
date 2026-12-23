@@ -155,23 +155,38 @@ public:
   CircuitBreakerAction(std::shared_ptr<CircuitBreaker> cb, FnT fn)
       : cb_(std::move(cb)), fn_(std::move(fn)) {}
 
-  Task<Result<Out>> operator()(In item, ActionEnv env) {
-    if (!cb_->allow_request()) co_return unexpected(std::make_error_code(std::errc::connection_refused));
-    std::optional<Result<Out>> result;
+  /// No coroutine if the function does not wait. `env` has to stay until the step is over.
+  StageStep<Out> operator()(In item, const ActionEnv &env) {
+    if (!cb_->allow_request()) return unexpected(std::make_error_code(std::errc::connection_refused));
     try {
-      result.emplace(co_await fn_(std::move(item), env));
+      auto step = fn_(std::move(item), env);
+      if (!step.start()) return later(std::move(step));
+      return counted(step.await_resume());
     } catch (...) {
       cb_->record_failure();
       throw;
     }
-    if (*result) cb_->record_success();
-    else cb_->record_failure();
-    co_return std::move(*result);
   }
 
   [[nodiscard]] const CircuitBreaker &breaker() const { return *cb_; }
 
 private:
+  Result<Out> counted(Result<Out> r) noexcept(std::is_nothrow_move_constructible_v<Out>) {
+    if (r) cb_->record_success();
+    else cb_->record_failure();
+    return r;
+  }
+  Task<Result<Out>> later(StageStep<Out> step) {
+    std::optional<Result<Out>> result;
+    try {
+      result.emplace(co_await step);
+    } catch (...) {
+      cb_->record_failure();
+      throw;
+    }
+    co_return counted(std::move(*result));
+  }
+
   std::shared_ptr<CircuitBreaker> cb_;
   InnerFn fn_;
 };

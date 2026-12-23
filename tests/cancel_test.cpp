@@ -47,6 +47,11 @@ protected:
     return finish(std::move(t));
   }
   template <typename T>
+  T run(Step<T> s) {
+    if (s.start()) return s.await_resume();
+    return finish(Task<T>(std::move(s)));
+  }
+  template <typename T>
   T finish(Task<T> t) { // that has been started
     EXPECT_TRUE(poll_until([&] { return t.await_ready(); }));
     return t.await_resume();
@@ -273,9 +278,9 @@ TEST_P(Cancel, ConnectionPool) {
   auto a = pool.acquire();
   auto b = pool.acquire();
   auto c = pool.acquire();
-  a.resume();
-  b.resume();
-  c.resume();
+  EXPECT_FALSE(a.start());
+  EXPECT_FALSE(b.start());
+  EXPECT_FALSE(c.start());
   { auto dead = std::move(a); }                // in line
   pool.return_connection(std::move(*held));    // to b
   { auto dead = std::move(b); }                // who does not live to see it

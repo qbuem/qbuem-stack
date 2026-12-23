@@ -43,6 +43,8 @@ T run_sync(Task<T> t) {
   (void)d.resume();
   return std::move(out.value());
 }
+template <typename T>
+T run_sync(Step<T> s) { return run_sync(Task<T>(std::move(s))); }
 
 // In-memory stream exposing read(span)->Task<Result<size_t>> (BufferedReader's
 // only requirement). Hands out at most `chunk` bytes per read; 0 == EOF.

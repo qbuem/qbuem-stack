@@ -12,13 +12,22 @@
 #include <qbuem/pipeline/batch_action.hpp>
 #include <qbuem/pipeline/canary.hpp>
 #include <qbuem/pipeline/checkpoint.hpp>
+#include <qbuem/pipeline/circuit_breaker.hpp>
+#include <qbuem/pipeline/dead_letter.hpp>
+#include <qbuem/pipeline/dynamic_router.hpp>
 #include <qbuem/pipeline/event_actions.hpp>
 #include <qbuem/pipeline/idempotency.hpp>
+#include <qbuem/pipeline/message_bus.hpp>
+#include <qbuem/pipeline/pipeline_graph.hpp>
+#include <qbuem/pipeline/retry_policy.hpp>
 #include <qbuem/pipeline/saga.hpp>
 #include <qbuem/pipeline/slo.hpp>
 #include <qbuem/pipeline/stream.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/pipeline/windowed_action.hpp>
+#include <qbuem/db/connection_pool.hpp>
+#include <qbuem/io/buffered_reader.hpp>
+#include <qbuem/shm/shm_bus.hpp>
 
 #include <string>
 
@@ -172,5 +181,93 @@ int main(int argc, char **argv) {
     co_await stream_of("InMemoryCheckpointStore::save", kItems, [&](int n) -> Task<void> {
       for (int i = 0; i < n; ++i) (void)co_await store.save("a-pipeline-with-a-long-name", static_cast<uint64_t>(i), "{}");
     });
+    ActionEnv env;
+    const auto calls = [&](const char *name, auto &f) {
+      return stream_of(name, kItems, [&](int n) -> Task<void> {
+        for (int i = 0; i < n; ++i) bench::do_not_optimize(co_await f(i, env));
+      });
+    };
+    const auto twice = [](int x) { return x * 2; };
+    RetryAction<int, int> retry(twice);
+    co_await calls("RetryAction, the first try succeeds", retry);
+    CircuitBreakerAction<int, int> guarded(std::make_shared<CircuitBreaker>(), twice);
+    co_await calls("CircuitBreakerAction, closed", guarded);
+    DlqAction<int, int> kept(twice, std::make_shared<DeadLetterQueue<int>>());
+    co_await calls("DlqAction, the first try succeeds", kept);
+    DlqAction<int, int> lost([](int) -> Result<int> { return std::unexpected(std::make_error_code(std::errc::io_error)); },
+                             std::make_shared<DeadLetterQueue<int>>(DeadLetterQueue<int>::Config{.max_size = 1000}), 1);
+    co_await calls("DlqAction, a failure", lost);
+
+    AsyncChannel<int> even(1024);
+    AsyncChannel<int> all(1024);
+    DynamicRouter<int> router;
+    router.add_route("even", even, [](int x) { return x % 2 == 0; });
+    router.add_route("all", all);
+    co_await stream_of("DynamicRouter::route, 2 routes, and take it out", kItems, [&](int n) -> Task<void> {
+      for (int i = 0; i < n; ++i) {
+        (void)co_await router.route(i);
+        while (even.try_recv()) {}
+        while (all.try_recv()) {}
+      }
+    });
+
+    /// Has it all already.
+    struct Memory {
+      std::string text;
+      size_t at = 0;
+      Task<Result<size_t>> read(std::span<std::byte> to) {
+        const size_t n = std::min(to.size(), text.size() - at);
+        std::memcpy(to.data(), text.data() + at, n);
+        at = at + n == text.size() ? 0 : at + n;
+        co_return n;
+      }
+    } memory;
+    for (int i = 0; i < 1024; ++i) memory.text += "a line of 31 characters, and so\n";
+    BufferedReader reader(memory);
+    co_await stream_of("BufferedReader::read_line, 32 bytes", kItems, [&](int n) -> Task<void> {
+      for (int i = 0; i < n; ++i) (void)co_await reader.read_line();
+    });
+
+    shm::SHMBus bus;
+    (void)bus.declare<int>("bench.bus", shm::TopicScope::SYSTEM_WIDE);
+    if (auto sub = bus.subscribe<int>("bench.bus")) {
+      co_await stream_of("SHMBus: publish and recv, system wide", kItems, [&](int n) -> Task<void> {
+        for (int i = 0; i < n; ++i) {
+          (void)co_await bus.publish("bench.bus", i);
+          (void)co_await sub->recv();
+        }
+      });
+    }
+    (void)shm::SHMChannel<int>::unlink("bench.bus");
+
+    struct Connection final : db::IConnection {
+      [[nodiscard]] db::ConnectionState state() const noexcept override { return db::ConnectionState::Idle; }
+      Task<Result<std::unique_ptr<db::IStatement>>> prepare(std::string_view) override { co_return nullptr; }
+      Task<Result<std::unique_ptr<db::IResultSet>>> query(std::string_view, std::span<const db::Value>) override { co_return nullptr; }
+      Task<Result<std::unique_ptr<db::ITransaction>>> begin(db::IsolationLevel) override { co_return nullptr; }
+      Task<Result<void>> close() override { co_return Result<void>{}; }
+      Task<bool> ping() override { co_return true; }
+    };
+    db::ConnectionPool pool([]() -> Task<Result<std::unique_ptr<db::IConnection>>> { co_return std::make_unique<Connection>(); });
+    co_await stream_of("ConnectionPool: acquire and give back", kItems, [&](int n) -> Task<void> {
+      for (int i = 0; i < n; ++i) (void)co_await pool.acquire();
+    });
   }(d));
+
+  PipelineGraph<int> graph(1024);
+  graph.node("a", [](int x) { return x + 1; }).node("b", [](int x) { return x * 2; }).node("c", [](int x) { return x - 1; });
+  graph.edge("a", "b").edge("a", "c").source("a").sink("b").sink("c");
+  if (!graph.start(d)) return 1;
+  run_on(d, [](PipelineGraph<int> &g) -> Task<void> {
+    const auto out = g.output();
+    co_await stream_of("PipelineGraph: one node, then two, both a sink", kItems, [&](int n) -> Task<void> {
+      int got = 0;
+      for (int i = 0; i < n; ++i) {
+        (void)co_await g.push(i);
+        while (out->try_recv()) ++got;
+      }
+      for (; got < 2 * n; ++got) (void)co_await out->recv();
+    });
+    co_await g.drain();
+  }(graph));
 }

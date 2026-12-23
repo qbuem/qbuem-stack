@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -38,24 +39,17 @@ public:
    * @param max_bytes `errc::message_size` if there is no `delim` among so many.
    * @returns `errc::connection_reset` if the stream ends before; see `buffered()` for the rest.
    */
-  [[nodiscard]] Task<Result<std::string_view>> read_until(char delim, size_t max_bytes = 64 * 1024) {
+  [[nodiscard]] Step<Result<std::string_view>> read_until(char delim, size_t max_bytes = 64 * 1024) {
     size_t seen = 0;
-    while (true) {
-      const std::string_view have = text().substr(0, max_bytes);
-      const size_t at = have.find(delim, seen);
-      if (at != std::string_view::npos) co_return take(at + 1);
-      if (have.size() == max_bytes) co_return std::unexpected(std::make_error_code(std::errc::message_size));
-      seen = have.size();
-      if (auto r = co_await more(); !r) co_return std::unexpected(r.error());
-    }
+    if (auto r = find(delim, max_bytes, seen)) return *r;
+    return wait_for(delim, max_bytes, seen);
   }
-  [[nodiscard]] Task<Result<std::string_view>> read_line(size_t max_bytes = 64 * 1024) { return read_until('\n', max_bytes); }
+  [[nodiscard]] Step<Result<std::string_view>> read_line(size_t max_bytes = 64 * 1024) { return read_until('\n', max_bytes); }
 
   /** @brief Exactly `n` bytes, all of them in the buffer. Valid until the next call. */
-  [[nodiscard]] Task<Result<std::string_view>> read_exact(size_t n) {
-    while (end_ - begin_ < n)
-      if (auto r = co_await more(n - (end_ - begin_)); !r) co_return std::unexpected(r.error());
-    co_return take(n);
+  [[nodiscard]] Step<Result<std::string_view>> read_exact(size_t n) {
+    if (end_ - begin_ >= n) return Result<std::string_view>(take(n));
+    return wait_for(n);
   }
 
   /** @brief What was read from the stream and not asked for yet. */
@@ -71,7 +65,34 @@ private:
     return out;
   }
 
-  Task<Result<void>> more(size_t needed = 0) {
+  /// The bytes with the `delim`, an error if it cannot come any more, or nothing yet.
+  std::optional<Result<std::string_view>> find(char delim, size_t max_bytes, size_t &seen) noexcept {
+    const std::string_view have = text().substr(0, max_bytes);
+    if (const size_t at = have.find(delim, seen); at != std::string_view::npos) return take(at + 1);
+    if (have.size() == max_bytes) return std::unexpected(std::make_error_code(std::errc::message_size));
+    seen = have.size();
+    return std::nullopt;
+  }
+  Task<Result<std::string_view>> wait_for(char delim, size_t max_bytes, size_t seen) {
+    while (true) {
+      if (auto e = got(co_await stream_->read(room(0)))) co_return std::unexpected(e);
+      if (auto r = find(delim, max_bytes, seen)) co_return *r;
+    }
+  }
+  Task<Result<std::string_view>> wait_for(size_t n) {
+    while (end_ - begin_ < n)
+      if (auto e = got(co_await stream_->read(room(n - (end_ - begin_))))) co_return std::unexpected(e);
+    co_return take(n);
+  }
+  std::error_code got(const Result<size_t> &n) noexcept {
+    if (!n) return n.error();
+    if (*n == 0) return std::make_error_code(std::errc::connection_reset);
+    end_ += *n;
+    return {};
+  }
+
+  /// Where to read to: a chunk, or what is needed if that is more.
+  std::span<std::byte> room(size_t needed) {
     const size_t have = end_ - begin_;
     const size_t want = std::max(needed, chunk_);
     if (capacity_ - end_ < want) {
@@ -87,11 +108,7 @@ private:
       begin_ = 0;
       end_ = have;
     }
-    const auto n = co_await stream_->read(std::span(buffer_.get() + end_, capacity_ - end_));
-    if (!n) co_return std::unexpected(n.error());
-    if (*n == 0) co_return std::unexpected(std::make_error_code(std::errc::connection_reset));
-    end_ += *n;
-    co_return {};
+    return {buffer_.get() + end_, capacity_ - end_};
   }
 
   Stream *stream_;

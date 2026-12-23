@@ -5,8 +5,10 @@
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/tracing/trace_logger.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
+#include <format>
 #include <memory>
 #include <random>
 #include <string>
@@ -76,6 +78,38 @@ TEST(LogText, Json) {
   std::string out;
   detail::append_json(out, "안녕 \"x\"\n");
   EXPECT_EQ(out, R"(안녕 \"x\"\u000a)");
+}
+
+/// The plain way to do it.
+std::string one_by_one(std::string_view in, bool json) {
+  const bool utf8 = detail::valid_utf8(in);
+  std::string out;
+  for (const char ch : in) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (json && (c == '"' || c == '\\')) out += std::string("\\") + ch;
+    else if (c < 0x20 || c == 0x7F || (c >= 0x80 && !utf8)) {
+      if (json) out += c < 0x80 ? std::format("\\u{:04x}", c) : "\xEF\xBF\xBD";
+      else out += std::format("\\x{:02x}", c);
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+TEST(LogText, RunsAreCopiedAsOneByOne) {
+  std::mt19937 rng(2);
+  const std::array<std::string_view, 9> pieces{"plain words", "\"", "\\", "\n", "\x7f", "é", "\xff", "한글", ""};
+  for (int round = 0; round < 20'000; ++round) {
+    std::string in;
+    for (size_t n = rng() % 8; n-- > 0;) in += pieces[rng() % pieces.size()];
+    std::string json = "before ";
+    detail::append_json(json, in);
+    EXPECT_EQ(json, "before " + one_by_one(in, true));
+    std::string line = "before ";
+    detail::append_line(line, in);
+    EXPECT_EQ(line, "before " + one_by_one(in, false));
+  }
 }
 
 TEST(LogText, Timestamps) {

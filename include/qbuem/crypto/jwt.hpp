@@ -86,11 +86,15 @@ struct JwtHeader {
 [[nodiscard]] inline std::string encode_jwt_hs256(std::string_view payload_json,
                                                   std::span<const uint8_t> key) {
   // {"alg":"HS256","typ":"JWT"}
-  std::string out = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.";
-  out += base64url_encode(payload_json);
+  static constexpr std::string_view kHeader = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.";
+  std::string out;
+  out.reserve(kHeader.size() + base64_encoded_size_nopad(payload_json.size()) + 1 +
+              base64_encoded_size_nopad(Sha256Digest{}.size()));
+  out += kHeader;
+  detail::b64::append(out, detail::bytes(payload_json), detail::b64::kUrl, false);
   const Sha256Digest mac = hmac_sha256(key, detail::bytes(out));
   out += '.';
-  out += base64url_encode(std::span<const uint8_t>(mac));
+  detail::b64::append(out, mac, detail::b64::kUrl, false);
   return out;
 }
 [[nodiscard]] inline std::string encode_jwt_hs256(std::string_view payload_json,

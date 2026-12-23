@@ -146,12 +146,14 @@ public:
    *
    * The new socket is non-blocking and is not inherited by other programs.
    *
-   * @returns Client TcpStream on success, or an error code on failure.
+   * @returns To be awaited: `Result<TcpStream>`. Turns into a `Task` where one is needed.
    */
-  Task<Result<TcpStream>> accept() {
-    const IoResult r = co_await async_accept(fd_);
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return TcpStream(static_cast<int>(r.value));
+  auto accept() noexcept {
+    return detail::MappedIo(async_accept(fd_), [](const auto &io) -> Result<TcpStream> {
+      const IoResult r = io.await_resume();
+      if (r.error != 0) return std::unexpected(detail::error_of_io(r.error));
+      return TcpStream(static_cast<int>(r.value));
+    });
   }
 
   // ─── Accessors ──────────────────────────────────────────────────────────────

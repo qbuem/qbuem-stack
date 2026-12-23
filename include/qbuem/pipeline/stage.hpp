@@ -34,19 +34,6 @@ namespace detail {
 template <typename T>
 using ItemChannel = AsyncChannel<ContextualItem<T>>;
 
-/// What an exception thrown by a stage's function is reported as.
-inline std::error_code error_of(const std::exception_ptr &e) {
-  try {
-    std::rethrow_exception(e);
-  } catch (const std::system_error &s) {
-    return s.code();
-  } catch (const std::bad_alloc &) {
-    return std::make_error_code(std::errc::not_enough_memory);
-  } catch (...) {
-    return std::make_error_code(std::errc::state_not_recoverable);
-  }
-}
-
 /// Asks to stop when another does. Workers copy their token for every item; with one of its own
 /// each they do not fight for a single reference count.
 class OwnStop {

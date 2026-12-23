@@ -607,46 +607,38 @@ public:
    *
    * `message` is copied. What the other side has not read is not lost: it slows this side down.
    */
-  [[nodiscard]] Task<Result<void>> send(std::span<const std::byte> message) {
-    const auto [e, c] = std::pair(endpoint_, connection_);
-    if (message.size() > max_message()) co_return std::unexpected(std::make_error_code(std::errc::message_size));
-    while (!over(*c) && !c->link.can_send())
-      co_await rudp::Endpoint::Wait(*e, *c, [](rudp::Connection &x) { return over(x) || x.link.can_send(); });
-    if (over(*c)) co_return std::unexpected(reason(*c));
-    if (c->link.is_closing()) co_return std::unexpected(std::make_error_code(std::errc::broken_pipe));
-    c->link.send(message);
-    e->update(*c);
-    co_return {};
+  [[nodiscard]] Step<Result<void>> send(std::span<const std::byte> message) {
+    if (message.size() > max_message()) return std::unexpected(std::make_error_code(std::errc::message_size));
+    if (can_send(*connection_)) return send_now(*endpoint_, *connection_, message);
+    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c, std::span<const std::byte> m) -> Task<Result<void>> {
+      while (!can_send(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_send);
+      co_return send_now(*e, *c, m);
+    }(endpoint_, connection_, message);
   }
 
   /**
    * @brief Receive a message.
    * @returns nothing if the other side has closed the connection, after all it has sent.
    */
-  [[nodiscard]] Task<Result<std::optional<Message>>> recv() {
-    const auto [e, c] = std::pair(endpoint_, connection_);
-    const auto ready = [](rudp::Connection &x) { return x.link.front() != nullptr || x.link.peer_closed() || over(x); };
-    while (!ready(*c)) co_await rudp::Endpoint::Wait(*e, *c, ready);
-    if (c->link.front() == nullptr) {
-      if (c->link.peer_closed() && !c->aborted) co_return std::optional<Message>{};
-      co_return std::unexpected(reason(*c));
-    }
-    Message m = c->link.take_front();
-    if (c->link.has_news()) e->update(*c); // there is room again
-    co_return std::optional<Message>(std::move(m));
+  [[nodiscard]] Step<Result<std::optional<Message>>> recv() {
+    if (can_receive(*connection_)) return receive_now(*endpoint_, *connection_);
+    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c) -> Task<Result<std::optional<Message>>> {
+      while (!can_receive(*c)) co_await rudp::Endpoint::Wait(*e, *c, can_receive);
+      co_return receive_now(*e, *c);
+    }(endpoint_, connection_);
   }
 
   /** @brief Wait until everything that was sent has arrived. */
-  [[nodiscard]] Task<Result<void>> flush() {
-    const auto [e, c] = std::pair(endpoint_, connection_);
-    const auto ready = [](rudp::Connection &x) { return over(x) || x.link.is_flushed(); };
-    while (!ready(*c)) co_await rudp::Endpoint::Wait(*e, *c, ready);
-    if (over(*c)) co_return std::unexpected(reason(*c));
-    co_return {};
+  [[nodiscard]] Step<Result<void>> flush() {
+    if (is_flushed(*connection_)) return flushed(*connection_);
+    return [](rudp::Endpoint::Ptr e, rudp::Endpoint::ConnectionPtr c) -> Task<Result<void>> {
+      while (!is_flushed(*c)) co_await rudp::Endpoint::Wait(*e, *c, is_flushed);
+      co_return flushed(*c);
+    }(endpoint_, connection_);
   }
 
   /** @brief Send nothing more, and wait until everything has arrived. `recv()` still works. */
-  [[nodiscard]] Task<Result<void>> close() {
+  [[nodiscard]] Step<Result<void>> close() {
     connection_->link.close();
     endpoint_->update(*connection_);
     return flush();
@@ -675,6 +667,32 @@ private:
   static std::error_code reason(const rudp::Connection &c) noexcept {
     return c.aborted ? std::make_error_code(std::errc::operation_canceled) : c.link.error();
   }
+  // For Endpoint::Wait: whether the call goes on.
+  static bool can_send(rudp::Connection &c) { return over(c) || c.link.can_send(); }
+  static bool can_receive(rudp::Connection &c) { return c.link.front() != nullptr || c.link.peer_closed() || over(c); }
+  static bool is_flushed(rudp::Connection &c) { return over(c) || c.link.is_flushed(); }
+
+  static Result<void> send_now(rudp::Endpoint &e, rudp::Connection &c, std::span<const std::byte> message) {
+    if (over(c)) return std::unexpected(reason(c));
+    if (c.link.is_closing()) return std::unexpected(std::make_error_code(std::errc::broken_pipe));
+    c.link.send(message);
+    e.update(c);
+    return {};
+  }
+  static Result<std::optional<Message>> receive_now(rudp::Endpoint &e, rudp::Connection &c) {
+    if (c.link.front() == nullptr) {
+      if (c.link.peer_closed() && !c.aborted) return std::optional<Message>{};
+      return std::unexpected(reason(c));
+    }
+    Message m = c.link.take_front();
+    if (c.link.has_news()) e.update(c); // there is room again
+    return std::optional<Message>(std::move(m));
+  }
+  static Result<void> flushed(const rudp::Connection &c) {
+    if (over(c)) return std::unexpected(reason(c));
+    return {};
+  }
+
   void let_go() {
     if (!connection_) return;
     endpoint_->drop_socket(*connection_);

@@ -6,6 +6,7 @@
  * @ingroup qbuem_core
  */
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -60,41 +61,50 @@ namespace qbuem::detail {
   return valid_utf8(reinterpret_cast<const uint8_t *>(s.data()), s.size());
 }
 
+/// Append `s`, but `write(c)` for control characters, quotes if `quotes`, and what is not UTF-8.
+template <bool Quotes, typename Write>
+void append_but(std::string &out, std::string_view s, Write write) {
+  static constexpr auto kKind = [] { // 1: always, 2: if `s` is not UTF-8
+    std::array<uint8_t, 256> kind{};
+    for (size_t c = 0; c < kind.size(); ++c)
+      kind[c] = c < 0x20 || c == 0x7F || (Quotes && (c == '"' || c == '\\')) ? 1 : c >= 0x80 ? 2 : 0;
+    return kind;
+  }();
+  const uint8_t special = valid_utf8(s) ? 1 : 3;
+  size_t from = 0; // nothing of this is written yet
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    if ((kKind[c] & special) == 0) [[likely]] continue;
+    out.append(s, from, i - from);
+    write(c);
+    from = i + 1;
+  }
+  out.append(s, from);
+}
+
 /** @brief Append `s` as the inside of a JSON string. Bytes that are not UTF-8 become U+FFFD. */
 inline void append_json(std::string &out, std::string_view s) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  const bool utf8 = valid_utf8(s);
-  for (const char ch : s) {
-    const auto c = static_cast<unsigned char>(ch);
+  append_but<true>(out, s, [&out](unsigned char c) {
     if (c == '"' || c == '\\') {
       out += '\\';
-      out += ch;
-    } else if (c < 0x20 || c == 0x7F) {
+      out += static_cast<char>(c);
+    } else if (c < 0x80) {
       out += "\\u00";
-      out += kHex[c >> 4];
-      out += kHex[c & 15];
-    } else if (c >= 0x80 && !utf8) {
-      out += "\xEF\xBF\xBD";
+      out += "0123456789abcdef"[c >> 4];
+      out += "0123456789abcdef"[c & 15];
     } else {
-      out += ch;
+      out += "\xEF\xBF\xBD";
     }
-  }
+  });
 }
 
 /** @brief Append `s` with control characters and bytes that are not UTF-8 as `\xNN`, so that it stays one line. */
 inline void append_line(std::string &out, std::string_view s) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  const bool utf8 = valid_utf8(s);
-  for (const char ch : s) {
-    const auto c = static_cast<unsigned char>(ch);
-    if (c < 0x20 || c == 0x7F || (c >= 0x80 && !utf8)) {
-      out += "\\x";
-      out += kHex[c >> 4];
-      out += kHex[c & 15];
-    } else {
-      out += ch;
-    }
-  }
+  append_but<false>(out, s, [&out](unsigned char c) {
+    out += "\\x";
+    out += "0123456789abcdef"[c >> 4];
+    out += "0123456789abcdef"[c & 15];
+  });
 }
 
 /** @brief Times as "2026-01-31T23:59:59.123456Z". Converts the part up to the second only when it changes. */

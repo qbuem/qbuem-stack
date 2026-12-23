@@ -91,3 +91,20 @@ TEST(UrlEncodeTest, UppercaseHexOutput) {
     std::string encoded = url_encode(" ");
     EXPECT_EQ(encoded, "%20");
 }
+
+TEST(UrlCodec, EveryByteThereAndBack) {
+  std::string all;
+  for (int c = 0; c < 256; ++c) all += static_cast<char>(c);
+  const std::string encoded = url_encode(all);
+  EXPECT_EQ(url_decode(encoded), all);
+  for (const char c : encoded) EXPECT_TRUE(c == '%' || std::string_view("-_.~").contains(c) || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) << c;
+  EXPECT_EQ(encoded.size(), 256 + 2 * (256 - 66));
+}
+
+TEST(UrlCodec, HalfASequenceStays) {
+  EXPECT_EQ(url_decode("%4"), "%4");
+  EXPECT_EQ(url_decode("%+1"), "% 1");
+  EXPECT_EQ(url_decode("%%41"), "%A");
+  EXPECT_EQ(url_decode("%4%41"), "%4A");
+  EXPECT_EQ(url_decode("%00").size(), 1U);
+}

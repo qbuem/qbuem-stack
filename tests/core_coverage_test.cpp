@@ -67,6 +67,8 @@ static T sync_value(Task<T>&& t) {
   t.handle.resume();
   return std::move(*t.handle.promise().value);
 }
+template <typename T>
+T sync_value(Step<T> s) { return sync_value(Task<T>(std::move(s))); }
 
 static void sync_void(Task<void>&& t) {
   t.handle.resume();

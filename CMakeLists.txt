@@ -46,7 +46,7 @@ option(QBUEM_BUILD_BENCH    "Build the benchmarks"      ${QBUEM_TOP_LEVEL})
 option(QBUEM_INSTALL        "Generate install rules"    ${QBUEM_TOP_LEVEL})
 option(QBUEM_WERROR         "Treat warnings as errors"  OFF)
 option(QBUEM_IOURING        "Linux: add the io_uring reactor if liburing is there" ON)
-set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests and examples only")
+set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests, examples and benchmarks only")
 
 option(QBUEM_ENABLE_LTO "Link-time optimization of the libraries" OFF)
 if(QBUEM_ENABLE_LTO)
@@ -321,7 +321,7 @@ if(QBUEM_INSTALL)
 endif()
 
 # ── Tests, benchmarks, examples ──────────────────────────────────────────────
-if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES) AND NOT TARGET qbuem_json::qbuem_json)
+if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES OR QBUEM_BUILD_BENCH) AND NOT TARGET qbuem_json::qbuem_json)
     # Only its headers: its own CMakeLists.txt would add itself to our installation.
     FetchContent_Declare(qbuem_json
         GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git

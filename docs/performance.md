@@ -61,7 +61,7 @@ the time, and of the allocations where it is one of ours (marked with *):
 | `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 1 |
 | `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 1 |
 | `UdpSocket` * | 3.5 / 3.9 µs | 28 / 41 µs | 2.8 / 3.2 µs | 0 |
-| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 6 |
+| `RudpSocket` * | 4.1 / 4.4 µs | 30 / 44 µs | 3.3 / 3.7 µs | 4 |
 | WebSocket | 3.0 / 3.8 µs | 25 / 33 µs | 8.7 / 57 µs | 0 |
 | HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
 | HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
@@ -117,6 +117,22 @@ One item through a `StaticPipeline` that is empty, Linux:
 - Waking a thread takes most of the time. `set_busy_poll()` avoids it, at the price of a CPU.
 - `SpscChannel` is **not** faster than `AsyncChannel` when both sides spin without a pause: the two then take the
   same cache lines from each other.
+
+What stands around a function, in nanoseconds, `bench/bench_stages`, one thread, without waiting:
+
+| | Linux | macOS | Allocations |
+| :-- | --: | --: | --: |
+| `RetryAction`, the first try succeeds | 8.7 | 6.4 | 0 |
+| `CircuitBreakerAction` | 6.8 | 6.8 | 0 |
+| `DlqAction`, the first try succeeds | 8.5 | 8.3 | 0 |
+| `DlqAction`, one try, into the queue | 67 | 33 | 0 to 1 |
+| `DynamicRouter::route()`, two routes | 31 | 27 | 0 |
+| `SHMBus`, publish and receive | 14 | 13 | 0 |
+| `PipelineGraph::push()`, and the work of three nodes | 92 | 77 | 0 |
+| `BufferedReader::read_line()`, 32 bytes | 11 | 12 | 0 |
+| `ConnectionPool`, acquire and give back | 135 | 72 | 1 |
+
+If something has to wait, a coroutine is allocated, and waking up costs what the first table says.
 
 ## Files
 

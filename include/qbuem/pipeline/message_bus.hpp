@@ -441,16 +441,21 @@ public:
     stream_ = bus_->subscribe_stream<T>(topic_, cap_);
     return {};
   }
-  Task<std::optional<const T *>> next() {
-    item_ = co_await stream_->recv();
-    if (!item_) co_return std::nullopt;
-    co_return &*item_;
+  Step<std::optional<const T *>> next() {
+    if (item_ = stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
+    return wait();
   }
   void close() {
     if (stream_) stream_->close();
   }
 
 private:
+  Task<std::optional<const T *>> wait() {
+    item_ = co_await stream_->recv();
+    if (!item_) co_return std::nullopt;
+    co_return &*item_;
+  }
+
   MessageBus *bus_;
   std::string topic_;
   size_t cap_;
@@ -464,7 +469,7 @@ class MessageBusSink {
 public:
   MessageBusSink(MessageBus &bus, std::string topic) : bus_(&bus), topic_(std::move(topic)) {}
   Result<void> init() noexcept { return {}; }
-  Task<Result<void>> sink(const T &msg) { return bus_->publish(topic_, msg); }
+  StageStep<void> sink(const T &msg) { return bus_->publish(topic_, msg); }
 
 private:
   MessageBus *bus_;

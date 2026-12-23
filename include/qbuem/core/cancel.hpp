@@ -147,6 +147,8 @@ template <typename A>
 auto to_task(A awaitable) {
   if constexpr (IsTask<A>::value) {
     return awaitable;
+  } else if constexpr (requires { requires std::is_convertible_v<A, Task<typename A::value_type>>; }) {
+    return Task<typename A::value_type>(std::move(awaitable)); // a Step
   } else {
     using Value = std::decay_t<decltype(awaitable.await_resume())>;
     return [](A a) -> Task<Value> { co_return co_await a; }(std::move(awaitable));

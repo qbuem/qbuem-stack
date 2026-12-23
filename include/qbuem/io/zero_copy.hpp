@@ -45,6 +45,15 @@
 
 namespace qbuem::zero_copy {
 
+namespace detail {
+using namespace qbuem::detail;
+inline constexpr auto bytes_of = [](const auto &io) -> Result<size_t> {
+  const IoResult r = io.await_resume();
+  if (r.error != 0) return std::unexpected(error_of_io(r.error));
+  return static_cast<size_t>(r.value);
+};
+} // namespace detail
+
 // ─── sendfile ────────────────────────────────────────────────────────────────
 
 /**
@@ -65,9 +74,9 @@ namespace qbuem::zero_copy {
  * @note On Linux, `sendfile(2)` operates in the file-to-socket direction.
  *       On macOS, `sendfile(2)` has a different signature and is handled separately.
  */
-inline Task<Result<size_t>> sendfile(int out_fd, int in_fd,
+inline auto sendfile(int out_fd, int in_fd,
                                      off_t offset, size_t count) {
-  const IoResult r = co_await async_try<EventType::Write>(out_fd, [=](int fd) -> ssize_t {
+  return detail::MappedIo(async_try<EventType::Write>(out_fd, [=](int fd) -> ssize_t {
 #if defined(__linux__)
     off_t off = offset;
     return ::sendfile(fd, in_fd, &off, count);
@@ -80,9 +89,7 @@ inline Task<Result<size_t>> sendfile(int out_fd, int in_fd,
     errno = ENOSYS;
     return -1;
 #endif
-  });
-  if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-  co_return static_cast<size_t>(r.value);
+  }), detail::bytes_of);
 }
 
 // ─── splice ──────────────────────────────────────────────────────────────────

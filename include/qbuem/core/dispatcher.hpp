@@ -72,7 +72,12 @@ public:
   explicit Dispatcher(size_t thread_count = std::thread::hardware_concurrency(),
                       ReactorKind kind = ReactorKind::Default);
 
-  /// Runs what has been posted and not yet run, so that no coroutine that is ready is leaked.
+  /**
+   * @brief After run() has returned.
+   *
+   * What was spawned and is resumed by a thread that is not one of these may still be on its last
+   * steps then: `drain()` first, which waits for that.
+   */
   ~Dispatcher();
   Dispatcher(const Dispatcher &) = delete;
   Dispatcher &operator=(const Dispatcher &) = delete;

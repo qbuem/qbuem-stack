@@ -25,7 +25,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/middleware/token_auth.hpp>
-#include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
 namespace qbuem::security {
 
@@ -50,7 +50,7 @@ template <typename Msg, typename TokenOf>
 [[nodiscard]] auto require_token(std::shared_ptr<middleware::ITokenVerifier> verifier,
                                  TokenOf token_of) {
   return [verifier = std::move(verifier), token_of = std::move(token_of)](
-             Msg msg, ActionEnv) -> Task<Result<Authenticated<Msg>>> {
+             Msg msg, const ActionEnv &) -> StageStep<Authenticated<Msg>> {
     std::optional<middleware::TokenClaims> claims;
     {
       const auto &field = std::invoke(token_of, std::as_const(msg));
@@ -59,8 +59,8 @@ template <typename Msg, typename TokenOf>
       claims = verifier->verify(token.empty() ? whole : token);
     }
     if (!claims)
-      co_return std::unexpected(std::make_error_code(std::errc::permission_denied));
-    co_return Authenticated<Msg>{std::move(msg), std::move(*claims)};
+      return std::unexpected(std::make_error_code(std::errc::permission_denied));
+    return Authenticated<Msg>{std::move(msg), std::move(*claims)};
   };
 }
 

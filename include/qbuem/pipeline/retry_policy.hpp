@@ -80,53 +80,39 @@ public:
         : fn_(std::move(fn)), cfg_(std::move(cfg)) {}
 
     /**
-     * @brief Executes the action with retry logic.
+     * @brief Call the function until it succeeds, or may not be called again.
      *
-     * Retries on failure according to RetryConfig.
-     * Returns the last error on final failure.
+     * An exception counts as an error. No coroutine if the first try succeeds without waiting.
      *
-     * @param item Item to process.
-     * @param env  Execution environment.
-     * @returns Task<Result<Out>>
+     * @param env Has to stay until the step is over.
+     * @returns The result, the last error, or `errc::operation_canceled` when `env.stop` is requested.
      */
-    Task<Result<Out>> operator()(In item, ActionEnv env) {
-        Result<Out> last_result = unexpected(std::make_error_code(std::errc::operation_not_permitted));
-
-        for (size_t attempt = 0; attempt < cfg_.max_attempts; ++attempt) {
-            // Check for cancellation
-            if (env.stop.stop_requested()) {
-                co_return unexpected(std::make_error_code(std::errc::operation_canceled));
-            }
-
-            // Apply delay if not the first attempt
-            if (attempt > 0) {
-                co_await wait(delay_after(attempt), env.stop);
-
-                if (env.stop.stop_requested()) {
-                    co_return unexpected(std::make_error_code(std::errc::operation_canceled));
-                }
-            }
-
-            // Pass a copy of In (preserve original for retries)
-            auto result = co_await fn_(item, env);
-
-            if (result.has_value()) {
-                co_return result;
-            }
-
-            // Check whether the error is retriable
-            last_result = std::move(result);
-            if (!cfg_.is_retriable(last_result.error())) {
-                break;
-            }
-        }
-
-        co_return last_result;
+    StageStep<Out> operator()(In item, const ActionEnv &env) {
+        if (cfg_.max_attempts == 0) return unexpected(std::make_error_code(std::errc::operation_not_permitted));
+        if (env.stop.stop_requested()) return canceled();
+        auto step = detail::try_stage(fn_, In(item), env); // a copy: it may be needed again
+        if (!step.start()) return rest(std::move(item), env, std::move(step));
+        auto result = detail::result_of(step);
+        if (result) return result;
+        return rest(std::move(item), env, std::move(result));
     }
 
 private:
     InnerFn    fn_;
     RetryConfig cfg_;
+
+    static Result<Out> canceled() { return unexpected(std::make_error_code(std::errc::operation_canceled)); }
+
+    /// From the end of the first try on.
+    Task<Result<Out>> rest(In item, const ActionEnv &env, StageStep<Out> step) {
+        for (size_t tries = 1;; ++tries) {
+            auto result = co_await detail::settled(std::move(step));
+            if (result || tries >= cfg_.max_attempts || !cfg_.is_retriable(result.error())) co_return result;
+            co_await wait(delay_after(tries), env.stop);
+            if (env.stop.stop_requested()) co_return canceled();
+            step = detail::try_stage(fn_, In(item), env);
+        }
+    }
 
     /// In pieces, to notice a request to stop. Does not wait without a reactor.
     static Task<void> wait(std::chrono::milliseconds time, std::stop_token stop) {

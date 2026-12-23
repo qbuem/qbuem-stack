@@ -15,7 +15,7 @@
  * It asks the system (`getaddrinfo()`), so /etc/hosts and the like are respected. That call
  * blocks: it runs in threads for that purpose, up to 16 and created when needed, and more lookups
  * wait for a free one. Nothing is cached here; whether the system does it depends on the system.
- * Going to a thread and back costs some 10 to 20 µs, an address in place of a name costs nothing.
+ * Going to a thread and back costs some 5 to 20 µs, an address in place of a name costs nothing.
  * @{
  */
 
@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <chrono>
 #include <netdb.h>
+#include <optional>
 #include <string>
 #include <sys/socket.h>
 #include <system_error>
@@ -54,24 +55,36 @@ public:
    * @brief All addresses of a host, never none, best first in the opinion of the system.
    * @param host A name, or an IPv4 or IPv6 address (without brackets).
    */
-  [[nodiscard]] static Task<Result<std::vector<SocketAddr>>> resolve_all(std::string host, uint16_t port) {
+  [[nodiscard]] static Step<Result<std::vector<SocketAddr>>> resolve_all(std::string host, uint16_t port) {
     if (host.empty() || host.find('\0') != std::string::npos)
-      co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    if (const auto a = SocketAddr::from_ipv4(host.c_str(), port)) co_return std::vector{*a};
-    if (const auto a = SocketAddr::from_ipv6(host.c_str(), port)) co_return std::vector{*a};
-    co_return co_await threads().run([host = std::move(host), port] { return lookup(host, port); });
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    if (const auto a = literal(host, port)) return Result<std::vector<SocketAddr>>(std::in_place, 1, *a);
+    return ask(std::move(host), port);
   }
 
   /** @brief One address of a host: the first for IPv4, or if there is none, for IPv6. */
-  [[nodiscard]] static Task<Result<SocketAddr>> resolve(std::string host, uint16_t port) {
-    const auto all = co_await resolve_all(std::move(host), port);
-    if (!all) co_return std::unexpected(all.error());
-    for (const SocketAddr &a : *all)
-      if (a.family() == SocketAddr::Family::IPv4) co_return a;
-    co_return all->front();
+  [[nodiscard]] static Step<Result<SocketAddr>> resolve(std::string host, uint16_t port) {
+    if (host.find('\0') == std::string::npos)
+      if (const auto a = literal(host, port)) return Result<SocketAddr>(*a);
+    return [](Step<Result<std::vector<SocketAddr>>> addresses) -> Task<Result<SocketAddr>> {
+      const auto all = co_await addresses;
+      if (!all) co_return std::unexpected(all.error());
+      for (const SocketAddr &a : *all)
+        if (a.family() == SocketAddr::Family::IPv4) co_return a;
+      co_return all->front();
+    }(resolve_all(std::move(host), port));
   }
 
 private:
+  static std::optional<SocketAddr> literal(const std::string &host, uint16_t port) {
+    if (const auto a = SocketAddr::from_ipv4(host.c_str(), port)) return *a;
+    if (const auto a = SocketAddr::from_ipv6(host.c_str(), port)) return *a;
+    return std::nullopt;
+  }
+  static Task<Result<std::vector<SocketAddr>>> ask(std::string host, uint16_t port) {
+    co_return co_await threads().run([host = std::move(host), port] { return lookup(host, port); });
+  }
+
   static OffloadPool &threads() {
     // Never destroyed: the end of the program must not wait for a name server.
     static OffloadPool &pool = *new OffloadPool(kMaxThreads); // NOLINT(cppcoreguidelines-owning-memory)

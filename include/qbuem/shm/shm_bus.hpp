@@ -67,7 +67,7 @@ public:
   virtual ~ISubscription() = default;
 
   /** @brief The next message, or nothing if the topic is closed. Valid until the next call. */
-  virtual Task<std::optional<const T *>> recv() = 0;
+  virtual Step<std::optional<const T *>> recv() = 0;
   /** @brief The next message if there is one. Valid until the next call. */
   virtual std::optional<const T *> try_recv() = 0;
   [[nodiscard]] virtual std::string_view topic() const noexcept = 0;
@@ -114,13 +114,18 @@ public:
 
   /** @brief Send, and wait for room. Fails if the topic is unknown, of another type or closed. */
   template <typename T>
-  Task<Result<void>> publish(std::string_view name, T msg) {
+  Step<Result<void>> publish(std::string_view name, T msg) {
     const Topic *t = find(name);
-    if (t == nullptr) co_return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
-    if (t->type != type_id<T>()) co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    if constexpr (std::is_trivially_copyable_v<T>)
-      if (t->scope == TopicScope::SYSTEM_WIDE) co_return co_await shared<T>(*t).send(msg);
-    co_return co_await local<T>(*t).send(std::move(msg));
+    if (t == nullptr) return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
+    if (t->type != type_id<T>()) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      if (t->scope == TopicScope::SYSTEM_WIDE) {
+        if (shared<T>(*t).try_send(msg)) return Result<void>{};
+        return wait_to_send(shared<T>(*t), std::move(msg));
+      }
+    }
+    if (local<T>(*t).send_batch({&msg, 1}) == 1) return Result<void>{};
+    return wait_to_send(local<T>(*t), std::move(msg));
   }
 
   /** @brief Send if there is room. */
@@ -168,10 +173,9 @@ private:
   class Reader final : public ISubscription<T> {
   public:
     explicit Reader(const Topic &t) : topic_(t), channel_(*static_cast<Channel *>(t.channel.get())) {}
-    Task<std::optional<const T *>> recv() override {
-      held_.reset();
-      held_ = co_await channel_.recv();
-      co_return message();
+    Step<std::optional<const T *>> recv() override {
+      if (const auto now = try_recv()) return now;
+      return wait();
     }
     std::optional<const T *> try_recv() override {
       held_.reset();
@@ -182,6 +186,10 @@ private:
     [[nodiscard]] TopicScope scope() const noexcept override { return topic_.scope; }
 
   private:
+    Task<std::optional<const T *>> wait() {
+      held_ = co_await channel_.recv();
+      co_return message();
+    }
     std::optional<const T *> message() const noexcept {
       if (!held_) return std::nullopt;
       if constexpr (std::is_same_v<Held, T>) return &*held_;
@@ -191,6 +199,11 @@ private:
     Channel &channel_;
     std::optional<Held> held_;
   };
+
+  template <typename Channel, typename T>
+  static Task<Result<void>> wait_to_send(Channel &channel, T msg) {
+    co_return co_await channel.send(std::move(msg));
+  }
 
   template <typename T>
   static const void *type_id() noexcept {
@@ -253,7 +266,10 @@ public:
     return {};
   }
   /** @brief Send, and wait while the channel is full. */
-  Task<Result<void>> sink(const T &msg) { return channel_->send(msg); }
+  Step<Result<void>> sink(const T &msg) {
+    if (channel_->try_send(msg)) return Result<void>{};
+    return Task<Result<void>>(channel_->send(msg));
+  }
 
 private:
   std::string name_;

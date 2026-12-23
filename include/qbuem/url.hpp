@@ -7,7 +7,9 @@
  * Header-only, zero external dependencies.
  */
 
-#include <cctype>
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -21,6 +23,13 @@ inline int hex_digit(char c) noexcept {
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   return -1;
 }
+
+inline constexpr auto kUnreserved = [] {
+  std::array<bool, 256> is{};
+  for (const char c : std::string_view("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"))
+    is[static_cast<unsigned char>(c)] = true;
+  return is;
+}();
 
 } // namespace detail
 
@@ -41,25 +50,23 @@ inline int hex_digit(char c) noexcept {
  */
 [[nodiscard]] inline std::string url_decode(std::string_view encoded) {
   std::string out;
-  out.reserve(encoded.size()); // decoded length ≤ encoded length
-
-  for (size_t i = 0; i < encoded.size(); ++i) {
-    char c = encoded[i];
-    if (c == '+') {
-      out += ' ';
-    } else if (c == '%' && i + 2 < encoded.size()) {
-      int hi = detail::hex_digit(encoded[i + 1]);
-      int lo = detail::hex_digit(encoded[i + 2]);
-      if (hi >= 0 && lo >= 0) {
-        out += static_cast<char>((hi << 4) | lo);
-        i += 2;
-      } else {
-        out += c; // invalid sequence — pass through
+  out.resize_and_overwrite(encoded.size(), [encoded](char *const begin, size_t) noexcept { // it does not get longer
+    char *to = begin;
+    for (size_t i = 0; i < encoded.size(); ++i) {
+      const char c = encoded[i];
+      if (c == '%' && i + 2 < encoded.size()) {
+        const int hi = detail::hex_digit(encoded[i + 1]);
+        const int lo = detail::hex_digit(encoded[i + 2]);
+        if (hi >= 0 && lo >= 0) {
+          *to++ = static_cast<char>((hi << 4) | lo);
+          i += 2;
+          continue;
+        }
       }
-    } else {
-      out += c;
+      *to++ = c == '+' ? ' ' : c;
     }
-  }
+    return static_cast<size_t>(to - begin);
+  });
   return out;
 }
 
@@ -76,19 +83,21 @@ inline int hex_digit(char c) noexcept {
  * @returns    Percent-encoded std::string.
  */
 [[nodiscard]] inline std::string url_encode(std::string_view raw) {
-  static constexpr char kHex[] = "0123456789ABCDEF";
+  const auto plain = [](char c) { return detail::kUnreserved[static_cast<unsigned char>(c)]; };
+  const auto others = static_cast<size_t>(std::ranges::count_if(raw, [&](char c) { return !plain(c); }));
   std::string out;
-  out.reserve(raw.size() * 3); // worst-case: every char is encoded
-
-  for (unsigned char c : raw) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-      out += static_cast<char>(c);
-    } else {
-      out += '%';
-      out += kHex[(c >> 4) & 0x0F];
-      out += kHex[c & 0x0F];
+  out.resize_and_overwrite(raw.size() + 2 * others, [&](char *to, size_t n) noexcept {
+    for (const char c : raw) {
+      if (plain(c)) {
+        *to++ = c;
+      } else {
+        *to++ = '%';
+        *to++ = "0123456789ABCDEF"[static_cast<unsigned char>(c) >> 4];
+        *to++ = "0123456789ABCDEF"[static_cast<unsigned char>(c) & 15];
+      }
     }
-  }
+    return n;
+  });
   return out;
 }
 

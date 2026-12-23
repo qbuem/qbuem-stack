@@ -119,11 +119,13 @@ public:
     co_return s;
   }
 
-  /** @brief The next connection. */
-  [[nodiscard]] Task<Result<UnixSocket>> accept() {
-    const IoResult r = co_await async_accept(fd_);
-    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
-    co_return UnixSocket(static_cast<int>(r.value));
+  /** @brief The next connection, as `Result<UnixSocket>`. */
+  auto accept() noexcept {
+    return detail::MappedIo(async_accept(fd_), [](const auto &io) -> Result<UnixSocket> {
+      const IoResult r = io.await_resume();
+      if (r.error != 0) return std::unexpected(detail::error_of_io(r.error));
+      return UnixSocket(static_cast<int>(r.value));
+    });
   }
 
   /** @brief Up to `buf.size()` bytes, as `Result<size_t>`. 0: the other side has closed. */

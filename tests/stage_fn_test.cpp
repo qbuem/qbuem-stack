@@ -109,7 +109,7 @@ TEST(Chain, SyncIsNoCoroutine) {
 TEST(Chain, WaitsWhereverItHasTo) {
   Loop loop;
   const auto check = [&](auto c, int in, const std::string &expected) {
-    static_assert(std::same_as<decltype(c(1, ActionEnv{})), Task<Result<std::string>>>);
+    static_assert(std::same_as<decltype(c(1, ActionEnv{})), StageStep<std::string>>);
     EXPECT_EQ(run(loop, call(StageFn<int, std::string>(c), in)).value(), expected);
   };
   check(chain(later, twice, text), 1, "4");

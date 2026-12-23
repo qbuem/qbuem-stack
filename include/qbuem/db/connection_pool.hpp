@@ -55,7 +55,7 @@ public:
 
   /** @param factory Makes a connection. It has to keep to `connect_timeout_ms` by itself. */
   explicit ConnectionPool(ConnFactory factory, PoolConfig config = {})
-      : factory_(std::move(factory)), state_(std::make_shared<State>(config)) {}
+      : state_(std::make_shared<State>(std::move(factory), config)) {}
   ConnectionPool(const ConnectionPool &) = delete;
   ConnectionPool &operator=(const ConnectionPool &) = delete;
   ~ConnectionPool() override { state_->close(); }
@@ -67,25 +67,16 @@ public:
    *          `drain()`, or the error of the factory. Without a reactor on this thread it cannot
    *          wait: `resource_unavailable_try_again`.
    */
-  Task<Result<Connection>> acquire() override {
-    const auto s = state_;
-    Grant g = co_await Acquire(*s);
-    if (g.error) co_return std::unexpected(g.error);
-    Place place(*s);
-    if (g.connection) {
-      if (Clock::now() - g.since < std::chrono::milliseconds(s->config.check_after_ms) || co_await g.connection->ping()) {
-        Connection lease = std::make_unique<Lease>(s, std::move(g.connection));
-        place.keep();
-        co_return lease;
-      }
-      g.connection.reset(); // and make another in its place
+  Step<Result<Connection>> acquire() override {
+    Grant g;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      if (!state_->try_get(g)) return wait(state_);
     }
-    auto r = co_await factory_();
-    if (!r) co_return std::unexpected(r.error());
-    if (!*r) co_return std::unexpected(std::make_error_code(std::errc::not_connected));
-    Connection lease = std::make_unique<Lease>(s, std::move(*r));
-    place.keep();
-    co_return lease;
+    if (g.error) return std::unexpected(g.error);
+    Place place(state_);
+    if (g.connection && is_fresh(*state_, g)) return std::move(place).with(std::move(g.connection));
+    return make(std::move(place), std::move(g));
   }
 
   /** @brief Take back a connection that `acquire()` gave out: the same as destroying it. */
@@ -95,8 +86,8 @@ public:
   Task<Result<void>> warmup() {
     const auto s = state_;
     while (s->reserve_for_warmup()) {
-      Place place(*s);
-      auto r = co_await factory_();
+      Place place(s);
+      auto r = co_await s->factory();
       if (!r) co_return std::unexpected(r.error());
       if (!*r) co_return std::unexpected(std::make_error_code(std::errc::not_connected));
       place.keep();
@@ -152,7 +143,7 @@ private:
   };
 
   struct State : std::enable_shared_from_this<State> {
-    explicit State(PoolConfig c) : config(c) {
+    State(ConnFactory f, PoolConfig c) : factory(std::move(f)), config(c) {
       config.max_size = std::max<size_t>(config.max_size, 1);
       config.min_size = std::min(config.min_size, config.max_size);
       idle.reserve(config.max_size); // so that give_back() does not allocate
@@ -252,6 +243,7 @@ private:
                           .has_value();
     }
 
+    ConnFactory factory; ///< Here, because a connection may be made while the pool goes away.
     PoolConfig config;
     std::mutex mutex;
     std::vector<Idle> idle;
@@ -304,17 +296,47 @@ private:
   /// The right to have one connection more, given back unless the connection was made.
   class Place {
   public:
-    explicit Place(State &s) noexcept : state_(&s) {}
+    explicit Place(std::shared_ptr<State> s) noexcept : state_(std::move(s)) {}
+    Place(Place &&) noexcept = default;
+    Place &operator=(Place &&) = delete;
+    Place(const Place &) = delete;
+    Place &operator=(const Place &) = delete;
     ~Place() {
       if (state_ != nullptr) state_->leave();
     }
-    Place(const Place &) = delete;
-    Place &operator=(const Place &) = delete;
-    void keep() noexcept { state_ = nullptr; }
+    [[nodiscard]] State &state() const noexcept { return *state_; }
+    void keep() noexcept { state_.reset(); }
+    /// The connection for this place, as the user gets it.
+    Result<Connection> with(Connection c) && {
+      Connection lease = std::make_unique<Lease>(state_, std::move(c));
+      keep();
+      return lease;
+    }
 
   private:
-    State *state_;
+    std::shared_ptr<State> state_;
   };
+
+  static bool is_fresh(const State &s, const Grant &g) {
+    return Clock::now() - g.since < std::chrono::milliseconds(s.config.check_after_ms);
+  }
+  static Task<Result<Connection>> wait(std::shared_ptr<State> s) {
+    Grant g = co_await Acquire(*s);
+    if (g.error) co_return std::unexpected(g.error);
+    Place place(std::move(s));
+    co_return co_await make(std::move(place), std::move(g));
+  }
+  /// The one that was granted if it is still alive, or a new one.
+  static Task<Result<Connection>> make(Place place, Grant g) {
+    if (g.connection) {
+      if (is_fresh(place.state(), g) || co_await g.connection->ping()) co_return std::move(place).with(std::move(g.connection));
+      g.connection.reset(); // and make another in its place
+    }
+    auto r = co_await place.state().factory();
+    if (!r) co_return std::unexpected(r.error());
+    if (!*r) co_return std::unexpected(std::make_error_code(std::errc::not_connected));
+    co_return std::move(place).with(std::move(*r));
+  }
 
   class [[nodiscard]] Acquire : Waiter {
   public:
@@ -374,7 +396,6 @@ private:
     State &state_;
   };
 
-  ConnFactory factory_;
   std::shared_ptr<State> state_;
 };
 
@@ -397,10 +418,12 @@ public:
   }
   ~PooledConnection() { release(); }
 
-  static Task<Result<PooledConnection>> acquire(IConnectionPool &pool) {
-    auto r = co_await pool.acquire();
-    if (!r) co_return std::unexpected(r.error());
-    co_return PooledConnection(std::move(*r), &pool);
+  static Step<Result<PooledConnection>> acquire(IConnectionPool &pool) {
+    auto step = pool.acquire();
+    if (step.await_ready()) return of(step.await_resume(), pool);
+    return [](Step<Result<std::unique_ptr<IConnection>>> s, IConnectionPool &p) -> Task<Result<PooledConnection>> {
+      co_return of(co_await s, p);
+    }(std::move(step), pool);
   }
 
   [[nodiscard]] IConnection &get() noexcept { return *conn_; }
@@ -414,6 +437,11 @@ public:
   }
 
 private:
+  static Result<PooledConnection> of(Result<std::unique_ptr<IConnection>> r, IConnectionPool &pool) {
+    if (!r) return std::unexpected(r.error());
+    return PooledConnection(std::move(*r), &pool);
+  }
+
   std::unique_ptr<IConnection> conn_;
   IConnectionPool *pool_ = nullptr;
 };

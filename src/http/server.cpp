@@ -418,7 +418,7 @@ struct App::Worker::Connection : ResponseStream, RequestStream {
       (void)w.reactor->unregister_event(fd, EventType::Read);
       ::close(fd);
     }
-    w.give_back(std::move(x));
+    w.give_back(std::exchange(x, nullptr));
     (next != nullptr ? next->previous : previous) = previous;
     if (previous != nullptr) previous->next = next;
     else w.connections = next;
@@ -1055,7 +1055,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     }
     if (!keep_alive || (w.draining && x->in.empty())) break;
     if (x->in.empty()) {
-      w.give_back(std::move(x));
+      w.give_back(std::exchange(x, nullptr));
       phase = Phase::Idle;
       set_deadline(w.app.timeouts_.idle);
     } else if (phase != Phase::Reading) {
@@ -1066,7 +1066,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
 
   // Closing with unread input makes the kernel send a reset, which can destroy the response
   // before the client has read it. So say that this was all, and read on for a moment.
-  w.give_back(std::move(x));
+  w.give_back(std::exchange(x, nullptr));
   ::shutdown(fd, SHUT_WR);
   phase = Phase::Idle;
   set_deadline(1000);
@@ -1615,8 +1615,10 @@ Task<bool> App::Worker::Connection::serve_http2(std::string_view peer_ip) {
     if (!link.dead && link.backlog() >= Http2::kBacklog)
       co_await link.until([&link] { return link.dead || link.backlog() < Http2::kBacklog; });
     if (link.dead) break;
-    if (x != nullptr && link.session.stream_count() == 0) w.give_back(std::move(x));
-    if (x != nullptr) x->in.reserve();
+    if (x != nullptr) {
+      if (link.session.stream_count() == 0) w.give_back(std::exchange(x, nullptr));
+      else x->in.reserve();
+    }
     const auto got = co_await StreamIo<EventType::Read, ReadOp>(fd, ReadOp{this}, read_size(), io);
     if (!got || *got == 0) {
       gone = true;

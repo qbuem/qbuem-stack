@@ -75,9 +75,9 @@ public:
    * @param buf Buffer to store received data. Returns 0 immediately if empty.
    * @returns Number of bytes read. 0 on EOF/connection close. error_code on error.
    */
-  Task<Result<size_t>> read(std::span<std::byte> buf) override {
-    if (buf.empty()) co_return size_t{0};
-    co_return co_await StreamRead{fd_, {buf.data(), buf.size()}, buf.size(), state_};
+  Step<Result<size_t>> read(std::span<std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    return detail::step_of(StreamRead{fd_, {buf.data(), buf.size()}, buf.size(), state_});
   }
 
   /**
@@ -88,9 +88,9 @@ public:
    * @param buf Data buffer to send. Returns 0 immediately if empty.
    * @returns Number of bytes sent. error_code on error.
    */
-  Task<Result<size_t>> write(std::span<const std::byte> buf) override {
-    if (buf.empty()) co_return size_t{0};
-    co_return co_await StreamWrite{fd_, {buf.data(), buf.size()}, buf.size(), state_};
+  Step<Result<size_t>> write(std::span<const std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    return detail::step_of(StreamWrite{fd_, {buf.data(), buf.size()}, buf.size(), state_});
   }
 
   /**
@@ -100,8 +100,8 @@ public:
    *
    * @returns Always `Result<void>{}`.
    */
-  Task<Result<void>> handshake() override {
-    co_return Result<void>{};
+  Step<Result<void>> handshake() override {
+    return Result<void>{};
   }
 
   /**
@@ -112,18 +112,18 @@ public:
    *
    * @returns `Result<void>{}` on success, error code on failure.
    */
-  Task<Result<void>> close() override {
+  Step<Result<void>> close() override {
     if (fd_ < 0) {
-      co_return Result<void>{};
+      return Result<void>{};
     }
     int fd = fd_;
     fd_ = -1;
     // Send FIN by shutting down writes (receive side remains open)
     ::shutdown(fd, SHUT_WR);
     if (::close(fd) != 0) {
-      co_return unexpected(std::error_code(errno, std::system_category()));
+      return unexpected(std::error_code(errno, std::system_category()));
     }
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**

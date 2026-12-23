@@ -242,7 +242,7 @@ public:
      *
      * @returns A connection that goes back to the pool when it is destroyed.
      */
-    virtual Task<Result<std::unique_ptr<IConnection>>> acquire() = 0;
+    virtual Step<Result<std::unique_ptr<IConnection>>> acquire() = 0;
 
     /** @brief Current number of active connections. */
     [[nodiscard]] virtual size_t active_count() const noexcept = 0;

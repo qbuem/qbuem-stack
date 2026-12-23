@@ -23,7 +23,9 @@
 #include <qbuem/tracing/exporter.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -54,10 +56,21 @@ namespace qbuem::tracing {
     qbuem::detail::append_json(out, s);
     out += '"';
   };
+  const auto number = [&](int64_t n) {
+    std::array<char, 24> digits; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    out.append(digits.data(), std::to_chars(digits.data(), digits.data() + digits.size(), n).ptr);
+  };
   const auto time = [&](std::string_view before, std::chrono::system_clock::time_point t) {
     out += before;
     out += '"';
-    out += std::to_string(t.time_since_epoch() / std::chrono::nanoseconds(1));
+    number(t.time_since_epoch() / std::chrono::nanoseconds(1));
+    out += '"';
+  };
+  const auto name = [&]<size_t N>(std::string_view before, const TraceName<N> &id) {
+    std::array<char, 2 * N + 1> digits; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    out += before;
+    out += '"';
+    out.append(digits.data(), id.to_chars(digits.data(), digits.size()));
     out += '"';
   };
 
@@ -65,12 +78,12 @@ namespace qbuem::tracing {
   out += R"(}}]},"scopeSpans":[{"scope":{"name":"qbuem-stack"},"spans":[)";
   for (const SpanData &s : spans) {
     if (&s != spans.data()) out += ',';
-    text(R"({"traceId":)", s.trace_id.to_string());
-    text(R"(,"spanId":)", s.span_id.to_string());
-    if (s.parent_span_id.is_valid()) text(R"(,"parentSpanId":)", s.parent_span_id.to_string());
+    name(R"({"traceId":)", s.trace_id);
+    name(R"(,"spanId":)", s.span_id);
+    if (s.parent_span_id.is_valid()) name(R"(,"parentSpanId":)", s.parent_span_id);
     text(R"(,"name":)", s.name);
     out += R"(,"kind":)";
-    out += std::to_string(static_cast<int>(s.kind));
+    number(static_cast<int>(s.kind));
     time(R"(,"startTimeUnixNano":)", s.start_time);
     time(R"(,"endTimeUnixNano":)", s.end_time);
 
@@ -88,7 +101,7 @@ namespace qbuem::tracing {
     out += ']';
     if (s.dropped_attributes != 0) {
       out += R"(,"droppedAttributesCount":)";
-      out += std::to_string(s.dropped_attributes);
+      number(static_cast<int64_t>(s.dropped_attributes));
     }
 
     out += R"(,"status":{"code":)";

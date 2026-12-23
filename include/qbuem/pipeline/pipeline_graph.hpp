@@ -150,8 +150,20 @@ public:
   }
 
   /// Waits while a source's input is full. An error before start() and after drain() or stop().
-  Task<Result<void>> push(T item, Context ctx = {}) {
-    return push(shared_, ContextualItem<T>{std::move(item), std::move(ctx)});
+  StageStep<void> push(T item, Context ctx = {}) {
+    const auto &sources = shared_->sources;
+    if (sources.empty()) return unexpected(std::make_error_code(std::errc::not_connected));
+    ContextualItem<T> it{std::move(item), std::move(ctx)};
+    for (size_t i = 0; i < sources.size(); ++i) {
+      const bool last = i + 1 == sources.size();
+      if (last) {
+        if (sources[i]->in->send_batch({&it, 1}) == 1) break;
+      } else if (sources[i]->in->try_send(it)) {
+        continue;
+      }
+      return push(shared_, std::move(it), i);
+    }
+    return Result<void>{};
   }
   /// False if a source did not take it; others may have.
   bool try_push(T item, Context ctx = {}) {
@@ -249,9 +261,9 @@ private:
     ItemErrorFn on_error;
   };
 
-  static Task<Result<void>> push(std::shared_ptr<Shared> sh, ContextualItem<T> item) {
-    if (sh->sources.empty()) co_return unexpected(std::make_error_code(std::errc::not_connected));
-    for (size_t i = 0; i + 1 < sh->sources.size(); ++i)
+  /// From a source on that has no room.
+  static Task<Result<void>> push(std::shared_ptr<Shared> sh, ContextualItem<T> item, size_t i) {
+    for (; i + 1 < sh->sources.size(); ++i)
       if (auto r = co_await sh->sources[i]->in->send(item); !r) co_return r;
     co_return co_await sh->sources.back()->in->send(std::move(item));
   }

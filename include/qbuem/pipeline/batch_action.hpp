@@ -8,6 +8,7 @@
  * A worker waits for an item, then takes more until the batch is full or `max_wait_ms` is over.
  */
 
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/stage.hpp>
 
 #include <algorithm>
