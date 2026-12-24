@@ -62,6 +62,58 @@ inline bool etag_matches(std::string_view list, std::string_view etag) noexcept 
   return false;
 }
 
+/// The characters of a path as a file system takes them: decoded, without "//" and "/./", and small.
+class PlainPath {
+public:
+  explicit PlainPath(std::string_view s) noexcept : rest_(s) {}
+  /// -1 at the end.
+  int next() noexcept {
+    while (!rest_.empty()) {
+      const int c = take(rest_);
+      if (last_ == '/' && c == '/') continue;
+      if (last_ == '/' && c == '.') {
+        std::string_view after = rest_;
+        if (after.empty() || take(after) == '/') continue;
+      }
+      last_ = c;
+      return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    }
+    return -1;
+  }
+
+private:
+  static int take(std::string_view &s) noexcept {
+    int c = static_cast<unsigned char>(s.front());
+    size_t used = 1;
+    if (c == '%' && s.size() > 2) {
+      const int high = detail::hex_digit(s[1]);
+      const int low = detail::hex_digit(s[2]);
+      if (high >= 0 && low >= 0) {
+        c = high * 16 + low;
+        used = 3;
+      }
+    }
+    s.remove_prefix(used);
+    return c;
+  }
+  std::string_view rest_;
+  int last_ = 0;
+};
+
+/// Whether the path is `prefix` or below it, however somebody writes it: "/a", "/a/b", "//a/b", "/%61/b" and "/A" are
+/// below "/a", "/ab" is not. ".." has been refused before.
+inline bool is_under(std::string_view path, std::string_view prefix) noexcept {
+  while (prefix.ends_with('/')) prefix.remove_suffix(1);
+  PlainPath p(path);
+  PlainPath q(prefix);
+  while (true) {
+    const int want = q.next();
+    const int c = p.next();
+    if (want < 0) return prefix.empty() || c < 0 || c == '/';
+    if (c != want) return false;
+  }
+}
+
 /// Whether a part of the path is "..", also for those who decode it first: "%2e." and "..%2f" are the same.
 inline bool climbs_out(std::string_view path) noexcept {
   const size_t percent = path.find('%');

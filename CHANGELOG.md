@@ -162,6 +162,11 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - Fixed: `drain()` of a pipeline with a source could lose the item that had just been taken from the source.
 - `with_source(source, cap, on_error)` reports what `next()` of the source throws.
 
+### Middleware for a part of the paths
+
+- `app.use("/account", mw)` and `use_async()` likewise: for the path and all below it, however it is written
+  (`/%61ccount`, `//account`).
+
 ### Upgrading from 2.x
 
 **HTTP and server**

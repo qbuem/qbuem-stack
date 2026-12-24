@@ -29,7 +29,7 @@ namespace qbuem {
 /** @brief Options for the Set-Cookie response header. */
 struct CookieOptions {
   std::string path       = "/";
-  std::string domain;           // empty → omit Domain attribute
+  std::string domain = {};      // empty → omit Domain attribute
   std::string same_site  = "";  // "Strict" | "Lax" | "None" | "" (omit)
   int         max_age    = -1;  // < 0 → omit Max-Age (session cookie)
   bool        http_only  = false;

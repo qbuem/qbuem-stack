@@ -20,6 +20,23 @@ namespace qbuem {
 // ─── App ─────────────────────────────────────────────────────────────────────
 void App::use(Middleware mw) { router_.use(std::move(mw)); } // NOLINT(performance-unnecessary-value-param)
 void App::use_async(AsyncMiddleware mw) { router_.use_async(std::move(mw)); }
+void App::use(std::string_view path, Middleware mw) { // NOLINT(performance-unnecessary-value-param)
+  router_.use([prefix = std::string(path), mw = std::move(mw)](const Request &req, Response &res) { return !http_fields::is_under(req.path(), prefix) || mw(req, res); });
+}
+void App::use_async(std::string_view path, AsyncMiddleware mw) { // NOLINT(performance-unnecessary-value-param)
+  router_.use_async([prefix = std::string(path), mw = std::move(mw)](const Request &req, Response &res, NextFn next) -> Step<bool> {
+    if (http_fields::is_under(req.path(), prefix)) return mw(req, res, std::move(next));
+    Step<void> rest = next();
+    if (rest.await_ready()) {
+      rest.await_resume();
+      return true;
+    }
+    return [](Step<void> r) -> Task<bool> {
+      co_await std::move(r);
+      co_return true;
+    }(std::move(rest));
+  });
+}
 
 void App::on_error(ErrorHandler handler) { error_handler_ = std::move(handler); } // NOLINT(performance-unnecessary-value-param)
 

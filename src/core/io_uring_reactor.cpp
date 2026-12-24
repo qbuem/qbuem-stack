@@ -12,9 +12,31 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__SANITIZE_THREAD__)
+#  define QBUEM_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define QBUEM_TSAN 1
+#  endif
+#endif
+#ifdef QBUEM_TSAN
+#  include <sanitizer/tsan_interface.h>
+#endif
+
 namespace qbuem {
 
 namespace {
+
+// liburing maps memory without the C library, so TSan does not see that a new ring at the address of an old one is
+// something else. These tell it that the old one ended first.
+#ifdef QBUEM_TSAN
+char g_rings; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+void before_unmapping() noexcept { __tsan_release(&g_rings); }
+void after_mapping() noexcept { __tsan_acquire(&g_rings); }
+#else
+void before_unmapping() noexcept {}
+void after_mapping() noexcept {}
+#endif
 
 // user_data of a poll: generation, side and fd. The generations 0 and kOther are never used for one.
 constexpr uint32_t kOther = std::numeric_limits<uint32_t>::max();
@@ -180,10 +202,12 @@ struct IOUringReactor::Impl {
 #endif
     if (rc == -EINVAL) rc = io_uring_queue_init(QUEUE_DEPTH, &ring, 0);
     created = rc == 0;
+    after_mapping();
     return -rc;
   }
 
   void destroy() noexcept {
+    before_unmapping();
     for (auto &[group, b] : buffers) release(group, b);
     if (created) io_uring_queue_exit(&ring);
     created = false;

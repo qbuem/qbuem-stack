@@ -6,6 +6,8 @@
 #include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
+#include <fstream>
+#include <filesystem>
 #include <qbuem/middleware/request_id.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
@@ -96,6 +98,42 @@ protected:
 } // namespace
 
 INSTANTIATE_TEST_SUITE_P(Reactors, AppTest, testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });
+
+// Middlewares for a part of the paths, and that nobody gets around them.
+TEST_P(AppTest, AMiddlewareForAPath) {
+  const auto root = std::filesystem::temp_directory_path() / ("qbuem_use_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(root / "private");
+  std::ofstream(root / "private" / "a.txt") << "secret";
+  std::ofstream(root / "b.txt") << "open";
+  app.use("/private/", [](const Request &, Response &res) {
+    res.status(401).body("no");
+    return false;
+  });
+  std::atomic<int> late{0};
+  app.use_async("/late", [&late](const Request &, Response &, NextFn next) -> Step<bool> {
+    return [](std::atomic<int> *n, NextFn go) -> Task<bool> {
+      ++*n;
+      co_await go();
+      co_return true;
+    }(&late, std::move(next));
+  });
+  app.get("/privates", [](const Request &, Response &res) { res.body("others"); });
+  app.get("/late/x", [](const Request &, Response &res) { res.body("x"); });
+  app.get("/early", [](const Request &, Response &res) { res.body("e"); });
+  app.serve_static("/", root.string());
+  const uint16_t port = run();
+  for (const char *path : {"/private", "/private/", "/private/a.txt", "//private/a.txt", "/./private/a.txt", "/%70rivate/a.txt", "/private%2fa.txt", "/%2e/private/a.txt", "/%2f%2Fprivate/a.txt",
+                           "/PRIVATE/a.txt", "/private/./a.txt", "/private?x", "/private//a.txt"})
+    EXPECT_TRUE(has(ask(port, std::string("GET ") + path), " 401 ")) << path;
+  for (const char *path : {"/x/../private/a.txt", "/x/%2e%2e/private/a.txt"}) EXPECT_FALSE(has(ask(port, std::string("GET ") + path), "secret")) << path;
+  EXPECT_EQ(body_of(ask(port, "GET /b.txt")), "open");
+  EXPECT_EQ(body_of(ask(port, "GET /privates")), "others");
+  EXPECT_EQ(body_of(ask(port, "GET /early")), "e");
+  EXPECT_EQ(late, 0);
+  EXPECT_EQ(body_of(ask(port, "GET /late/x")), "x");
+  EXPECT_EQ(late, 1);
+  std::filesystem::remove_all(root);
+}
 
 // io_uring keeps files for longer than close(): nobody must be able to connect to a server that has ended.
 TEST_P(AppTest, NobodyCanConnectAfterTheEnd) {

@@ -70,7 +70,8 @@ With HTTP/1 a client that has gone is only noticed when something is sent to it 
 
 ## Middlewares
 
-They run for every request, in the order in which they were added, before WebSockets are opened too.
+They run for every request, or for a path and all below it, in the order in which they were added, before WebSockets
+are opened too. Name the path in `use()` and do not compare `req.path()` yourself: `/%61dmin` is the same file as `/admin`.
 Return `false` to stop: the response is what the middleware has written. Those of the library are in
 `qbuem::middleware`.
 
@@ -81,8 +82,8 @@ app.use(cors({.allow_origins = {"https://app.example.com"}, .allow_credentials =
 app.use(rate_limit({.rate_per_sec = 50, .burst = 100, .trusted_proxies = 1}));
 app.use(secure_headers());
 
-app.use([](const Request &req, Response &res) {
-  if (!req.path().starts_with("/admin") || req.attribute("X-Auth-Sub") == "root") return true;
+app.use("/admin", [](const Request &req, Response &res) { // and everything below it
+  if (req.attribute("X-Auth-Sub") == "root") return true;
   res.status(403);
   return false;
 });

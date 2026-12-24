@@ -127,6 +127,16 @@ public:
   void use(Middleware mw);
 
   /**
+   * @brief Register a middleware for a path and all below it: "/account" also for "/account/orders".
+   *
+   * It cannot be avoided by writing the path in another way, such as "/%61ccount" or "//ACCOUNT". All middlewares run
+   * in the order in which they were registered.
+   *
+   *   app.use("/account", middleware::bearer_auth(verifier));
+   */
+  void use(std::string_view path, Middleware mw);
+
+  /**
    * @brief Register a global next()-based async middleware.
    *
    * Calling `co_await next()` inside the middleware executes the rest of the chain.
@@ -142,6 +152,8 @@ public:
    *   });
    */
   void use_async(AsyncMiddleware mw);
+  /** @brief The same for a path and all below it, see `use()`. */
+  void use_async(std::string_view path, AsyncMiddleware mw);
 
   /**
    * @brief Register a global error handler.
