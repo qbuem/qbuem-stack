@@ -229,19 +229,25 @@ TEST(Logger, ManyThreadsInOrder) {
     EXPECT_EQ(log.dropped(), 0U);
   } // its end writes the rest
   std::map<int, int> next;
-  std::string before;
+  std::map<int, std::string> before; // for each thread
+  std::string last;
+  int late = 0;
   for (const auto &l : sink.lines()) {
-    EXPECT_GE(l.substr(0, 27), before);
-    before = l.substr(0, 27);
+    const std::string time = l.substr(0, 27);
+    if (time < last) ++late; // of a thread that lost its CPU while it handed the message over
+    last = time;
     std::istringstream in(l.substr(l.find("] ") + 2));
     int t = 0;
     int i = 0;
     std::string x;
     in >> t >> i >> x;
+    EXPECT_GE(time, before[t]);
+    before[t] = time;
     ASSERT_EQ(next[t]++, i);
     ASSERT_EQ(x.size(), static_cast<size_t>(i * 7 % 200));
   }
   for (int t = 0; t < kThreads; ++t) EXPECT_EQ(next[t], kEach);
+  EXPECT_LT(late, kThreads * kEach / 100);
 }
 
 TEST(Logger, FullRingsAreCounted) {

@@ -24,8 +24,10 @@
  * For a type of your own that can be copied byte by byte and refers to nothing else:
  * `template <> inline constexpr bool qbuem::kLogByValue<Price> = true;`.
  *
- * Lines have the order of their times, also those of several threads. What a thread logs less than
- * a microsecond before another may come after it. A message stays one line, whatever is in it.
+ * The lines of a thread have the order of their times. So do those of several threads, with an exception:
+ * if the system takes the CPU from a thread while it hands over a message, that line comes late, after
+ * lines with later times. Its own time is right. Seen with more busy threads than CPUs, and rarely. A
+ * message stays one line, whatever is in it.
  *
  * What has not been written when the process is killed or crashes is lost, usually the last
  * millisecond. `fatal()` and `flush()` return when everything until then is written.
