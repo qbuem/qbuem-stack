@@ -96,6 +96,20 @@ protected:
 
 INSTANTIATE_TEST_SUITE_P(Reactors, AppTest, testing::ValuesIn(kinds()), [](const auto &i) { return i.param.first; });
 
+// io_uring keeps files for longer than close(): nobody must be able to connect to a server that has ended.
+TEST_P(AppTest, NobodyCanConnectAfterTheEnd) {
+  app.get("/", [](const Request &, Response &res) { res.body("here"); });
+  for (int round = 0; round < 30; ++round) {
+    const uint16_t port = run();
+    ASSERT_EQ(body_of(ask(port, "GET /")), "here");
+    app.stop();
+    thread.join();
+    const int fd = connect_to(port);
+    EXPECT_LT(fd, 0) << "round " << round;
+    if (fd >= 0) ::close(fd);
+  }
+}
+
 TEST_P(AppTest, EveryMethodHasItsHandler) {
   const auto say = [](std::string_view what) {
     return [what](const Request &, Response &res) { res.header("X-Did", what).body(what); };

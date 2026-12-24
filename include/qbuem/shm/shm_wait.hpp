@@ -201,8 +201,9 @@ public:
   bool await_suspend(std::coroutine_handle<> handle) {
     handle_ = handle;
     this->reactor = Reactor::current();
-    if (this->reactor == nullptr) {
-      block();
+    if (this->reactor == nullptr) { // there is no other work whose turn it could be
+      qbuem::detail::t_immediate_io = 0;
+      if (!spin()) block();
       return false;
     }
     if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) {
@@ -316,13 +317,13 @@ private:
     const std::scoped_lock lock(c_.local_->mutex);
     std::erase(c_.local_->sleepers, static_cast<Sleeper *>(this));
   }
-  /// For a thread without a reactor.
+  /// For a thread without a reactor. Nobody can tell it of stop(), so it looks more often.
   void block() {
     const int fd = op_.fifo(c_).borrow();
     while (!op_.attempt(c_) && !announce()) {
       c_.look_for_ended();
       pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
-      if (::poll(&p, 1, kLookAnywayMs) <= 0 || !detail::WakeFifo::take(fd)) op_.retract(c_);
+      if (::poll(&p, 1, kLookAnywayMs / 10) <= 0 || !detail::WakeFifo::take(fd)) op_.retract(c_);
     }
     if (fd >= 0) op_.fifo(c_).give_back(fd);
   }

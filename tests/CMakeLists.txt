@@ -346,6 +346,7 @@ target_link_libraries(qbuem_pipeline_advanced_tests
 add_executable(qbuem_shm_tests
     shm_broadcast_test.cpp
     shm_byte_channel_test.cpp
+    shm_call_test.cpp
     shm_channel_test.cpp
     ${QBUEM_TLS_FIX}
 )
@@ -368,6 +369,10 @@ add_test(NAME qbuem_batch_channel_tests COMMAND qbuem_batch_channel_tests)
 add_executable(qbuem_channel_wake_tests channel_wake_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_channel_wake_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_channel_wake_tests COMMAND qbuem_channel_wake_tests)
+
+add_executable(qbuem_message_logger_tests message_logger_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_message_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_message_logger_tests COMMAND qbuem_message_logger_tests)
 
 # ── CanaryRouter + ScatterGatherAction / DebounceAction / ThrottleAction ──────
 add_executable(qbuem_canary_scatter_tests

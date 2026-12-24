@@ -1048,6 +1048,74 @@ TEST_P(ReactorTest, BusyConnectionDoesNotStarveATimer) {
   EXPECT_GT(rounds, 100);
 }
 
+// Whoever yields in a loop lets a socket and a timer have their turn every time, not only now and then.
+TEST_P(ReactorTest, YieldLetsSocketsAndTimersIn) {
+  Pair p;
+  bool stop = false;
+  long turns = 0;
+  long most = 0; // turns between a byte that has been sent and its arrival
+  long sent_at = 0;
+  auto computes = [](bool &end, long &n) -> Task<void> {
+    for (; !end; ++n) co_await yield();
+  }(stop, turns);
+  int rounds = 0;
+  auto talks = [](Pair &s, bool &end, long &n, long &at, long &worst, int &done) -> Task<void> {
+    char c = 'x';
+    for (; done < 100; ++done) {
+      at = n;
+      const ssize_t ok = ::send(s.b, &c, 1, 0);
+      if (ok != 1 || (co_await async_recv(s.a, &c, 1)).value != 1) break;
+      worst = std::max(worst, n - at);
+      co_await yield();
+    }
+    co_await sleep(1ms); // comes, though the other one never rests
+    end = true;
+  }(p, stop, turns, sent_at, most, rounds);
+  r->post([&] {
+    (void)computes.resume();
+    (void)talks.resume();
+  });
+  EXPECT_TRUE(pump([&] { return computes.handle.done() && talks.handle.done(); }, 5000));
+  EXPECT_EQ(rounds, 100);
+  EXPECT_LE(most, 3);
+}
+
+TEST_P(ReactorTest, YieldInTurnAndCancelled) {
+  std::string order;
+  const auto says = [](std::string &out, char c, int times) -> Task<void> {
+    for (int i = 0; i < times; ++i) {
+      out += c;
+      co_await yield();
+    }
+  };
+  std::vector<std::optional<Task<void>>> tasks;
+  for (const char c : {'a', 'b', 'c', 'd'}) tasks.emplace_back(says(order, c, 3));
+  r->post([&] {
+    for (auto &t : tasks) (void)t->resume();
+    tasks[0].reset(); // the first, one in the middle and the last of those that wait
+    tasks[2].reset();
+    tasks[3].reset();
+  });
+  EXPECT_TRUE(pump([&] { return tasks[1]->handle.done(); }));
+  EXPECT_EQ(order, "abcdbb");
+
+  tasks.clear();
+  order.clear();
+  for (const char c : {'a', 'b', 'c'}) tasks.emplace_back(says(order, c, 2));
+  r->post([&] {
+    for (auto &t : tasks) (void)t->resume();
+  });
+  EXPECT_TRUE(pump([&] { return tasks[2]->handle.done(); }));
+  EXPECT_EQ(order, "abcabc");
+
+  // Those that still wait when the reactor ends do not touch it.
+  tasks.clear();
+  tasks.emplace_back(says(order, 'x', 1'000'000));
+  r->post([&] { (void)tasks[0]->resume(); });
+  EXPECT_TRUE(pump([&] { return order.size() > 10; }));
+  tasks.clear();
+}
+
 // ─── Everything at once ──────────────────────────────────────────────────────
 
 TEST_P(ReactorTest, RandomOperationsAgainstAModel) {

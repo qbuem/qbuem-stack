@@ -134,6 +134,9 @@ Task<std::string> hash(OffloadPool &pool, std::string password) {
 There and back takes some 5 to 20 µs, so it is not worth it for less than about 50 µs of work. With
 `pool.set_busy_poll()` and a reactor that has it too it is below 1 µs, while the thread occupies a CPU.
 
+Work that comes in small pieces can stay on the thread: `co_await yield()` after every 100 µs or so lets sockets, timers
+and other coroutines have a turn.
+
 ## Regular work
 
 | | For | Precision |
@@ -157,6 +160,23 @@ void simulate() {
 No program on a normal system can promise a tick: the system may run something else.
 
 ## Logging
+
+```cpp
+int main() {
+  Logger log({.write = RotatingFile("app.log", 100 << 20, 5)}); // or .out = a FILE *; stderr if you say nothing
+  std::string customer = "Kim";
+  log.info("order {} at {:.2f} for {}", 17, 9.5, customer);     // like std::format, checked by the compiler
+  log.set_level(LogLevel::Warn);                                // from any thread, at any time
+}
+```
+
+gives `2026-01-31T23:59:59.123456Z INFO  [1] order 17 at 9.50 for Kim`, or JSON with `.format = LogFormat::Json`.
+
+The thread that logs copies the arguments and goes on, which takes about 8 ns; another one puts them into words and
+writes them, at the latest after a millisecond. Types that it cannot copy safely are formatted at once: see the table in
+`logger.hpp`. If messages come faster than they can be written, they are dropped and counted, or, with
+`.wait_if_full = true`, the thread waits. What a crash finds in memory is lost; `fatal()` and `flush()` return when
+everything is written.
 
 `AsyncLogger` is an access log that a thread of its own formats and writes. If that thread cannot keep up,
 lines are dropped and counted; requests do not wait.

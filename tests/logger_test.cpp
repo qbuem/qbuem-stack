@@ -332,4 +332,18 @@ TEST(TraceLogger, ManyThreadsAndLines) {
   }
 }
 
+
+// Every byte at every place: the way that takes eight at once must find the same as the one that takes one.
+TEST(LogText, PlainText) {
+  for (size_t size = 0; size < 20; ++size)
+    for (size_t at = 0; at < std::max<size_t>(size, 1); ++at)
+      for (int c = 0; c < 256; ++c) {
+        std::string s(size, 'a');
+        if (size != 0) s[at] = static_cast<char>(c);
+        const bool plain = size == 0 || (c >= 0x20 && c < 0x7F);
+        ASSERT_EQ(detail::all_plain<false>(s), plain) << size << ' ' << at << ' ' << c;
+        ASSERT_EQ(detail::all_plain<true>(s), plain && (size == 0 || (c != '"' && c != '\\'))) << size << ' ' << at << ' ' << c;
+      }
+}
+
 } // namespace

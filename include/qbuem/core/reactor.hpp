@@ -330,13 +330,15 @@ public:
       if (!was_cancelled(s)) s->run_(s);
     });
   }
-  /// The same from any thread. The object must stay until this returns, though it may have run by then.
+  /// The same, but the kernel is asked for events, and the timers that are due run, before it does.
+  virtual void run_next_turn(Soon *s) { run_soon(s); }
+  /// Like `run_soon()` from any thread. The object must stay until this returns, though it may have run by then.
   virtual void run_soon_from_any(Soon *s) {
     post([this, s] {
       if (!was_cancelled(s)) s->run_(s);
     });
   }
-  /// On the thread of the reactor, after one of the two has returned and before it has run.
+  /// On the thread of the reactor, after one of the three has returned and before it has run.
   virtual void cancel_soon(Soon *s) noexcept { cancel_posted(s); }
 
   virtual void add_poller(Poller *p) noexcept = 0;

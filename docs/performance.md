@@ -8,7 +8,7 @@ conformance tests. Your numbers will be others: measure on your machine, with yo
   every run, from shared machines, which are not steady enough to publish.
 - **Loopback**: no network card and no cable. Over a network its latency is added, and it is usually larger
   than everything below.
-- **No comparison** with other frameworks. We have not made one that would be fair to them.
+- Other libraries: see [the comparison](#compared-with-other-libraries).
 
 ## First: where the threads are
 
@@ -318,6 +318,15 @@ The payload is not touched, except its first number, or in the rows that say cop
 20 ns per message and `SHMSender` 10 to 33, depending on how the two processes fall into step. iceoryx2 and Aeron do more: several subscribers
 without loss, history, and Aeron the same over a network. iceoryx2's measurement uses two threads, ours two processes.
 
+| Ask and get the answer, 8 bytes each, both polling, ns | p50 | p99 |
+| :-- | --: | --: |
+| `SHMClient`, `SHMServer`, threads without a reactor | **167–208** | **209–709** |
+| the same with reactors, `set_busy_poll()` | 208 | 667–1250 |
+| iceoryx2, request and response | 625–875 | 917–3708 |
+
+With 1 KB it takes 292 ns, and with 8 KB, copied in, 920 to 960. If both sleep it is 23 µs, which is the system waking them. In
+iceoryx2 one request can have many answers, and there can be many servers.
+
 Four steps in order that each add one, 256 items under way or a single one:
 
 | | many, per item | one, p50 / p99 |
@@ -332,7 +341,41 @@ Four steps in order that each add one, 256 items under way or a single one:
 Taskflow and oneTBB fetch the items themselves, and one thread carries an item through all steps, like `chain()`. A
 stage here can also be fed from outside, wait for something and slow down the one before it.
 
-Loggers, timers, WebSocket and HTTP servers have not been compared yet.
+Servers with one thread on the same CPU as the client, HTTP/1.1 and WebSocket echo, epoll. Microseconds, p50; with 64
+connections for all of them. "No library" is a loop around `epoll_wait()` that looks for the end of a request and answers with a
+constant, so it shows what the system takes:
+
+| | no library | uWebSockets | `App` | `App`, io_uring |
+| :-- | --: | --: | --: | --: |
+| GET, 1 connection | 2.54 | **2.92** | 3.06 | 3.50 |
+| GET, 64 connections | 114 | **138** | 141 | 178 |
+| the same, 16 requests at once on each | 176 | 476 | **422** | 430 |
+| WebSocket, 64 bytes, 1 connection | | **2.60** | 2.73 | 2.94 |
+| the same, 64 connections | | **114** | 115 | 130 |
+| WebSocket, 16 KB, 1 connection | | **4.6** | 4.9 | 5.0 |
+| the same, 64 connections | | **258** | 263 | 274 |
+
+So uWebSockets is still 1 to 6 % faster, except with many requests at once. It was built without TLS and compression.
+
+| Loggers: a message with a number, a price and a name | p50 | p99 | p99.9 | written, per message |
+| :-- | --: | --: | --: | --: |
+| `Logger` | **8** | **26–190** | **190–320** | **186–205** |
+| quill, macros | **8** | 170–190 | 290–490 | **188–195** |
+| spdlog, asynchronous | 170–310 | 1000–1200 | 1800–2800 | 243–259 |
+
+The first three columns are for the thread that logs, in groups of 16 with pauses; the last one is for a million messages without
+a pause. There quill takes more memory instead of waiting, so that the caller still needs 10 ns, while ours waits (or drops
+messages, if you prefer). quill can do more: many sinks for one logger, filters, a backtrace.
+
+| Coroutines on one thread, ns | qbuem | Asio, `use_awaitable` |
+| :-- | --: | --: |
+| `co_await` a coroutine that returns at once | **12** | 20 |
+| set a timer and cancel it, with 10,000 others | **46** | 410 |
+| `co_await yield()`, `post()`: let others run, nobody waits for a socket | **56** | 232 |
+| TCP, 64 bytes there and back, both ends on this thread, p50 | **2330** | 2540 |
+
+Asio calls the handler of a timer that was cancelled, which is part of its number; ours does not. It also runs on Windows
+and has serial ports and more kinds of completion.
 
 ## Tried and not adopted
 

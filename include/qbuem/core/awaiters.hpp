@@ -621,6 +621,45 @@ inline AsyncSleep sleep(int ms) { return AsyncSleep{ms}; }
 /** @brief The same with a duration: `co_await sleep(250us)`. Never too short; see `Reactor::register_timer()`. */
 inline AsyncSleep sleep(std::chrono::nanoseconds time) { return AsyncSleep{time}; }
 
+/** @brief See `yield()`. */
+class [[nodiscard]] AsyncYield : private Reactor::Soon {
+public:
+  AsyncYield() = default;
+  AsyncYield(const AsyncYield &) = delete;
+  AsyncYield &operator=(const AsyncYield &) = delete;
+  ~AsyncYield() {
+    if (reactor_ != nullptr) [[unlikely]] reactor_->cancel_soon(this);
+  }
+
+  [[nodiscard]] bool await_ready() const noexcept { return false; }
+  /// Goes on at once if there is no reactor.
+  [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
+    reactor_ = Reactor::current();
+    if (reactor_ == nullptr) return false;
+    handle_ = handle;
+    run_ = [](Soon *s) {
+      auto *const me = static_cast<AsyncYield *>(s);
+      me->reactor_ = nullptr;
+      me->handle_.resume(); // last: it may destroy the awaiter
+    };
+    reactor_->run_next_turn(this);
+    return true;
+  }
+  void await_resume() const noexcept {}
+
+private:
+  Reactor *reactor_ = nullptr;
+  std::coroutine_handle<> handle_;
+};
+/**
+ * @brief `co_await yield()`: let all the others of this thread have a turn, then go on.
+ *
+ * For a long computation: other coroutines, sockets and timers that are ready are served first, every
+ * time. Call it about every 100 us; it costs one question to the kernel. What takes long and cannot be
+ * divided belongs into an `OffloadPool`.
+ */
+inline AsyncYield yield() { return {}; }
+
 } // namespace qbuem
 
 /** @} */

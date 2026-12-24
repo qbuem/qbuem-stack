@@ -61,9 +61,39 @@ namespace qbuem::detail {
   return valid_utf8(reinterpret_cast<const uint8_t *>(s.data()), s.size());
 }
 
+/// Is all of `s` printable ASCII, and without quotes and backslashes if `Quotes`? May say no if it is, never the other way.
+template <bool Quotes>
+[[nodiscard]] inline bool all_plain(std::string_view s) noexcept {
+  constexpr uint64_t kOnes = 0x0101010101010101ULL;
+  constexpr uint64_t kHigh = 0x80 * kOnes;
+  const auto special = [](uint64_t w) {
+    const auto zero = [](uint64_t x) { return (x - kOnes) & ~x; };
+    uint64_t found = w | (w - 0x20 * kOnes) | zero(w ^ (0x7F * kOnes));
+    if constexpr (Quotes) found |= zero(w ^ ('"' * kOnes)) | zero(w ^ ('\\' * kOnes));
+    return found & kHigh;
+  };
+  const auto word = [&](size_t at) {
+    uint64_t w = 0;
+    std::memcpy(&w, s.data() + at, 8);
+    return w;
+  };
+  if (s.size() < 8) {
+    uint64_t w = 0x20 * kOnes;
+    if (!s.empty()) std::memcpy(&w, s.data(), s.size());
+    return special(w) == 0;
+  }
+  uint64_t found = special(word(s.size() - 8));
+  for (size_t i = 0; i + 8 < s.size(); i += 8) found |= special(word(i));
+  return found == 0;
+}
+
 /// Append `s`, but `write(c)` for control characters, quotes if `quotes`, and what is not UTF-8.
 template <bool Quotes, typename Write>
 void append_but(std::string &out, std::string_view s, Write write) {
+  if (all_plain<Quotes>(s)) [[likely]] {
+    out += s;
+    return;
+  }
   static constexpr auto kKind = [] { // 1: always, 2: if `s` is not UTF-8
     std::array<uint8_t, 256> kind{};
     for (size_t c = 0; c < kind.size(); ++c)

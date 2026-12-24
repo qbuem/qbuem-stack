@@ -60,9 +60,7 @@ public:
 
   /** @brief Destructor: automatically closes the listen socket. */
   ~TcpListener() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
+    if (fd_ >= 0) net::close_listener(fd_);
   }
 
   /** @brief Copy constructor deleted (Move-only). */
@@ -79,7 +77,7 @@ public:
   /** @brief Move assignment operator. */
   TcpListener &operator=(TcpListener &&other) noexcept {
     if (this != &other) {
-      if (fd_ >= 0) ::close(fd_);
+      if (fd_ >= 0) net::close_listener(fd_);
       fd_ = other.fd_;
       other.fd_ = -1;
     }

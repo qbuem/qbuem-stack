@@ -181,7 +181,7 @@ private:
     bool await_suspend(std::coroutine_handle<> h) {
       const auto state = state_; // without a reactor this may be gone before submit() returns
       state->waiter = h;
-      const bool taken = pool_->submit([state, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
+      const bool taken = pool_->submit([state = state_, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
         state->call();
         if (reactor == nullptr) return state->waiter.resume();
         (void)reactor->post([s = std::move(state)] {

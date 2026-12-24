@@ -96,12 +96,20 @@ public:
     const auto half = std::bit_cast<uint32_t>(key);
     const uint64_t k = uint64_t{half} << 32 | half;
     size_t i = 0;
-    // By way of a local block, so that the compiler can use vectors whether or not dst is src.
-    std::array<uint64_t, 8> block; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    for (; len - i >= sizeof(block); i += sizeof(block)) {
-      std::memcpy(block.data(), src + i, sizeof(block));
-      for (uint64_t& w : block) w ^= k;
-      std::memcpy(dst + i, block.data(), sizeof(block));
+    // Not with memcpy(): with _FORTIFY_SOURCE, which Ubuntu sets, that may become a call for every 16 bytes.
+    using Vector [[gnu::vector_size(16), gnu::aligned(1), gnu::may_alias]] = uint64_t;
+    const Vector v{k, k};
+    for (; len - i >= 4 * sizeof(v); i += 4 * sizeof(v)) {
+      const auto* from = reinterpret_cast<const Vector*>(src + i);
+      auto* to = reinterpret_cast<Vector*>(dst + i);
+      const Vector a = from[0] ^ v;
+      const Vector b = from[1] ^ v;
+      const Vector c = from[2] ^ v;
+      const Vector d = from[3] ^ v;
+      to[0] = a;
+      to[1] = b;
+      to[2] = c;
+      to[3] = d;
     }
     for (; len - i >= 8; i += 8) {
       uint64_t w = 0;

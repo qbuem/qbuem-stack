@@ -30,7 +30,8 @@ private:
 
   int epoll_ = -1;
   int wake_ = -1;
-  bool nanoseconds_ = true; // the kernel has epoll_pwait2() (5.11)
+  int timer_ = -1;
+  uint64_t alarm_ = 0; // when the timer rings, 0: not set
 };
 
 } // namespace qbuem

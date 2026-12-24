@@ -27,6 +27,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/task.hpp>
 
 #include <algorithm>
@@ -242,9 +243,9 @@ public:
       now_.work();
       return false;
     }
-    const auto state = std::make_shared<State>(now_.fd, now_.data, now_.size, now_.offset, now_.done);
-    state->waiter = h;
-    file_threads().submit([state, link = reactor->link()]() mutable {
+    later_ = std::allocate_shared<State>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_.fd, now_.data, now_.size, now_.offset, now_.done);
+    later_->waiter = h;
+    file_threads().submit([state = later_, link = reactor->link()]() mutable {
       auto expected = Stage::Queued;
       if (!state->stage.compare_exchange_strong(expected, Stage::Running, std::memory_order_acq_rel)) return;
       state->work();
@@ -254,7 +255,6 @@ public:
         if (s->waiter) s->waiter.resume();
       });
     });
-    later_ = state;
     return true;
   }
   Result<size_t> await_resume() noexcept {

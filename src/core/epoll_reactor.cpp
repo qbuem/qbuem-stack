@@ -3,10 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <ctime>
-#include <limits>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
 namespace qbuem {
@@ -21,6 +20,14 @@ uint32_t mask(unsigned sides, unsigned read, unsigned write) noexcept {
   return EPOLLET | ((sides & read) != 0 ? EPOLLIN | EPOLLRDHUP : 0U) | ((sides & write) != 0 ? EPOLLOUT : 0U);
 }
 
+uint64_t monotonic_ns() noexcept {
+  timespec t{};
+  ::clock_gettime(CLOCK_MONOTONIC, &t);
+  return static_cast<uint64_t>(t.tv_sec) * 1'000'000'000 + static_cast<uint64_t>(t.tv_nsec);
+}
+
+constexpr uint64_t kAlarm = ~uint64_t{0}; // no fd has this tag
+
 } // namespace
 
 EpollReactor::EpollReactor() : ReactorBase(/*keeps_interest=*/true), epoll_(epoll_create1(EPOLL_CLOEXEC)) {
@@ -29,16 +36,21 @@ EpollReactor::EpollReactor() : ReactorBase(/*keeps_interest=*/true), epoll_(epol
   struct epoll_event ev{};
   // Edge-triggered: every write is reported once and the counter never has to be read.
   ev.events = EPOLLIN | EPOLLET;
-  if (wake_ == -1 || epoll_ctl(epoll_, EPOLL_CTL_ADD, wake_, &ev) == -1) {
+  const bool ok = wake_ != -1 && epoll_ctl(epoll_, EPOLL_CTL_ADD, wake_, &ev) == 0;
+  if (ok) timer_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+  ev.data.u64 = kAlarm;
+  if (!ok || timer_ == -1 || epoll_ctl(epoll_, EPOLL_CTL_ADD, timer_, &ev) == -1) {
     const int e = errno;
+    if (timer_ != -1) close(timer_);
     if (wake_ != -1) close(wake_);
     close(epoll_);
-    throw std::system_error(e, std::system_category(), "eventfd");
+    throw std::system_error(e, std::system_category(), "eventfd or timerfd");
   }
 }
 
 EpollReactor::~EpollReactor() {
   shutdown();
+  close(timer_);
   close(wake_);
   close(epoll_);
 }
@@ -71,39 +83,41 @@ void EpollReactor::disarm(int fd, Side /*side*/, uint8_t others, uint32_t genera
 
 int EpollReactor::wait(int64_t timeout_ns) {
   std::array<struct epoll_event, kMaxEvents> events; // NOLINT(cppcoreguidelines-pro-type-member-init)
-  int n = -1;
-  bool waited = false;
-#ifdef SYS_epoll_pwait2
-  if (nanoseconds_ && timeout_ns > 0) {
-    struct {
-      int64_t sec, nsec;
-    } const ts{.sec = timeout_ns / 1'000'000'000, .nsec = timeout_ns % 1'000'000'000};
-    n = static_cast<int>(syscall(SYS_epoll_pwait2, epoll_, events.data(), kMaxEvents, &ts, nullptr, 0));
-    // Not there if the kernel is older, or in a sandbox that does not know the call.
-    nanoseconds_ = n != -1 || (errno != ENOSYS && errno != EPERM);
-    waited = nanoseconds_;
+  const uint64_t until = timeout_ns > 0 ? monotonic_ns() + static_cast<uint64_t>(timeout_ns) : 0;
+  for (;;) {
+    // The timeout of the call would have to be set for every sleep, and may be 50 us late. This one stays in
+    // the kernel until it has to come earlier.
+    if (until != 0 && (alarm_ == 0 || until + 1'000 < alarm_)) {
+      const itimerspec when{.it_interval = {}, .it_value = {.tv_sec = static_cast<time_t>(until / 1'000'000'000),
+                                                            .tv_nsec = static_cast<long>(until % 1'000'000'000)}};
+      if (timerfd_settime(timer_, TFD_TIMER_ABSTIME, &when, nullptr) != 0) return errno;
+      alarm_ = until;
+    }
+    const int n = epoll_wait(epoll_, events.data(), kMaxEvents, timeout_ns == 0 ? 0 : -1);
+    if (n < 0) return errno;
+    bool rang = false;
+    for (int i = 0; i < n; ++i) {
+      const auto &[flags, data] = events[static_cast<size_t>(i)];
+      if (data.u64 == 0) continue; // a wake-up
+      if (data.u64 == kAlarm) {
+        rang = true;
+        alarm_ = 0;
+        continue;
+      }
+      // Both callbacks learn of an error or a hang-up, from their read or write.
+      const bool failed = (flags & (EPOLLERR | EPOLLHUP)) != 0;
+      unsigned sides = 0;
+      if ((flags & (EPOLLIN | EPOLLRDHUP)) != 0 || failed) sides |= kRead;
+      if ((flags & EPOLLOUT) != 0 || failed) sides |= kWrite;
+      add_event({.fd = static_cast<int>(static_cast<uint32_t>(data.u64)),
+                 .generation = static_cast<uint32_t>(data.u64 >> 32),
+                 .sides = static_cast<uint8_t>(sides),
+                 .ended = failed || (flags & EPOLLRDHUP) != 0});
+    }
+    // It was for a timer that is gone: sleep on.
+    if (n == 1 && rang && timeout_ns != 0 && (until == 0 || monotonic_ns() < until)) continue;
+    return 0;
   }
-#endif
-  if (!waited) {
-    const int64_t ms = timeout_ns < 0 ? -1 : (timeout_ns + 999'999) / 1'000'000;
-    n = epoll_wait(epoll_, events.data(), kMaxEvents,
-                   static_cast<int>(std::min<int64_t>(ms, std::numeric_limits<int>::max())));
-  }
-  if (n < 0) return errno;
-  for (int i = 0; i < n; ++i) {
-    const auto &[flags, data] = events[static_cast<size_t>(i)];
-    if (data.u64 == 0) continue; // a wake-up
-    // Both callbacks learn of an error or a hang-up, from their read or write.
-    const bool failed = (flags & (EPOLLERR | EPOLLHUP)) != 0;
-    unsigned sides = 0;
-    if ((flags & (EPOLLIN | EPOLLRDHUP)) != 0 || failed) sides |= kRead;
-    if ((flags & EPOLLOUT) != 0 || failed) sides |= kWrite;
-    add_event({.fd = static_cast<int>(static_cast<uint32_t>(data.u64)),
-               .generation = static_cast<uint32_t>(data.u64 >> 32),
-               .sides = static_cast<uint8_t>(sides),
-               .ended = failed || (flags & EPOLLRDHUP) != 0});
-  }
-  return 0;
 }
 
 void EpollReactor::wake() noexcept {

@@ -19,6 +19,7 @@
  * @{
  */
 
+#include <qbuem/core/log_level.hpp>
 #include <qbuem/core/background_queue.hpp>
 #include <qbuem/core/text.hpp>
 #include <qbuem/tracing/trace_context.hpp>
@@ -38,20 +39,8 @@
 
 namespace qbuem::tracing {
 
-enum class LogLevel : uint8_t { Trace, Debug, Info, Warn, Error, Fatal };
-
-/** @brief Five characters. */
-[[nodiscard]] constexpr std::string_view level_str(LogLevel l) noexcept {
-  switch (l) {
-  case LogLevel::Trace: return "TRACE";
-  case LogLevel::Debug: return "DEBUG";
-  case LogLevel::Info: return "INFO ";
-  case LogLevel::Warn: return "WARN ";
-  case LogLevel::Error: return "ERROR";
-  case LogLevel::Fatal: return "FATAL";
-  }
-  return "?????";
-}
+using qbuem::level_str;
+using qbuem::LogLevel;
 
 struct TraceLogRecord {
   static constexpr size_t kMsgLen = 256;

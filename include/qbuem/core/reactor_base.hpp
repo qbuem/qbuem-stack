@@ -50,12 +50,13 @@ public:
   Result<int> poll(int timeout_ms) final;
   void post(PostCallback fn) final;
   void run_soon(Soon *s) noexcept final;
+  void run_next_turn(Soon *s) noexcept final;
   void run_soon_from_any(Soon *s) noexcept final;
   void cancel_soon(Soon *s) noexcept final;
   void stop() final;
   void add_poller(Poller *p) noexcept final;
   [[nodiscard]] bool prefers_to_look() const noexcept final {
-    return busy_poll_ns_.load(std::memory_order_relaxed) > 0 && poller_count_ < 16 && soon_ == nullptr;
+    return busy_poll_ns_.load(std::memory_order_relaxed) > 0 && poller_count_ < 16 && soon_ == nullptr && next_turn_ == nullptr;
   }
   void remove_poller(Poller *p) noexcept final;
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept final { busy_poll_ns_.store(limit.count(), std::memory_order_relaxed); }
@@ -167,6 +168,8 @@ private:
   int deliver(const Event &e, size_t i);
   int run_posted();
   int run_soon_list();
+  static void append(Soon *s, Soon *&first, Soon *&last) noexcept;
+  void begin_turn() noexcept;
   void take_inbox() noexcept;
   void set_callback(Watch &w, size_t i, EventCallback fn);
   int run_signals();
@@ -177,7 +180,7 @@ private:
   int busy_poll(int64_t ns);
   void look_around();
   [[nodiscard]] bool has_work() const noexcept {
-    return has_finished_ || soon_ != nullptr || inbox_.load(std::memory_order_seq_cst) != nullptr || posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
+    return has_finished_ || soon_ != nullptr || next_turn_ != nullptr || inbox_.load(std::memory_order_seq_cst) != nullptr || posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
   }
 
   const bool keeps_interest_;
@@ -188,6 +191,11 @@ private:
   std::atomic<bool> interrupted_{false}; // stop() or a signal: return from poll()
   std::atomic<bool> asleep_{false};      // in wait(), or about to be: post() has to wake it
   std::atomic<int64_t> busy_poll_ns_{0};
+  static constexpr uint64_t kCrowdedNs = 300'000;
+  static constexpr uint64_t kCrowdedForNs = 100'000'000;
+  int long_yields_ = 0;
+  int short_yields_ = 0;
+  uint64_t crowded_until_ = 0; ///< No busy polling until then: there are more threads than CPUs.
   std::atomic<uint64_t> pending_signals_{0};
 
   std::vector<std::unique_ptr<Chunk>> watches_; // by fd
@@ -202,6 +210,8 @@ private:
   uint32_t not_asked_ = 0; // how often the kernel was not asked, because it has nothing to say
   Soon *soon_ = nullptr;
   Soon *soon_last_ = nullptr;
+  Soon *next_turn_ = nullptr; // these come into the list above when the kernel has been asked
+  Soon *next_turn_last_ = nullptr;
   alignas(kCacheLineSize) std::atomic<Soon *> inbox_{nullptr}; // from other threads, the newest first
   alignas(kCacheLineSize) size_t callbacks_ = 0;               // how many fds and sides have one
 

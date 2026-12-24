@@ -20,6 +20,8 @@
  * sends Close / closes the socket) before the server is destroyed.
  */
 
+#include "reactor_kinds.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/http/parser.hpp>
@@ -510,8 +512,9 @@ namespace {
 // A server on its own thread, and clients connected to it.
 class WsStrain : public ::testing::Test {
 protected:
-  void start(WsHandlers<> handlers, WsServerConfig cfg = {}) {
-    disp = std::make_unique<Dispatcher>(1);
+  void start(WsHandlers<> handlers, WsServerConfig cfg = {}, ReactorKind kind = ReactorKind::Default) {
+    ended = false;
+    disp = std::make_unique<Dispatcher>(1, kind);
     server = std::make_unique<WsServer<>>(std::move(handlers), cfg);
     loop = std::thread([this] { disp->run(); });
     disp->spawn([](WsServer<>* s, std::atomic<bool>* done) -> Task<void> {
@@ -635,6 +638,52 @@ TEST_F(WsStrain, AnySplitOfTheBytes) {
     sender.join();
     ::close(fd);
   }
+}
+
+// The end of the connection may come together with the last message, and must not be missed.
+TEST_F(WsStrain, AMessageAndTheEndAtOnce) {
+  for (const auto& [name, kind] : kinds()) {
+    std::atomic<int> messages{0};
+    std::atomic<int> closed{0};
+    start({.on_message = [&](auto, WsMessage m) { messages += m.text() == "last"; },
+           .on_close = [&](auto, uint16_t) { ++closed; }},
+          {.ping_interval_ms = 0}, kind);
+    constexpr int kRounds = 400;
+    for (int round = 0; round < kRounds; ++round) {
+      const int fd = dial();
+      put(fd, hello());
+      BlockingWsClient c(fd);
+      std::string head;
+      ASSERT_TRUE(c.read_handshake(head));
+      if (round % 3 == 0) std::this_thread::sleep_for(50us); // so that the server waits in its reactor
+      put(fd, frame(WsFrame::Opcode::Text, "last"));
+      if (round % 4 == 1) ::shutdown(fd, SHUT_WR);
+      ::close(fd);
+    }
+    for (int i = 0; i < 5000 && closed < kRounds; ++i) std::this_thread::sleep_for(1ms);
+    EXPECT_EQ(closed, kRounds) << name;
+    EXPECT_EQ(messages, kRounds) << name;
+    TearDown();
+  }
+}
+
+TEST(WsMask, AnyLengthAndPlace) {
+  std::mt19937 rng(3); // NOLINT(cert-msc51-cpp)
+  std::vector<uint8_t> from(400);
+  for (uint8_t& b : from) b = static_cast<uint8_t>(rng());
+  const std::array<uint8_t, 4> key{0x12, 0x9A, 0x00, 0xFF};
+  for (size_t at = 0; at < 17; ++at)
+    for (size_t n = 0; n < 300; ++n) {
+      std::vector<uint8_t> expected = from;
+      for (size_t i = 0; i < n; ++i) expected[at + i] ^= key[i % 4];
+      std::vector<uint8_t> in_place = from;
+      WebSocketHandler::xor_mask(in_place.data() + at, in_place.data() + at, n, key);
+      ASSERT_EQ(in_place, expected) << at << ' ' << n;
+      std::vector<uint8_t> other(n + 1, 0x55);
+      WebSocketHandler::xor_mask(from.data() + at, other.data(), n, key);
+      ASSERT_TRUE(std::equal(other.begin(), other.end() - 1, expected.begin() + static_cast<std::ptrdiff_t>(at)));
+      ASSERT_EQ(other.back(), 0x55);
+    }
 }
 
 TEST_F(WsStrain, ViolationsGetTheirCode) {

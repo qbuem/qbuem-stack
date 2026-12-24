@@ -41,6 +41,7 @@ size_t ReactorBase::run_leftovers() noexcept {
   Reactor *const previous = Reactor::current();
   Reactor::set_current(this);
   size_t n = 0;
+  begin_turn();
   while ((soon_ != nullptr || inbox_.load(std::memory_order_relaxed) != nullptr) && n < 4096) n += static_cast<size_t>(run_soon_list());
   n += static_cast<size_t>(run_posted());
   Reactor::set_current(previous);
@@ -320,11 +321,20 @@ void ReactorBase::post(PostCallback fn) {
   waking_.fetch_sub(1, std::memory_order_release); // the last that this touches
 }
 
-void ReactorBase::run_soon(Soon *s) noexcept {
+void ReactorBase::append(Soon *s, Soon *&first, Soon *&last) noexcept {
   s->next_ = nullptr;
-  s->before_ = soon_last_;
-  (soon_last_ != nullptr ? soon_last_->next_ : soon_) = s;
-  soon_last_ = s;
+  s->before_ = last;
+  (last != nullptr ? last->next_ : first) = s;
+  last = s;
+}
+void ReactorBase::run_soon(Soon *s) noexcept { append(s, soon_, soon_last_); }
+void ReactorBase::run_next_turn(Soon *s) noexcept { append(s, next_turn_, next_turn_last_); }
+void ReactorBase::begin_turn() noexcept {
+  if (next_turn_ == nullptr) return;
+  next_turn_->before_ = soon_last_;
+  (soon_last_ != nullptr ? soon_last_->next_ : soon_) = next_turn_;
+  soon_last_ = next_turn_last_;
+  next_turn_ = next_turn_last_ = nullptr;
 }
 void ReactorBase::run_soon_from_any(Soon *s) noexcept {
   waking_.fetch_add(1, std::memory_order_relaxed); // see wait_for_posters()
@@ -352,8 +362,9 @@ void ReactorBase::take_inbox() noexcept {
 }
 void ReactorBase::cancel_soon(Soon *s) noexcept {
   take_inbox(); // it may be there
-  (s->before_ != nullptr ? s->before_->next_ : soon_) = s->next_;
-  (s->next_ != nullptr ? s->next_->before_ : soon_last_) = s->before_;
+  // At an end of a list it is one of two lists.
+  (s->before_ != nullptr ? s->before_->next_ : soon_ == s ? soon_ : next_turn_) = s->next_;
+  (s->next_ != nullptr ? s->next_->before_ : soon_last_ == s ? soon_last_ : next_turn_last_) = s->before_;
 }
 /// So many before other threads and the kernel are asked.
 constexpr int kSoonAtOnce = 256;
@@ -515,14 +526,30 @@ void ReactorBase::look_around() {
 int ReactorBase::busy_poll(int64_t ns) {
   int64_t left = busy_poll_ns_.load(std::memory_order_relaxed);
   if (ns > 0) left = std::min(left, ns);
-  const uint64_t end = now_ns() + static_cast<uint64_t>(left);
+  const uint64_t begin = now_ns();
+  if (begin < crowded_until_) return 0;
+  const uint64_t end = begin + static_cast<uint64_t>(left);
   bool ask = expects_events();
   do {
     if (ask) {
       if (const int failed = wait(0); failed != 0 || event_count_ != 0 || !injected_.empty()) return failed;
       // Whoever is to be served next may be waiting for this very CPU: Linux likes to wake the peer
       // of a socket where the message was sent. Without this it would wait until the limit is over.
+      const uint64_t before = now_ns();
       std::this_thread::yield();
+      // Somebody else computes on this CPU. Then the system wakes a thread that sleeps at the right
+      // moment, but one that has yielded has to wait for its turn, which takes milliseconds.
+      // Once is nothing: anything may interrupt us.
+      if (const uint64_t after = now_ns(); after - before <= kCrowdedNs) {
+        if (++short_yields_ == 64) long_yields_ = 0;
+      } else {
+        short_yields_ = 0;
+        if (++long_yields_ == 4) {
+          long_yields_ = 0;
+          crowded_until_ = after + kCrowdedForNs;
+          return 0;
+        }
+      }
     }
     // Asking the kernel takes some hundred nanoseconds, looking at memory almost nothing.
     const int looks = expects_events() ? 32 : 512;
@@ -593,6 +620,7 @@ Result<int> ReactorBase::poll(int timeout_ms) {
           return std::unexpected(std::error_code(failed, std::system_category()));
       }
     }
+    begin_turn();
     n += dispatch_events();
     if (has_finished_) n += run_finished();
     // What these post in turn comes next, without asking the kernel in between, but not for ever.

@@ -143,6 +143,32 @@ Task<void> log_in() { // in another process
 Let go of a message before you receive the next one. Each side may be killed and started again, and goes on where the
 one before it was; a message that was being read then comes once more.
 
+To ask another process and get its answer:
+
+```cpp
+Task<void> prices() {
+  auto server = shm::SHMServer::create("prices");
+  if (!server) co_return;
+  co_await (*server)->serve([](std::string_view symbol) -> Result<Order> { // or a Task, to wait for something
+    if (symbol != "QBM") return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    return Order{1, 9.5};
+  });
+}
+
+Task<void> ask() { // in any number of other processes, and as many at the same time as you like
+  auto client = shm::SHMClient::open("prices");
+  if (!client) co_return;
+  Result<Order> order = co_await (*client)->call<Order>("QBM"); // a value
+  auto text = co_await (*client)->call("QBM");                  // or bytes, read where they lie
+  if (order && text) std::cout << order->price << ' ' << text->size() << '\n';
+}
+```
+
+An error of the handler is the error of the client. A call is done once at most: `connection_refused` says that it was
+not done, and `connection_reset` that the server ended while it worked on it. If a server is killed, the next one goes on
+with what had not been begun, and the clients stay. `with_timeout()` works as everywhere. A request can have 1008 bytes and
+an answer 4064, unless `create()` is told otherwise, and 64 calls can be on their way.
+
 As parts of a pipeline: `SHMSource`, `SHMSink`, `SHMBroadcastSource`, `SHMBroadcastSink`, and `SHMBytesSource`,
 `SHMBytesSink` for a `std::string`. `shm::SHMBus` finds
 channels by name.

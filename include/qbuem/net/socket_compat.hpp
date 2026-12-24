@@ -54,6 +54,13 @@ inline void no_sigpipe([[maybe_unused]] int fd) noexcept {
   return 0;
 }
 
+/// Close a socket that listens. io_uring keeps it for a while after close(), and even after the
+/// end of the process: without shutdown() clients could still connect, and nobody would answer.
+inline void close_listener(int fd) noexcept {
+  (void)::shutdown(fd, SHUT_RDWR);
+  ::close(fd);
+}
+
 /**
  * @brief Create a non-blocking, close-on-exec socket on both Linux and macOS.
  * @param domain   Address family (AF_INET, AF_INET6, AF_UNIX, ...).

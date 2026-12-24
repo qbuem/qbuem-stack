@@ -11,6 +11,7 @@
 #include "fields.hpp"
 
 #include <qbuem/qbuem_stack.hpp>
+#include <qbuem/net/socket_compat.hpp>
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/http/http2.hpp>
@@ -497,12 +498,19 @@ private:
     int flags;
     ssize_t operator()(int socket) noexcept {
       while (!head.empty() || !body.empty()) {
-        std::array<iovec, 2> parts{iovec{const_cast<char *>(head.data()), head.size()}, // NOLINT
-                                   iovec{const_cast<char *>(body.data()), body.size()}}; // NOLINT
-        msghdr m{};
-        m.msg_iov = head.empty() ? &parts[1] : parts.data();
-        m.msg_iovlen = head.empty() || body.empty() ? 1 : 2;
-        const ssize_t n = ::sendmsg(socket, &m, MSG_DONTWAIT | detail::kNoSignal | flags);
+        ssize_t n = 0;
+        const int how = MSG_DONTWAIT | detail::kNoSignal | flags;
+        if (head.empty() || body.empty()) { // a call that is a little cheaper
+          const std::string_view one = head.empty() ? body : head;
+          n = ::send(socket, one.data(), one.size(), how);
+        } else {
+          std::array<iovec, 2> parts{iovec{const_cast<char *>(head.data()), head.size()}, // NOLINT
+                                     iovec{const_cast<char *>(body.data()), body.size()}}; // NOLINT
+          msghdr m{};
+          m.msg_iov = parts.data();
+          m.msg_iovlen = parts.size();
+          n = ::sendmsg(socket, &m, how);
+        }
         if (n < 0) return -1;
         const size_t of_head = std::min(static_cast<size_t>(n), head.size());
         head.remove_prefix(of_head);
@@ -1841,7 +1849,7 @@ void App::Worker::drain() {
   draining = true;
   if (listen_fd >= 0) {
     (void)reactor->unregister_event(listen_fd, EventType::Read);
-    ::close(std::exchange(listen_fd, -1));
+    net::close_listener(std::exchange(listen_fd, -1));
   }
   close_connections();
   for (auto &[path, server] : ws) server->close_all();
@@ -2039,7 +2047,7 @@ Result<void> App::serve(const std::vector<int> &fds) {
     w->draining = true;
     if (w->listen_fd >= 0) {
       (void)w->reactor->unregister_event(w->listen_fd, EventType::Read);
-      ::close(std::exchange(w->listen_fd, -1));
+      net::close_listener(std::exchange(w->listen_fd, -1));
     }
     w->ws.clear();
     for (int round = 0; round < 100 && !w->only_handlers_left(); ++round) {

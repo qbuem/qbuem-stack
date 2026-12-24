@@ -191,10 +191,10 @@ private:
     append(std::as_bytes(std::span{handshake.data(), handshake.size()}));
     flush();
     if (state_ == State::Closed) return;
-    if (!reactor_->register_event(fd_, EventType::Read, [self = this->shared_from_this()](int) {
+    if (!reactor_->wait_event(fd_, EventType::Read, [self = this->shared_from_this()](int) {
           const Self keep = self; // ending the connection destroys this callback
           keep->on_readable();
-        }))
+        }, read_ticket_))
       return finish(kWsAbnormalClosure);
     wait_for_traffic(server_->config().ping_interval_ms, false);
   }
@@ -206,6 +206,7 @@ private:
     // Other connections get their turn after this many reads.
     for (int i = 0; i < 16; ++i) {
       if (state_ == State::Closed) return;
+      const bool watched = reactor_->is_watching(fd_, EventType::Read, read_ticket_); // not any more if the end has come
       const ssize_t n = ::recv(fd_, scratch.data(), scratch.size(), MSG_DONTWAIT);
       if (n < 0 && errno == EINTR) continue;
       if (n < 0 && detail::would_block(errno)) return;
@@ -218,6 +219,7 @@ private:
       }
       heard_ = true;
       receive({scratch.data(), static_cast<size_t>(n)});
+      if (watched && static_cast<size_t>(n) < scratch.size()) return; // it is empty, and what comes will be reported
     }
     reactor_->post([self = this->shared_from_this()] { self->on_readable(); });
   }
@@ -337,14 +339,22 @@ private:
     }
     size_t done = 0;
     if (send_queue_size() == 0) {
-      std::array<iovec, 2> parts{{{const_cast<std::byte*>(header.data()), header.size()},
-                                  {const_cast<std::byte*>(payload.data()), payload.size()}}};
-      msghdr m{};
-      m.msg_iov = parts.data();
-      m.msg_iovlen = 2;
       ssize_t n = 0;
-      do n = ::sendmsg(fd_, &m, MSG_DONTWAIT | detail::kNoSignal);
-      while (n < 0 && errno == EINTR);
+      std::array<std::byte, 1024> small; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      if (size <= small.size()) { // the copy costs less than what the system does for two parts
+        std::memcpy(small.data(), header.data(), header.size());
+        if (!payload.empty()) std::memcpy(small.data() + header.size(), payload.data(), payload.size());
+        do n = ::send(fd_, small.data(), size, MSG_DONTWAIT | detail::kNoSignal);
+        while (n < 0 && errno == EINTR);
+      } else {
+        std::array<iovec, 2> parts{{{const_cast<std::byte*>(header.data()), header.size()},
+                                    {const_cast<std::byte*>(payload.data()), payload.size()}}};
+        msghdr m{};
+        m.msg_iov = parts.data();
+        m.msg_iovlen = 2;
+        do n = ::sendmsg(fd_, &m, MSG_DONTWAIT | detail::kNoSignal);
+        while (n < 0 && errno == EINTR);
+      }
       if (n < 0 && !detail::would_block(errno)) {
         broken();
         return false;
@@ -482,6 +492,7 @@ private:
   State          state_            = State::Open;
   bool           peer_closed_      = false;
   bool           waiting_to_write_ = false;
+  uint64_t       read_ticket_ = 0;
   bool           heard_            = false; // since the timer was set
   bool           in_message_       = false; // more fragments to come
   bool           is_text_          = false;

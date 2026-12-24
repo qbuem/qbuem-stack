@@ -242,6 +242,18 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
 - Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
 - `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- `SHMServer` and `SHMClient`: ask another process over shared memory and get its answer, text, bytes or values.
+- A thread without a reactor that waits for shared memory notices `stop()` after 0.1 s instead of 1.
+- `OffloadPool::run()` and `AsyncFile` gave memory back on the wrong thread now and then, so that new memory was taken.
+- `co_await yield()`: a long computation lets the others of its thread have a turn.
+- `Logger`: messages like `std::format`, 8 ns for the thread that logs. `RotatingFile`.
+- Restarting a server with io_uring lost the connections of the first milliseconds: the system went on accepting them for the
+  one that had ended.
+- Threads with `set_busy_poll()` that have to share a CPU sleep instead, for a tenth of a second at a time. Their timers
+  were late by milliseconds.
+- epoll: timers are late by 4 µs instead of 54 where the system can do that, and a server sleeps with one timer in the
+  kernel for all: 0.1 µs less for each request. `epoll_pwait2()` is not needed any more.
+- WebSocket: 16 KB there and back 5.7 → 4.9 µs, 64 bytes 2.96 → 2.73 µs.
 - `SHMPublisher` and `SHMSubscriber`: one process tells many, 49 ns from one to the other. `SHMBroadcastSource` and
   `SHMBroadcastSink` for pipelines.
 - `SHMSender` and `SHMReceiver`: messages of any length between two processes, written and read in place, 49 to 55 ns

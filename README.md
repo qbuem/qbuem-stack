@@ -69,9 +69,10 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `set_busy_poll()` | answers between threads in about 1 µs | two threads there and back: 20 → 0.8–1.3 µs | occupies a CPU for each such thread; leave it off for ordinary services |
 | `OffloadPool` | files, password hashes, libraries that block | there and back: p50 3.5, p99 26 µs | too much for work below some microseconds |
 | `with_timeout()`, `with_stop()` | giving up on anything that waits | 30–80 ns more | |
-| `sleep()`, `TimerWheel` | timeouts, delays; any number of them | set and cancel: 14 ns, 0 alloc. | `sleep(1)` is late by 30 µs on macOS, and by 1.3 µs with busy polling. In our virtual machine it is 2 ms |
+| `sleep()`, `yield()`, `TimerWheel` | timeouts, delays; any number of them | set and cancel: 14 ns, 0 alloc. | `sleep(1)` is late by 30 µs on macOS, and by 1.3 µs with busy polling. In our virtual machine it is 2 ms |
 | `TickLoop`, `TickScheduler` | games, simulation, control loops at a fixed rate | a tick with 8 systems: 290 ns; late by 0.03 µs (p50) if it always spins | without spinning it is as late as `sleep()` |
-| `AsyncLogger` | logs from threads that must not wait | 73 ns, 0 alloc. | |
+| `Logger` | messages of your program, like `std::format` | 8 ns for the thread that logs, 0 alloc. | the last millisecond is lost in a crash, unless you call `flush()` |
+| `AsyncLogger` | an access log | 73 ns, 0 alloc. | |
 
 ### Pipelines · [Guide](docs/guide/03-pipeline.md)
 
@@ -100,7 +101,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `Router` | paths with and without parameters | 100 routes: 18 ns; with one parameter 32 ns, 0 alloc. | |
 | HTTP/2 without TLS | many requests at once over few connections | p50 3.1 µs, 0 alloc. | browsers want TLS for it, so it is for proxies and services |
 | gRPC server | services in several languages | unary: p50 4.0 µs, 2 alloc., for the two messages | server only |
-| WebSocket | games, chats, live data; rooms and broadcast | 64 bytes there and back: p50 2.9, p99 3.8 µs, 0 alloc. | rooms belong to one thread of one process |
+| WebSocket | games, chats, live data; rooms and broadcast | 64 bytes there and back: p50 2.7, p99 3.0 µs, 0 alloc. | rooms belong to one thread of one process |
 | `SseStream` | messages in one direction, for browsers | request, 10 events and the end: 17 µs | |
 | `FetchClient` | calling other services over kept connections | p50 4.8 µs, 4 alloc.; https 7.3 µs, 9 alloc. | HTTP/1.1. A new connection takes 15 µs, with TLS over 300 |
 | `cors()`, `secure_headers()`, `request_id()` | nearly every public service | 33, 189 and 104 ns | |
@@ -117,6 +118,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SHMChannel` | the fastest way between processes of one machine | send and receive: 10 ns; there and back on two CPUs: 24 µs, 0.54 with busy polling, 0.17 with `set_spin()` | plain data only. Both programs must agree on its layout |
 | `SHMPublisher`, `SHMSubscriber` | one process tells many: prices, states | 0.05 µs from one process to another, both polling | who is too slow misses some, and is told how many; copied, so for small values |
 | `SHMSender`, `SHMReceiver` | text, JSON, frames: messages of any length | 0.05 µs from one process to another, both polling | one of each |
+| `SHMServer`, `SHMClient` | ask another process and get its answer | 8 bytes each way: 0.17 to 0.21 µs, both polling; 23 µs if both sleep; 0 alloc. | one server, any number of clients |
 | `SHMBus` | topics between processes | 14 ns | |
 | `TcpStream`, `UnixSocket` | protocols of your own | 64 bytes there and back: 2.9 and 2.1 µs, 0 alloc. | |
 | `UdpSocket` | many small messages that may get lost | there and back: 3.5 µs, 0 alloc.; 32 with one call: 16 instead of 25 µs | on macOS the batch saves nothing |

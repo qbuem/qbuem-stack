@@ -5,6 +5,9 @@
  * @brief Access log that is formatted and written by a thread of its own.
  * @ingroup qbuem_core
  *
+ * As text `[2026-01-31T23:59:59.123Z] GET /path 200 57µs`, or as JSON
+ * `{"ts":"…","method":"GET","path":"/path","status":200,"duration_us":57}`. For messages of your own: `Logger`.
+ *
  * @code
  * AsyncLogger logger;                             // to stderr
  * logger.start();
@@ -13,6 +16,7 @@
  */
 
 #include <qbuem/core/background_queue.hpp>
+#include <qbuem/core/log_level.hpp>
 #include <qbuem/core/text.hpp>
 
 #include <algorithm>
@@ -28,11 +32,6 @@
 #include <string_view>
 
 namespace qbuem {
-
-enum class LogFormat {
-  Text, ///< `[2026-01-31T23:59:59.123Z] GET /path 200 57µs`
-  Json, ///< `{"ts":"…","method":"GET","path":"/path","status":200,"duration_us":57}`
-};
 
 /** @brief One finished request. Empty fields are not written. */
 struct AccessRecord {

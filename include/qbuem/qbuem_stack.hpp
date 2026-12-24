@@ -2,6 +2,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/async_logger.hpp>
+#include <qbuem/core/logger.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/router.hpp>
@@ -17,6 +18,7 @@
 // Channels between processes
 #include <qbuem/shm/shm_broadcast.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
+#include <qbuem/shm/shm_call.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 

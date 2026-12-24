@@ -62,16 +62,15 @@ public:
   UnixSocket() noexcept = default;
   /// Takes over a non-blocking stream socket.
   explicit UnixSocket(int fd) noexcept : fd_(fd) {}
-  ~UnixSocket() {
-    if (fd_ >= 0) ::close(fd_);
-  }
+  ~UnixSocket() { close(); }
   UnixSocket(const UnixSocket &) = delete;
   UnixSocket &operator=(const UnixSocket &) = delete;
-  UnixSocket(UnixSocket &&other) noexcept : fd_(std::exchange(other.fd_, -1)), state_(other.state_) {}
+  UnixSocket(UnixSocket &&other) noexcept : fd_(std::exchange(other.fd_, -1)), listens_(other.listens_), state_(other.state_) {}
   UnixSocket &operator=(UnixSocket &&other) noexcept {
     if (this != &other) {
-      if (fd_ >= 0) ::close(fd_);
+      close();
       fd_ = std::exchange(other.fd_, -1);
+      listens_ = other.listens_;
       state_ = other.state_;
     }
     return *this;
@@ -96,6 +95,7 @@ public:
       if (::unlink(a->name.sun_path) != 0 || ::bind(s.fd_, a->get(), a->size) != 0) return std::unexpected(last_error());
     }
     if (::listen(s.fd_, SOMAXCONN) != 0) return std::unexpected(last_error());
+    s.listens_ = true;
     return s;
   }
 
@@ -192,6 +192,12 @@ public:
   [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
 
 private:
+  void close() noexcept {
+    if (fd_ < 0) return;
+    if (listens_) net::close_listener(fd_);
+    else ::close(fd_);
+  }
+
   static std::error_code last_error(int instead_of_ok = EIO) noexcept {
     return {errno != 0 ? errno : instead_of_ok, std::system_category()};
   }
@@ -305,6 +311,7 @@ private:
   }
 
   int fd_ = -1;
+  bool listens_ = false;
   StreamState state_;
 };
 

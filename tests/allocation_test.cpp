@@ -17,6 +17,7 @@
 #include <qbuem/pipeline/spsc_channel.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/pipeline/task_group.hpp>
+#include <qbuem/shm/shm_call.hpp>
 
 #include <atomic>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 using namespace qbuem;
 using namespace std::chrono_literals;
@@ -134,8 +136,34 @@ TEST(Allocations, Coroutines) {
 
 TEST(Allocations, OffloadPool) {
   OffloadPool pool(1);
-  // The memory goes to the other thread and back, so now and then one is made anew.
-  EXPECT_LE(taken_by_awaiting([&] { return pool.run([] { return 1; }); }), kTimes / 20U);
+  EXPECT_EQ(taken_by_awaiting([&] { return pool.run([] { return 1; }); }), 0U);
+}
+
+TEST(Allocations, SharedMemoryCalls) {
+  const std::string name = "alloc" + std::to_string(::getpid());
+  auto server = shm::SHMServer::create(name);
+  auto client = shm::SHMClient::open(name);
+  ASSERT_TRUE(server && client);
+  std::optional<Task<void>> serves;
+  int n = 0;
+  uint64_t before = 0;
+  uint64_t taken = UINT64_MAX;
+  (void)taken_by_awaiting([&]() -> Task<void> {
+              if (!serves) {
+                serves = (*server)->serve([](std::string_view t) -> Task<std::string_view> { co_return t; });
+                (void)serves->resume();
+              }
+              (void)co_await (*client)->call("some text");
+              const auto r = co_await (*client)->call<int>(5);
+              EXPECT_EQ(r.value_or(0), 5);
+              if (++n == kWarmUp) before = g_taken;
+              if (n < kWarmUp + kTimes) co_return;
+              taken = g_taken - before; // without what it takes to end
+              (*server)->stop();
+              while (!serves->handle.done()) co_await sleep(1ms);
+            });
+  EXPECT_EQ(taken, 0U);
+  (void)shm::SHMServer::unlink(name);
 }
 
 TEST(Allocations, Pipeline) {
