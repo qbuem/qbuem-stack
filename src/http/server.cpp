@@ -1972,8 +1972,16 @@ App::App(size_t thread_count, ReactorKind kind) : dispatcher_(thread_count, kind
 
 App::~App() = default;
 
+// Before anybody can see that the server is there: a stop() from then on is for this run.
+void App::forget_last_stop() {
+  draining_.store(false, std::memory_order_release);
+  const std::scoped_lock lock(stopping_mutex_);
+  if (stopping_.stop_requested()) stopping_ = std::stop_source();
+}
+
 Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  forget_last_stop();
   std::vector<int> fds;
   for (size_t i = 0; i < dispatcher_.thread_count(); ++i) {
     const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6);
@@ -1990,6 +1998,7 @@ Result<void> App::listen(int port, bool ipv6) {
 }
 
 Result<void> App::listen_unix(std::string_view path) {
+  forget_last_stop();
   auto socket = UnixSocket::bind(path);
   if (!socket) return std::unexpected(socket.error());
   const std::string name(path);
@@ -2007,11 +2016,6 @@ Result<void> App::listen_unix(std::string_view path) {
 
 Result<void> App::serve(const std::vector<int> &fds) {
   start_time_ = std::chrono::steady_clock::now();
-  draining_.store(false, std::memory_order_relaxed);
-  {
-    const std::scoped_lock lock(stopping_mutex_);
-    if (stopping_.stop_requested()) stopping_ = std::stop_source();
-  }
   // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
   std::signal(SIGPIPE, SIG_IGN);
 

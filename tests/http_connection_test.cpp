@@ -1375,6 +1375,21 @@ TEST_P(Server, StoppingEndsHandlersThatWait) {
   }
 }
 
+// As soon as the port is known, stopping() and stop() are about this run and not the last one.
+TEST_P(Server, StopAsSoonAsItListens) {
+  for (int round = 0; round < 300; ++round) {
+    thread = std::thread([this] { EXPECT_TRUE(app.listen(0)); });
+    while (app.port() == 0) {} // no pause: the moment is short
+    const std::stop_token token = app.stopping();
+    const bool was_stopped = token.stop_requested();
+    app.stop();
+    thread.join();
+    ASSERT_FALSE(was_stopped) << round;
+    ASSERT_TRUE(token.stop_requested()) << round;
+    ASSERT_TRUE(app.stopping().stop_requested()) << round;
+  }
+}
+
 TEST_P(Server, CanBeStoppedByAHandlerAndListenAgain) {
   app.get("/stop", [&](const Request &, Response &res) {
     app.stop();

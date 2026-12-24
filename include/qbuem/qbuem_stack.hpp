@@ -517,6 +517,7 @@ private:
   friend class StackController;
   struct Worker; // what one thread has, see src/http/server.cpp
 
+  void forget_last_stop();
   Result<void> serve(const std::vector<int> &listen_fds);
   void one_less_alive();
 
@@ -540,7 +541,7 @@ private:
   // Drain flag: set on SIGTERM/SIGINT; readiness probe returns 503 when true.
   std::atomic<bool> draining_{false};
 
-  mutable std::mutex stopping_mutex_; // for the object, that serve() replaces
+  mutable std::mutex stopping_mutex_; // for the object, that listen() replaces
   std::stop_source stopping_;
 
   // Max concurrent connections (0 = unlimited).
