@@ -38,10 +38,13 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/shm/shm_broadcast.hpp>
+#include <qbuem/shm/shm_byte_channel.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 
 #include <array>
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -253,6 +256,51 @@ private:
   typename SHMChannel<T>::Ptr channel_;
 };
 
+/** @brief Start of a pipeline: every message of an SHMPublisher, like for all its other subscribers. */
+template <typename T>
+class SHMBroadcastSource {
+public:
+  explicit SHMBroadcastSource(std::string_view name) : name_(name) {}
+
+  Result<void> init() {
+    auto r = SHMSubscriber<T>::open(name_);
+    if (!r) return std::unexpected(r.error());
+    subscriber_ = std::move(*r);
+    return {};
+  }
+  auto next() { return subscriber_->recv(); }
+  void close() {
+    if (subscriber_) subscriber_->stop();
+  }
+
+private:
+  std::string name_;
+  typename SHMSubscriber<T>::Ptr subscriber_;
+};
+
+/** @brief End of a pipeline: tells everything to all subscribers. Never waits for them. */
+template <typename T>
+class SHMBroadcastSink {
+public:
+  explicit SHMBroadcastSink(std::string_view name, size_t capacity = 1024) : name_(name), capacity_(capacity) {}
+
+  Result<void> init() {
+    auto r = SHMPublisher<T>::create(name_, capacity_);
+    if (!r) return std::unexpected(r.error());
+    publisher_ = std::move(*r);
+    return {};
+  }
+  Step<Result<void>> sink(const T &msg) {
+    publisher_->publish(msg);
+    return Result<void>{};
+  }
+
+private:
+  std::string name_;
+  size_t capacity_;
+  typename SHMPublisher<T>::Ptr publisher_;
+};
+
 /** @brief End of a pipeline: puts everything into a channel, which it makes if there is none. */
 template <typename T>
 class SHMSink {
@@ -275,6 +323,65 @@ private:
   std::string name_;
   size_t capacity_;
   typename SHMChannel<T>::Ptr channel_;
+};
+
+/**
+ * @brief Start of a pipeline: the messages of an SHMSender, each copied into a `std::string`.
+ *
+ * With `with_source()` of a `PipelineBuilder<std::string, …>`.
+ */
+class SHMBytesSource {
+public:
+  explicit SHMBytesSource(std::string_view name) : name_(name) {}
+
+  Result<void> init() {
+    auto r = SHMReceiver::open(name_);
+    if (!r) return std::unexpected(r.error());
+    receiver_ = std::move(*r);
+    return {};
+  }
+  Step<std::optional<std::string>> next() {
+    if (const auto msg = receiver_->try_recv()) return std::optional<std::string>(msg->text());
+    return wait(*receiver_);
+  }
+  void close() {
+    if (receiver_) receiver_->stop();
+  }
+
+private:
+  static Task<std::optional<std::string>> wait(SHMReceiver &r) {
+    if (const auto msg = co_await r.recv()) co_return std::string(msg->text());
+    co_return std::nullopt;
+  }
+
+  std::string name_;
+  SHMReceiver::Ptr receiver_;
+};
+
+/** @brief End of a pipeline: sends text, or whatever becomes a `std::string_view`, to an SHMReceiver. */
+class SHMBytesSink {
+public:
+  explicit SHMBytesSink(std::string_view name, size_t capacity = size_t{1} << 20U) : name_(name), capacity_(capacity) {}
+
+  Result<void> init() {
+    auto r = SHMSender::create(name_, capacity_);
+    if (!r) return std::unexpected(r.error());
+    sender_ = std::move(*r);
+    return {};
+  }
+  /** @brief Send, and wait for room. `message_size` if it is too long for the capacity. */
+  template <typename T>
+    requires std::convertible_to<const T &, std::string_view>
+  Step<Result<void>> sink(const T &msg) {
+    const std::string_view text = msg;
+    if (sender_->try_send(text)) return Result<void>{};
+    return Task<Result<void>>(sender_->send(text));
+  }
+
+private:
+  std::string name_;
+  size_t capacity_;
+  SHMSender::Ptr sender_;
 };
 
 } // namespace qbuem::shm

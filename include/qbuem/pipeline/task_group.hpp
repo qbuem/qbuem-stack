@@ -40,7 +40,7 @@ namespace qbuem {
 /// If it is destroyed without join() the tasks go on by themselves.
 class TaskGroup {
 public:
-  TaskGroup() : state_(std::make_shared<State>()) {}
+  TaskGroup() : state_(std::allocate_shared<State>(detail::RecyclingAllocator<State>())) {}
 
   /// `T` is `void`, or the type that join_all() collects. The task begins at once, in this thread,
   /// and costs no memory beyond its own if it ends without having to wait.

@@ -40,7 +40,9 @@ ReactorBase::~ReactorBase() {
 size_t ReactorBase::run_leftovers() noexcept {
   Reactor *const previous = Reactor::current();
   Reactor::set_current(this);
-  const auto n = static_cast<size_t>(run_posted());
+  size_t n = 0;
+  while ((soon_ != nullptr || inbox_.load(std::memory_order_relaxed) != nullptr) && n < 4096) n += static_cast<size_t>(run_soon_list());
+  n += static_cast<size_t>(run_posted());
   Reactor::set_current(previous);
   return n;
 }
@@ -72,6 +74,12 @@ ReactorBase::Watch *ReactorBase::find_or_create(int fd) {
   if (chunk >= watches_.size()) watches_.resize(chunk + 1);
   if (!watches_[chunk]) watches_[chunk] = std::make_unique<Chunk>();
   return &(*watches_[chunk])[static_cast<size_t>(fd) % kChunk];
+}
+
+void ReactorBase::set_callback(Watch &w, size_t i, EventCallback fn) {
+  callbacks_ += static_cast<size_t>(static_cast<bool>(fn)) - static_cast<size_t>(static_cast<bool>(w.callback[i]));
+  // The old one goes last: what it holds may use the reactor when it is destroyed.
+  const EventCallback old = std::exchange(w.callback[i], std::move(fn));
 }
 
 uint32_t ReactorBase::next_generation() noexcept {
@@ -109,7 +117,7 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
   if ((changed & kReplaced) != 0) {
     w.armed = side;
     w.changed[1 - i] = true;
-    w.callback[1 - i].reset(); // it belongs to the file that is gone
+    set_callback(w, 1 - i, nullptr); // it belongs to the file that is gone
   } else {
     w.armed |= side;
   }
@@ -144,9 +152,10 @@ Result<void> ReactorBase::register_event(int fd, EventType type, EventCallback c
   Watch &w = *find_or_create(fd);
   const size_t i = index_of(type);
   w.changed[i] = true;
-  const EventCallback old = std::exchange(w.callback[i], std::move(callback));
+  EventCallback old = std::exchange(w.callback[i], std::move(callback));
+  if (!old) ++callbacks_;
   if (const std::error_code ec = start(fd, w, i)) {
-    w.callback[i].reset();
+    set_callback(w, i, nullptr);
     return std::unexpected(ec);
   }
   return {};
@@ -157,7 +166,7 @@ Result<void> ReactorBase::wait_event(int fd, EventType type, EventCallback callb
   if (callback && is_watching(fd, type, ticket)) {
     Watch &w = *find(fd);
     w.changed[i] = true;
-    const EventCallback old = std::exchange(w.callback[i], std::move(callback));
+    set_callback(w, i, std::move(callback));
     return {};
   }
   ticket = 0;
@@ -179,7 +188,8 @@ Result<void> ReactorBase::unregister_event(int fd, EventType type) {
   if (w == nullptr || type == EventType::Error) return {};
   const size_t i = index_of(type);
   w->changed[i] = true;
-  const EventCallback old = std::exchange(w->callback[i], nullptr);
+  EventCallback old = std::exchange(w->callback[i], nullptr); // destroyed at the end
+  if (old) --callbacks_;
   if (!keeps_interest_) stop_watching(fd, *w, i);
   return {};
 }
@@ -189,7 +199,8 @@ void ReactorBase::forget(int fd) noexcept {
   if (w == nullptr) return;
   for (const size_t i : {size_t{0}, size_t{1}}) {
     w->changed[i] = true;
-    const EventCallback old = std::exchange(w->callback[i], nullptr);
+    EventCallback old = std::exchange(w->callback[i], nullptr); // destroyed at the end
+    if (old) --callbacks_;
     stop_watching(fd, *w, i);
   }
 }
@@ -213,18 +224,23 @@ int ReactorBase::deliver(const Event &e, size_t i) {
   struct Running {
     Watch &w;
     size_t i;
+    size_t &count;
     EventCallback fn;
-    Running(Watch &watch, size_t index) : w(watch), i(index), fn(std::move(watch.callback[index])) {
+    Running(Watch &watch, size_t index, size_t &callbacks)
+        : w(watch), i(index), count(callbacks), fn(std::move(watch.callback[index])) {
       w.changed[i] = false;
+      --count;
     }
     Running(const Running &) = delete;
     Running &operator=(const Running &) = delete;
     ~Running() {
-      if (!w.changed[i]) w.callback[i] = std::move(fn);
+      if (w.changed[i]) return;
+      w.callback[i] = std::move(fn);
+      ++count;
     }
   };
   {
-    Running run(*w, i);
+    Running run(*w, i, callbacks_);
     detail::t_immediate_io = 0;
     run.fn(e.fd);
   }
@@ -302,6 +318,57 @@ void ReactorBase::post(PostCallback fn) {
   }
   wake();
   waking_.fetch_sub(1, std::memory_order_release); // the last that this touches
+}
+
+void ReactorBase::run_soon(Soon *s) noexcept {
+  s->next_ = nullptr;
+  s->before_ = soon_last_;
+  (soon_last_ != nullptr ? soon_last_->next_ : soon_) = s;
+  soon_last_ = s;
+}
+void ReactorBase::run_soon_from_any(Soon *s) noexcept {
+  waking_.fetch_add(1, std::memory_order_relaxed); // see wait_for_posters()
+  Soon *newest = inbox_.load(std::memory_order_relaxed);
+  do s->next_ = newest;
+  while (!inbox_.compare_exchange_weak(newest, s, std::memory_order_seq_cst, std::memory_order_relaxed));
+  // As in post(). If there was one before, whoever put it there has looked, or is about to.
+  if (newest == nullptr && asleep_.load(std::memory_order_seq_cst)) wake();
+  waking_.fetch_sub(1, std::memory_order_release); // the last that this touches
+}
+void ReactorBase::take_inbox() noexcept {
+  if (inbox_.load(std::memory_order_relaxed) == nullptr) return;
+  Soon *oldest = nullptr;
+  for (Soon *s = inbox_.exchange(nullptr, std::memory_order_acquire); s != nullptr;) {
+    Soon *const next = s->next_;
+    s->next_ = oldest;
+    oldest = s;
+    s = next;
+  }
+  while (oldest != nullptr) {
+    Soon *const next = oldest->next_;
+    run_soon(oldest);
+    oldest = next;
+  }
+}
+void ReactorBase::cancel_soon(Soon *s) noexcept {
+  take_inbox(); // it may be there
+  (s->before_ != nullptr ? s->before_->next_ : soon_) = s->next_;
+  (s->next_ != nullptr ? s->next_->before_ : soon_last_) = s->before_;
+}
+/// So many before other threads and the kernel are asked.
+constexpr int kSoonAtOnce = 256;
+
+int ReactorBase::run_soon_list() {
+  take_inbox();
+  int n = 0;
+  for (; soon_ != nullptr && n < kSoonAtOnce; ++n) {
+    Soon *const s = soon_;
+    if (soon_ = s->next_; soon_ == nullptr) soon_last_ = nullptr;
+    else soon_->before_ = nullptr;
+    detail::t_immediate_io = 0;
+    s->run_(s);
+  }
+  return n;
 }
 
 int ReactorBase::run_posted() {
@@ -423,6 +490,7 @@ int64_t ReactorBase::wait_time(int timeout_ms) const noexcept {
 }
 
 void ReactorBase::add_poller(Poller *p) noexcept {
+  ++poller_count_;
   p->before_ = nullptr;
   p->next_ = pollers_;
   if (pollers_ != nullptr) pollers_->before_ = p;
@@ -430,6 +498,7 @@ void ReactorBase::add_poller(Poller *p) noexcept {
 }
 
 void ReactorBase::remove_poller(Poller *p) noexcept {
+  --poller_count_;
   (p->before_ != nullptr ? p->before_->next_ : pollers_) = p->next_;
   if (p->next_ != nullptr) p->next_->before_ = p->before_;
 }
@@ -447,17 +516,22 @@ int ReactorBase::busy_poll(int64_t ns) {
   int64_t left = busy_poll_ns_.load(std::memory_order_relaxed);
   if (ns > 0) left = std::min(left, ns);
   const uint64_t end = now_ns() + static_cast<uint64_t>(left);
+  bool ask = expects_events();
   do {
-    if (const int failed = wait(0); failed != 0 || event_count_ != 0 || !injected_.empty()) return failed;
-    // Whoever is to be served next may be waiting for this very CPU: Linux likes to wake the peer
-    // of a socket where the message was sent. Without this it would wait until the limit is over.
-    std::this_thread::yield();
+    if (ask) {
+      if (const int failed = wait(0); failed != 0 || event_count_ != 0 || !injected_.empty()) return failed;
+      // Whoever is to be served next may be waiting for this very CPU: Linux likes to wake the peer
+      // of a socket where the message was sent. Without this it would wait until the limit is over.
+      std::this_thread::yield();
+    }
     // Asking the kernel takes some hundred nanoseconds, looking at memory almost nothing.
-    for (int i = 0; i < 32; ++i) {
+    const int looks = expects_events() ? 32 : 512;
+    for (int i = 0; i < looks; ++i) {
       look_around();
       if (has_work()) return 0;
       cpu_pause();
     }
+    ask = true;
   } while (now_ns() < end);
   return 0;
 }
@@ -473,7 +547,10 @@ int ReactorBase::wait_for_work(int timeout_ms) {
     if (timeout_ms > 0 && ns != 0) // part of it is over
       ns = std::max<int64_t>(ns - busy_poll_ns_.load(std::memory_order_relaxed), 0);
   }
-  if (ns == 0) return wait(0);
+  if (ns == 0) {
+    if (!expects_events() && ++not_asked_ % 64 != 0) return 0;
+    return wait(0);
+  }
   if (pollers_ != nullptr) {
     while (Poller *const p = pollers_) {
       remove_poller(p);
@@ -520,9 +597,10 @@ Result<int> ReactorBase::poll(int timeout_ms) {
     if (has_finished_) n += run_finished();
     // What these post in turn comes next, without asking the kernel in between, but not for ever.
     for (int round = 0; round < 16; ++round) {
-      const int ran = run_posted();
+      const int soon = run_soon_list();
+      const int ran = soon + run_posted();
       n += ran;
-      if (ran == 0) break;
+      if (ran == 0 || soon == kSoonAtOnce) break;
     }
     n += run_timers();
     const bool interrupted = interrupted_.exchange(false, std::memory_order_acq_rel);

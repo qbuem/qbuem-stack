@@ -5,6 +5,7 @@
 #include <qbuem/core/micro_ticker.hpp>
 #include <qbuem/core/numa.hpp>
 #include <qbuem/core/perf_counters.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/slab.hpp>
 #include <qbuem/core/tick_loop.hpp>
@@ -60,6 +61,59 @@ TEST(RingQueue, LikeADeque) {
   }
   ring.clear();
   EXPECT_TRUE(ring.empty());
+}
+
+// Blocks of every size are taken, filled and given back in any order: no two overlap.
+TEST(Recycler, KeepsBlocksApart) {
+  auto recycler = std::make_unique<detail::Recycler>();
+  struct Piece {
+    unsigned char *at;
+    size_t size;
+    unsigned char mark;
+  };
+  std::vector<Piece> pieces;
+  std::mt19937 rng(3);
+  const auto give_back = [&](size_t i) {
+    const Piece p = pieces[i];
+    ASSERT_TRUE(std::all_of(p.at, p.at + p.size, [&](unsigned char c) { return c == p.mark; }));
+    if (!recycler->keep(p.at, p.size)) ::operator delete(p.at);
+    pieces[i] = pieces.back();
+    pieces.pop_back();
+  };
+  for (int step = 0; step < 50'000; ++step) {
+    if (pieces.size() < 300 && rng() % 2 == 0) {
+      const size_t n = 1 + rng() % 2'200; // also larger than it keeps
+      const Piece p{static_cast<unsigned char *>(recycler->take(n)), n, static_cast<unsigned char>(rng())};
+      ASSERT_EQ(reinterpret_cast<uintptr_t>(p.at) % __STDCPP_DEFAULT_NEW_ALIGNMENT__, 0U);
+      std::fill_n(p.at, n, p.mark);
+      pieces.push_back(p);
+    } else if (!pieces.empty()) {
+      give_back(rng() % pieces.size());
+    }
+    ASSERT_LE(recycler->bytes(), detail::Recycler::kKeptBytes);
+  }
+  while (!pieces.empty()) give_back(pieces.size() - 1);
+  EXPECT_GT(recycler->bytes(), 0U);
+  recycler->end();
+  EXPECT_EQ(recycler->bytes(), 0U);
+  void *late = recycler->take(100);
+  EXPECT_FALSE(recycler->keep(late, 100)) << "the thread has ended";
+  ::operator delete(late);
+}
+
+TEST(Recycler, FromThreadToThread) {
+  std::vector<std::shared_ptr<int>> made(1'000);
+  for (int round = 0; round < 20; ++round) {
+    std::jthread([&] {
+      for (auto &p : made) p = std::allocate_shared<int>(detail::RecyclingAllocator<int>(), round);
+    }).join();
+    std::jthread([&] {
+      for (auto &p : made) {
+        EXPECT_EQ(*p, round);
+        p.reset();
+      }
+    }).join();
+  }
 }
 
 TEST(RingQueue, MemoryStaysUnlessThereIsMuch) {

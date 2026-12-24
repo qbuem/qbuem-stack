@@ -8,6 +8,8 @@
  * @{
  */
 
+#include <qbuem/core/recycler.hpp>
+
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
@@ -82,8 +84,9 @@ struct TaskPromise {
   bool capture = false; ///< See Task::capture_exceptions().
 
   // Not left to the compiler: GCC would put frames on the stack that are used after it is gone.
-  static void *operator new(std::size_t n) { return ::operator new(n); }
-  static void operator delete(void *p) noexcept { ::operator delete(p); }
+  // From the memory of coroutines that have ended, so that one more usually costs no allocation.
+  static void *operator new(std::size_t n) { return recycled_new(n); }
+  static void operator delete(void *p, std::size_t n) noexcept { recycled_delete(p, n); }
 
   std::suspend_always initial_suspend() noexcept { return {}; }
 

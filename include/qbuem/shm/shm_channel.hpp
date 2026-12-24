@@ -28,107 +28,47 @@
  * - Memory and FIFOs belong to the user who made them (mode 0600). Processes of that user are
  *   trusted: `open()` checks the header, but a message can be changed by them while it is read.
  * - They stay until `unlink()`, also when all processes have ended.
- * - A process that is killed inside `try_send()`, or while it holds a received message, leaves a
- *   slot that never becomes free. The channel then stops when it gets there: make a new one.
+ * - A process may be killed at any moment. What it was sending, or had received and not given back,
+ *   is lost; the others go on after some 10 ms if they keep asking, after a second if they sleep.
+ *   This works between processes that can see each other, not between containers with process
+ *   numbers of their own: there the channel stops when it gets to that message.
+ * - After `fork()` the child opens the channel for itself.
  * @{
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/shm/shm_compat.hpp>
+#include <qbuem/shm/process_id.hpp>
+#include <qbuem/shm/shm_segment.hpp>
+#include <qbuem/shm/shm_wait.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <poll.h>
+#include <span>
 #include <string>
 #include <string_view>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
-#include <vector>
 
 namespace qbuem::shm {
 
-// ─── SHMSegment ───────────────────────────────────────────────────────────────
-
-/** @brief Shared memory with a name, mapped for reading and writing. */
-class SHMSegment {
-public:
-  SHMSegment() = default;
-  SHMSegment(const SHMSegment &) = delete;
-  SHMSegment &operator=(const SHMSegment &) = delete;
-  SHMSegment(SHMSegment &&o) noexcept : base_(std::exchange(o.base_, nullptr)), size_(std::exchange(o.size_, 0)) {}
-  SHMSegment &operator=(SHMSegment &&o) noexcept {
-    std::swap(base_, o.base_);
-    std::swap(size_, o.size_);
-    return *this;
-  }
-  ~SHMSegment() {
-    if (base_ != nullptr) ::munmap(base_, size_);
-  }
-
-  /** @brief New memory, all zero. An existing one of that name fails with `file_exists`. */
-  static Result<SHMSegment> create(std::string_view name, size_t size) { return make(name, size, O_CREAT | O_EXCL | O_RDWR); }
-  /** @brief Existing memory. */
-  static Result<SHMSegment> open(std::string_view name) { return make(name, 0, O_RDWR); }
-  /** @brief Take the name away. The memory stays for those who have it mapped. */
-  static Result<void> unlink(std::string_view name) {
-    if (::shm_unlink(path(name).c_str()) != 0 && errno != ENOENT) return failure();
-    return {};
-  }
-
-  [[nodiscard]] void *base() const noexcept { return base_; }
-  /** @brief At least what `create()` was given: systems round up to whole pages. */
-  [[nodiscard]] size_t size() const noexcept { return size_; }
-  [[nodiscard]] bool valid() const noexcept { return base_ != nullptr; }
-
-private:
-  static std::string path(std::string_view name) { return (name.starts_with('/') ? "" : "/") + std::string(name); }
-  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
-  static Result<SHMSegment> make(std::string_view name, size_t size, int flags) {
-    const std::string p = path(name);
-    const int fd = ::shm_open(p.c_str(), flags, 0600);
-    if (fd < 0) return failure();
-    struct stat st{};
-    void *base = MAP_FAILED;
-    if ((size == 0 || ::ftruncate(fd, static_cast<off_t>(size)) == 0) && ::fstat(fd, &st) == 0) {
-      if (size == 0) size = static_cast<size_t>(st.st_size);
-      base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); // EINVAL if still empty
-    }
-    const int error = errno;
-    ::close(fd);
-    if (base == MAP_FAILED) {
-      if ((flags & O_CREAT) != 0) ::shm_unlink(p.c_str());
-      errno = error;
-      return failure();
-    }
-    SHMSegment s;
-    s.base_ = base;
-    s.size_ = size;
-    return s;
-  }
-
-  void *base_ = nullptr;
-  size_t size_ = 0;
-};
-
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
-inline constexpr uint64_t kSHMMagic = 0x3348434D45554251; // "QBUEMCH3": changes with the layout
+inline constexpr uint64_t kSHMMagic = 0x3448434D45554251; // "QBUEMCH4": changes with the layout
+
+/** @brief Who uses a channel: each object that has it open. */
+using SHMUser = detail::User;
+inline constexpr size_t kSHMMaxUsers = 511;
 
 /** @brief Start of the memory of a channel. What senders and receivers write is in lines of its own. */
 struct SHMHeader {
@@ -139,11 +79,23 @@ struct SHMHeader {
   std::atomic<uint32_t> closed;
   std::atomic<uint32_t> receivers_waiting; ///< Asleep, and no byte has been sent for them yet.
   std::atomic<uint32_t> senders_waiting;
+  // Position * 4096 + who took the one before it.
   alignas(kCacheLineSize) std::atomic<uint64_t> tail; ///< Next position to send to.
   alignas(kCacheLineSize) std::atomic<uint64_t> head; ///< Next position to receive from.
+  alignas(kCacheLineSize) std::array<SHMUser, kSHMMaxUsers + 1> users; ///< The first is not used.
 };
 
-/** @brief One message. `seq` is twice the position it is free for, and one more when it holds that message. */
+/**
+ * @brief One message.
+ *
+ * `seq` says for which position the slot is (the upper 52 bits), what state it is in (the lowest
+ * two), and a user (the ten between).
+ *
+ * A position is taken by moving `tail` or `head` past it, together with the number of the user.
+ * That is all: with one sender nothing has to wait for the memory of another CPU. If the next one
+ * is taken by another user, that one first writes into the slot who has it, unless it is finished.
+ * So for each position that was taken and not finished one can tell by whom: see `owner_of()`.
+ */
 template <typename T>
 struct alignas(kCacheLineSize) alignas(T) SHMSlot {
   std::atomic<uint64_t> seq;
@@ -154,74 +106,18 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t
 
 namespace detail {
 
-/// The FIFO that wakes one side of a channel: a byte for each sleeper that is to look again.
-class WakeFifo {
-public:
-  WakeFifo() = default;
-  WakeFifo(const WakeFifo &) = delete;
-  WakeFifo &operator=(const WakeFifo &) = delete;
-  ~WakeFifo() {
-    if (fd_ >= 0) ::close(fd_);
-    for (const int fd : idle_) ::close(fd);
-  }
-
-  Result<void> open(const std::string &path, bool create) {
-    if (create && ::mkfifo(path.c_str(), 0600) != 0 && errno != EEXIST) return failure();
-    // For reading and writing, so that it never looks closed.
-    fd_ = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    struct stat st{};
-    if (fd_ < 0 || ::fstat(fd_, &st) != 0) return failure();
-    if (!S_ISFIFO(st.st_mode) || st.st_uid != ::geteuid())
-      return std::unexpected(std::make_error_code(std::errc::permission_denied));
-    return {};
-  }
-  void wake() const noexcept {
-    const char c = 0;
-    while (::write(fd_, &c, 1) < 0 && errno == EINTR) {} // if it is full, everybody will wake up
-  }
-  static bool take(int fd) noexcept {
-    char c = 0;
-    ssize_t n = 0;
-    do n = ::read(fd, &c, 1);
-    while (n < 0 && errno == EINTR);
-    return n == 1;
-  }
-  /// An fd of its own for each sleeper: a reactor watches an fd for one of them only.
-  int borrow() {
-    {
-      const std::scoped_lock lock(mutex_);
-      if (!idle_.empty()) {
-        const int fd = idle_.back();
-        idle_.pop_back();
-        return fd;
-      }
-    }
-    return ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
-  }
-  void give_back(int fd) {
-    const std::scoped_lock lock(mutex_);
-    idle_.push_back(fd);
-  }
-
-private:
-  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
-  int fd_ = -1;
-  std::mutex mutex_;
-  std::vector<int> idle_;
+enum SlotState : uint64_t {
+  kFree = 0,    ///< Or being written, by the user that took the position.
+  kWriting = 1, ///< Being written, by the user in the slot.
+  kReady = 2,   ///< Or being read.
+  kReading = 3, ///< Being read, by the user in the slot.
 };
-
-inline std::string fifo_path(std::string_view name, char side) {
-#if defined(__ANDROID__)
-  std::string p = "/data/local/tmp/qbuem.";
-#elif defined(__linux__)
-  std::string p = "/dev/shm/qbuem.";
-#else
-  std::string p = "/tmp/qbuem." + std::to_string(::geteuid()) + '.';
-#endif
-  if (name.starts_with('/')) name.remove_prefix(1);
-  for (const char c : name) p += c == '/' ? '_' : c;
-  return p + '.' + side;
-}
+constexpr uint64_t slot_word(uint64_t pos, SlotState state, uint64_t owner = 0) noexcept { return pos << 12U | owner << 2U | state; }
+constexpr SlotState slot_state(uint64_t word) noexcept { return static_cast<SlotState>(word & 3U); }
+constexpr uint64_t position_of(uint64_t word) noexcept { return word >> 12U; }
+constexpr uint64_t slot_owner(uint64_t word) noexcept { return word >> 2U & 0x3ffU; }
+/// How far the position of a slot is ahead of `pos`. Both wrap.
+constexpr int64_t slot_ahead(uint64_t word, uint64_t pos) noexcept { return static_cast<int64_t>((word >> 12U << 12U) - (pos << 12U)) / 4096; }
 
 } // namespace detail
 
@@ -276,7 +172,7 @@ private:
  * @tparam T Trivially copyable, and without pointers: they mean nothing to another process.
  */
 template <typename T>
-class SHMChannel {
+class SHMChannel : public Waitable {
   static_assert(std::is_trivially_copyable_v<T>, "messages are copied as bytes");
   static_assert(alignof(T) <= 4096);
   using Slot = SHMSlot<T>;
@@ -285,6 +181,9 @@ public:
   using Ptr = std::unique_ptr<SHMChannel>;
   using View = SHMView<T>;
 
+  ~SHMChannel() {
+    if (me_ != 0) detail::leave_user(header_->users[me_]);
+  }
   SHMChannel(const SHMChannel &) = delete;
   SHMChannel &operator=(const SHMChannel &) = delete;
 
@@ -339,8 +238,8 @@ public:
 
   /** @brief Remove the name. Processes that have the channel can go on using it. */
   static Result<void> unlink(std::string_view name) {
-    ::unlink(detail::fifo_path(name, 'r').c_str());
-    ::unlink(detail::fifo_path(name, 's').c_str());
+    ::unlink(detail::fifo_path(name, "r").c_str());
+    ::unlink(detail::fifo_path(name, "s").c_str());
     return SHMSegment::unlink(name);
   }
 
@@ -362,23 +261,17 @@ public:
    */
   template <typename F>
   bool try_send_with(F &&write) noexcept {
-    if (header_->closed.load(std::memory_order_relaxed) != 0) return false;
-    uint64_t pos = header_->tail.load(std::memory_order_relaxed);
-    for (;;) {
-      Slot &slot = at(pos);
-      const auto ahead = static_cast<int64_t>(slot.seq.load() - 2 * pos);
-      if (ahead == 0) {
-        if (!header_->tail.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) continue;
-        std::forward<F>(write)(slot.value);
-        slot.seq.store(2 * pos + 1);
-        wake_one(header_->receivers_waiting, receivers_);
-        return true;
-      }
-      if (ahead < 0) return false; // full
-      const uint64_t now = header_->tail.load(std::memory_order_relaxed);
-      if (now == pos) return false; // impossible, unless somebody has damaged the memory
-      pos = now;
-    }
+    if (!put(std::forward<F>(write))) return false;
+    wake_one(header_->receivers_waiting, receivers_);
+    return true;
+  }
+
+  /** @brief Send as many as there is room for, from the first on. Returns how many. */
+  size_t send_batch(std::span<const T> msgs) noexcept {
+    size_t n = 0;
+    while (n < msgs.size() && put([&](T &slot) { std::memcpy(static_cast<void *>(&slot), &msgs[n], sizeof(T)); })) ++n;
+    for (size_t i = 0; i < n && header_->receivers_waiting.load() != 0; ++i) wake_one(header_->receivers_waiting, receivers_);
+    return n;
   }
 
   /** @brief Send, and wait for room if there is none. `co_await` it: `Result<void>`, `broken_pipe` if closed. */
@@ -388,21 +281,35 @@ public:
 
   /** @brief The next message if there is one. */
   std::optional<View> try_recv() noexcept {
-    uint64_t pos = header_->head.load(std::memory_order_relaxed);
+    uint64_t head = header_->head.load(std::memory_order_relaxed);
     for (;;) {
+      const uint64_t pos = detail::position_of(head);
       Slot &slot = at(pos);
-      const auto ahead = static_cast<int64_t>(slot.seq.load() - (2 * pos + 1));
-      if (ahead == 0) {
-        if (header_->head.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
-          return View(this, &slot.value, pos);
-      } else if (ahead < 0) {
-        return std::nullopt;
+      const uint64_t word = slot.seq.load();
+      const int64_t ahead = detail::slot_ahead(word, pos);
+      if (ahead == 0 && detail::slot_state(word) == detail::kReady) {
+        if (take(header_->head, head, detail::kReady)) return View(this, &slot.value, pos);
+      } else if (ahead <= 0) {
+        if (!stuck()) return std::nullopt;
+        head = header_->head.load(std::memory_order_relaxed);
       } else {
         const uint64_t now = header_->head.load(std::memory_order_relaxed);
-        if (now == pos) return std::nullopt; // see try_send_with()
-        pos = now;
+        // Still the same: the message was lost with its sender, and the slot is free for later.
+        if (now != head) head = now;
+        else (void)take(header_->head, head, detail::kReady);
       }
     }
+  }
+
+  /** @brief Copy the next messages into `out`, as many as there are and fit. Returns how many. */
+  size_t try_recv_batch(std::span<T> out) noexcept {
+    size_t n = 0;
+    while (n < out.size()) {
+      auto v = try_recv();
+      if (!v) break;
+      std::memcpy(static_cast<void *>(&out[n++]), v->get(), sizeof(T));
+    }
+    return n;
   }
 
   /**
@@ -421,58 +328,131 @@ public:
     wake_all(header_->senders_waiting, senders_);
   }
 
-  /** @brief End all waiting through this object, now and later. Other processes do not notice. */
-  void stop() {
-    stopped_.store(true);
-    const std::scoped_lock lock(local_->mutex);
-    for (const Sleeper *s : local_->sleepers)
-      s->reactor->post([local = local_, id = s->id] {
-        std::unique_lock l(local->mutex);
-        for (Sleeper *w : local->sleepers) {
-          if (w->id != id) continue;
-          l.unlock(); // it can only go away on this thread
-          w->look_and_wake();
-          return;
-        }
-      });
-  }
-
-  /**
-   * @brief How long to look again and again before going to sleep. Default: not at all.
-   *
-   * Going to sleep and being woken takes several microseconds. If messages come closer together
-   * than that, some 10 µs here can make a round trip between two processes many times faster. But
-   * they are spent each time the channel is empty, and nothing else runs in the reactor meanwhile:
-   * for threads that have only this channel to serve.
-   */
-  void set_spin(std::chrono::nanoseconds limit) noexcept { spin_.store(limit, std::memory_order_relaxed); }
-
   [[nodiscard]] bool is_open() const noexcept { return header_->closed.load() == 0; }
   /** @brief Messages in the ring, about. */
   [[nodiscard]] size_t size_approx() const noexcept {
-    const uint64_t head = header_->head.load(std::memory_order_relaxed);
     const uint64_t tail = header_->tail.load(std::memory_order_relaxed);
-    return tail > head ? static_cast<size_t>(std::min(tail - head, mask_ + 1)) : 0;
+    const int64_t n = detail::slot_ahead(tail, detail::position_of(header_->head.load(std::memory_order_relaxed)));
+    return static_cast<size_t>(std::clamp<int64_t>(n, 0, static_cast<int64_t>(mask_ + 1)));
   }
   [[nodiscard]] size_t capacity() const noexcept { return static_cast<size_t>(mask_ + 1); }
 
 private:
   friend View;
+  template <typename Channel, typename Op>
+  friend class detail::ShmWait;
+  template <typename Op>
+  using Wait = detail::ShmWait<SHMChannel, Op>;
+  template <typename F>
+  bool put(F &&write) noexcept {
+    if (header_->closed.load(std::memory_order_relaxed) != 0) return false;
+    uint64_t tail = header_->tail.load(std::memory_order_relaxed);
+    for (;;) {
+      const uint64_t pos = detail::position_of(tail);
+      Slot &slot = at(pos);
+      const int64_t ahead = detail::slot_ahead(slot.seq.load(), pos);
+      if (ahead == 0) {
+        if (!take(header_->tail, tail, detail::kFree)) continue;
+        std::forward<F>(write)(slot.value);
+        slot.seq.store(detail::slot_word(pos, detail::kReady, me_));
+        return true;
+      }
+      if (ahead < 0 && !stuck()) return false; // full
+      const uint64_t now = header_->tail.load(std::memory_order_relaxed);
+      if (ahead > 0 && now == tail) return false; // impossible, unless somebody has damaged the memory
+      tail = now;
+    }
+  }
+
+  /// Take the position at `end`, which is `tail` or `head`. If not, `was` is what it is now.
+  bool take(std::atomic<uint64_t> &end, uint64_t &was, detail::SlotState unfinished) noexcept {
+    const uint64_t pos = detail::position_of(was);
+    const uint64_t other = detail::slot_owner(was);
+    if (other != me_ && other != 0) {
+      // Were it killed from now on, nobody could tell any more that it has the one before.
+      Slot &before = at(pos - 1);
+      uint64_t word = before.seq.load(std::memory_order_relaxed);
+      if (detail::slot_ahead(word, pos - 1) == 0 && detail::slot_state(word) == unfinished)
+        before.seq.compare_exchange_strong(word, detail::slot_word(pos - 1, static_cast<detail::SlotState>(unfinished + 1), other));
+    }
+    const uint64_t next = detail::slot_word(pos + 1, detail::kFree, me_);
+    // Whoever sees that this one has it must also see what was written into the slot before.
+    if (other != me_) return end.compare_exchange_weak(was, next, std::memory_order_release, std::memory_order_relaxed);
+    return end.compare_exchange_weak(was, next, std::memory_order_relaxed); // an order would cost a lot
+  }
+
+  // ── Processes that were killed ───────────────────────────────────────────
+
+  /// Nothing to receive, or no room. Now and then see whether that is because of somebody who took a
+  /// position and has not finished for some time, and if so whether it still runs.
+  /// True if a slot has been freed.
+  bool stuck() noexcept {
+    const uint32_t looks = idle_looks_.load(std::memory_order_relaxed); // if threads count wrongly, no matter
+    idle_looks_.store(looks + 1, std::memory_order_relaxed);
+    if ((looks & 63U) != 0) return false;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    if (now < std::chrono::steady_clock::duration(look_next_.load(std::memory_order_relaxed))) return false;
+    look_next_.store((now + std::chrono::milliseconds(10)).count(), std::memory_order_relaxed);
+    return look_for_ended();
+  }
+  /// Who has position `pos`, that was taken by moving `end` and is unfinished? `word` is what its slot says.
+  [[nodiscard]] uint64_t owner_of(uint64_t pos, uint64_t word, const std::atomic<uint64_t> &end) const noexcept {
+    if ((word & 1U) != 0) return detail::slot_owner(word);
+    // The next one was taken by the same user, or it would be in the slot.
+    const uint64_t state = detail::slot_state(word);
+    for (uint64_t i = 1; i <= mask_; ++i) {
+      const uint64_t last = end.load();
+      if (detail::slot_ahead(last, pos + i) <= 0) return detail::slot_owner(last);
+      const uint64_t next = at(pos + i).seq.load();
+      if (detail::slot_ahead(next, pos + i) != 0 || detail::slot_state(next) != state) return detail::slot_owner(next);
+    }
+    return detail::slot_owner(end.load());
+  }
+  /// Free the slot of `pos` if whoever took it by moving `end` has ended, and is `user` if that is not 0.
+  bool free_if_ended(uint64_t pos, detail::SlotState unfinished, const std::atomic<uint64_t> &end, uint64_t user = 0) noexcept {
+    if (detail::slot_ahead(end.load(), pos) <= 0) return false; // not taken
+    Slot &slot = at(pos);
+    uint64_t word = slot.seq.load();
+    if (detail::slot_ahead(word, pos) != 0 || (word & 2U) != (unfinished & 2U)) return false; // finished
+    const uint64_t owner = owner_of(pos, word, end);
+    if ((user != 0 && owner != user) || !has_ended(owner)) return false;
+    // If somebody else has it after all, or it was finished before the end, this fails.
+    if (!slot.seq.compare_exchange_strong(word, detail::slot_word(pos + mask_ + 1, detail::kFree, owner))) return false;
+    wake_all(header_->receivers_waiting, receivers_); // there may be messages behind it
+    wake_all(header_->senders_waiting, senders_);
+    return true;
+  }
+  /// Those that the channel waits for: the oldest message, and the slot that is to be free next.
+  bool look_for_ended() noexcept {
+    const bool a = free_if_ended(detail::position_of(header_->head.load()), detail::kFree, header_->tail);
+    const bool b = free_if_ended(detail::position_of(header_->tail.load()) - mask_ - 1, detail::kReady, header_->head);
+    return a || b;
+  }
+  [[nodiscard]] bool has_ended(uint64_t user) const noexcept {
+    if (user == 0 || user > kSHMMaxUsers) return false;
+    return detail::user_has_ended(header_->users[user]);
+  }
+  /// Enter this object into the list of users. False if that is full.
+  bool enter() noexcept {
+    for (size_t i = 1; i <= kSHMMaxUsers; ++i) {
+      SHMUser &u = header_->users[i];
+      if (u.who.load(std::memory_order_acquire) != 0) {
+        if (!has_ended(i)) continue;
+        // Nothing may be left that has its number.
+        const uint64_t end = detail::position_of(header_->tail.load());
+        for (uint64_t k = 1; k <= mask_ + 1; ++k) {
+          (void)free_if_ended(end - k, detail::kFree, header_->tail, i);
+          (void)free_if_ended(end - k, detail::kReady, header_->head, i);
+        }
+      }
+      if (!detail::become_user(u)) continue;
+      me_ = i;
+      return true;
+    }
+    return false;
+  }
+
   static constexpr size_t kRing = (sizeof(SHMHeader) + alignof(Slot) - 1) / alignof(Slot) * alignof(Slot);
-
-  struct Sleeper : Reactor::Poller {
-    Reactor *reactor = nullptr;
-    uint64_t id = 0;
-    virtual void look_and_wake() = 0;
-
-  protected:
-    ~Sleeper() = default;
-  };
-  struct Local { // may outlive the channel, in callbacks of stop()
-    std::mutex mutex;
-    std::vector<Sleeper *> sleepers;
-    uint64_t next_id = 0;
-  };
 
   SHMChannel(SHMSegment seg, uint64_t capacity) noexcept
       : seg_(std::move(seg)), header_(static_cast<SHMHeader *>(seg_.base())),
@@ -490,26 +470,32 @@ private:
       (void)unlink(name);
       return r;
     }
-    SHMHeader &h = *(*r)->header_; // all zero so far
+    SHMHeader &h = *(*r)->header_; // all zero so far, but for this user
     h.capacity = capacity;
     h.slot_size = sizeof(Slot);
     h.value_size = sizeof(T);
-    for (uint64_t i = 1; i < capacity; ++i) (*r)->ring_[i].seq.store(2 * i, std::memory_order_relaxed);
+    for (uint64_t i = 1; i < capacity; ++i) (*r)->ring_[i].seq.store(detail::slot_word(i, detail::kFree), std::memory_order_relaxed);
     h.magic.store(kSHMMagic, std::memory_order_release);
     return r;
   }
 
   static Result<Ptr> finish(std::string_view name, SHMSegment seg, uint64_t capacity, bool create) {
     Ptr c(new SHMChannel(std::move(seg), capacity));
-    if (auto r = c->receivers_.open(detail::fifo_path(name, 'r'), create); !r) return std::unexpected(r.error());
-    if (auto r = c->senders_.open(detail::fifo_path(name, 's'), create); !r) return std::unexpected(r.error());
+    if (auto r = c->receivers_.open(detail::fifo_path(name, "r"), create); !r) return std::unexpected(r.error());
+    if (auto r = c->senders_.open(detail::fifo_path(name, "s"), create); !r) return std::unexpected(r.error());
+    if (!c->enter()) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
+    if (!create) { // map all pages now, and not when the first messages come
+      const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+      const auto *p = static_cast<const volatile char *>(c->seg_.base());
+      for (size_t i = 0; i < segment_size(capacity); i += page) (void)p[i];
+    }
     return c;
   }
 
   [[nodiscard]] Slot &at(uint64_t pos) const noexcept { return ring_[pos & mask_]; }
 
   void release(uint64_t pos) noexcept {
-    at(pos).seq.store(2 * (pos + mask_ + 1));
+    at(pos).seq.store(detail::slot_word(pos + mask_ + 1, detail::kFree, me_));
     wake_one(header_->senders_waiting, senders_);
   }
 
@@ -536,7 +522,8 @@ private:
       result = c.try_recv();
       return result.has_value() || closed || c.stopped_.load();
     }
-    std::atomic<uint32_t> &waiting(SHMChannel &c) noexcept { return c.header_->receivers_waiting; }
+    void announce(SHMChannel &c) noexcept { c.header_->receivers_waiting.fetch_add(1); }
+    void retract(SHMChannel &c) noexcept { (void)take_one(c.header_->receivers_waiting); }
     detail::WakeFifo &fifo(SHMChannel &c) noexcept { return c.receivers_; }
     std::optional<View> take() noexcept { return std::move(result); }
   };
@@ -547,7 +534,8 @@ private:
       sent = c.try_send(*msg);
       return sent || !c.is_open() || c.stopped_.load();
     }
-    std::atomic<uint32_t> &waiting(SHMChannel &c) noexcept { return c.header_->senders_waiting; }
+    void announce(SHMChannel &c) noexcept { c.header_->senders_waiting.fetch_add(1); }
+    void retract(SHMChannel &c) noexcept { (void)take_one(c.header_->senders_waiting); }
     detail::WakeFifo &fifo(SHMChannel &c) noexcept { return c.senders_; }
     Result<void> take() noexcept {
       if (!sent) return std::unexpected(std::make_error_code(std::errc::broken_pipe));
@@ -555,177 +543,15 @@ private:
     }
   };
 
-  template <typename Op>
-  class [[nodiscard]] Wait final : private Sleeper {
-  public:
-    Wait(SHMChannel &c, Op op) noexcept : c_(c), op_(std::move(op)) {}
-    ~Wait() {
-      // The coroutine is destroyed while it waits.
-      if (stage_ == Stage::Asleep) {
-        (void)take_one(op_.waiting(c_));
-        get_up();
-      } else if (stage_ == Stage::Polling) {
-        this->reactor->remove_poller(this);
-        leave();
-      } else if (stage_ == Stage::Posted) {
-        this->reactor->cancel_posted(this);
-      }
-    }
-
-    using Value = decltype(std::declval<Op &>().take());
-    operator Task<Value>() && { // NOLINT(google-explicit-constructor)
-      return [](SHMChannel *c, Op op) -> Task<Value> { co_return co_await Wait(*c, std::move(op)); }(&c_, std::move(op_));
-    }
-
-    bool await_ready() noexcept {
-      // Now and then the other work of this thread gets its turn, like with sockets.
-      if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) return false;
-      ++qbuem::detail::t_immediate_io;
-      return spin();
-    }
-    bool await_suspend(std::coroutine_handle<> handle) {
-      handle_ = handle;
-      this->reactor = Reactor::current();
-      if (this->reactor == nullptr) {
-        block();
-        return false;
-      }
-      if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) {
-        stage_ = Stage::Posted;
-        this->reactor->post([this, r = this->reactor] {
-          if (r->was_cancelled(this)) return;
-          stage_ = Stage::Awake;
-          if (spin()) handle_.resume();
-          else wait();
-        });
-        return true;
-      }
-      wait();
-      return true;
-    }
-    Value await_resume() noexcept { return op_.take(); }
-
-  private:
-    // Should a process die after it took a byte that was meant for another, that one still finds
-    // its message: it looks by itself after this time.
-    static constexpr int kLookAnywayMs = 1000;
-
-    bool spin() noexcept {
-      if (op_.attempt(c_)) return true;
-      const auto limit = c_.spin_.load(std::memory_order_relaxed);
-      if (limit.count() <= 0) return false;
-      const auto end = std::chrono::steady_clock::now() + limit;
-      do {
-        for (int i = 0; i < 16; ++i) {
-          cpu_pause();
-          if (op_.attempt(c_)) return true;
-        }
-      } while (std::chrono::steady_clock::now() < end);
-      return false;
-    }
-    /// Count this as asleep. True if there is no need to any more.
-    bool announce() noexcept {
-      op_.waiting(c_).fetch_add(1);
-      if (!op_.attempt(c_)) return false;
-      (void)take_one(op_.waiting(c_)); // or its byte is on the way, and wakes somebody for nothing
-      return true;
-    }
-    /// As long as the reactor is awake it calls look(). Only before it sleeps comes before_sleep().
-    void wait() {
-      stage_ = Stage::Polling;
-      {
-        const std::scoped_lock lock(c_.local_->mutex);
-        this->id = ++c_.local_->next_id;
-        c_.local_->sleepers.push_back(this);
-      }
-      this->reactor->add_poller(this);
-    }
-    bool look() override {
-      if (!op_.attempt(c_)) return false;
-      go_on_soon();
-      return true;
-    }
-    void before_sleep() override {
-      fd_ = op_.fifo(c_).borrow();
-      if (announce()) { // after it is in the list: stop() either finds it there or is seen
-        go_on_soon();
-        return;
-      }
-      const bool watched = fd_ >= 0 && this->reactor->register_event(fd_, EventType::Read, [this](int) {
-        while (detail::WakeFifo::take(fd_))
-          if (op_.attempt(c_) || announce()) return wake();
-      });
-      stage_ = Stage::Asleep;
-      if (!watched) look_after_ms_ = 1; // no more fds
-      start_timer();
-    }
-    void go_on_soon() {
-      leave();
-      stage_ = Stage::Posted;
-      this->reactor->post([this, r = this->reactor] {
-        if (r->was_cancelled(this)) return;
-        stage_ = Stage::Awake;
-        handle_.resume(); // last
-      });
-    }
-    void start_timer() {
-      const auto t = this->reactor->register_timer(look_after_ms_, [this](int) {
-        timer_ = -1;
-        look_and_wake();
-      });
-      timer_ = t ? *t : -1;
-    }
-    void look_and_wake() override {
-      if (op_.attempt(c_)) {
-        if (stage_ == Stage::Asleep) (void)take_one(op_.waiting(c_));
-        else this->reactor->remove_poller(this);
-        return wake();
-      }
-      if (stage_ == Stage::Asleep && timer_ < 0) start_timer();
-    }
-    void wake() {
-      get_up();
-      handle_.resume(); // last: it may destroy this
-    }
-    void get_up() {
-      stage_ = Stage::Awake;
-      if (fd_ >= 0) (void)this->reactor->unregister_event(fd_, EventType::Read);
-      if (timer_ >= 0) (void)this->reactor->unregister_timer(timer_);
-      leave();
-    }
-    void leave() {
-      if (fd_ >= 0) op_.fifo(c_).give_back(std::exchange(fd_, -1));
-      const std::scoped_lock lock(c_.local_->mutex);
-      std::erase(c_.local_->sleepers, static_cast<Sleeper *>(this));
-    }
-    /// For a thread without a reactor.
-    void block() {
-      const int fd = op_.fifo(c_).borrow();
-      while (!op_.attempt(c_) && !announce()) {
-        pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
-        if (::poll(&p, 1, kLookAnywayMs) <= 0 || !detail::WakeFifo::take(fd)) (void)take_one(op_.waiting(c_));
-      }
-      if (fd >= 0) op_.fifo(c_).give_back(fd);
-    }
-
-    SHMChannel &c_;
-    Op op_;
-    std::coroutine_handle<> handle_;
-    int fd_ = -1;
-    int timer_ = -1;
-    int look_after_ms_ = kLookAnywayMs;
-    enum class Stage : uint8_t { Awake, Posted, Polling, Asleep } stage_ = Stage::Awake;
-  };
-
   SHMSegment seg_;
   SHMHeader *header_;
   Slot *ring_;
   uint64_t mask_;
-  std::atomic<bool> stopped_{false};
-  std::atomic<std::chrono::nanoseconds> spin_{std::chrono::nanoseconds(0)};
-  detail::WakeFifo receivers_;
+  uint64_t me_ = 0; ///< In the list of users.
+  alignas(kCacheLineSize) std::atomic<uint32_t> idle_looks_{0}; ///< See stuck().
+  std::atomic<std::chrono::steady_clock::rep> look_next_{0};
+  alignas(kCacheLineSize) detail::WakeFifo receivers_;
   detail::WakeFifo senders_;
-  std::shared_ptr<Local> local_ = std::make_shared<Local>();
 };
 
 } // namespace qbuem::shm

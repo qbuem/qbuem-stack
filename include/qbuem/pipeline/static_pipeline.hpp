@@ -121,8 +121,13 @@ private:
     try {
       for (;;) {
         auto item = co_await st->source.next();
-        if (!item || *item == nullptr) break;
-        if (!co_await st->out->send(ContextualItem<T>{**item, {}})) break;
+        if (!item) break;
+        if constexpr (std::is_convertible_v<decltype(*std::move(item)), T>) {
+          if (!co_await st->out->send(ContextualItem<T>{*std::move(item), {}})) break;
+        } else {
+          if (*item == nullptr) break;
+          if (!co_await st->out->send(ContextualItem<T>{**item, {}})) break;
+        }
       }
     } catch (...) { // the end of the source, but not like any other
       if (st->on_error) st->on_error(error_of(std::current_exception()), {});
@@ -301,9 +306,10 @@ public:
   /**
    * @brief Begin with a source instead of push().
    *
-   * It has `Result<void> init()`, `Step<std::optional<const T *>> next()`, which gives nothing at
-   * the end, and optionally `void close()`, after which next() must come back. The item is
-   * copied before next() is called again. If next() throws, that is the end as well, and
+   * It has `Result<void> init()`, `next()`, which gives `std::optional<T>` or
+   * `std::optional<const T *>`, as a `Step`, a `Task` or anything else to `co_await`, and nothing at
+   * the end; and optionally `void close()`, after which next() must come back. What a pointer
+   * points to is copied before next() is called again. If next() throws, that is the end as well, and
    * @p on_error is told.
    */
   template <typename Source>

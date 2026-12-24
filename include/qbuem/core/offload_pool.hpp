@@ -27,6 +27,7 @@
 
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/thread.hpp>
 
@@ -164,8 +165,10 @@ private:
       }
     };
 
+    using Memory = std::conditional_t<alignof(State) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__, detail::RecyclingAllocator<std::byte>, std::allocator<std::byte>>;
+
   public:
-    Awaiter(OffloadPool &pool, F fn) : pool_(&pool), state_(std::make_shared<State>(std::move(fn))) {}
+    Awaiter(OffloadPool &pool, F fn) : pool_(&pool), state_(std::allocate_shared<State>(Memory{}, std::move(fn))) {}
     Awaiter(const Awaiter &) = delete;
     Awaiter &operator=(const Awaiter &) = delete;
     Awaiter(Awaiter &&) noexcept = default; // before it is awaited

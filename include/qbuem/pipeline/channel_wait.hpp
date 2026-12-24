@@ -55,41 +55,66 @@ private:
   int rounds_ = 0;
 };
 
-struct ChannelWaiter {
+struct ChannelWaiter : Reactor::Soon {
   std::coroutine_handle<> handle;
   Reactor *reactor = nullptr;
   ChannelWaiter *next = nullptr;
   void (*on_wake)(ChannelWaiter *) = nullptr;
+
+  ChannelWaiter() noexcept {
+    run_ = [](Soon *s) {
+      auto *w = static_cast<ChannelWaiter *>(s);
+      w->on_wake(w);
+    };
+  }
 };
 
-/// First come, first served.
+/**
+ * First come, first served.
+ *
+ * Mostly nobody waits, or one. That one is in `first_`, without a lock. A list has the others, and
+ * those without a reactor.
+ */
 class WaitList {
 public:
   /// Put it in the list, unless `is_over()` then. After that nothing may touch it on behalf of
   /// this call: without a reactor another thread may already have resumed and destroyed it.
   template <typename IsOver>
   bool add_unless(ChannelWaiter *w, IsOver is_over) noexcept {
+    // With a reactor it is resumed by this thread, so not before this is over.
+    if (w->reactor != nullptr && more_.load(std::memory_order_seq_cst) == 0) {
+      ChannelWaiter *nobody = nullptr;
+      if (first_.compare_exchange_strong(nobody, w, std::memory_order_seq_cst)) {
+        if (!is_over()) return true;
+        ChannelWaiter *me = w;
+        return !first_.compare_exchange_strong(me, nullptr, std::memory_order_seq_cst); // if not, it is being woken
+      }
+    }
     const std::lock_guard lock(mu_);
-    count_.fetch_add(1, std::memory_order_seq_cst);
+    more_.fetch_add(1, std::memory_order_seq_cst);
     if (is_over()) {
-      count_.fetch_sub(1, std::memory_order_relaxed);
+      more_.fetch_sub(1, std::memory_order_relaxed);
       return false;
     }
     w->next = nullptr;
-    (last_ != nullptr ? last_->next : first_) = w;
-    last_ = w;
+    (list_last_ != nullptr ? list_last_->next : list_) = w;
+    list_last_ = w;
     return true;
   }
 
   /// False if somebody has taken it out and will wake it.
   bool remove(ChannelWaiter *w) noexcept {
+    ChannelWaiter *me = w;
+    if (first_.compare_exchange_strong(me, nullptr, std::memory_order_seq_cst)) return true;
+    // Whoever is waking it may still have to read which reactor it belongs to.
+    for (Backoff wait; me == taking(); me = first_.load(std::memory_order_acquire)) wait();
     const std::lock_guard lock(mu_);
     ChannelWaiter *before = nullptr;
-    for (ChannelWaiter *p = first_; p != nullptr; before = p, p = p->next) {
+    for (ChannelWaiter *p = list_; p != nullptr; before = p, p = p->next) {
       if (p != w) continue;
-      (before != nullptr ? before->next : first_) = p->next;
-      if (last_ == p) last_ = before;
-      count_.fetch_sub(1, std::memory_order_relaxed);
+      (before != nullptr ? before->next : list_) = p->next;
+      if (list_last_ == p) list_last_ = before;
+      more_.fetch_sub(1, std::memory_order_relaxed);
       return true;
     }
     return false;
@@ -97,23 +122,41 @@ public:
 
   /// To be called after a sequentially consistent change of the channel.
   void wake_one() {
-    if (count_.load(std::memory_order_seq_cst) != 0) [[unlikely]] wake_first();
+    if (somebody_waits()) wake_first();
   }
-
-  // Under the lock, because the waiter may be destroyed as soon as nobody has it any more.
-  static void post(ChannelWaiter *w) {
-    w->reactor->post([w, r = w->reactor] {
-      if (!r->was_cancelled(w)) w->on_wake(w);
-    });
+  /// The two halves of wake_one(), for what can be done in between. The first one may come between
+  /// the claim of a place and the write to it: who sees the claim does not go to sleep.
+  [[nodiscard]] bool somebody_waits() const noexcept {
+    return first_.load(std::memory_order_seq_cst) != nullptr || more_.load(std::memory_order_seq_cst) != 0;
   }
-
-  void wake_all() {
+  [[gnu::noinline]] void wake_first() {
+    if (wake_single() || more_.load(std::memory_order_seq_cst) == 0) return;
     ChannelWaiter *w = nullptr;
     {
       const std::lock_guard lock(mu_);
-      w = std::exchange(first_, nullptr);
-      last_ = nullptr;
-      count_.store(0, std::memory_order_relaxed);
+      w = list_;
+      if (w == nullptr) return;
+      list_ = w->next;
+      if (list_ == nullptr) list_last_ = nullptr;
+      more_.fetch_sub(1, std::memory_order_relaxed);
+      if (w->reactor != nullptr) return post(w);
+    }
+    w->on_wake(w);
+  }
+
+  /// The same, for `n` items or places.
+  void wake(size_t n) {
+    for (; n != 0 && somebody_waits(); --n) wake_first();
+  }
+
+  void wake_all() {
+    (void)wake_single();
+    ChannelWaiter *w = nullptr;
+    {
+      const std::lock_guard lock(mu_);
+      w = std::exchange(list_, nullptr);
+      list_last_ = nullptr;
+      more_.store(0, std::memory_order_relaxed);
       ChannelWaiter **end = &w; // those without a reactor stay in the list, they are waited for
       while (*end != nullptr) {
         if ((*end)->reactor != nullptr) post(std::exchange(*end, (*end)->next));
@@ -127,36 +170,49 @@ public:
     }
   }
 
+  /// Does another thread change the channel? As far as is known: from the last one that had to wake somebody.
+  [[nodiscard]] bool is_woken_from_afar() const noexcept { return from_afar_.load(std::memory_order_relaxed); }
+
 private:
-  [[gnu::noinline]] void wake_first() {
-    ChannelWaiter *w = nullptr;
-    {
-      const std::lock_guard lock(mu_);
-      w = first_;
-      if (w == nullptr) return;
-      first_ = w->next;
-      if (first_ == nullptr) last_ = nullptr;
-      count_.fetch_sub(1, std::memory_order_relaxed);
-      if (w->reactor != nullptr) return post(w);
-    }
-    w->on_wake(w);
+  /// Instead of a waiter in `first_`: somebody is waking the one that was there.
+  static ChannelWaiter *taking() noexcept {
+    alignas(ChannelWaiter) static constinit std::byte nobody{};
+    return reinterpret_cast<ChannelWaiter *>(&nobody);
+  }
+  /// While `first_` is taking() or the lock is held: the waiter may be destroyed as soon as nobody
+  /// has it any more, see remove().
+  void post(ChannelWaiter *w) {
+    const bool afar = w->reactor != Reactor::current();
+    if (from_afar_.load(std::memory_order_relaxed) != afar) from_afar_.store(afar, std::memory_order_relaxed);
+    if (afar) w->reactor->run_soon_from_any(w);
+    else w->reactor->run_soon(w);
   }
 
-  std::atomic<uint32_t> count_{0};
+  bool wake_single() {
+    ChannelWaiter *w = first_.load(std::memory_order_relaxed);
+    if (w == nullptr || w == taking() || !first_.compare_exchange_strong(w, taking(), std::memory_order_acq_rel)) return false;
+    post(w);
+    first_.store(nullptr, std::memory_order_release);
+    return true;
+  }
+  std::atomic<ChannelWaiter *> first_{nullptr};
+  std::atomic<uint32_t> more_{0}; ///< How many are in the list.
+  std::atomic<bool> from_afar_{false};
   std::mutex mu_;
-  ChannelWaiter *first_ = nullptr;
-  ChannelWaiter *last_ = nullptr;
+  ChannelWaiter *list_ = nullptr;
+  ChannelWaiter *list_last_ = nullptr;
 };
 
 /**
  * The common part of the awaiters. `Derived` has
  *   bool attempt()        try it; true when there is a result
+ *   bool glance()         a cheap look for the same, that may miss something, like the end
  *   bool worth_trying()   sequentially consistent look whether attempt() could succeed now
  *   WaitList &list()
  * and calls cancel() in its destructor.
  */
 template <typename Derived>
-struct ChannelAwaiter : ChannelWaiter {
+struct ChannelAwaiter : ChannelWaiter, private Reactor::Poller {
   bool await_ready() { return self().attempt(); }
 
   bool await_suspend(std::coroutine_handle<> h) {
@@ -164,22 +220,36 @@ struct ChannelAwaiter : ChannelWaiter {
     reactor = Reactor::current();
     on_wake = [](ChannelWaiter *w) {
       auto *me = static_cast<Derived *>(static_cast<ChannelAwaiter *>(w));
-      if (me->attempt() || !me->park()) me->go_on();
+      if (me->attempt()) return me->go_on();
+      me->state_ = State::Waiting;
+      if (!me->park()) me->go_on();
     };
-    is_waiting_ = reactor != nullptr; // else see add_unless()
+    if (reactor != nullptr && self().list().is_woken_from_afar() && reactor->prefers_to_look()) {
+      state_ = State::Looking;
+      reactor->add_poller(this);
+      return true;
+    }
+    if (reactor != nullptr) state_ = State::Waiting; // else see add_unless()
     if (park()) return true;
-    is_waiting_ = false;
+    state_ = State::Idle;
     return false;
   }
 
 protected:
   /// If the coroutine is destroyed while it waits, on the thread of its reactor.
   void cancel() noexcept {
-    if (is_waiting_) [[unlikely]] take_back();
+    if (state_ != State::Idle) [[unlikely]] take_back();
   }
   void go_on() {
-    is_waiting_ = false;
+    state_ = State::Idle;
     this->handle.resume(); // last
+  }
+  /// Stop waiting, on the thread of the reactor. False if it is going on already.
+  bool give_up() noexcept {
+    if (state_ == State::Waiting) return self().list().remove(this);
+    if (state_ != State::Looking) return false;
+    this->reactor->remove_poller(this);
+    return true;
   }
   Derived &self() noexcept { return static_cast<Derived &>(*this); }
 
@@ -194,13 +264,35 @@ protected:
   }
 
 private:
+  // The reactor polls: it looks at the channel, and nobody has to wake it.
+  bool look() final {
+    if (!((++looks_ & 15U) == 0 ? self().worth_trying() : self().glance())) return false;
+    found();
+    return true;
+  }
+  void before_sleep() final { // and be woken by others from now on
+    state_ = State::Waiting;
+    if (!self().list().add_unless(this, [this] { return self().worth_trying(); })) found();
+  }
+  void found() {
+    state_ = State::Found; // but not taken: the coroutine may be destroyed before it goes on
+    this->reactor->run_soon(this);
+  }
+
   [[gnu::noinline]] void take_back() noexcept {
-    if (self().list().remove(this)) return;
+    if (state_ == State::Found) return this->reactor->cancel_soon(this);
+    if (give_up()) return;
     // It has been chosen to be woken: that is on the way, and was meant for whoever is next now.
-    this->reactor->cancel_posted(static_cast<ChannelWaiter *>(this));
+    this->reactor->cancel_soon(this);
     self().list().wake_one();
   }
-  bool is_waiting_ = false;
+  enum class State : uint8_t {
+    Idle,
+    Waiting, ///< In the channel's list, or about to be woken.
+    Looking, ///< Asked by the reactor.
+    Found,   ///< There was something, and it will be tried soon.
+  } state_ = State::Idle;
+  uint8_t looks_ = 0;
 };
 
 /// Awaits `std::optional<T>`: an item, or nothing once the channel is closed and empty.
@@ -222,6 +314,7 @@ public:
     item_ = channel_->try_recv();
     return item_.has_value() || channel_->is_drained();
   }
+  [[nodiscard]] bool glance() const noexcept { return channel_->next_is_there(); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_receive(); }
   WaitList &list() noexcept { return channel_->receivers(); }
 
@@ -269,6 +362,7 @@ public:
     item_ = channel_->try_recv();
     return item_.has_value() || expired_ || channel_->is_drained();
   }
+  [[nodiscard]] bool glance() const noexcept { return channel_->next_is_there(); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_receive(); }
   WaitList &list() noexcept { return channel_->receivers(); }
 
@@ -278,7 +372,7 @@ private:
   void expire() {
     timer_ = kNoTimer;
     expired_ = true;
-    if (channel_->receivers().remove(this)) this->go_on(); // else it is being woken anyway
+    if (this->give_up()) this->go_on(); // else it is being woken anyway
   }
 
   Channel *channel_;
@@ -296,6 +390,7 @@ class WorkerCount {
     ~Idle() { this->cancel(); }
     void await_resume() const noexcept {}
     [[nodiscard]] bool attempt() const noexcept { return count->size() == 0; }
+    [[nodiscard]] bool glance() const noexcept { return attempt(); }
     [[nodiscard]] bool worth_trying() const noexcept { return count->size() == 0; }
     [[nodiscard]] WaitList &list() const noexcept { return count->waiting_; }
   };
@@ -312,6 +407,8 @@ public:
   /// `co_await` it.
   Idle idle() noexcept { return Idle(*this); }
   [[nodiscard]] size_t size() const noexcept { return n_.load(std::memory_order_seq_cst); }
+  /// Without an order between this and anything else, for a look at every item.
+  [[nodiscard]] size_t size_approx() const noexcept { return n_.load(std::memory_order_relaxed); }
 
 private:
   std::atomic<size_t> n_{0};
@@ -344,6 +441,7 @@ public:
   /// Send without waiting.
   bool attempt_once() { return sent_ = channel_->push(item_); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_send(); }
+  [[nodiscard]] bool glance() const noexcept { return channel_->next_is_free(); }
   WaitList &list() noexcept { return channel_->senders(); }
 
 private:

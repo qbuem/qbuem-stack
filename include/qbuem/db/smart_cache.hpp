@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -81,7 +82,7 @@ public:
     const uint64_t tag = tag_of(key);
     Record r{};
     r.expires = ttl_ns == 0 ? 0 : now_ns() + ttl_ns;
-    r.key_size = static_cast<uint32_t>(key.size());
+    r.key_size = key.size();
     std::ranges::copy(key, r.key.begin());
     std::memcpy(&r.value, &value, sizeof(V));
 
@@ -120,9 +121,10 @@ public:
       const Set &set = set_of(tag);
       for (size_t w = 0; w < kWays && !value; ++w) {
         if (set.tags[w].load(std::memory_order_acquire) != tag) continue;
-        Record r;
-        set.slots[w].read(r);
-        if (r.is(key) && (r.expires == 0 || now_ns() < r.expires)) std::memcpy(static_cast<void *>(&value.emplace()), &r.value, sizeof(V));
+        std::array<std::byte, sizeof(V)> bytes;
+        uint64_t expires = 0;
+        if (set.slots[w].find(key, expires, &bytes) && (expires == 0 || is_before(expires)))
+          std::memcpy(static_cast<void *>(&value.emplace()), bytes.data(), sizeof(V));
       }
     }
     count(value ? &Counters::hits : &Counters::misses);
@@ -181,12 +183,9 @@ private:
   struct Record {
     uint64_t expires;
     uint64_t written;
-    uint32_t key_size;
-    std::array<char, KeyLen> key;
-    alignas(V) std::array<std::byte, sizeof(V)> value;
-    [[nodiscard]] bool is(std::string_view k) const noexcept {
-      return key_size == k.size() && std::memcmp(key.data(), k.data(), k.size()) == 0;
-    }
+    uint64_t key_size;
+    std::array<char, (KeyLen + 7) / 8 * 8> key; ///< Zeros behind it.
+    alignas(V) alignas(uint64_t) std::array<std::byte, sizeof(V)> value;
   };
   static_assert(std::is_trivially_copyable_v<Record>);
 
@@ -206,18 +205,40 @@ private:
       for (size_t i = 0; i < kWords; ++i) words_[i].store(w[i], std::memory_order_relaxed);
       seq_.store(seq + 2, std::memory_order_release);
     }
-    void read(Record &r) const noexcept {
-      std::array<uint64_t, kWords> w;
+    /// Is it the entry with this key? Reads only as much as is needed for that, and the value if `value` is given.
+    bool find(std::string_view key, uint64_t &expires, std::array<std::byte, sizeof(V)> *value) const noexcept {
+      constexpr size_t kKey = offsetof(Record, key) / 8;
+      constexpr size_t kValue = offsetof(Record, value) / 8;
+      constexpr size_t kValueWords = (sizeof(V) + 7) / 8;
+      static_assert(offsetof(Record, expires) == 0 && offsetof(Record, key_size) == 16 && offsetof(Record, value) % 8 == 0);
+      std::array<uint64_t, kValueWords> v; // NOLINT(cppcoreguidelines-pro-type-member-init)
       for (int tries = 0;; ++tries) {
         const uint64_t seq = seq_.load(std::memory_order_acquire);
         if (seq % 2 == 0) {
-          for (size_t i = 0; i < kWords; ++i) w[i] = words_[i].load(std::memory_order_relaxed);
+          uint64_t differs = words_[2].load(std::memory_order_relaxed) ^ key.size();
+          size_t i = 0;
+          for (; i + 8 <= key.size(); i += 8) {
+            uint64_t k = 0;
+            std::memcpy(&k, key.data() + i, 8);
+            differs |= words_[kKey + i / 8].load(std::memory_order_relaxed) ^ k;
+          }
+          if (i < key.size()) {
+            uint64_t k = 0;
+            std::memcpy(&k, key.data() + i, key.size() - i);
+            differs |= words_[kKey + i / 8].load(std::memory_order_relaxed) ^ k;
+          }
+          expires = words_[0].load(std::memory_order_relaxed);
+          if (value != nullptr)
+            for (size_t w = 0; w < kValueWords; ++w) v[w] = words_[kValue + w].load(std::memory_order_relaxed);
           std::atomic_thread_fence(std::memory_order_acquire); // the words before seq
-          if (seq_.load(std::memory_order_relaxed) == seq) break;
+          if (seq_.load(std::memory_order_relaxed) == seq) {
+            if (differs != 0) return false;
+            if (value != nullptr) std::memcpy(value->data(), v.data(), sizeof(V));
+            return true;
+          }
         }
         pause(tries);
       }
-      std::memcpy(static_cast<void *>(&r), w.data(), sizeof(r));
     }
     /// One of the numbers. May belong to another record already, unless the set is locked.
     template <uint64_t Record::*Field>
@@ -257,6 +278,23 @@ private:
   static uint64_t now_ns() noexcept {
     return static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count());
   }
+  /// Exact. But the clock of the last tick, which takes a fraction of the time to read, is enough for
+  /// what lasts much longer than such a clock can be behind.
+  static bool is_before(uint64_t expires) noexcept {
+#if defined(__linux__) || defined(__APPLE__)
+#ifdef __linux__
+    constexpr clockid_t kRough = CLOCK_MONOTONIC_COARSE;
+#else
+    constexpr clockid_t kRough = CLOCK_MONOTONIC_RAW_APPROX;
+#endif
+    constexpr uint64_t kBehind = 100'000'000;
+    struct ::timespec t{};
+    if (::clock_gettime(kRough, &t) == 0 &&
+        static_cast<uint64_t>(t.tv_sec) * 1'000'000'000 + static_cast<uint64_t>(t.tv_nsec) + kBehind < expires)
+      return true;
+#endif
+    return now_ns() < expires;
+  }
   static bool is_over(const Slot &s, uint64_t now) noexcept {
     const uint64_t e = s.template field<&Record::expires>();
     return e != 0 && e <= now;
@@ -268,9 +306,8 @@ private:
   static size_t find(const Set &set, uint64_t tag, std::string_view key) noexcept { // with the lock
     for (size_t w = 0; w < kWays; ++w) {
       if (set.tags[w].load(std::memory_order_relaxed) != tag) continue;
-      Record r;
-      set.slots[w].read(r);
-      if (r.is(key)) return w;
+      uint64_t expires = 0;
+      if (set.slots[w].find(key, expires, nullptr)) return w;
     }
     return kWays;
   }

@@ -303,7 +303,46 @@ public:
     Poller *next_ = nullptr;
     Poller *before_ = nullptr;
   };
+  /**
+   * @brief Something that is to run on this very thread as soon as what runs now has returned.
+   *
+   * Like `post()`, but only for the thread of the reactor, and it costs next to nothing: the object
+   * is put into a list as it is. For awaiters that are resumed by the thread they wait on.
+   */
+  class Soon {
+  public:
+    Soon() = default;
+    Soon(const Soon &) = delete;
+    Soon &operator=(const Soon &) = delete;
+
+  protected:
+    ~Soon() = default;
+    void (*run_)(Soon *) = nullptr; ///< It is out of the list when this is called, and may be destroyed by it.
+
+  private:
+    friend class Reactor;
+    friend class ReactorBase;
+    Soon *next_ = nullptr;
+    Soon *before_ = nullptr;
+  };
+  virtual void run_soon(Soon *s) {
+    post([this, s] {
+      if (!was_cancelled(s)) s->run_(s);
+    });
+  }
+  /// The same from any thread. The object must stay until this returns, though it may have run by then.
+  virtual void run_soon_from_any(Soon *s) {
+    post([this, s] {
+      if (!was_cancelled(s)) s->run_(s);
+    });
+  }
+  /// On the thread of the reactor, after one of the two has returned and before it has run.
+  virtual void cancel_soon(Soon *s) noexcept { cancel_posted(s); }
+
   virtual void add_poller(Poller *p) noexcept = 0;
+  /// Is it better to look for something that another thread will do than to be told? If the reactor
+  /// polls anyway, and does not have to look at much already.
+  [[nodiscard]] virtual bool prefers_to_look() const noexcept { return false; }
   /// Only while it is still being asked.
   virtual void remove_poller(Poller *p) noexcept = 0;
 

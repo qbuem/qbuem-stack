@@ -16,29 +16,32 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
   req.clear();
   size_t at = data.starts_with("\r\n") ? 2 : 0; // §2.2: an empty line before the request
 
-  // Sets `line` to the next line without its CRLF.
-  std::string_view line;
-  const auto next_line = [&]() -> int {
-    const size_t end = data.find('\n', at);
-    if (end == std::string_view::npos) return -1;
-    if (end == at || data[end - 1] != '\r') return 400; // a bare LF does not end a line
-    line = data.substr(at, end - 1 - at);
-    at = end + 1;
-    return 0;
-  };
+  const char *const end = data.data() + data.size();
+  const char *p = data.data() + at; // every byte is looked at once
+  const char *line = p;
+  // What is wrong with a line counts when all of it is there.
+  const auto wrong = [&](int status) { return std::find(line, end, '\n') == end ? -1 : status; };
+  // At the end of a line? Else it is wrong, or more has to come: a bare LF or CR does not end one.
+  const auto at_crlf = [&] { return end - p >= 2 && p[0] == '\r' && p[1] == '\n'; };
+  const auto text = [](const char *from, const char *to) { return std::string_view(from, static_cast<size_t>(to - from)); };
 
-  if (const int r = next_line(); r != 0) return r;
-  const size_t sp1 = line.find(' ');
-  const size_t sp2 = line.rfind(' ');
-  if (sp1 == std::string_view::npos || sp1 == sp2) return 400;
-  const std::string_view method = line.substr(0, sp1);
-  std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
-  const std::string_view version = line.substr(sp2 + 1);
-  if (!all(method, kToken) || method.empty() || !all(target, kTarget) || target.empty()) return 400;
+  p = skip<kToken>(p, end);
+  const std::string_view method = text(line, p);
+  if (method.empty() || p == end || *p != ' ') return wrong(400);
+  const char *const target_at = ++p;
+  p = skip<kTarget>(p, end);
+  std::string_view target = text(target_at, p);
+  if (target.empty() || p == end || *p != ' ') return wrong(400);
+  const char *const version_at = ++p;
+  p = skip<kText>(p, end);
+  const std::string_view version = text(version_at, p);
+  if (!at_crlf()) return wrong(400);
   if (version != "HTTP/1.1") {
-    if (version.size() != 8 || !version.starts_with("HTTP/")) return 400;
+    const auto is_digit = [&](size_t i) { return version[i] >= '0' && version[i] <= '9'; };
+    if (version.size() != 8 || !version.starts_with("HTTP/") || !is_digit(5) || version[6] != '.' || !is_digit(7)) return 400;
     if (version != "HTTP/1.0") return 505;
   }
+  p += 2;
   http_1_0_ = version == "HTTP/1.0";
   if (target.front() != '/') { // §3.2.2: a server must take the absolute form too
     const size_t scheme = target.find("://");
@@ -56,14 +59,21 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
   bool has_host = false;
   chunked_ = false;
   for (;;) {
-    if (const int r = next_line(); r != 0) return r;
-    if (line.empty()) break;
-    const size_t colon = line.find(':');
-    if (colon == std::string_view::npos) return 400;
-    const std::string_view name = line.substr(0, colon);
-    const std::string_view value = trim_ows(line.substr(colon + 1));
+    line = p;
+    if (at_crlf()) break;
+    p = skip<kToken>(p, end);
+    const std::string_view name = text(line, p);
     // §5.1: no space in or after a name. That includes folded lines.
-    if (name.empty() || !all(name, kToken) || !all(value, kText)) return 400;
+    if (name.empty() || p == end || *p != ':') return wrong(400);
+    ++p;
+    while (p != end && (*p == ' ' || *p == '\t')) ++p;
+    const char *const value_at = p;
+    p = skip<kText>(p, end);
+    if (!at_crlf()) return wrong(400);
+    const char *value_end = p;
+    while (value_end != value_at && (value_end[-1] == ' ' || value_end[-1] == '\t')) --value_end;
+    const std::string_view value = text(value_at, value_end);
+    p += 2;
     switch (name.size()) {
     case 4:
       if (!ascii_iequals(name, "Host")) break;
@@ -86,6 +96,7 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
     }
     if (!req.add_header(name, value)) return 431;
   }
+  at = static_cast<size_t>(p + 2 - data.data());
   if (at > MAX_HEADER_SIZE) return 431;
   if (chunked_ && (has_length || http_1_0_)) return 400;
 

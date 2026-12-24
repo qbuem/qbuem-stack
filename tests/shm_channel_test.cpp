@@ -291,7 +291,7 @@ TEST_P(SHMWaiting, AWakeUpThatIsStolen) {
   const Name name;
   auto c = made(name, 4);
   auto peer = opened(name);
-  const int thief = ::open(shm::detail::fifo_path(std::string(name), 'r').c_str(), O_RDWR | O_NONBLOCK);
+  const int thief = ::open(shm::detail::fifo_path(std::string(name), "r").c_str(), O_RDWR | O_NONBLOCK);
   ASSERT_GE(thief, 0);
   std::atomic<bool> stop{false};
   std::thread stealing([&] {
@@ -560,6 +560,161 @@ TEST(SHMProcesses, ASleeperThatIsKilledTakesNothingWithIt) {
     mine->stop();
     EXPECT_TRUE(eventually([&] { return done == 1; }));
   }
+}
+
+TEST(SHMProcesses, KilledWhileItSendsOrReads) {
+  const Name name;
+  auto c = made(name, 4);
+  uint64_t sent = 0;
+  for (int round = 0; round < 12; ++round) {
+    const bool sending = round % 2 == 0;
+    ASSERT_TRUE(c->try_send(Msg::make(0, ++sent)));
+    int ready[2];
+    ASSERT_EQ(::pipe(ready), 0);
+    const pid_t p = in_child([&] {
+      auto mine = Channel::open(name);
+      if (!mine) ::_exit(3);
+      const auto stay = [&] {
+        (void)!::write(ready[1], "x", 1);
+        for (;;) ::pause();
+      };
+      if (sending) (void)(*mine)->try_send_with([&](Msg &) { stay(); });
+      auto v = (*mine)->try_recv();
+      stay();
+    });
+    char x = 0;
+    ASSERT_EQ(::read(ready[0], &x, 1), 1);
+    ::close(ready[0]);
+    ::close(ready[1]);
+    ASSERT_TRUE(c->try_send(Msg::make(0, ++sent)));
+    if (sending) {
+      EXPECT_EQ((*c->try_recv())->n, sent - 1);
+      for (int i = 0; i < 30; ++i) { // it still runs, so everybody waits for it
+        EXPECT_FALSE(c->try_recv());
+        std::this_thread::sleep_for(1ms);
+      }
+    } else {
+      EXPECT_EQ((*c->try_recv())->n, sent); // the one before has been received, by the other
+    }
+    ::kill(p, SIGKILL);
+    siginfo_t info{};
+    ASSERT_EQ(::waitid(P_PID, static_cast<id_t>(p), &info, WEXITED | WNOWAIT), 0); // ended, but still a zombie
+    if (sending) {
+      std::optional<SHMView<Msg>> v;
+      EXPECT_TRUE(eventually([&] { return (v = c->try_recv()).has_value(); }));
+      ASSERT_TRUE(v);
+      EXPECT_EQ((*v)->n, sent);
+    }
+    // All slots can be used again.
+    for (int i = 0; i < 4; ++i) EXPECT_TRUE(eventually([&] { return c->try_send(Msg::make(0, ++sent)) || (--sent, false); })) << i;
+    for (int i = 0; i < 4; ++i) EXPECT_TRUE(c->try_recv()) << i;
+    EXPECT_EQ(exit_code(p), 1000 + SIGKILL);
+  }
+}
+
+TEST(SHMProcesses, ASleeperGoesOnWhenTheSenderIsKilled) {
+  const Name name;
+  auto c = made(name, 4);
+  int ready[2];
+  ASSERT_EQ(::pipe(ready), 0);
+  const pid_t p = in_child([&] {
+    auto mine = Channel::open(name);
+    if (!mine) ::_exit(3);
+    (void)(*mine)->try_send_with([&](Msg &) {
+      (void)!::write(ready[1], "x", 1);
+      for (;;) ::pause();
+    });
+  });
+  char x = 0;
+  ASSERT_EQ(::read(ready[0], &x, 1), 1);
+  ::close(ready[0]);
+  ::close(ready[1]);
+  std::atomic<uint64_t> sum{0};
+  std::atomic<int> bad{0};
+  std::atomic<int> done{0};
+  {
+    Loop loop;
+    loop.d.spawn(receive_all(*c, sum, bad, done));
+    ASSERT_TRUE(c->try_send(Msg::make(0, 7)));
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(sum, 0U);
+    ::kill(p, SIGKILL);
+    EXPECT_EQ(exit_code(p), 1000 + SIGKILL);
+    EXPECT_TRUE(eventually([&] { return sum == 7; }));
+    c->close();
+    EXPECT_TRUE(eventually([&] { return done == 1; }));
+  }
+}
+
+TEST(SHMProcesses, KilledAtAnyMoment) {
+  const Name name;
+  auto c = made(name, 8);
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> got{0};
+  std::atomic<int> wrong{0};
+  std::jthread reader([&] {
+    while (!stop)
+      if (auto v = c->try_recv()) {
+        if (!(*v)->good()) ++wrong;
+        ++got;
+      }
+  });
+  for (int round = 0; round < 40; ++round) {
+    std::vector<pid_t> children;
+    for (uint64_t k = 0; k < 2; ++k)
+      children.push_back(in_child([&] {
+        auto mine = Channel::open(name);
+        if (!mine) ::_exit(3);
+        for (uint64_t i = 0;; ++i) {
+          (void)(*mine)->try_send(Msg::make(k, i));
+          if (k == 1) (void)(*mine)->try_recv();
+        }
+      }));
+    std::this_thread::sleep_for(std::chrono::microseconds(3000 + round * 137));
+    for (const pid_t p : children) ::kill(p, SIGKILL);
+    for (const pid_t p : children) EXPECT_EQ(exit_code(p), 1000 + SIGKILL);
+    const uint64_t before = got;
+    for (int i = 0; i < 20; ++i) EXPECT_TRUE(eventually([&] { return c->try_send(Msg::make(9, 9)); }));
+    EXPECT_TRUE(eventually([&] { return got >= before + 12; })) << round; // all but what may still be in the ring
+  }
+  stop = true;
+  reader.join();
+  EXPECT_EQ(wrong, 0);
+}
+
+TEST(SHMProcesses, PlacesOfThoseThatEndedAreUsedAgain) {
+  const Name name;
+  auto c = made(name, 8);
+  std::vector<Channel::Ptr> all;
+  for (size_t i = 1; i < kSHMMaxUsers; ++i) all.push_back(opened(name));
+  EXPECT_EQ(Channel::open(name).error(), std::errc::no_buffer_space);
+  all.pop_back();
+  EXPECT_EQ(exit_code(in_child([&] {
+              auto mine = Channel::open(name);
+              ::_exit(mine ? 7 : 3); // does not leave the list
+            })),
+            7);
+  EXPECT_TRUE(Channel::open(name));
+}
+
+TEST(SHMChannel, Batches) {
+  const Name name;
+  auto c = made(name, 8);
+  std::vector<Msg> in;
+  for (uint64_t i = 0; i < 20; ++i) in.push_back(Msg::make(1, i));
+  std::vector<Msg> out(20);
+  EXPECT_EQ(c->try_recv_batch(out), 0U);
+  uint64_t next = 0;
+  for (size_t sent = 0; sent < in.size();) {
+    sent += c->send_batch(std::span<const Msg>(in).subspan(sent));
+    const size_t n = c->try_recv_batch(std::span<Msg>(out).first(5));
+    EXPECT_EQ(n, std::min<size_t>(5, sent - next));
+    for (size_t i = 0; i < n; ++i) EXPECT_EQ(out[i].n, next++);
+  }
+  const size_t rest = c->try_recv_batch(out);
+  EXPECT_EQ(next + rest, 20U);
+  c->close();
+  EXPECT_EQ(c->send_batch(in), 0U);
 }
 
 // ── Memory that others have written to ───────────────────────────────────────

@@ -97,6 +97,7 @@ private:
   std::error_code arm(const Request &r, uint8_t &changed) override;
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
   int wait(int64_t timeout_ns) override;
+  [[nodiscard]] bool expects_events() const noexcept override { return true; } // also what was started without an fd
   int run_finished() override;
   void wake() noexcept override;
 

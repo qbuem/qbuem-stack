@@ -10,6 +10,7 @@
  * the kernel what to watch and waits for it.
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/timer_wheel.hpp>
 
@@ -48,8 +49,14 @@ public:
   Result<void> unregister_signal(int sig) final;
   Result<int> poll(int timeout_ms) final;
   void post(PostCallback fn) final;
+  void run_soon(Soon *s) noexcept final;
+  void run_soon_from_any(Soon *s) noexcept final;
+  void cancel_soon(Soon *s) noexcept final;
   void stop() final;
   void add_poller(Poller *p) noexcept final;
+  [[nodiscard]] bool prefers_to_look() const noexcept final {
+    return busy_poll_ns_.load(std::memory_order_relaxed) > 0 && poller_count_ < 16 && soon_ == nullptr;
+  }
   void remove_poller(Poller *p) noexcept final;
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept final { busy_poll_ns_.store(limit.count(), std::memory_order_relaxed); }
   [[nodiscard]] bool is_running() const final;
@@ -109,6 +116,9 @@ protected:
   virtual int run_finished() { return 0; }
   bool has_finished_ = false;
 
+  /// Can `wait()` find anything? If not, a reactor that polls rarely asks.
+  [[nodiscard]] virtual bool expects_events() const noexcept { return callbacks_ != 0; }
+
   /// End a `wait()`, the current or the next. From any thread and from signal handlers.
   virtual void wake() noexcept = 0;
 
@@ -156,6 +166,9 @@ private:
   int dispatch_events();
   int deliver(const Event &e, size_t i);
   int run_posted();
+  int run_soon_list();
+  void take_inbox() noexcept;
+  void set_callback(Watch &w, size_t i, EventCallback fn);
   int run_signals();
   int run_timers();
   [[nodiscard]] uint64_t now_ns() const noexcept;
@@ -164,7 +177,7 @@ private:
   int busy_poll(int64_t ns);
   void look_around();
   [[nodiscard]] bool has_work() const noexcept {
-    return has_finished_ || posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
+    return has_finished_ || soon_ != nullptr || inbox_.load(std::memory_order_seq_cst) != nullptr || posted_.load(std::memory_order_seq_cst) || interrupted_.load(std::memory_order_seq_cst);
   }
 
   const bool keeps_interest_;
@@ -185,6 +198,12 @@ private:
   size_t event_next_ = 0;
   std::vector<Event> injected_;
   Poller *pollers_ = nullptr;
+  size_t poller_count_ = 0;
+  uint32_t not_asked_ = 0; // how often the kernel was not asked, because it has nothing to say
+  Soon *soon_ = nullptr;
+  Soon *soon_last_ = nullptr;
+  alignas(kCacheLineSize) std::atomic<Soon *> inbox_{nullptr}; // from other threads, the newest first
+  alignas(kCacheLineSize) size_t callbacks_ = 0;               // how many fds and sides have one
 
   std::mutex post_mutex_;
   std::atomic<uint32_t> waking_{0}; // threads that are in wake()

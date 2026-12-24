@@ -242,6 +242,27 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
 - Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
 - `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- `SHMPublisher` and `SHMSubscriber`: one process tells many, 49 ns from one to the other. `SHMBroadcastSource` and
+  `SHMBroadcastSink` for pipelines.
+- `SHMSender` and `SHMReceiver`: messages of any length between two processes, written and read in place, 49 to 55 ns
+  from one to the other. `SHMBytesSource` and `SHMBytesSink` for pipelines.
+- `SHMChannel` goes on when a process was killed while it sent or read a message. It stopped for ever before. It also has
+  `send_batch()` and `try_recv_batch()`, and `create()` fails if there is not enough shared memory, instead of a signal
+  later. The layout has changed: all processes need this version.
+- From stage to stage: a coroutine that is woken by its own thread no longer goes through `post()`, one that waits alone
+  is in no list, and a reactor with `set_busy_poll()` looks at a channel itself. One item through 4 stages: one thread
+  334 → 167 ns, `chain()` 167 → 83 ns, four threads that poll 2.2 → 0.55 µs, p99 8 → 0.6–2.5 µs. In exchange a stream
+  through threads that poll may be slower, 57–110 ns per item before and 78–108 now.
+- New in `Reactor`, with defaults for own reactors: `run_soon()`, `run_soon_from_any()`, `cancel_soon()`, `prefers_to_look()`.
+- Coroutines use the memory of those that have ended, in each thread: `TaskGroup` 59 → 33 ns per task, `SagaOrchestrator`
+  66 → 38 ns; HTTP/2 and gRPC with coroutines, `TcpStream`, `UnixSocket` and stages that are coroutines allocate nothing
+  for them. Not in builds with a sanitizer. `QBUEM_NO_RECYCLER` turns it off.
+- `SpscChannel`: 14 → 3.1 ns in one thread, 17–24 → 4.0 ns per value between two. New: `SpscQueue`, for threads that never
+  sleep, and `send_batch()` and `try_recv_batch()` that cost little more than for one value, also in `AsyncChannel`.
+- `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
+  `HTTP/` and two digits is answered with 400, no longer with 505.
+- `SmartCache::get()` with a time limit 61 → 44 ns. `TimerWheel::next_expiry_ms()` keeps its answer.
+- `tests/allocation_test.cpp` fixes how often each feature allocates.
 - Compressing a response and serving a file no longer allocate (2 and 1 before); `ScatterGatherAction` allocates 2 times per item, not 3
 - Bitmaps look at eight cells at a time: a box of 16×16 is counted in 23 instead of 57 ns
 - Slower than before: `try_send()` with `try_recv()` on one thread (3.7 → 6.6 ns), channels between two threads

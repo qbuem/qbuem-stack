@@ -71,6 +71,7 @@ public:
     Node &n = nodes_[i];
     n.fn = std::move(fn);
     n.expiry = current_ms_ + delay_ms;
+    first_ = std::min(first_, n.expiry);
     if (delay_ms == 0) link(kDue, i);
     else wake_at_ = std::min(wake_at_, place(i));
     return make_id(i);
@@ -82,6 +83,7 @@ public:
     if (!nodes_.used(i) || make_id(i) != id) return false;
     unlink(i);
     if (heads_[nodes_[i].list] == kNil) wake_known_ = false; // it may have been the first
+    if (nodes_[i].expiry == first_) first_known_ = false;
     const Callback released = std::move(nodes_[i].fn); // destroyed last: it may call back
     nodes_.free(i);
     return true;
@@ -112,21 +114,19 @@ public:
     return fired;
   }
 
-  /** @returns Milliseconds until the first timer expires, or UINT64_MAX without timers. */
+  /**
+   * @returns Milliseconds until the first timer expires, or UINT64_MAX without timers.
+   *
+   * The answer is kept until that timer has fired or was cancelled. Then it is looked for: at once
+   * if a timer expires within 256 ms, else among those that expire at about the same time.
+   */
   [[nodiscard]] uint64_t next_expiry_ms() const noexcept {
     if (heads_[kDue] != kNil || heads_[kFiring] != kNil) return 0;
-    uint64_t best = std::numeric_limits<uint64_t>::max();
-    for (size_t lv = 0; lv + 1 < LEVELS; ++lv) {
-      if (const size_t d = distance(lv); d != 0)
-        best = std::min(best, earliest(lv * SLOTS_PER_LEVEL + ((slot_at(current_ms_, lv) + d) & 255)));
+    if (!first_known_) {
+      first_ = find_first();
+      first_known_ = true;
     }
-    // On the last level a slot may hold timers that expire a full turn or more later.
-    constexpr size_t last = LEVELS - 1;
-    if (distance(last) != 0) {
-      for (size_t slot = 0; slot < SLOTS_PER_LEVEL; ++slot)
-        best = std::min(best, earliest(last * SLOTS_PER_LEVEL + slot));
-    }
-    return best;
+    return first_ == kNever ? kNever : first_ - current_ms_;
   }
 
   /**
@@ -245,13 +245,31 @@ private:
     return best;
   }
 
-  // Milliseconds to the first expiry in a list, UINT64_MAX if it is empty.
+  [[nodiscard]] uint64_t find_first() const noexcept {
+    uint64_t best = kNever;
+    // All in a slot of the first level expire together.
+    if (const size_t d = distance(0); d != 0) best = current_ms_ + d;
+    for (size_t lv = 1; lv + 1 < LEVELS; ++lv) {
+      const size_t d = distance(lv);
+      if (d == 0 || ((current_ms_ >> (8 * lv)) + d) << (8 * lv) >= best) continue; // the slot begins later
+      best = std::min(best, earliest(lv * SLOTS_PER_LEVEL + ((slot_at(current_ms_, lv) + d) & 255)));
+    }
+    // On the last level a slot may hold timers that expire a full turn or more later.
+    constexpr size_t last = LEVELS - 1;
+    if (const size_t d = distance(last); d != 0 && ((current_ms_ >> (8 * last)) + d) << (8 * last) < best) {
+      for (size_t slot = 0; slot < SLOTS_PER_LEVEL; ++slot)
+        best = std::min(best, earliest(last * SLOTS_PER_LEVEL + slot));
+    }
+    return best;
+  }
+
+  // When the first in a list expires, UINT64_MAX if it is empty.
   [[nodiscard]] uint64_t earliest(size_t list) const noexcept {
-    uint64_t best = std::numeric_limits<uint64_t>::max();
+    uint64_t best = kNever;
     if (heads_[list] == kNil) return best;
     uint32_t i = heads_[list];
     do {
-      best = std::min(best, nodes_[i].expiry - current_ms_);
+      best = std::min(best, nodes_[i].expiry);
       i = nodes_[i].next;
     } while (i != heads_[list]);
     return best;
@@ -273,6 +291,7 @@ private:
   }
 
   size_t fire(size_t list) {
+    if (heads_[list] != kNil) first_known_ = false;
     // Set apart first: callbacks may add to this slot or to kDue.
     while (heads_[list] != kNil) {
       const uint32_t i = heads_[list];
@@ -305,6 +324,8 @@ private:
   uint64_t current_ms_ = 0;
   mutable uint64_t wake_at_ = kNever;
   mutable bool wake_known_ = true;
+  mutable uint64_t first_ = kNever; ///< The first expiry; while it is not known, not later than that.
+  mutable bool first_known_ = true;
 };
 
 /** @brief A wheel for `void()` callbacks. */

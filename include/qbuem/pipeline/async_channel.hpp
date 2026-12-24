@@ -45,6 +45,10 @@ template <typename T>
 class MpmcRing {
   static_assert(std::is_nothrow_move_constructible_v<T>, "an exception would leave a hole in the queue");
 
+  struct Nothing {
+    void operator()() const noexcept {}
+  };
+
 public:
   explicit MpmcRing(size_t capacity)
       : mask_(std::bit_ceil(std::max(capacity, size_t{2})) - 1), slots_(std::make_unique<Slot[]>(mask_ + 1)) {
@@ -56,8 +60,12 @@ public:
   MpmcRing(const MpmcRing &) = delete;
   MpmcRing &operator=(const MpmcRing &) = delete;
 
+  // All four call `claimed()` when they have moved their end and before they touch the slots. To look
+  // at something of another CPU only after that would mean to wait until the slot has come from there.
+
   /// `value` is left alone if this fails.
-  bool push(T &value) {
+  template <typename Claimed = Nothing>
+  bool push(T &value, Claimed claimed = {}) {
     uint64_t pos = tail_.load(std::memory_order_relaxed);
     for (;;) {
       if ((pos & kClosed) != 0) [[unlikely]] return false;
@@ -65,6 +73,7 @@ public:
       const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - pos);
       if (ahead == 0) {
         if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+          claimed();
           ::new (static_cast<void *>(slot.storage)) T(std::move(value));
           slot.sequence.store(pos + 1, std::memory_order_release);
           return true;
@@ -77,13 +86,15 @@ public:
     }
   }
 
-  std::optional<T> pop() {
+  template <typename Claimed = Nothing>
+  std::optional<T> pop(Claimed claimed = {}) {
     uint64_t pos = head_.load(std::memory_order_relaxed);
     for (;;) {
       Slot &slot = slots_[pos & mask_];
       const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - (pos + 1));
       if (ahead == 0) {
         if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+          claimed();
           T *item = std::launder(reinterpret_cast<T *>(slot.storage));
           std::optional<T> out(std::move(*item));
           item->~T();
@@ -94,6 +105,52 @@ public:
         return std::nullopt;
       } else {
         pos = head_.load(std::memory_order_relaxed);
+      }
+    }
+  }
+
+  /// Up to `items.size()`, claimed together. @returns How many of the first have been moved.
+  template <typename Claimed = Nothing>
+  size_t push(std::span<T> items, Claimed claimed = {}) {
+    uint64_t pos = tail_.load(std::memory_order_relaxed);
+    for (;;) {
+      if ((pos & kClosed) != 0) [[unlikely]] return 0;
+      const size_t n = ready(pos, 0, items.size());
+      if (n == 0) {
+        const uint64_t now = tail_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (tail_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          ::new (static_cast<void *>(slot.storage)) T(std::move(items[i]));
+          slot.sequence.store(pos + i + 1, std::memory_order_release);
+        }
+        return n;
+      }
+    }
+  }
+  template <typename Claimed = Nothing>
+  size_t pop(std::span<T> out, Claimed claimed = {}) {
+    static_assert(std::is_nothrow_move_assignable_v<T>, "an exception would leave items that nobody gets");
+    uint64_t pos = head_.load(std::memory_order_relaxed);
+    for (;;) {
+      const size_t n = ready(pos, 1, out.size());
+      if (n == 0) {
+        const uint64_t now = head_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (head_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          T *item = std::launder(reinterpret_cast<T *>(slot.storage));
+          out[i] = std::move(*item);
+          item->~T();
+          slot.sequence.store(pos + i + mask_ + 1, std::memory_order_release);
+        }
+        return n;
       }
     }
   }
@@ -116,6 +173,15 @@ public:
     const uint64_t tail = tail_.load(std::memory_order_seq_cst) & ~kClosed;
     return static_cast<int64_t>(tail - head_.load(std::memory_order_seq_cst)) <= static_cast<int64_t>(mask_);
   }
+  /// Look only at one's own end and at the slot: not at what the other side writes all the time.
+  [[nodiscard]] bool next_is_there() const noexcept {
+    const uint64_t pos = head_.load(std::memory_order_relaxed);
+    return slots_[pos & mask_].sequence.load(std::memory_order_acquire) == pos + 1;
+  }
+  [[nodiscard]] bool next_is_free() const noexcept {
+    const uint64_t pos = tail_.load(std::memory_order_relaxed);
+    return slots_[pos & mask_].sequence.load(std::memory_order_acquire) == pos;
+  }
   [[nodiscard]] size_t size() const noexcept {
     const uint64_t head = head_.load(std::memory_order_relaxed);
     const uint64_t tail = tail_.load(std::memory_order_relaxed) & ~kClosed;
@@ -125,6 +191,14 @@ public:
 
 private:
   static constexpr uint64_t kClosed = uint64_t{1} << 63;
+
+  /// How many slots from `pos` on can be written (0) or read (1). They stay so until `pos` is claimed.
+  [[nodiscard]] size_t ready(uint64_t pos, uint64_t what, size_t most) const noexcept {
+    most = std::min<size_t>(most, mask_ + 1);
+    size_t n = 0;
+    while (n < most && slots_[(pos + n) & mask_].sequence.load(std::memory_order_acquire) == pos + n + what) ++n;
+    return n;
+  }
 
   struct Slot {
     std::atomic<uint64_t> sequence{0};
@@ -154,8 +228,9 @@ public:
   bool try_send(T value) { return push(value); }
 
   std::optional<T> try_recv() {
-    std::optional<T> item = ring_.pop();
-    if (item) senders_.wake_one();
+    bool wake = false;
+    std::optional<T> item = ring_.pop([&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake_first();
     return item;
   }
 
@@ -175,20 +250,18 @@ public:
   /// Receive what is there, up to `out.size()` items, or `max_n` if that is less and not 0.
   size_t try_recv_batch(std::span<T> out, size_t max_n = 0) {
     if (max_n == 0 || max_n > out.size()) max_n = out.size();
-    size_t n = 0;
-    for (; n < max_n; ++n) {
-      auto item = try_recv();
-      if (!item) break;
-      out[n] = std::move(*item);
-    }
+    bool wake = false;
+    const size_t n = ring_.pop(out.first(max_n), [&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake(n);
     return n;
   }
 
   /// Send as many as there is room for. The others stay where they are.
   /// @returns How many of the first have been sent.
   size_t send_batch(std::span<T> items) {
-    size_t n = 0;
-    while (n < items.size() && push(items[n])) ++n;
+    bool wake = false;
+    const size_t n = ring_.push(items, [&] { wake = receivers_.somebody_waits(); });
+    if (wake) [[unlikely]] receivers_.wake(n);
     return n;
   }
 
@@ -210,13 +283,16 @@ private:
   friend class detail::SendAwaiter<AsyncChannel>;
 
   bool push(T &value) {
-    if (!ring_.push(value)) return false;
-    receivers_.wake_one();
+    bool wake = false;
+    if (!ring_.push(value, [&] { wake = receivers_.somebody_waits(); })) return false;
+    if (wake) [[unlikely]] receivers_.wake_first();
     return true;
   }
   [[nodiscard]] bool is_drained() const noexcept { return ring_.is_drained(); }
   [[nodiscard]] bool may_receive() const noexcept { return ring_.has_items() || ring_.is_closed(); }
   [[nodiscard]] bool may_send() const noexcept { return ring_.has_room() || ring_.is_closed(); }
+  [[nodiscard]] bool next_is_there() const noexcept { return ring_.next_is_there(); }
+  [[nodiscard]] bool next_is_free() const noexcept { return ring_.next_is_free(); }
   detail::WaitList &receivers() noexcept { return receivers_; }
   detail::WaitList &senders() noexcept { return senders_; }
 

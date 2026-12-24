@@ -25,6 +25,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/db/driver.hpp>
 
@@ -283,14 +284,8 @@ private:
     Lease(const Lease &) = delete;
     Lease &operator=(const Lease &) = delete;
     ~Lease() override { give_back(); }
-    /// Every request takes one: the memory of the last one that this thread gave back is used again.
-    static void *operator new(size_t size) {
-      if (void *p = std::exchange(spare().memory, nullptr)) return p;
-      return ::operator new(size);
-    }
-    static void operator delete(void *p) noexcept {
-      ::operator delete(std::exchange(spare().memory, p));
-    }
+    static void *operator new(size_t n) { return qbuem::detail::recycled_new(n); } // every request takes one
+    static void operator delete(void *p, size_t n) noexcept { qbuem::detail::recycled_delete(p, n); }
 
     [[nodiscard]] ConnectionState state() const noexcept override { return connection_ ? connection_->state() : ConnectionState::Closed; }
     Step<Result<std::unique_ptr<IStatement>>> prepare(std::string_view sql) override {
@@ -312,17 +307,6 @@ private:
     }
 
   private:
-    struct Spare {
-      void *memory = nullptr;
-      Spare() = default;
-      Spare(const Spare &) = delete;
-      Spare &operator=(const Spare &) = delete;
-      ~Spare() { ::operator delete(std::exchange(memory, nullptr)); }
-    };
-    static Spare &spare() noexcept {
-      static thread_local Spare one;
-      return one;
-    }
     template <typename T>
     static Step<Result<T>> gone() {
       return Result<T>(std::unexpected(std::make_error_code(std::errc::not_connected)));

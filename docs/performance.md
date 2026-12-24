@@ -48,7 +48,7 @@ calls of the client. HTTP/1.1, kept connections.
 | the same, the server with `set_busy_poll()` | 123 µs for all 64 | 160 µs | 173 µs | 513,000 |
 | macOS, 64 connections at once | 360 µs for all 64 | 808 µs | 847 µs | 150,000 |
 
-- A handler that is a function allocates no memory per request. One that is a coroutine allocates once, for itself,
+- A handler that is a function allocates no memory per request. One that is a coroutine uses the memory of the one before it,
   and once or twice more if it has to wait.
 - macOS takes long to wake a thread. It is fine for development; serve from Linux.
 - io_uring is **not** faster here for HTTP/1. It is for HTTP/2 with many streams, below. Epoll is the default.
@@ -58,17 +58,17 @@ the time, and of the allocations where it is one of ours (marked with *):
 
 | | same CPU, p50 / p99 | two CPUs, p50 / p99 | two CPUs, busy, p50 / p99 | Allocations |
 | :-- | --: | --: | --: | --: |
-| `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 1 |
-| `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 1 |
+| `UnixSocket` * | 2.1 / 2.1 µs | 23 / 36 µs | 2.0 / 2.2 µs | 0 |
+| `TcpStream` * | 2.8 / 3.0 µs | 25 / 40 µs | 3.1 / 4.5 µs | 0 |
 | `UdpSocket` * | 3.5 / 3.9 µs | 28 / 41 µs | 2.8 / 3.2 µs | 0 |
 | `RudpSocket` * | 3.7 / 4.4 µs | 29 / 46 µs | 3.4 / 3.6 µs | 0 |
 | WebSocket | 3.0 / 3.8 µs | 25 / 33 µs | 8.7 / 57 µs | 0 |
 | HTTP/2, a function | 3.2 / 3.3 µs | 26 / 42 µs | 9.9 / 57 µs | 0 |
-| HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 1 |
-| gRPC, unary | 4.0 / 4.6 µs | 28 / 43 µs | 11–32 / 60 µs | 4 |
-| gRPC, 10 messages from the server | 4.7 / 8.8 µs | | | 4 |
-| gRPC, 10 messages from the client | 4.5 / 11 µs | | | 12 |
-| `FetchClient`, HTTP/1.1 * | 4.8 / 5.3 µs | 31 / 41 µs | 4.5 / 9.4 µs | 4 |
+| HTTP/2, a coroutine | 3.5 / 4.4 µs | 28 / 42 µs | 11 / 59 µs | 0 |
+| gRPC, unary | 4.0 / 4.6 µs | 28 / 43 µs | 11–32 / 60 µs | 2 |
+| gRPC, 10 messages from the server | 4.7 / 8.8 µs | | | 1 |
+| gRPC, 10 messages from the client | 4.5 / 11 µs | | | 10 |
+| `FetchClient`, HTTP/1.1 * | 4.8 / 5.3 µs | 31 / 41 µs | 4.5 / 9.4 µs | 2 |
 | `FetchClient`, 64 KiB to an `app.stream()` handler * | 12 / 16 µs | | | 9 |
 | `SseStream`, 10 events, read with `FetchClient` * | 17 / 23 µs | 42 / 59 µs | 15 / 23 µs | 9 |
 
@@ -89,7 +89,7 @@ Where only the server is busy, the sleeping client is what takes the time in the
 | `zero_copy::send_zerocopy()` | 97 µs | 113 µs | 1 |
 | `UdpSocket`, 32 datagrams there, one at a time | 25 µs | 40 µs | 1 |
 | the same with `send_batch()` and `recv_batch()` | 16 µs | 33 µs | 1 |
-| `UnixSocket`, hand over an open file | 0.7 µs | 0.9 µs | 2 |
+| `UnixSocket`, hand over an open file | 0.7 µs | 0.9 µs | 0 |
 | 64 KB from a socket into another: `zero_copy::splice()` | 5.5 µs | 15 µs | 3 |
 | the same with `read()` and `write()` | 8.4 µs | 22 µs | 2 |
 | 1 KB: `zero_copy::splice()` | 1.0 µs | 1.2 µs | 3 |
@@ -153,8 +153,8 @@ HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 | | Linux | macOS |
 | :-- | --: | --: |
 | `AsyncChannel`: `try_send` and `try_recv`, one thread | 6.7 ns | 7.7 ns |
-| `SpscChannel`: the same | 8.1 ns | 7.9 ns |
-| `SpscChannel`: two threads, per value | 37 ns | 48 ns |
+| `SpscChannel`: the same | 3.1 ns | |
+| `SpscChannel`: two threads, per value | 4.0 ns | |
 | `SHMChannel`: `try_send` and `try_recv`, one thread | 9.6 ns | 10.3 ns |
 | `SHMChannel`: two threads, per value | 11 ns | 3 ns |
 
@@ -173,14 +173,13 @@ One item through a `StaticPipeline` that is empty, Linux:
 | | p50 | p99 | Allocations |
 | :-- | --: | --: | --: |
 | 4 stages, coroutines, one thread | 0.54 µs | 0.71 µs | 4 |
-| 4 stages, plain functions, one thread | 0.33 µs | 0.54 µs | 0 |
-| `chain()` of 4 plain functions in one stage | 0.17 µs | 0.33 µs | 0 |
+| 4 stages, plain functions, one thread | 0.17 µs | 0.21 µs | 0 |
+| `chain()` of 4 plain functions in one stage | 0.08 µs | 0.08 µs | 0 |
+| 4 stages, plain functions, 4 threads with `set_busy_poll()` | 0.5–0.6 µs | 0.6–2.5 µs | 0 |
 | 4 stages, 4 threads on two CPUs | 45 µs | 61 µs | 4 |
 
 - **More threads do not make an item faster**, only more of them per second, and only if the steps have much to do.
 - Waking a thread takes most of the time. `set_busy_poll()` avoids it, at the price of a CPU.
-- `SpscChannel` is **not** faster than `AsyncChannel` when both sides spin without a pause: the two then take the
-  same cache lines from each other.
 
 What stands around a function, in nanoseconds, `bench/bench_stages`, one thread, without waiting:
 
@@ -196,7 +195,8 @@ What stands around a function, in nanoseconds, `bench/bench_stages`, one thread,
 | `BufferedReader::read_line()`, 32 bytes | 11 | 12 | 0 |
 | `ConnectionPool`, acquire and give back | 123 | 67 | 0 |
 
-If something has to wait, a coroutine is allocated, and waking up costs what the first table says.
+If something has to wait, a coroutine is made, usually in memory that one before it had, and waking up costs what the
+first table says.
 
 ## Files
 
@@ -269,8 +269,74 @@ In this order:
 6. `set_busy_poll()` with threads pinned to CPUs of their own (`pin_reactor_to_cpu()`), if there are CPUs to spare.
 7. `ReactorKind::IoUring` for HTTP/2 with many streams.
 
+## Compared with other libraries
+
+The same loops around each of them, on the same day and machine: Linux arm64 in a virtual machine on an Apple M
+processor, GCC 14, `-O3 -march=native`, medians of 5 to 7 runs, versions of December 2026. Nanoseconds. **Bold** is the best.
+"There and back" is a value and its answer between two spinning threads; the clock there has steps of 42 ns.
+
+| Queues of 1024 numbers | one thread | there and back | 1 : 1, per value | 2 : 2, per value |
+| :-- | --: | --: | --: | --: |
+| `SpscQueue` | 3.0 | **125** | 4.4 | |
+| `SpscChannel` | 3.1 | **125** | **4.0** | |
+| rigtorp `SPSCQueue` | 5.6 | **125** | 5.0 | |
+| `atomic_queue`, SPSC | **1.5** | 167 | 13 | |
+| `AsyncChannel` | 13 | **166** | **15** | **58** |
+| rigtorp `MPMCQueue` | 25 | **166** | **15** | **57** |
+| `atomic_queue` | **5.0** | 250 | 68 | 141 |
+| moodycamel `ConcurrentQueue` | 20 | 250 | 56 | 75 |
+
+A coroutine can wait for the two channels; the other libraries' queues have nothing for that.
+
+| Batches of 32, one thread, per value | |
+| :-- | --: |
+| `SpscChannel`, `SpscQueue` | **0.7** |
+| `AsyncChannel` | 2.7 |
+| moodycamel `ConcurrentQueue` | 1.4 |
+
+| Read the header of a request | 28 bytes | 703 bytes, 9 fields |
+| :-- | --: | --: |
+| `HttpParser`, which also checks the framing and fills a `Request` | 29 | **140** |
+| picohttpparser | **17** | 209 |
+
+picohttpparser has vector instructions for x86-64 only, where the second column may look different: not measured.
+
+Between two processes on two CPUs, both polling. "One way" is half of there and back:
+
+| | 8 bytes | 1 KB | 8 KB | |
+| :-- | --: | --: | --: | :-- |
+| `SHMSender`, one way | **49** | **55** | **52** | the message stays where it is |
+| the same | 60 | 102 | 303 | copied into the ring |
+| `SHMPublisher`, one way | **49** | 200 | 1800 | copied into the ring and out of it |
+| `SHMChannel`, one way | 70 | 73 | 74 | the message stays where it is |
+| iceoryx2, `ipc`, one way | 206 | 183 | 199 | likewise, its own benchmark |
+| Aeron IPC, there and back, p50 | 375 | 833 | 2375 | copied, its own `ExclusivePingPong`; 32 bytes instead of 8 |
+| `SHMSender`, there and back, p50 | **125** | 208 | 667 | copied into the ring |
+| `SHMChannel`, there and back, p50 | 167 | **167** | **167** | the message stays where it is |
+
+The payload is not touched, except its first number, or in the rows that say copied. In a stream `SHMChannel` takes 5 to
+20 ns per message and `SHMSender` 10 to 33, depending on how the two processes fall into step. iceoryx2 and Aeron do more: several subscribers
+without loss, history, and Aeron the same over a network. iceoryx2's measurement uses two threads, ours two processes.
+
+Four steps in order that each add one, 256 items under way or a single one:
+
+| | many, per item | one, p50 / p99 |
+| :-- | --: | --: |
+| `chain()` in one stage | **35** | 83 / 84 |
+| 4 stages, 1 thread | 100 | 167 / 209 |
+| 4 stages, 4 threads with `set_busy_poll()` | 78–108 | 540–580 / 625–2500 |
+| 4 stages, 4 threads | 148 | 40,000 / 61,000 |
+| Taskflow `Pipeline`, 1 thread / 4 | **34** / 83 | **42** / 84 |
+| oneTBB `parallel_pipeline`, 1 thread / 4 | 150 / 400–530 | 125 / 167 |
+
+Taskflow and oneTBB fetch the items themselves, and one thread carries an item through all steps, like `chain()`. A
+stage here can also be fed from outside, wait for something and slow down the one before it.
+
+Loggers, timers, WebSocket and HTTP servers have not been compared yet.
+
 ## Tried and not adopted
 
-- **Reusing the memory of coroutines** instead of allocating it: four allocations less per request, the same p50 and
-  p99, 2 % more requests per second, which is within the variation between runs. In return memory errors would stay
-  hidden from AddressSanitizer.
+- **Reusing the memory of coroutines** was here once: for HTTP requests it made no difference that could be measured, and
+  memory errors would have stayed hidden from AddressSanitizer. It is adopted now, because it saves 15 to 45 % where no
+  socket is involved, and because builds with a sanitizer do without it. Each thread keeps up to 128 KiB for that;
+  `QBUEM_NO_RECYCLER` turns it off.

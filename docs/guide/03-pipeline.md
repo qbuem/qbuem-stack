@@ -38,9 +38,13 @@ Task<void> consumer(AsyncChannel<int> &numbers) {
 | `SpscChannel<T>` | 1 : 1 | less work per item |
 | `PriorityChannel<T>` | any : any | three levels |
 | `ArenaChannel<T>` | within one thread | no atomics |
+| `SpscQueue<T>` | 1 : 1 | for threads that never sleep: only `try_…` |
 | `shm::SHMChannel<T>` | between processes | [chapter 6](06-net-io-shm.md#shared-memory) |
+| `shm::SHMPublisher<T>` | 1 : all, between processes | the same chapter |
+| `shm::SHMSender`, `SHMReceiver` | 1 : 1, between processes | messages of any length |
 
-`try_send()` and `try_recv()` never wait and can be called from any thread.
+`try_send()` and `try_recv()` never wait and can be called from any thread. `send_batch()` and `try_recv_batch()` of a
+`std::span` cost little more than a single value.
 
 ## Steps in a row
 
@@ -70,6 +74,17 @@ Task<Result<Order>> traced(Order o, ActionEnv env) {
   co_return o;
 }
 ```
+
+How to divide the steps, by what counts for you (one item, four steps that do almost nothing):
+
+| | One item | Many, each |
+| :-- | --: | --: |
+| one stage, `chain(a, b, c, d)` | 0.08 µs | 35 ns |
+| four stages, one thread | 0.17 µs | 100 ns |
+| four stages, four threads that poll (`set_busy_poll()`) | 0.6 µs | 80 to 110 ns |
+| four stages, four threads that sleep | 40 µs | 150 ns |
+
+So more stages are for steps that take long or wait, and more threads for steps that take longer than a microsecond.
 
 `DynamicPipeline<T>` has steps from `T` to `T` that can be added, replaced (`hot_swap()`), switched off and
 removed while it runs. It is slower: use it if you need that.

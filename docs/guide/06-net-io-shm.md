@@ -87,6 +87,62 @@ of senders and receivers; each value goes to one receiver.
   reactors, or `set_spin()` of the channel, it is below 1 µs, but occupies a CPU on each side.
 - Everybody who may open the segment can write anything into it. Do not use it between programs that do not
   trust each other.
-- If a process is killed while it writes a value, that place is skipped after a while. See the header.
+- A process may be killed at any moment. What it was writing or reading is lost, and the others go on: after some
+  10 ms if they keep asking, after a second if they sleep. This needs processes that can see each other. Between
+  containers with process numbers of their own (no `--pid`), the channel stops at that place.
+- On Linux the memory is reserved by `create()`, which fails if there is not enough. Containers have 64 MiB of it
+  unless you say `--shm-size`.
 
-`shm::SHMBus` finds channels by name.
+If **every** receiver shall get **every** value, there is one publisher and any number of subscribers, up to 64:
+
+```cpp
+void prices(std::span<const Order> orders) {
+  auto out = shm::SHMPublisher<Order>::create("prices", 4096);
+  if (!out) return;
+  for (const Order &o : orders) (*out)->publish(o); // never waits
+}
+
+Task<void> watcher() { // in other processes
+  auto in = shm::SHMSubscriber<Order>::open("prices");
+  if (!in) co_return;
+  while (auto order = co_await (*in)->recv()) use(order->price); // a copy
+  std::cout << (*in)->lost() << " were too fast\n";
+}
+```
+
+A subscriber that is more than the capacity behind misses values and is told how many; `try_recv_latest()` skips to
+the newest on purpose. If the publisher starts again it goes on in the same memory, and the subscribers stay. Where
+nothing may be lost, give each receiver an `SHMChannel` of its own: then the sender waits.
+
+| | `SHMChannel` | `SHMPublisher`, `SHMSubscriber` |
+| :-- | :-- | :-- |
+| a value goes to | one receiver | all |
+| a slow receiver | makes the sender wait | loses the oldest |
+| large values | read where they lie, not copied | copied twice: 8 KB take about 1.8 µs |
+
+Text, JSON or anything else without a fixed size goes from one sender to one receiver:
+
+```cpp
+Task<void> log_out(std::string line) {
+  auto out = shm::SHMSender::create("log", 1 << 20); // bytes; one message can have almost half of it
+  if (!out) co_return;
+  co_await (*out)->send(line); // waits while there is no room
+  if (auto room = (*out)->prepare(64)) { // or write it where it will lie
+    (*room)[0] = std::byte{'x'};
+    (*out)->commit(1);
+  }
+}
+
+Task<void> log_in() { // in another process
+  auto in = shm::SHMReceiver::open("log");
+  if (!in) co_return;
+  while (auto msg = co_await (*in)->recv()) std::cout << msg->text() << '\n'; // not copied
+}
+```
+
+Let go of a message before you receive the next one. Each side may be killed and started again, and goes on where the
+one before it was; a message that was being read then comes once more.
+
+As parts of a pipeline: `SHMSource`, `SHMSink`, `SHMBroadcastSource`, `SHMBroadcastSink`, and `SHMBytesSource`,
+`SHMBytesSink` for a `std::string`. `shm::SHMBus` finds
+channels by name.

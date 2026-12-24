@@ -121,6 +121,10 @@ size_t add_workers(const std::shared_ptr<ActionState<In, Out>> &st, size_t limit
   return added;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wsubobject-linkage" // items may be of a type that only one file knows
+#endif
 template <typename In, typename Out>
 Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number) {
   using Clock = std::chrono::steady_clock;
@@ -174,13 +178,16 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     }
 
     const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
-    if (st->workers.size() > limit && st->retire(number, limit)) {
+    if (st->workers.size_approx() > limit && st->retire(number, limit)) {
       if (cfg.observer) cfg.observer->on_scale_event(cfg.name, st->workers.size() + 1, st->workers.size());
       co_return;
     }
   }
   st->end(number);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
 
 } // namespace detail
 

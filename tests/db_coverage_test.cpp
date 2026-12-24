@@ -27,6 +27,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
 
 #include <qbuem/db/value.hpp>
 #include <qbuem/db/driver.hpp>
@@ -740,4 +741,83 @@ TEST(SmartCacheTest, SupportsTrivialScalarValue) {
     EXPECT_EQ(*got, 42);
     cache.put("answer", 43);
     EXPECT_EQ(*cache.get("answer"), 43);
+}
+
+// Readers never see a value that is half of one and half of another, or that belongs to another key.
+TEST(SmartCacheTorn, ReadersAndWriters) {
+  struct Value {
+    uint64_t key, round, sum;
+    std::array<uint64_t, 6> more;
+  };
+  auto cache = std::make_unique<qbuem::SmartCache<Value, 64, 40>>(); // small: entries are pushed out all the time
+  const auto name = [](uint64_t k) { return std::string(k % 33, 'k') + std::to_string(k); };
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> seen{0};
+  std::vector<std::jthread> threads;
+  for (unsigned t = 0; t < 2; ++t) {
+    threads.emplace_back([&, t] {
+      for (uint64_t i = t; !stop; ++i) {
+        const uint64_t k = i * 7 % 100;
+        Value v{k, i, k * 31 + i, {}};
+        v.more.fill(i);
+        cache->put(name(k), v, i % 3 == 0 ? 1'000'000'000 : 0);
+        if (i % 64 == 0) cache->invalidate(name(k));
+      }
+    });
+    threads.emplace_back([&, t] {
+      for (uint64_t i = t; !stop; ++i) {
+        const auto v = cache->get(name(i % 100));
+        if (!v) continue;
+        ++seen;
+        EXPECT_EQ(v->key, i % 100);
+        EXPECT_EQ(v->sum, v->key * 31 + v->round);
+        for (const uint64_t m : v->more) EXPECT_EQ(m, v->round);
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  stop = true;
+  threads.clear();
+  EXPECT_GT(seen, 0U);
+}
+
+// Keys that differ only in their length or their last byte, of every length.
+TEST(SmartCacheTorn, KeysOfEveryLength) {
+  auto cache = std::make_unique<qbuem::SmartCache<int, 4096, 40>>();
+  std::string key;
+  for (int n = 0; n <= 40; ++n) {
+    EXPECT_TRUE(cache->put(key, n));
+    key += n % 3 == 0 ? '\0' : 'x';
+  }
+  EXPECT_FALSE(cache->put(key, 41)) << "too long";
+  key.clear();
+  for (int n = 0; n <= 40; ++n) {
+    EXPECT_EQ(cache->get(key), n);
+    std::string other = key;
+    if (n > 0) {
+      other.back() = 'y';
+      EXPECT_EQ(cache->get(other), std::nullopt);
+    }
+    key += n % 3 == 0 ? '\0' : 'x';
+  }
+}
+
+TEST(SmartCacheTorn, ExpiresOnTime) {
+  using Clock = std::chrono::steady_clock;
+  auto cache = std::make_unique<qbuem::SmartCache<int, 64>>();
+  constexpr auto kTime = std::chrono::milliseconds(180); // longer than what the rough clock decides
+  const auto before = Clock::now();
+  EXPECT_TRUE(cache->put("k", 1, std::chrono::nanoseconds(kTime).count()));
+  const auto after = Clock::now();
+  for (;;) {
+    const auto asked = Clock::now();
+    const bool there = cache->get("k").has_value();
+    const auto answered = Clock::now();
+    if (answered < before + kTime) {
+      EXPECT_TRUE(there);
+    }
+    if (asked < after + kTime) continue;
+    EXPECT_FALSE(there);
+    break;
+  }
 }

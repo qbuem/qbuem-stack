@@ -15,6 +15,8 @@
 #include <qbuem/db/smart_cache.hpp>
 
 // Channels between processes
+#include <qbuem/shm/shm_broadcast.hpp>
+#include <qbuem/shm/shm_byte_channel.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 

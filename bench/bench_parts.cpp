@@ -183,7 +183,9 @@ void data() {
   each("ConcurrentHashMap::get", [&](int i) { bench::do_not_optimize(map.get(static_cast<uint64_t>(i) & 1023)); });
   auto cache = std::make_unique<SmartCache<uint64_t, 4096>>();
   each("SmartCache::put", [&](int i) { cache->put(key(i), 1, 1'000'000'000); });
-  each("SmartCache::get", [&](int i) { bench::do_not_optimize(cache->get(key(i))); });
+  each("SmartCache::get, expires in 1 s", [&](int i) { bench::do_not_optimize(cache->get(key(i))); });
+  for (int i = 0; i < 1024; ++i) cache->put(key(i), 1);
+  each("SmartCache::get, does not expire", [&](int i) { bench::do_not_optimize(cache->get(key(i))); });
   GenerationPool<uint64_t> pool(1024);
   each("GenerationPool: emplace, resolve, release", [&](int) {
     auto r = pool.emplace(1U);

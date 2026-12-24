@@ -344,6 +344,8 @@ target_link_libraries(qbuem_pipeline_advanced_tests
 
 # ── SHMChannel + SHMBus functional tests ──────────────────────────────────────
 add_executable(qbuem_shm_tests
+    shm_broadcast_test.cpp
+    shm_byte_channel_test.cpp
     shm_channel_test.cpp
     ${QBUEM_TLS_FIX}
 )
@@ -352,6 +354,20 @@ target_link_libraries(qbuem_shm_tests
     qbuem-stack::qbuem
     GTest::gtest_main
 )
+
+add_executable(qbuem_http_parser_reference_tests http_parser_reference_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http_parser_reference_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http_parser_reference_tests COMMAND qbuem_http_parser_reference_tests)
+add_executable(qbuem_allocation_tests allocation_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_allocation_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_allocation_tests COMMAND qbuem_allocation_tests)
+add_executable(qbuem_batch_channel_tests batch_channel_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_batch_channel_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_batch_channel_tests COMMAND qbuem_batch_channel_tests)
+
+add_executable(qbuem_channel_wake_tests channel_wake_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_channel_wake_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_channel_wake_tests COMMAND qbuem_channel_wake_tests)
 
 # ── CanaryRouter + ScatterGatherAction / DebounceAction / ThrottleAction ──────
 add_executable(qbuem_canary_scatter_tests
