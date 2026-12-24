@@ -11,7 +11,7 @@
  * @{
  */
 
-#include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/striped.hpp>
 #include <qbuem/common.hpp>
 
 #include <algorithm>
@@ -45,9 +45,8 @@ public:
   void record(microseconds latency) noexcept {
     const auto us = static_cast<uint64_t>(std::max<microseconds::rep>(latency.count(), 0));
     const uint64_t i = next_.fetch_add(1, std::memory_order_relaxed);
-    samples_[i % kWindow].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)), std::memory_order_relaxed);
-    const size_t bucket = us < 1'000 ? 0 : us < 10'000 ? 1 : us < 100'000 ? 2 : 3;
-    buckets_[bucket].fetch_add(1, std::memory_order_relaxed);
+    samples_[place(i)].store(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)), std::memory_order_relaxed);
+    buckets_.add(us < 1'000 ? 0 : us < 10'000 ? 1 : us < 100'000 ? 2 : 3);
   }
 
   [[nodiscard]] microseconds p99() const { return percentile(990); }
@@ -57,29 +56,34 @@ public:
   /// Below 1 ms, 10 ms, 100 ms, and above.
   [[nodiscard]] std::array<uint64_t, 4> bucket_counts() const noexcept {
     std::array<uint64_t, 4> out{};
-    for (size_t i = 0; i < out.size(); ++i) out[i] = buckets_[i].load(std::memory_order_relaxed);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = buckets_.sum(i);
     return out;
   }
 
   void reset() noexcept {
     next_.store(0, std::memory_order_relaxed);
-    for (auto &b : buckets_) b.store(0, std::memory_order_relaxed);
+    results_.store(0, std::memory_order_relaxed);
+    buckets_.reset();
   }
 
 private:
+  /// Threads that record at the same time get places that are not next to each other.
+  static size_t place(uint64_t i) noexcept { return static_cast<size_t>(i * 61 % kWindow); }
   [[nodiscard]] microseconds percentile(size_t per_mille) const {
     const auto n = static_cast<size_t>(std::min<uint64_t>(next_.load(std::memory_order_relaxed), kWindow));
     if (n == 0) return microseconds{0};
     std::array<uint32_t, kWindow> copy; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    for (size_t i = 0; i < n; ++i) copy[i] = samples_[i].load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) copy[i] = samples_[place(i)].load(std::memory_order_relaxed);
     const size_t rank = (n * per_mille + 999) / 1000 - 1;
     const auto at = copy.begin() + static_cast<std::ptrdiff_t>(rank);
     std::nth_element(copy.begin(), at, copy.begin() + static_cast<std::ptrdiff_t>(n));
     return microseconds{*at};
   }
 
+  friend class ErrorBudgetTracker;
   alignas(kCacheLineSize) std::atomic<uint64_t> next_{0};
-  std::array<std::atomic<uint64_t>, 4> buckets_{};
+  std::atomic<uint64_t> results_{0}; ///< With the errors, for ErrorBudgetTracker: whoever has one of the two has both.
+  detail::StripedCounters<4> buckets_;
   std::array<std::atomic<uint32_t>, kWindow> samples_{};
 };
 
@@ -90,8 +94,8 @@ public:
   ErrorBudgetTracker(SloConfig cfg, std::string_view action_name) : cfg_(std::move(cfg)), action_name_(action_name) {}
 
   void record_success(microseconds latency) noexcept {
-    histogram_.record(latency);
     record(false);
+    histogram_.record(latency);
   }
   void record_error() noexcept {
     errors_.fetch_add(1, std::memory_order_relaxed);
@@ -115,12 +119,11 @@ public:
 
   [[nodiscard]] const LatencyHistogram &histogram() const noexcept { return histogram_; }
   /// Since the last reset().
-  [[nodiscard]] uint64_t total_count() const noexcept { return total_.load(std::memory_order_relaxed); }
+  [[nodiscard]] uint64_t total_count() const noexcept { return histogram_.results_.load(std::memory_order_relaxed); }
   [[nodiscard]] uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
 
   /// While nothing is being recorded.
   void reset() noexcept {
-    total_.store(0, std::memory_order_relaxed);
     errors_.store(0, std::memory_order_relaxed);
     recent_errors_.store(0, std::memory_order_relaxed);
     for (auto &w : recent_) w.store(0, std::memory_order_relaxed);
@@ -129,7 +132,7 @@ public:
 
 private:
   void record(bool error) noexcept {
-    const uint64_t i = total_.fetch_add(1, std::memory_order_relaxed) % kRollingWindow;
+    const uint64_t i = histogram_.results_.fetch_add(1, std::memory_order_relaxed) % kRollingWindow;
     auto &word = recent_[i / 64];
     const uint64_t bit = uint64_t{1} << (i % 64);
     if (error) {
@@ -142,8 +145,7 @@ private:
   SloConfig cfg_;
   std::string action_name_;
   LatencyHistogram histogram_;
-  alignas(kCacheLineSize) std::atomic<uint64_t> total_{0};
-  std::atomic<uint64_t> errors_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> errors_{0}; // changes only if there is one: all threads can keep it
   std::atomic<int64_t> recent_errors_{0};
   std::array<std::atomic<uint64_t>, kRollingWindow / 64> recent_{}; ///< One bit per result: was it an error?
 };

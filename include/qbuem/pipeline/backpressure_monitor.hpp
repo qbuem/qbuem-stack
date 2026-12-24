@@ -10,8 +10,8 @@
  *
  * Counters for each stage. Recording an item is a few atomic additions:
  *
- * - `StageMetrics`         : Cache-line-aligned atomic counters for queue depth, throughput,
- *                            and latency per pipeline stage.
+ * - `StageMetrics`         : Counters for queue depth, throughput and latency of a stage, of which
+ *                            each thread has its own.
  * - `BackpressureMonitor`  : Aggregator that tracks N named stages; thread-safe snapshot API.
  * - `StagePressure`        : Snapshot value type (queue depth ratio, p50/p99 latency, throughput).
  * - `BackpressureAlert`    : Threshold-based alerting (queue saturation, latency breach).
@@ -36,8 +36,8 @@
  * @{
  */
 
-#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
+#include <qbuem/core/striped.hpp>
 
 #include <algorithm>
 #include <array>
@@ -58,16 +58,9 @@ namespace qbuem {
 // ─── StageMetrics ────────────────────────────────────────────────────────────
 
 /**
- * @brief Cache-line-aligned per-stage atomic counters.
+ * @brief What happens in one stage, counted by any number of threads.
  *
- * All hot-path methods are lock-free and use relaxed/release/acquire ordering
- * as appropriate.  One `StageMetrics` instance per named pipeline stage.
- *
- * ### Memory layout
- * Three separate 64-byte cache lines to prevent false sharing:
- *  - Line 0: queue counters (enqueue/dequeue)
- *  - Line 1: latency histogram buckets
- *  - Line 2: throughput & error counters
+ * Every thread has counters of its own, which are added up when somebody looks at them. Counting takes no lock.
  */
 class StageMetrics {
 public:
@@ -90,17 +83,17 @@ public:
       UINT64_MAX,  //  7: >= 1 ms
   };
 
-  // ── Queue counters (cache line 0) ─────────────────────────────────────────
-  alignas(kCacheLineSize) std::atomic<int64_t>  queue_depth_{0};   ///< Current queue occupancy (signed: can go negative momentarily)
-  alignas(kCacheLineSize) std::atomic<uint64_t> enqueue_total_{0}; ///< Total items enqueued
+  // ── To look at ────────────────────────────────────────────────────────────
+  using Counter = detail::StripedCounterView<4 + kBuckets>;
+  Counter enqueue_total_{counts_, kEnqueued}; ///< Total items enqueued
+  Counter dequeue_total_{counts_, kDequeued}; ///< Total items dequeued (= processed)
+  Counter error_total_{counts_, kErrors};     ///< Total errors/drops
+  Counter bytes_total_{counts_, kBytes};      ///< Total bytes processed (optional)
 
-  // ── Latency histogram (cache line 1) ─────────────────────────────────────
-  alignas(kCacheLineSize) std::array<std::atomic<uint64_t>, kBuckets> hist_{};
-
-  // ── Throughput & error counters (cache line 2) ────────────────────────────
-  alignas(kCacheLineSize) std::atomic<uint64_t> dequeue_total_{0};  ///< Total items dequeued (= processed)
-  alignas(kCacheLineSize) std::atomic<uint64_t> error_total_{0};    ///< Total errors/drops
-  alignas(kCacheLineSize) std::atomic<uint64_t> bytes_total_{0};    ///< Total bytes processed (optional)
+  /** @brief Items in the queue: those enqueued and neither processed nor failed. May be negative for a moment. */
+  [[nodiscard]] int64_t queue_depth() const noexcept {
+    return static_cast<int64_t>(counts_.sum(kEnqueued) - counts_.sum(kDequeued) - counts_.sum(kErrors));
+  }
 
   // ── Capacity watermark ────────────────────────────────────────────────────
   uint64_t capacity_{256}; ///< Channel capacity (set once at construction)
@@ -108,9 +101,7 @@ public:
   std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now();
 
   // ── Constructor ───────────────────────────────────────────────────────────
-  explicit StageMetrics(uint64_t capacity = 256) noexcept : capacity_(capacity) {
-    for (auto& b : hist_) b.store(0, std::memory_order_relaxed);
-  }
+  explicit StageMetrics(uint64_t capacity = 256) noexcept : capacity_(capacity) {}
 
   // Non-copyable (atomics)
   StageMetrics(const StageMetrics&) = delete;
@@ -125,8 +116,7 @@ public:
    * Hot path — lock-free, O(1).
    */
   void record_enqueue() noexcept {
-    queue_depth_.fetch_add(1, std::memory_order_relaxed);
-    enqueue_total_.fetch_add(1, std::memory_order_relaxed);
+    counts_.add(kEnqueued);
   }
 
   /**
@@ -138,29 +128,24 @@ public:
    * Hot path — lock-free, O(1).
    */
   void record_dequeue(uint64_t latency_ns = 0, uint64_t bytes = 0) noexcept {
-    queue_depth_.fetch_sub(1, std::memory_order_relaxed);
-    dequeue_total_.fetch_add(1, std::memory_order_relaxed);
-    if (bytes > 0)
-      bytes_total_.fetch_add(bytes, std::memory_order_relaxed);
-    if (latency_ns > 0)
-      observe_latency(latency_ns);
+    const auto counts = counts_.own();
+    counts.add(kDequeued);
+    if (bytes > 0) counts.add(kBytes, bytes);
+    if (latency_ns > 0) counts.add(kFirstBucket + bucket_of(latency_ns));
   }
 
   /**
    * @brief Record a dropped or errored item.
    */
   void record_error() noexcept {
-    error_total_.fetch_add(1, std::memory_order_relaxed);
-    queue_depth_.fetch_sub(1, std::memory_order_relaxed);
+    counts_.add(kErrors);
   }
 
   /**
    * @brief Observe a latency sample (nanoseconds) into the histogram.
    */
   void observe_latency(uint64_t ns) noexcept {
-    size_t i = 0;
-    while (ns > kBucketBounds[i]) ++i; // the last bound is the largest number
-    hist_[i].fetch_add(1, std::memory_order_relaxed);
+    counts_.add(kFirstBucket + bucket_of(ns));
   }
 
   // ── Utility ───────────────────────────────────────────────────────────────
@@ -179,7 +164,7 @@ public:
   [[nodiscard]] uint64_t percentile_ns(double p) const noexcept {
     uint64_t total = 0;
     std::array<uint64_t, kBuckets> counts{};
-    for (size_t i = 0; i < kBuckets; ++i) total += counts[i] = hist_[i].load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kBuckets; ++i) total += counts[i] = counts_.sum(kFirstBucket + i);
     if (total == 0) return 0;
     const auto rank = std::max<uint64_t>(static_cast<uint64_t>(std::ceil(static_cast<double>(total) * p / 100.0)), 1);
     uint64_t seen = 0;
@@ -193,9 +178,19 @@ public:
   /** @brief Return the fill ratio [0.0, 1.0] of the backing channel. */
   [[nodiscard]] double fill_ratio() const noexcept {
     if (capacity_ == 0) return 0.0;
-    const auto depth = queue_depth_.load(std::memory_order_relaxed);
+    const int64_t depth = queue_depth();
     return static_cast<double>(depth < 0 ? 0 : depth) / static_cast<double>(capacity_);
   }
+
+private:
+  friend class BackpressureMonitor;
+  enum : size_t { kEnqueued, kDequeued, kErrors, kBytes, kFirstBucket };
+  static size_t bucket_of(uint64_t ns) noexcept {
+    size_t i = 0;
+    while (ns > kBucketBounds[i]) ++i; // the last bound is the largest number
+    return i;
+  }
+  detail::StripedCounters<4 + kBuckets> counts_;
 };
 
 // ─── StagePressure (snapshot) ────────────────────────────────────────────────
@@ -245,8 +240,8 @@ struct BackpressureAlert {
 /**
  * @brief Aggregates `StageMetrics` for all named pipeline stages.
  *
- * Thread-safe registration (cold path, guarded by mutex) and lock-free hot-path
- * access via `stage()`. Snapshot and alert checks are cold-path operations.
+ * Everything may be called from any thread. `stage()` looks for the name with a lock: call it once and keep the
+ * reference, to which counting takes no lock.
  *
  * ### Typical integration
  * ```cpp
@@ -255,8 +250,8 @@ struct BackpressureAlert {
  * monitor.register_stage("parse",    256);
  * monitor.register_stage("validate", 256);
  *
+ * auto& m = monitor.stage("parse"); // once
  * // In action lambdas (hot path):
- * auto& m = monitor.stage("parse");
  * m.record_enqueue();
  * auto t0 = StageMetrics::now_ns();
  * // ... process ...
@@ -375,12 +370,7 @@ public:
     std::lock_guard lock(mu_);
     for (auto& [name, m] : stages_) {
       m->since_ = std::chrono::steady_clock::now();
-      m->queue_depth_.store(0, std::memory_order_relaxed);
-      m->enqueue_total_.store(0, std::memory_order_relaxed);
-      m->dequeue_total_.store(0, std::memory_order_relaxed);
-      m->error_total_.store(0, std::memory_order_relaxed);
-      m->bytes_total_.store(0, std::memory_order_relaxed);
-      for (auto& b : m->hist_) b.store(0, std::memory_order_relaxed);
+      m->counts_.reset();
     }
   }
 
@@ -394,7 +384,7 @@ private:
   {
     StagePressure s;
     s.name           = name;
-    s.queue_depth    = m.queue_depth_.load(std::memory_order_relaxed);
+    s.queue_depth    = m.queue_depth();
     s.capacity       = m.capacity_;
     s.fill_ratio     = m.fill_ratio();
     s.enqueue_total  = m.enqueue_total_.load(std::memory_order_relaxed);

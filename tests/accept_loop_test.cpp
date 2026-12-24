@@ -1,5 +1,7 @@
 // AcceptLoop: a server for a protocol of one's own. And how tasks treat exceptions.
 
+#include "blocking_io.hpp"
+
 #include <qbuem/codec/length_prefix_codec.hpp>
 #include <qbuem/codec/line_codec.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -119,7 +121,7 @@ protected:
     std::string out;
     char buf[4096];
     while (out.size() < want) {
-      const ssize_t n = ::read(fd, buf, std::min(sizeof(buf), want - out.size()));
+      const ssize_t n = blocking_read(fd, buf, std::min(sizeof(buf), want - out.size()));
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) break;
       out.append(buf, static_cast<size_t>(n));

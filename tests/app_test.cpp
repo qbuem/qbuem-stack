@@ -3,6 +3,7 @@
  * @brief What an App offers besides connections: methods, probes, metrics, logs, errors, signals, several Apps at once.
  */
 
+#include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
 #include <qbuem/middleware/request_id.hpp>
@@ -50,12 +51,12 @@ int connect_to(uint16_t port, bool ipv6 = false) {
   ::close(fd);
   return -1;
 }
-void put(int fd, std::string_view s) { EXPECT_EQ(::write(fd, s.data(), s.size()), static_cast<ssize_t>(s.size())); }
+void put(int fd, std::string_view s) { EXPECT_EQ(blocking_write(fd, s.data(), s.size()), static_cast<ssize_t>(s.size())); }
 std::string read_to_end(int fd) {
   std::string all;
   std::array<char, 4096> b; // NOLINT(cppcoreguidelines-pro-type-member-init)
   for (;;) {
-    const ssize_t n = ::read(fd, b.data(), b.size());
+    const ssize_t n = blocking_read(fd, b.data(), b.size());
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     all.append(b.data(), static_cast<size_t>(n));

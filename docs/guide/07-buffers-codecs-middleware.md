@@ -12,7 +12,8 @@ Measure before you use one of these. The general allocator and `std::unordered_m
 | | For | Mind |
 | :-- | :-- | :-- |
 | `Arena` | many objects that end together, like those of a request | destructors do not run; one thread |
-| `FixedPoolResource`, `BufferPool` | equal blocks, taken and given back often, from any thread | a fixed number |
+| `FixedPoolResource` | equal blocks, taken and given back often | a fixed number; one thread |
+| `BufferPool` | the same for any number of threads: each gets the block back that it has returned last | a fixed number |
 | `HugeBufferPool` | large buffers with fewer TLB misses (Linux) | falls back to normal pages if none are reserved |
 
 ```cpp

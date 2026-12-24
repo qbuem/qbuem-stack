@@ -33,6 +33,12 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   stages (Linux, per item in a stream): on one thread 100 → 74 ns, on four threads that poll 97–209 → 48–51 ns. From one
   `SHMChannel` through a stage into another: on one thread 119 → 81 ns, on three that poll 81 → 57 ns, medians. An item that
   is alone takes as long as before, and no result waits for an item that waits itself.
+- `BufferPool` and `GenerationPool` keep the free places apart for each thread: with 4 threads 850 → 15 and 780 → 17 ns for taking
+  and giving back, and with one as before.
+- Four threads that use the same object at the same time wait less for each other, ns for each: `StageMetrics` 297 → 4,
+  `CanaryRouter::push()` 425 → 45, `ServiceRegistry::get_or_create()` 697 → 38, `HugeBufferPool` 283 → 17,
+  `ErrorBudgetTracker` 327 → 220. One thread is as fast as before or faster. `StageMetrics::queue_depth_` is now the function
+  `queue_depth()`, and the counters of `StageMetrics` and `CanaryMetrics` can only be read.
 - What several threads write is 128 bytes apart on all platforms, and not only on macOS.
 - `PipelineBuilder::add(f)` finds out the type of the results by itself.
 - `Reactor` has new pure virtual functions: `set_busy_poll()`, `add_poller()` and `remove_poller()`. Own reactors should

@@ -640,10 +640,10 @@ TEST(StageMetricsCoverageTest, EnqueueDequeueQueueDepth) {
     StageMetrics m(256);
     m.record_enqueue();
     m.record_enqueue();
-    EXPECT_EQ(m.queue_depth_.load(), 2);
+    EXPECT_EQ(m.queue_depth(), 2);
     EXPECT_EQ(m.enqueue_total_.load(), 2u);
     m.record_dequeue(2'000 /*ns -> bucket1*/);
-    EXPECT_EQ(m.queue_depth_.load(), 1);
+    EXPECT_EQ(m.queue_depth(), 1);
     EXPECT_EQ(m.dequeue_total_.load(), 1u);
 }
 
@@ -652,7 +652,7 @@ TEST(StageMetricsCoverageTest, RecordErrorDecrementsDepth) {
     m.record_enqueue();
     m.record_error();
     EXPECT_EQ(m.error_total_.load(), 1u);
-    EXPECT_EQ(m.queue_depth_.load(), 0);
+    EXPECT_EQ(m.queue_depth(), 0);
 }
 
 TEST(StageMetricsCoverageTest, FillRatio) {

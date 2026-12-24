@@ -239,6 +239,7 @@ TEST(BackgroundQueue, WakesUp) {
     while (seen <= i && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(100us);
     ASSERT_EQ(seen, i + 1);
   }
+  for (int i = 0; i < 5000 && batches < 40; ++i) std::this_thread::sleep_for(1ms); // it comes after the record
   EXPECT_EQ(batches, 40);
   std::this_thread::sleep_for(30ms);
   const auto begin = std::chrono::steady_clock::now();

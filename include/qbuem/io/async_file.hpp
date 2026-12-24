@@ -334,11 +334,15 @@ public:
   /** @brief Wait until everything that was written is on the disk. */
   [[nodiscard]] Task<Result<void>> sync() const {
     return in_thread([fd = fd_] {
+      int r = 0;
+      do {
 #ifdef __APPLE__
-      return ::fcntl(fd, F_FULLFSYNC) == -1 ? ::fsync(fd) : 0; // fsync() alone stops at the disk's own cache
+        r = ::fcntl(fd, F_FULLFSYNC) == -1 ? ::fsync(fd) : 0; // fsync() alone stops at the disk's own cache
 #else
-      return ::fdatasync(fd);
+        r = ::fdatasync(fd);
 #endif
+      } while (r != 0 && errno == EINTR);
+      return r;
     });
   }
 

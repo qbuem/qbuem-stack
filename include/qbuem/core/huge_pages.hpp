@@ -12,7 +12,7 @@
  * - Attempts to map huge pages (2 MiB or 1 GiB) via `MAP_HUGETLB`.
  * - Falls back to ordinary `mmap(MAP_ANONYMOUS)` on any `MAP_HUGETLB` failure.
  * - Manages buffers with a free-list for O(1) acquire/release.
- * - Thread safety is provided via `std::mutex`.
+ * - For any number of threads, without a lock.
  *
  * ## Platform Support
  * - Linux: `mmap(MAP_HUGETLB)` or `mmap(MAP_ANONYMOUS)` fallback.
@@ -33,10 +33,13 @@
  * @{
  */
 
+#include <qbuem/core/free_list.hpp>
+
+#include <array>
+#include <atomic>
 #include <cstddef>
-#include <mutex>
+#include <cstdint>
 #include <span>
-#include <vector>
 
 #if defined(__linux__)
 #  include <cerrno>
@@ -67,7 +70,8 @@ namespace qbuem {
  * 3. On non-Linux platforms, allocate with `new std::byte[]`.
  *
  * ### Thread Safety
- * `acquire()` and `release()` are protected by an internal `std::mutex`.
+ * `acquire()` and `release()` may be called from any thread. They take no lock, and a thread gets the
+ * buffer that it has returned last.
  *
  * @tparam N     Size of one buffer (bytes). Must be > 0.
  * @tparam Count Total number of buffers. Must be > 0.
@@ -79,7 +83,7 @@ namespace qbuem {
 template <std::size_t N, std::size_t Count>
 class HugeBufferPool {
   static_assert(N > 0,     "Buffer size N must be greater than 0.");
-  static_assert(Count > 0, "Buffer count Count must be greater than 0.");
+  static_assert(Count > 0 && Count < detail::FreeList<>::kNone, "Buffer count Count must be greater than 0.");
 
 public:
   /**
@@ -94,12 +98,8 @@ public:
    * @throws std::bad_alloc if mmap or new allocation fails completely.
    */
   HugeBufferPool() {
-    // Add all buffer slots to the free-list.
-    free_list_.reserve(Count);
     base_ = map_memory();
-    for (std::size_t i = 0; i < Count; ++i) {
-      free_list_.push_back(base_ + i * N);
-    }
+    free_.fill(static_cast<std::uint32_t>(Count), next_of());
   }
 
   /**
@@ -124,9 +124,9 @@ public:
   HugeBufferPool(const HugeBufferPool &) = delete;
   /** @brief Copy assignment disabled — pool has exclusive ownership. */
   HugeBufferPool &operator=(const HugeBufferPool &) = delete;
-  /** @brief Move construction disabled — mutex and pointer state are complex. */
+  /** @brief Move construction disabled — buffers point into it. */
   HugeBufferPool(HugeBufferPool &&) = delete;
-  /** @brief Move assignment disabled — mutex and pointer state are complex. */
+  /** @brief Move assignment disabled — buffers point into it. */
   HugeBufferPool &operator=(HugeBufferPool &&) = delete;
 
   /**
@@ -143,13 +143,9 @@ public:
    * @note `[[nodiscard]]` — ignoring the return value causes a compile-time warning.
    */
   [[nodiscard]] std::span<std::byte> acquire() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (free_list_.empty()) {
-      return {}; // return empty span — pool exhausted
-    }
-    std::byte *ptr = free_list_.back();
-    free_list_.pop_back();
-    return {ptr, N};
+    const std::uint32_t i = free_.pop(next_of());
+    if (i == detail::FreeList<>::kNone) return {};
+    return {base_ + std::size_t{i} * N, N};
   }
 
   /**
@@ -165,8 +161,7 @@ public:
    */
   void release(std::span<std::byte> buf) noexcept {
     if (buf.empty()) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    free_list_.push_back(buf.data());
+    free_.push(static_cast<std::uint32_t>(static_cast<std::size_t>(buf.data() - base_) / N), next_of());
   }
 
   /**
@@ -178,8 +173,7 @@ public:
    * @returns Number of buffers remaining in the free-list (0 ~ Count).
    */
   [[nodiscard]] std::size_t available() const noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return free_list_.size();
+    return free_.size();
   }
 
   /**
@@ -229,16 +223,15 @@ private:
   /** @brief Start pointer of the memory allocated via mmap (or new[]). */
   std::byte *base_ = nullptr;
 
-  /**
-   * @brief Free-list holding pointers to available buffer slots.
-   *
-   * Each element points to `base_ + i * N`.
-   * `acquire()` pops the last element; `release()` appends to the end.
-   */
-  std::vector<std::byte *> free_list_;
+  auto next_of() noexcept {
+    return [this](std::uint32_t i) -> std::atomic<std::uint32_t> & { return next_[i].index; };
+  }
 
-  /** @brief Mutex protecting `acquire()` and `release()` calls. */
-  mutable std::mutex mutex_;
+  struct alignas(kCacheLineSize) Next { // not in the buffers, whose content belongs to the user
+    std::atomic<std::uint32_t> index{0};
+  };
+  std::array<Next, Count> next_{};
+  detail::FreeList<true> free_;
 };
 
 } // namespace qbuem

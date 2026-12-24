@@ -2,6 +2,7 @@
 
 // A client for tests that speaks HTTP/2 in frames, and so can do everything wrong.
 
+#include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
 #include <qbuem/http/http2.hpp>
@@ -143,7 +144,7 @@ public:
 
   void put(std::string_view s) {
     while (!s.empty()) {
-      const ssize_t n = ::write(fd_, s.data(), s.size());
+      const ssize_t n = blocking_write(fd_, s.data(), s.size());
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return;
       s.remove_prefix(static_cast<size_t>(n));
@@ -164,7 +165,7 @@ public:
     Frame f;
     while (!take(in_, f)) {
       std::array<char, 65536> buf; // NOLINT
-      const ssize_t n = ::read(fd_, buf.data(), buf.size());
+      const ssize_t n = blocking_read(fd_, buf.data(), buf.size());
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return false;
       in_.append(buf.data(), static_cast<size_t>(n));

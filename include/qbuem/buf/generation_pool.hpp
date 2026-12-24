@@ -62,9 +62,9 @@ public:
 
   /// @throws std::invalid_argument unless 1 <= capacity < 2^32 - 1
   explicit GenerationPool(size_t capacity) : capacity_(capacity) {
-    if (capacity == 0 || capacity >= detail::FreeList::kNone) throw std::invalid_argument("GenerationPool: capacity");
+    if (capacity == 0 || capacity >= detail::FreeList<>::kNone) throw std::invalid_argument("GenerationPool: capacity");
     slots_ = std::make_unique<Slot[]>(capacity); // NOLINT(modernize-avoid-c-arrays)
-    for (size_t i = capacity; i-- > 0;) free_.push(static_cast<uint32_t>(i), next_of());
+    free_.fill(static_cast<uint32_t>(capacity), next_of());
   }
   /// Destroys the objects that are left.
   ~GenerationPool() {
@@ -78,7 +78,7 @@ public:
   template <class... Args>
   [[nodiscard]] std::optional<AcquireResult> emplace(Args &&...args) {
     const uint32_t i = free_.pop(next_of());
-    if (i == detail::FreeList::kNone) return std::nullopt;
+    if (i == detail::FreeList<>::kNone) return std::nullopt;
     Slot &s = slots_[i];
     T *object = nullptr;
     if constexpr (std::is_nothrow_constructible_v<T, Args...>) {
@@ -136,7 +136,7 @@ private:
   struct Slot {
     alignas(T) std::byte storage[sizeof(T)]; // NOLINT(modernize-avoid-c-arrays)
     std::atomic<uint32_t> generation{1};     // odd: free
-    std::atomic<uint32_t> next{detail::FreeList::kNone};
+    std::atomic<uint32_t> next{detail::FreeList<>::kNone};
   };
 
   static T *object_in(Slot &s) noexcept { return std::launder(reinterpret_cast<T *>(s.storage)); }
@@ -146,7 +146,7 @@ private:
 
   size_t capacity_;
   std::unique_ptr<Slot[]> slots_; // NOLINT(modernize-avoid-c-arrays)
-  detail::FreeList free_;
+  detail::FreeList<> free_;
 };
 
 } // namespace qbuem

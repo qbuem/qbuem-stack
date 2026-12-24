@@ -20,6 +20,7 @@
  * sends Close / closes the socket) before the server is destroyed.
  */
 
+#include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
@@ -83,7 +84,8 @@ struct BlockingWsClient {
     out.clear();
     char c;
     while (out.find("\r\n\r\n") == std::string::npos) {
-      ssize_t n = ::read(fd, &c, 1);
+      ssize_t n = blocking_read(fd, &c, 1);
+      if (n < 0) ADD_FAILURE() << "after " << out.size() << " bytes: " << std::strerror(errno);
       if (n <= 0) return false;
       out.push_back(c);
       if (out.size() > 4096) return false;
@@ -99,7 +101,7 @@ struct BlockingWsClient {
     auto bytes = WebSocketHandler::encode_frame(f, /*mask=*/true);
     size_t off = 0;
     while (off < bytes.size()) {
-      ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+      ssize_t n = blocking_write(fd, bytes.data() + off, bytes.size() - off);
       if (n <= 0) return;
       off += static_cast<size_t>(n);
     }
@@ -109,7 +111,7 @@ struct BlockingWsClient {
   void send_raw(std::span<const uint8_t> bytes) {
     size_t off = 0;
     while (off < bytes.size()) {
-      ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+      ssize_t n = blocking_write(fd, bytes.data() + off, bytes.size() - off);
       if (n <= 0) return;
       off += static_cast<size_t>(n);
     }
@@ -127,7 +129,7 @@ struct BlockingWsClient {
         return true;
       }
       uint8_t tmp[2048];
-      ssize_t n = ::read(fd, tmp, sizeof(tmp));
+      ssize_t n = blocking_read(fd, tmp, sizeof(tmp));
       if (n <= 0) return false;
       buf.insert(buf.end(), tmp, tmp + n);
     }
@@ -476,7 +478,7 @@ TEST(WsServer, ListenAcceptUpgradeEcho) {
         "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
         "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n";
-    (void)::write(fd, req.data(), req.size());
+    (void)blocking_write(fd, req.data(), req.size());
 
     BlockingWsClient c(fd);
     std::string hs;
@@ -634,7 +636,7 @@ TEST_F(WsStrain, AnySplitOfTheBytes) {
     }
     EXPECT_EQ(close_code(c), 1000);
     char ch = 0;
-    EXPECT_EQ(::read(fd, &ch, 1), 0) << "the server closes the connection";
+    EXPECT_EQ(blocking_read(fd, &ch, 1), 0) << "the server closes the connection";
     sender.join();
     ::close(fd);
   }

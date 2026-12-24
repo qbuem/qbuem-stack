@@ -462,17 +462,25 @@ TEST_P(Fetch, ConnectionsThatWereClosed) {
 TEST_P(Fetch, GivesUp) {
   run([]() -> Task<void> {
     Script s({"wait", "wait", "wait", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", ok("y")});
-    FetchClient client({.timeout = 20ms});
+    // Long enough for the requests to arrive on a machine that has much else to do.
+    FetchClient client({.timeout = 200ms});
     auto t0 = std::chrono::steady_clock::now();
     EXPECT_EQ((co_await client.request(s.url()).send()).error(), std::errc::timed_out);
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 5s);
-    EXPECT_EQ((co_await fetch(s.url()).timeout(10ms).send()).error(), std::errc::timed_out);
+    EXPECT_EQ((co_await fetch(s.url()).timeout(150ms).send()).error(), std::errc::timed_out);
 
     std::stop_source stop;
+    std::atomic<bool> has_arrived{false};
     std::jthread other([&] {
-      std::this_thread::sleep_for(20ms);
+      has_arrived.wait(false);
       stop.request_stop();
     });
+    const auto watch = [](Script &script, std::atomic<bool> &arrived) -> Task<void> {
+      while (script.requests.size() < 3) co_await sleep(1);
+      arrived = true;
+      arrived.notify_all();
+    }(s, has_arrived);
+    (void)watch.resume();
     EXPECT_EQ((co_await fetch(s.url()).timeout(0ms).send(stop.get_token())).error(), std::errc::operation_canceled);
     EXPECT_EQ((co_await fetch(s.url()).send(stop.get_token())).error(), std::errc::operation_canceled);
     EXPECT_EQ(s.requests.size(), 3U) << "stopped before it began";

@@ -6,6 +6,7 @@
  * packet boundaries, header spelling and pipelining are under the test's control.
  */
 
+#include "blocking_io.hpp"
 #include "elsewhere.hpp"
 #include "reactor_kinds.hpp"
 
@@ -106,7 +107,7 @@ uint16_t g_port = 0; // of the server that the suite shares
 // read(), also when a signal or the end of an io_uring interrupts it
 ssize_t read_some(int fd, void *buf, size_t size) {
   ssize_t n = 0;
-  do n = ::read(fd, buf, size);
+  do n = blocking_read(fd, buf, size);
   while (n < 0 && errno == EINTR);
   return n;
 }
@@ -138,7 +139,7 @@ public:
   Client &operator=(const Client &) = delete;
 
   bool ok() const { return ok_; }
-  void send(std::string_view s) { ASSERT_EQ(::write(fd_, s.data(), s.size()), static_cast<ssize_t>(s.size())); }
+  void send(std::string_view s) { ASSERT_EQ(blocking_write(fd_, s.data(), s.size()), static_cast<ssize_t>(s.size())); }
 
   // One response as "<status> <body>", or "EOF" / "TIMEOUT".
   std::string recv() {
@@ -455,7 +456,7 @@ protected:
   }
   static void put(int fd, std::string_view s) {
     while (!s.empty()) {
-      const ssize_t n = ::write(fd, s.data(), s.size());
+      const ssize_t n = blocking_write(fd, s.data(), s.size());
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return;
       s.remove_prefix(static_cast<size_t>(n));

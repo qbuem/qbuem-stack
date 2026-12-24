@@ -5,7 +5,8 @@
  * @brief A fixed number of buffers of one size, for any number of threads.
  * @ingroup qbuem_io_buffers
  *
- * Taking and returning a buffer is one compare-and-swap; neither allocates or blocks.
+ * Taking and returning a buffer is one compare-and-swap; neither allocates or blocks. A thread gets
+ * the buffer that it has returned last, if there is one.
  */
 
 #include <qbuem/common.hpp>
@@ -22,7 +23,7 @@ namespace qbuem {
  */
 template <size_t BufSize, size_t Count>
 class BufferPool {
-  static_assert(Count < detail::FreeList::kNone);
+  static_assert(Count < detail::FreeList<>::kNone);
 
 public:
   struct Buffer {
@@ -34,14 +35,12 @@ public:
 
   private:
     friend class BufferPool;
-    std::atomic<uint32_t> next_{detail::FreeList::kNone};
+    std::atomic<uint32_t> next_{detail::FreeList<>::kNone};
   };
 
   BufferPool() noexcept {
-    for (size_t i = Count; i-- > 0;) {
-      storage_[i].pool = this;
-      free_.push(static_cast<uint32_t>(i), next_of());
-    }
+    for (Buffer &b : storage_) b.pool = this;
+    free_.fill(static_cast<uint32_t>(Count), next_of());
   }
   BufferPool(const BufferPool &) = delete;
   BufferPool &operator=(const BufferPool &) = delete;
@@ -49,19 +48,16 @@ public:
   /// Null if all are in use. The content is whatever was there before.
   [[nodiscard]] Buffer *acquire() noexcept {
     const uint32_t i = free_.pop(next_of());
-    if (i == detail::FreeList::kNone) return nullptr;
-    available_.fetch_sub(1, std::memory_order_relaxed);
-    return &storage_[i];
+    return i == detail::FreeList<>::kNone ? nullptr : &storage_[i];
   }
 
   /// @param buf From acquire() of this pool, and not returned yet.
   void return_buffer(Buffer *buf) noexcept {
-    available_.fetch_add(1, std::memory_order_relaxed);
     free_.push(static_cast<uint32_t>(buf - storage_), next_of());
   }
 
   /// Of interest for statistics only: other threads may be changing it.
-  [[nodiscard]] size_t available() const noexcept { return available_.load(std::memory_order_relaxed); }
+  [[nodiscard]] size_t available() const noexcept { return free_.size(); }
 
 private:
   auto next_of() noexcept {
@@ -69,8 +65,7 @@ private:
   }
 
   Buffer storage_[Count]; // NOLINT(modernize-avoid-c-arrays)
-  detail::FreeList free_;
-  std::atomic<size_t> available_{Count};
+  detail::FreeList<true> free_;
 };
 
 } // namespace qbuem

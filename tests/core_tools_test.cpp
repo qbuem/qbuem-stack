@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <qbuem/core/free_list.hpp>
+#include <qbuem/core/striped.hpp>
 #include <qbuem/core/micro_ticker.hpp>
 #include <qbuem/core/numa.hpp>
 #include <qbuem/core/perf_counters.hpp>
@@ -294,7 +295,7 @@ TEST(Slab, AgainstAMap) {
 
 TEST(FreeList, EverySlotHasOneOwner) {
   constexpr uint32_t kSlots = 16;
-  detail::FreeList list;
+  detail::FreeList<> list;
   std::vector<std::atomic<uint32_t>> next(kSlots);
   std::vector<std::atomic<int>> owners(kSlots);
   const auto next_of = [&](uint32_t i) -> std::atomic<uint32_t> & { return next[i]; };
@@ -324,6 +325,92 @@ TEST(FreeList, EverySlotHasOneOwner) {
     EXPECT_FALSE(seen[s]);
     seen[s] = true;
   }
+  EXPECT_EQ(list.pop(next_of), list.kNone);
+}
+
+TEST(FreeList, IsNeverEmptyWhileSomethingIsFree) {
+  // As many slots as threads, and each holds one at a time: there is one for everybody, wherever it was returned.
+  constexpr uint32_t kThreads = 6;
+  detail::FreeList<true> list;
+  std::vector<std::atomic<uint32_t>> next(kThreads);
+  const auto next_of = [&](uint32_t i) -> std::atomic<uint32_t> & { return next[i]; };
+  list.fill(kThreads, next_of);
+  EXPECT_EQ(list.size(), kThreads);
+  std::atomic<int> failed{0};
+  std::atomic<uint32_t> given{detail::FreeList<>::kNone}; // some are returned by another thread
+  {
+    std::vector<std::jthread> threads;
+    for (uint32_t t = 0; t < kThreads; ++t)
+      threads.emplace_back([&, t] {
+        for (uint32_t i = 0; i < 100'000; ++i) {
+          uint32_t s = list.pop(next_of);
+          if (s == list.kNone) {
+            ++failed;
+            continue;
+          }
+          if ((i + t) % 3 == 0) s = given.exchange(s);
+          if (s != list.kNone) list.push(s, next_of);
+          if ((i + t) % 3 == 0 && (s = given.exchange(list.kNone)) != list.kNone) list.push(s, next_of);
+        }
+      });
+  }
+  EXPECT_EQ(list.size(), kThreads);
+  EXPECT_EQ(failed, 0);
+}
+
+TEST(Striped, CountersAddUp) {
+  detail::StripedCounters<3> c;
+  const detail::StripedCounterView<3> second(c, 1);
+  {
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < 12; ++t) // more than there are stripes
+      threads.emplace_back([&] {
+        for (int i = 0; i < 20'000; ++i) {
+          const auto mine = c.own();
+          mine.add(0);
+          mine.add(1, 3);
+        }
+      });
+  }
+  EXPECT_EQ(c.sum(0), 240'000U);
+  EXPECT_EQ(second.load(), 720'000U);
+  EXPECT_EQ(c.sum(2), 0U);
+  c.reset();
+  EXPECT_EQ(second, 0U);
+}
+
+TEST(Striped, WritersAreAlone) {
+  detail::StripedMutex m;
+  std::array<int, 4> all{}; // always the same number, for readers
+  std::vector<std::jthread> threads;
+  for (int t = 0; t < 10; ++t)
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < 5000; ++i) {
+        if (t < 2) {
+          const std::lock_guard lock(m);
+          for (int &x : all) ++x;
+        } else {
+          const std::lock_guard lock(m.for_reading());
+          for (const int x : all) ASSERT_EQ(x, all[0]);
+        }
+      }
+    });
+  threads.clear();
+  EXPECT_EQ(all[3], 10'000);
+}
+
+TEST(FreeList, AThreadGetsWhatItReturned) {
+  detail::FreeList<> list;
+  std::vector<std::atomic<uint32_t>> next(100);
+  const auto next_of = [&](uint32_t i) -> std::atomic<uint32_t> & { return next[i]; };
+  list.fill(100, next_of);
+  const uint32_t a = list.pop(next_of);
+  const uint32_t b = list.pop(next_of);
+  list.push(a, next_of);
+  list.push(b, next_of);
+  EXPECT_EQ(list.pop(next_of), b);
+  EXPECT_EQ(list.pop(next_of), a);
+  for (int i = 0; i < 98; ++i) EXPECT_NE(list.pop(next_of), list.kNone); // from all of the stacks
   EXPECT_EQ(list.pop(next_of), list.kNone);
 }
 

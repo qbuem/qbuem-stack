@@ -31,9 +31,10 @@
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/striped.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random_pool.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -52,21 +53,32 @@ namespace qbuem {
 /**
  * @brief Pipeline metrics used in canary deployments.
  */
-struct CanaryMetrics {
-  std::atomic<uint64_t> total{0};
-  std::atomic<uint64_t> errors{0};
-  std::atomic<uint64_t> latency_sum_us{0};   // cumulative latency (µs)
-  std::atomic<uint64_t> latency_count{0};
+class CanaryMetrics {
+  enum : size_t { kTotal, kErrors, kLatency, kSuccesses, kCounters };
+  detail::StripedCounters<kCounters> counts_; // each thread has its own
+
+public:
+  using Counter = detail::StripedCounterView<kCounters>;
+  Counter total{counts_, kTotal};
+  Counter errors{counts_, kErrors};
+  Counter latency_sum_us{counts_, kLatency}; // cumulative latency (µs)
+  Counter latency_count{counts_, kSuccesses};
+
+  CanaryMetrics() = default;
+  CanaryMetrics(const CanaryMetrics &) = delete;
+  CanaryMetrics &operator=(const CanaryMetrics &) = delete;
 
   void record_success(uint64_t latency_us) {
-    ++total;
-    ++latency_count;
-    latency_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+    const auto counts = counts_.own();
+    counts.add(kTotal);
+    counts.add(kSuccesses);
+    counts.add(kLatency, latency_us);
   }
 
   void record_error() {
-    ++total;
-    ++errors;
+    const auto counts = counts_.own();
+    counts.add(kTotal);
+    counts.add(kErrors);
   }
 
   [[nodiscard]] double error_rate() const noexcept {
@@ -80,10 +92,7 @@ struct CanaryMetrics {
   }
 
   void reset() {
-    total.store(0);
-    errors.store(0);
-    latency_sum_us.store(0);
-    latency_count.store(0);
+    counts_.reset();
   }
 };
 

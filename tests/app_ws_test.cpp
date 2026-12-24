@@ -9,6 +9,8 @@
  * callbacks fire and that normal HTTP still works on the same port.
  */
 
+#include "blocking_io.hpp"
+
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/server/websocket_handler.hpp> // codec for the test client
 
@@ -50,7 +52,7 @@ int connect_loopback(uint16_t port) {
 bool write_all_fd(int fd, std::string_view s) {
   size_t off = 0;
   while (off < s.size()) {
-    ssize_t n = ::write(fd, s.data() + off, s.size() - off);
+    ssize_t n = blocking_write(fd, s.data() + off, s.size() - off);
     if (n <= 0) return false;
     off += static_cast<size_t>(n);
   }
@@ -62,7 +64,7 @@ std::string read_some(int fd, size_t max = 4096) {
   std::string out;
   char buf[1024];
   for (int i = 0; i < 8; ++i) {
-    ssize_t n = ::read(fd, buf, sizeof(buf));
+    ssize_t n = blocking_read(fd, buf, sizeof(buf));
     if (n <= 0) break;
     out.append(buf, static_cast<size_t>(n));
     if (out.size() >= max || out.find("\r\n\r\n") != std::string::npos) break;
@@ -137,7 +139,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     {
       char c;
       while (hs.find("\r\n\r\n") == std::string::npos && hs.size() < 1024) {
-        ssize_t n = ::read(fd, &c, 1);
+        ssize_t n = blocking_read(fd, &c, 1);
         if (n <= 0) break;
         hs.push_back(c);
       }
@@ -159,7 +161,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
           return true;
         }
         uint8_t tmp[1024];
-        ssize_t n = ::read(fd, tmp, sizeof(tmp));
+        ssize_t n = blocking_read(fd, tmp, sizeof(tmp));
         if (n <= 0) return false;
         rbuf.insert(rbuf.end(), tmp, tmp + n);
       }

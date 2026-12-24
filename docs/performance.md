@@ -374,6 +374,18 @@ So uWebSockets is still 1 to 6 % faster, except with many requests at once. It w
 Numbers, enums and pointers as keys with plain values of up to 64 bytes are read without a lock. With other types readers
 lock too, and four of them wait for each other as in the other two.
 
+| Pools and caches, ns per operation | 1 thread | 4 threads, each |
+| :-- | --: | --: |
+| `Arena`: 32 pieces of 64 bytes, then `reset()` | **1.0** | |
+| `std::pmr::monotonic_buffer_resource` | 3.3 | |
+| `FixedPoolResource`: take 16 blocks of 64 bytes and give them back, per block | 2.6 | |
+| `boost::pool` / `std::pmr::unsynchronized_pool_resource` | **2.2** / 15 | |
+| `BufferPool` / `GenerationPool` with its handles | 13–14 / 15–16 | 15 / 17 |
+| `boost::lockfree::stack` of free objects / `std::pmr::synchronized_pool_resource` | 21 / 28–30 | 1000 / 780 |
+| `malloc()` and `free()` (glibc) / oneTBB `scalable_malloc()` | **13** / 13 | **13** / 13 |
+| `SmartCache::get()`, text as keys / a tenth are `put()` | **30** / **31** | **31** / **55** |
+| `std::mutex`, `std::list` and `boost::unordered_flat_map`, the same | 38 / 38 | 430 / 420 |
+
 | Restore lost pieces: compute 2 for 4, ns | 1 KB each | 64 KB each |
 | :-- | --: | --: |
 | `ErasureCoder` | 235 | 15,200 |
