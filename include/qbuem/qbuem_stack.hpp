@@ -70,6 +70,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -481,11 +482,25 @@ public:
    *   3. When all are closed, or after @p drain_timeout_ms, the threads end.
    *
    * A handler that is still suspended then is abandoned: it never goes on, and its memory is
-   * not freed, because what it waits for may refer to it.
+   * not freed, because what it waits for may refer to it. One that waits for long, such as for
+   * events, should end when `stopping()` says so.
    *
    * @param drain_timeout_ms Longest time to wait. 0: do not wait at all.
    */
   void stop(int drain_timeout_ms = 5000);
+
+  /**
+   * @brief Tells handlers that wait for long that the server is about to end.
+   *
+   *     while (auto event = co_await with_stop(events->recv(), app.stopping())) { ... }
+   *
+   * Requested by `stop()` and by the first signal. Ask in each request: after `stop()`, the next
+   * `listen()` has another one. From any thread.
+   */
+  [[nodiscard]] std::stop_token stopping() const {
+    const std::scoped_lock lock(stopping_mutex_);
+    return stopping_.get_token();
+  }
 
   /// `Reactor::set_busy_poll()` for all threads: lower latency for CPUs that are always busy.
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept { dispatcher_.set_busy_poll(limit); }
@@ -524,6 +539,9 @@ private:
 
   // Drain flag: set on SIGTERM/SIGINT; readiness probe returns 503 when true.
   std::atomic<bool> draining_{false};
+
+  mutable std::mutex stopping_mutex_; // for the object, that serve() replaces
+  std::stop_source stopping_;
 
   // Max concurrent connections (0 = unlimited).
   std::atomic<uint64_t> max_connections_{0};

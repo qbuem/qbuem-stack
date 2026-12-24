@@ -1878,6 +1878,11 @@ bool App::Worker::only_handlers_left() const noexcept {
 
 void App::stop(int drain_timeout_ms) {
   draining_.store(true, std::memory_order_release);
+  std::stop_source stopping = [this] {
+    const std::scoped_lock lock(stopping_mutex_);
+    return stopping_;
+  }();
+  stopping.request_stop(); // without the lock: this may call something that asks for it
   if (drain_timeout_ms <= 0) {
     dispatcher_.stop();
     return;
@@ -1919,7 +1924,7 @@ Result<int> listen_tcp(uint16_t port, bool ipv6) {
   set(IPPROTO_TCP, TCP_NODELAY, 1);
 #ifdef __linux__
   set(IPPROTO_TCP, TCP_FASTOPEN, 128);
-  set(IPPROTO_TCP, TCP_DEFER_ACCEPT, 5); // a connection is reported with its first bytes
+  // Not TCP_DEFER_ACCEPT: with it Linux refuses one connection in about a million (measured with 7.2).
 #endif
 
   sockaddr_storage addr{};
@@ -2003,6 +2008,10 @@ Result<void> App::listen_unix(std::string_view path) {
 Result<void> App::serve(const std::vector<int> &fds) {
   start_time_ = std::chrono::steady_clock::now();
   draining_.store(false, std::memory_order_relaxed);
+  {
+    const std::scoped_lock lock(stopping_mutex_);
+    if (stopping_.stop_requested()) stopping_ = std::stop_source();
+  }
   // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
   std::signal(SIGPIPE, SIG_IGN);
 

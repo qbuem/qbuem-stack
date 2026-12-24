@@ -1329,6 +1329,52 @@ TEST_P(Server, StopLetsRequestsFinish) {
   ::close(idle);
 }
 
+// A stream of events waits for ever. It ends in order when the server does, and not only after the time limit.
+TEST_P(Server, StoppingEndsHandlersThatWait) {
+  AsyncChannel<int> events(4);
+  std::atomic<int> ended{0};
+  app.get("/events", AsyncHandler([&](const Request &, Response &res) -> Task<void> {
+    SseStream sse(res);
+    co_await sse.send_async("begin");
+    while (true) {
+      const auto e = co_await with_stop(with_timeout(events.recv(), 60s), app.stopping());
+      if (!e) {
+        EXPECT_EQ(e.error(), std::errc::operation_canceled);
+        break;
+      }
+    }
+    ++ended;
+  }));
+  for (int round = 1; round <= 3; ++round) { // each listen() has its own token
+    run();
+    EXPECT_FALSE(app.stopping().stop_requested());
+    const std::stop_token token = app.stopping();
+    std::array<int, 4> fds{};
+    for (int &fd : fds) {
+      fd = connect();
+      put(fd, "GET /events HTTP/1.1\r\n\r\n");
+      std::string in;
+      std::array<char, 4096> buf{};
+      while (!has(in, "data: begin")) {
+        const ssize_t n = read_some(fd, buf.data(), buf.size());
+        ASSERT_GT(n, 0);
+        in.append(buf.data(), static_cast<size_t>(n));
+      }
+    }
+    const auto start = std::chrono::steady_clock::now();
+    app.stop();
+    EXPECT_TRUE(token.stop_requested());
+    for (const int fd : fds) {
+      EXPECT_TRUE(read_to_end(fd).ends_with("0\r\n\r\n"));
+      ::close(fd);
+    }
+    thread.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+    EXPECT_EQ(ended, round * 4);
+    EXPECT_EQ(app.snapshot_metrics().active_connections, 0U);
+  }
+}
+
 TEST_P(Server, CanBeStoppedByAHandlerAndListenAgain) {
   app.get("/stop", [&](const Request &, Response &res) {
     app.stop();

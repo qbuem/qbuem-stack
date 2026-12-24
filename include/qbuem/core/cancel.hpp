@@ -9,6 +9,7 @@
  * auto n = co_await with_timeout(stream.read(buf), 500ms);        // Result<size_t>: timed_out
  * auto r = co_await with_stop(client.fetch(url), stop_token);   // ... operation_canceled
  * auto s = co_await with_timeout(with_stop(work(), token), 1s);
+ * auto i = co_await with_timeout(channel.recv(), 1s);             // Result<std::optional<T>>
  * @endcode
  *
  * The task is destroyed where it waits, like by an exception: its local variables go away, with
@@ -169,9 +170,15 @@ struct Awaited<GivingUp<T>> {
 
 /// What can be awaited as a Step. An awaiter that has to wait does it in a coroutine.
 template <typename A>
-auto to_step(A awaitable) {
-  if constexpr (requires { typename Awaited<A>::Type; }) return typename Awaited<A>::Type(std::move(awaitable));
-  else return step_of(std::move(awaitable));
+auto to_step(A &&from) { // not by value: those of the channels cannot be moved
+  auto &awaitable = from;
+  using Awaitable = std::remove_reference_t<A>;
+  if constexpr (requires { typename Awaited<Awaitable>::Type; }) return typename Awaited<Awaitable>::Type(std::move(awaitable));
+  else if constexpr (std::is_move_constructible_v<Awaitable>) return step_of(std::move(awaitable));
+  else {
+    using Value = std::remove_cvref_t<decltype(awaitable.await_resume())>;
+    return Step<Value>(static_cast<Task<Value>>(std::move(awaitable)));
+  }
 }
 /// The longest there is instead of an overflow.
 template <typename Rep, typename Period>
@@ -193,12 +200,13 @@ auto give_up(Step<T> task, std::chrono::nanoseconds limit, std::stop_token stop)
  * @brief Await `task`, but not longer than `limit`: then it is destroyed and the result is
  *        `errc::timed_out`.
  *
- * Gives `Result<T>` for a `Task<T>`, and also for a `Task<Result<T>>` and for a `Step` or an awaiter of either. Needs
+ * Gives `Result<T>` for a `Task<T>`, and also for a `Task<Result<T>>` and for a `Step` or an awaiter of either, such as
+ * that of `channel.recv()`: an item that has been taken out of the channel is never lost by it. Needs
  * a reactor in this thread; without one it waits as long as it takes. The task has to stay on this thread.
  */
 template <typename A, typename Rep, typename Period>
 [[nodiscard]] auto with_timeout(A task, std::chrono::duration<Rep, Period> limit) {
-  return detail::give_up(detail::to_step(std::move(task)), detail::in_nanoseconds(limit), {});
+  return detail::give_up(detail::to_step(task), detail::in_nanoseconds(limit), {});
 }
 template <typename T, typename Rep, typename Period>
 [[nodiscard]] auto with_timeout(detail::GivingUp<T> task, std::chrono::duration<Rep, Period> limit) {
@@ -208,7 +216,7 @@ template <typename T, typename Rep, typename Period>
 /** @brief Await `task` until `stop` is requested, from any thread: `errc::operation_canceled`. */
 template <typename A>
 [[nodiscard]] auto with_stop(A task, std::stop_token stop) {
-  return detail::give_up(detail::to_step(std::move(task)), std::chrono::nanoseconds::max(), std::move(stop));
+  return detail::give_up(detail::to_step(task), std::chrono::nanoseconds::max(), std::move(stop));
 }
 
 } // namespace qbuem

@@ -360,6 +360,13 @@ public:
     return true;
   }
 
+  /// For code that wants a Task. This allocates; a plain `co_await` does not.
+  operator Task<std::optional<T>>() && { // NOLINT(google-explicit-constructor)
+    return [](Channel *c, std::chrono::steady_clock::time_point until) -> Task<std::optional<T>> {
+      co_return co_await TimedReceiveAwaiter(*c, until);
+    }(channel_, until_);
+  }
+
   std::optional<T> await_resume() {
     if (timer_ != kNoTimer) (void)this->reactor->unregister_timer(std::exchange(timer_, kNoTimer));
     return std::move(item_);

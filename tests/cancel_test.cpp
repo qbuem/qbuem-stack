@@ -364,6 +364,82 @@ TEST_P(Cancel, WithTimeout) {
   }()));
 }
 
+// What channels give to await can be given up like a task: an item is received or stays in the channel.
+TEST_P(Cancel, ChannelsWithTimeout) {
+  const auto check = [this]<typename C>(C &c) {
+    auto r = run([](C &ch) -> Task<Result<std::optional<int>>> { co_return co_await with_timeout(ch.recv(), 2ms); }(c));
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), std::errc::timed_out);
+    ASSERT_TRUE(c.try_send(7));
+    r = run([](C &ch) -> Task<Result<std::optional<int>>> { co_return co_await with_timeout(ch.recv(), 5s); }(c));
+    ASSERT_TRUE(r);
+    EXPECT_EQ(*r, 7);
+    auto waits = [](C &ch) -> Task<Result<std::optional<int>>> { co_return co_await with_timeout(ch.recv(), 5s); }(c);
+    waits.resume();
+    poll();
+    EXPECT_FALSE(waits.await_ready());
+    ASSERT_TRUE(c.try_send(8));
+    r = finish(std::move(waits));
+    ASSERT_TRUE(r);
+    EXPECT_EQ(*r, 8);
+    while (c.try_send(1)) {}
+    EXPECT_EQ(run([](C &ch) -> Task<Result<void>> { co_return co_await with_timeout(ch.send(2), 2ms); }(c)).error(), std::errc::timed_out);
+    EXPECT_EQ(c.try_recv(), 1);
+    EXPECT_TRUE(run([](C &ch) -> Task<Result<void>> { co_return co_await with_timeout(ch.send(3), 5s); }(c)));
+    c.close();
+    while (c.try_recv()) {}
+    r = run([](C &ch) -> Task<Result<std::optional<int>>> { co_return co_await with_timeout(ch.recv(), 5s); }(c));
+    ASSERT_TRUE(r);
+    EXPECT_FALSE(*r) << "closed";
+  };
+  AsyncChannel<int> many(4);
+  check(many);
+  SpscChannel<int> two(4);
+  check(two);
+  PriorityChannel<int> levels(4);
+  check(levels);
+
+  AsyncChannel<int> c(4);
+  std::stop_source source;
+  auto t = [](AsyncChannel<int> &ch, std::stop_token s) -> Task<Result<std::optional<int>>> {
+    co_return co_await with_stop(ch.recv_until(std::chrono::steady_clock::now() + 60s), s);
+  }(c, source.get_token());
+  t.resume();
+  poll();
+  source.request_stop();
+  EXPECT_EQ(finish(std::move(t)).error(), std::errc::operation_canceled);
+}
+
+// The time is over at the moment when something arrives, again and again.
+TEST_P(Cancel, NoItemIsLostByATimeout) {
+  constexpr int kItems = 20'000;
+  AsyncChannel<int> c(8);
+  std::jthread sender([&] {
+    for (int i = 1; i <= kItems; ++i) {
+      while (!c.try_send(i)) std::this_thread::yield();
+      if (i % 16 == 0) std::this_thread::sleep_for(std::chrono::microseconds(i % 97));
+    }
+    c.close();
+  });
+  int late = 0;
+  int last = 0;
+  auto t = [](AsyncChannel<int> &ch, int &timeouts, int &n) -> Task<bool> {
+    while (true) {
+      const auto r = co_await with_timeout(ch.recv(), std::chrono::microseconds(1 + n % 60));
+      if (!r) ++timeouts;
+      else if (!*r) co_return true;
+      else if (**r != ++n) co_return false;
+    }
+  }(c, late, last);
+  t.resume();
+  const auto end = std::chrono::steady_clock::now() + 60s;
+  while (!t.await_ready() && std::chrono::steady_clock::now() < end) (void)reactor->poll(1);
+  ASSERT_TRUE(t.await_ready());
+  EXPECT_TRUE(t.await_resume());
+  EXPECT_EQ(last, kItems);
+  EXPECT_GT(late, 0);
+}
+
 TEST_P(Cancel, WithStop) {
   std::stop_source source;
   auto t = [](std::stop_token s) -> Task<Result<void>> { co_return co_await with_stop(sleep(60'000), s); }(source.get_token());
