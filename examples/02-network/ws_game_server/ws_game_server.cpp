@@ -21,10 +21,14 @@
 
 #include <qbuem/compat/print.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/server/ws_server.hpp>
 
+#include <csignal>
+#include <stop_token>
 #include <string>
 
 using namespace qbuem;
@@ -44,13 +48,40 @@ constexpr std::string_view kRoom = "lobby";
 // Fixed-rate broadcast loop ("game tick"): every 2 s, push the current player
 // count to everyone in the room. Demonstrates server-initiated broadcast from
 // the reactor thread (no locks — same thread as the I/O callbacks).
-Task<void> tick_loop(WsServer<Player>* server) {
-  for (;;) {
-    co_await sleep(2000);
+Task<void> tick_loop(WsServer<Player>* server, std::stop_token stop) {
+  while (co_await with_stop(sleep(2000), stop)) {
     std::string msg =
         "[tick] players online: " + std::to_string(server->room_size(kRoom));
     server->broadcast_room_text(kRoom, msg);
   }
+}
+
+// The room lives until Ctrl-C. Then listen() returns, which ends the program.
+Task<Result<void>> play(WsServer<Player>* server, std::stop_token stop) {
+  co_await tick_loop(server, stop);
+  server->close_all(); // tells the players
+  co_await sleep(100); // their answers
+  server->stop();
+  co_return Result<void>{};
+}
+
+// Runs on the server's thread, as everything that uses it.
+Task<void> serve(WsServer<Player>* server, Dispatcher* disp, bool* failed) {
+  std::stop_source stop;
+  for (const int sig : {SIGINT, SIGTERM})
+    if (auto r = Reactor::current()->register_signal(sig, [&](int) { stop.request_stop(); }); !r)
+      println("[ws] no signals: {}", r.error().message());
+
+  TaskGroup room;
+  room.spawn(play(server, stop.get_token()));
+  if (auto r = co_await server->listen(9001); !r) { // returns after stop()
+    println("[ws] listen failed: {}", r.error().message());
+    *failed = true;
+    stop.request_stop();
+  }
+  (void)co_await room.join();
+  for (const int sig : {SIGINT, SIGTERM}) (void)Reactor::current()->unregister_signal(sig);
+  disp->stop();
 }
 
 } // namespace
@@ -94,14 +125,9 @@ int main() {
   });
   server_ptr = &server;
 
-  disp.spawn(tick_loop(&server));
-  disp.spawn([](WsServer<Player>* s) -> Task<void> {
-    auto r = co_await s->listen(9001);
-    if (!r) println("[ws] listen failed: {}", r.error().message());
-    co_return;
-  }(&server));
-
-  println("[ws] game lobby listening on ws://localhost:9001 (Ctrl-C to stop)");
-  disp.run(); // blocks, serving connections
-  return 0;
+  bool failed = false;
+  println("[ws] game lobby on ws://localhost:9001 (Ctrl-C to stop)");
+  disp.spawn(serve(&server, &disp, &failed));
+  disp.run(); // until serve() stops it
+  return failed ? 1 : 0;
 }

@@ -64,6 +64,7 @@ int main() {
     //  [ingest] ──► [normalize]  ──► sink
     //           └─► [audit]      ──► sink
     //
+    Dispatcher dispatcher(2); // before the graph, which must go first
     PipelineGraph<LogEntry> graph;
     graph
         .node("ingest",    ingest,    1, 64)
@@ -77,7 +78,6 @@ int main() {
         .sink("normalize")
         .sink("audit");
 
-    Dispatcher dispatcher(2);
     auto output = graph.output();
 
     if (!graph.start(dispatcher)) return 1;

@@ -304,15 +304,16 @@ static Task<void> run_dynamic_demo(
         auto gps_r = gps.read(ts);
         auto ldr_r = lidar.read(ts);
         double gps_q   = std::max(0.0, 1.0 - (gps_r.hdop - 1.0) / 10.0);
-        double lidar_q = std::min(1.0, ldr_r.point_count / 2048.0);
+        double lidar_q = 0.2 * std::min(1.0, ldr_r.point_count / 2048.0); // fog
         FusedState s;
         s.frame_id   = static_cast<uint64_t>(i + 1);
         s.confidence = 0.6*gps_q + 0.4*lidar_q;
         s.position   = {(double)i * 0.1, 0.0, 50.0};
-        dp->try_push(s);
+        co_await dp->push(s);
+        (void)co_await dp->output()->recv();
 
         // hot-swap alert threshold at midpoint
-        if (i == count / 2) {
+        if (i + 1 == count / 2) {
             std::println("  [hot-swap] 'alert_check' → 'alert_strict' replacement");
             dp->hot_swap("alert_check", alert_strict);
         }
@@ -383,10 +384,12 @@ int main() {
     std::println("  Sensor fusion stages: validate → preprocess(LPF) → fuse → smooth");
     std::println("  DynamicPipeline: alert_loose → hot-swap → alert_strict");
 
-    if (g_sink_count.load() > 0)
-        std::println("\nsensor_fusion_example: ALL OK");
-    else
-        std::println("\nsensor_fusion_example: WARN — no output");
+    // In the fog the confidence is between the two limits: only the strict stage, for the second half, complains.
+    if (g_sink_count.load() != kFrames || g_alert_count.load() != kFrames / 2) {
+        std::println("\nsensor_fusion_example: NOT as expected");
+        return 1;
+    }
+    std::println("\nsensor_fusion_example: ALL OK");
 
     return 0;
 }

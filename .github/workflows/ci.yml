@@ -76,6 +76,8 @@ jobs:
         env:
           GTEST_FILTER: "-*TimersAreExact*"
         run: ctest --test-dir build --output-on-failure --timeout 300 -j12 --repeat until-fail:5
+      - name: The programs in examples/ do what they should, and the servers answer
+        run: python3 tool/run_examples.py build/examples --jobs 2
       - name: The examples in the documentation compile
         run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
       - name: Install it and use it, static and shared
@@ -96,18 +98,18 @@ jobs:
           - { name: TSan, preset: tsan }
     env:
       CXX: g++-14
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
       - name: TSan needs its shadow memory at a fixed place
         run: sudo sysctl vm.mmap_rnd_bits=28
-      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_BENCH=OFF
       - run: cmake --build build --parallel 3
       - run: ctest --test-dir build --output-on-failure --timeout 600 -j2
-        env:
-          ASAN_OPTIONS: detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-          TSAN_OPTIONS: halt_on_error=1
+      - run: python3 tool/run_examples.py build/examples --jobs 2
 
   # ── Other people's clients against our server ──────────────────────────────
   conformance:

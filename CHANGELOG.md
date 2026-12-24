@@ -294,7 +294,19 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - `SpscChannel`: 14 → 4.2 ns in one thread, 17–24 → 6.3 ns per value between two. New: `SpscQueue`, for threads that never
   sleep, and `send_batch()` and `try_recv_batch()` that cost little more than for one value, also in `AsyncChannel`.
 - io_uring: no read that must fail before each wait, and WebSocket connections stop reading when the socket is empty, as
-  with epoll. `Reactor::looks_when_it_waits()` is new, with a default for own reactors.
+  with epoll. `Reactor::last_look()` is new, with a default for own reactors.
+- `with_timeout()` and `with_stop()` take what `recv()` and `send()` of channels return. `SagaStep::undo` gets the result
+  of its step. `ITransport::try_read()` reads without waiting; own transports have a default that says it is not supported.
+- `App::stopping()`: a `std::stop_token` for handlers that wait for long, such as streams of events. They held up the end of
+  the server for 5 seconds before, and were then abandoned.
+- `TickHistogram` and `StageMetrics` have 8 buckets for each doubling: a percentile is at most an eighth too high. With 8
+  buckets in all, 200 µs were reported as 500. Their constants `kBounds`, `kBuckets` and `kBucketBounds` are gone.
+- Fixed: on Linux about one connection in a million was refused, although the server listened. `TCP_DEFER_ACCEPT` is the
+  reason, a server of plain sockets does the same with it. `App` no longer sets it; new connections take as long as before.
+- Fixed: a handler of a `MessageBus` could be called once more after `Subscription::cancel()`.
+- The programs in `examples/` are run by CI, with requests and with sanitizers. Before, they were only compiled: some
+  crashed at the end, leaked, or printed something other than what they claimed, and the events of `game_server` and
+  `trading_platform` never reached a browser.
 - `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
   `HTTP/` and two digits is answered with 400, no longer with 505.
 - `SmartCache::get()` with a time limit 61 → 44 ns. `TimerWheel::next_expiry_ms()` keeps its answer.

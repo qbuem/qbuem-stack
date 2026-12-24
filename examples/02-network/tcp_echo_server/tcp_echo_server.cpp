@@ -2,6 +2,7 @@
  * @file examples/tcp_echo_server.cpp
  * @brief TcpListener + TcpStream — asynchronous TCP echo server example.
  */
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_addr.hpp>
@@ -12,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <stop_token>
 #include <thread>
 #include <qbuem/compat/print.hpp>
 
@@ -22,19 +24,18 @@ using std::print;
 
 static std::atomic<size_t> g_connections{0};
 static std::atomic<size_t> g_echo_bytes{0};
-static std::atomic<bool>   g_stop{false};
 
 // ─── Echo handler coroutine ───────────────────────────────────────────────────
 
-Task<Result<void>> handle_connection(TcpStream stream) {
+Task<Result<void>> handle_connection(TcpStream stream, std::stop_token stop) {
     g_connections.fetch_add(1, std::memory_order_relaxed);
 
     std::array<std::byte, 1024> buf{};
 
-    while (!g_stop.load()) {
+    while (true) {
         // Async read (co_await from the Reactor event loop)
-        auto n = co_await stream.read(buf);
-        if (!n || *n == 0) break;  // connection closed
+        auto n = co_await with_stop(stream.read(buf), stop);
+        if (!n || *n == 0) break;  // connection closed, or the server stops
 
         // Echo: send back the received data
         std::span<const std::byte> view{buf.data(), *n};
@@ -48,15 +49,15 @@ Task<Result<void>> handle_connection(TcpStream stream) {
 
 // ─── Accept loop coroutine ────────────────────────────────────────────────────
 
-Task<Result<void>> accept_loop(TcpListener& listener, Dispatcher& dispatcher) {
-    while (!g_stop.load()) {
-        auto stream = co_await listener.accept();
-        if (!stream) break;  // listener closed
+Task<Result<void>> accept_loop(TcpListener& listener, Dispatcher& dispatcher, std::stop_token stop) {
+    while (true) {
+        auto stream = co_await with_stop(listener.accept(), stop);
+        if (!stream) break;  // the server stops
 
         println("[tcp] New connection accepted");
 
         // Spawn the connection handler as a separate coroutine
-        dispatcher.spawn(handle_connection(std::move(*stream)));
+        dispatcher.spawn(handle_connection(std::move(*stream), stop));
     }
     co_return {};
 }
@@ -87,12 +88,14 @@ int main() {
     std::jthread run_th([&] { dispatcher.run(); });
 
     // Spawn accept loop
-    dispatcher.spawn(accept_loop(*listener, dispatcher));
+    std::stop_source stop;
+    dispatcher.spawn(accept_loop(*listener, dispatcher, stop.get_token()));
 
     // Auto-shutdown after 5 seconds (example only)
     std::this_thread::sleep_for(5s);
 
-    g_stop.store(true, std::memory_order_release);
+    stop.request_stop();
+    dispatcher.drain();  // until the coroutines have ended
     dispatcher.stop();
     run_th.join();
 

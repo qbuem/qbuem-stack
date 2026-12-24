@@ -264,10 +264,10 @@ static void scenario_slo_latency_violation() {
 
     ErrorBudgetTracker tracker(cfg, "slow_payment");
 
-    // Of 1000 operations, p99 is set to 10ms by having 10 slow ones
-    for (int i = 0; i < 990; ++i)
+    // Of 1000 operations 20 are slow: more than 1 %, so p99 is one of them
+    for (int i = 0; i < 980; ++i)
         tracker.record_success(microseconds{1000});  // 1ms (normal)
-    for (int i = 0; i < 10; ++i)
+    for (int i = 0; i < 20; ++i)
         tracker.record_success(microseconds{15'000});  // 15ms (slow → p99 exceeded)
 
     tracker.check_slo();

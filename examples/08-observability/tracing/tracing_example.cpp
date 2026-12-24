@@ -137,6 +137,9 @@ void sampler_example() {
     // LoggingSpanExporter direct usage
     LoggingSpanExporter log_exp;
     SpanData sd;
+    const TraceContext here = TraceContext::generate();
+    sd.trace_id      = here.trace_id;
+    sd.span_id       = here.parent_span_id;
     sd.name          = "test_span";
     sd.pipeline_name = "test-pipeline";
     sd.action_name   = "test-action";

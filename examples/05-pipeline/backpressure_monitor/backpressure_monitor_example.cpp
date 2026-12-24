@@ -120,15 +120,15 @@ int main() {
     std::println("");
 
     // §4 — High-pressure scenario: saturate the parse stage
-    std::println("-- §4  High-pressure scenario (parse stage: 5000 queued, 100 processed) --");
+    std::println("-- §4  High-pressure scenario (parse stage: 320 arrive, 100 are processed, 256 have room) --");
     {
         auto& parse = monitor.stage("parse");
-        // Simulate 5000 items enqueued but only 100 dequeued
-        for (int i = 0; i < 5000; ++i) parse.record_enqueue();
+        // The producer is faster: of 320 items only 100 are processed
+        for (int i = 0; i < 320; ++i) parse.record_enqueue();
         for (int i = 0; i < 100;  ++i) parse.record_dequeue(3'000 /*ns*/);
 
         auto snap = monitor.snapshot("parse");
-        std::println("  parse: depth={} fill_ratio={:.1f}% saturated={}",
+        std::println("  parse: depth={} fill_ratio={:.1f}% saturated={} (from 80 % on)",
                      snap.queue_depth,
                      snap.fill_ratio * 100.0,
                      snap.is_saturated ? "YES" : "no");

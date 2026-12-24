@@ -118,6 +118,9 @@ Task<void> patient(std::stop_token stop) {
 }
 ```
 
+It works with what channels give as well: `co_await with_timeout(channel.recv(), 1s)` is a `Result<std::optional<T>>`.
+What has not been received in time stays in the channel.
+
 The inner task is destroyed where it waits, its destructors run, and its sockets and timers are taken
 back. It has to wait on the same reactor. What another thread is doing for it cannot be interrupted.
 

@@ -132,14 +132,17 @@ Server-sent events are often enough, and simpler:
 
 <!-- cpp: App app; -->
 ```cpp
-app.get("/prices", [](const Request &, Response &res) -> Task<void> {
+app.get("/prices", [&app](const Request &, Response &res) -> Task<void> {
   SseStream sse(res);
   while (sse.is_open()) {
     co_await sse.send_async(next_price(), "price");
-    co_await sleep(1000);
+    if (!co_await with_stop(sleep(1000), app.stopping())) break; // the server ends
   }
 });
 ```
+
+`app.stop()`, SIGINT and SIGTERM let requests finish, for up to 5 seconds. A handler that waits for longer than that should
+ask `app.stopping()`, as here: otherwise it holds up the end, and is then abandoned without its destructors.
 
 ## HTTP/2 and gRPC
 

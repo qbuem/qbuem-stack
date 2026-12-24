@@ -140,7 +140,8 @@ static SagaOrchestrator<OrderContext> build_order_saga() {
     saga.add_step(SagaStep<OrderContext, OrderContext>{
         .name       = "charge_payment",
         .execute    = step_charge_payment,
-        .compensate = compensate_charge_payment,
+        .compensate = {},
+        .undo       = compensate_charge_payment, // needs the number that charging has given
     });
     saga.add_step(SagaStep<OrderContext, OrderContext>{
         .name       = "request_shipment",

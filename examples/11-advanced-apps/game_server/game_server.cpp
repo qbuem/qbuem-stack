@@ -87,6 +87,7 @@
 // ─── Includes ─────────────────────────────────────────────────────────────────
 
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/http/request.hpp>
@@ -118,6 +119,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -276,7 +278,7 @@ struct ScaleRequest {
     static std::optional<ScaleRequest> from_json(std::string_view body) {
         try {
             auto r = qbuem::fuse<ScaleRequest>(std::string(body));
-            if (r.stage.empty() || r.workers <= 0) return std::nullopt;
+            if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
             return r;
         } catch (...) { return std::nullopt; }
     }
@@ -889,9 +891,10 @@ struct GameServer {
         }
     }
 
+    std::stop_source stopping;
+
     static Task<void> run_autoscaler(GameServer* s) {
-        for (;;) {
-            co_await qbuem::sleep(500);
+        while (co_await qbuem::with_stop(qbuem::sleep(500), s->stopping.get_token())) {
             if (!s->auto_scale_on.load()) continue;
 
             if (s->validate_act->input()->size_approx() > 0) {
@@ -1037,8 +1040,8 @@ static AsyncHandler make_post_action(GameServer& s) {
 }
 
 /// GET /api/v1/rooms/:id/events — per-room SSE live event stream
-static AsyncHandler make_sse_room_events(GameServer& s) {
-    return [&s](const Request& req, Response& res) -> Task<void> {
+static AsyncHandler make_sse_room_events(GameServer& s, App& app) {
+    return [&s, &app](const Request& req, Response& res) -> Task<void> {
         uint64_t room_id = 0;
         try { room_id = std::stoull(std::string(req.param("id"))); } catch (...) {}
 
@@ -1046,22 +1049,23 @@ static AsyncHandler make_sse_room_events(GameServer& s) {
         auto stream = s.bus->subscribe_stream<GameEvent>(topic, 64);
 
         SseStream sse(res);
-        sse.send(qbuem::write(SseConnectedEvent{"connected", topic}), "connected");
+        co_await sse.send_async(qbuem::write(SseConnectedEvent{"connected", topic}), "connected");
 
-        // receive up to 100 events (or until game over)
-        for (int i = 0; i < 100; ++i) {
-            auto ev = co_await stream->recv();
-            if (!ev) break;
-            sse.send(qbuem::write(*ev), ev->game_over ? "game_over" : "action");
-            if (ev->game_over) break;
+        // until the game is over or the player has gone
+        while (sse.is_open()) {
+            auto ev = co_await qbuem::with_stop(qbuem::with_timeout(stream->recv(), 15s), app.stopping());
+            if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
+            if (!ev) { co_await sse.heartbeat_async(); continue; } // nothing happened: is anybody there?
+            if (!*ev) break;                                       // the bus has been closed
+            co_await sse.send_async(qbuem::write(**ev), (*ev)->game_over ? "game_over" : "action");
+            if ((*ev)->game_over) break;
         }
-        sse.close();
     };
 }
 
 /// GET /api/v1/leaderboard — player ranking SSE + JSON
-static AsyncHandler make_get_leaderboard(GameServer& s) {
-    return [&s](const Request& req, Response& res) -> Task<void> {
+static AsyncHandler make_get_leaderboard(GameServer& s, App& app) {
+    return [&s, &app](const Request& req, Response& res) -> Task<void> {
         // check for SSE mode (Accept: text/event-stream)
         bool is_sse = req.header("Accept") == "text/event-stream";
         if (!is_sse) {
@@ -1075,14 +1079,15 @@ static AsyncHandler make_get_leaderboard(GameServer& s) {
         // SSE mode: push leaderboard update on each game-over event
         auto stream = s.bus->subscribe_stream<GameEvent>("leaderboard", 16);
         SseStream sse(res);
-        sse.send(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
+        co_await sse.send_async(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
 
-        for (int i = 0; i < 50; ++i) {
-            auto ev = co_await stream->recv();
-            if (!ev) break;
-            sse.send(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
+        while (sse.is_open()) {
+            auto ev = co_await qbuem::with_stop(qbuem::with_timeout(stream->recv(), 15s), app.stopping());
+            if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
+            if (!ev) { co_await sse.heartbeat_async(); continue; }
+            if (!*ev) break;
+            co_await sse.send_async(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
         }
-        sse.close();
     };
 }
 
@@ -1104,9 +1109,17 @@ static Handler make_get_stats(GameServer& s) {
     };
 }
 
+/// The one who asks is known from the middleware. Answers 403 to all others.
+static bool is_admin(const Request& req, Response& res) {
+    if (req.attribute("X-Auth-Sub") == "admin") return true;
+    res.status(403).body(qbuem::write(ErrorResponse{"for administrators only"}));
+    return false;
+}
+
 /// POST /api/v1/admin/scale — adjust worker scale
 static Handler make_post_scale(GameServer& s) {
     return [&s](const Request& req, Response& res) {
+        if (!is_admin(req, res)) return;
         auto dto = ScaleRequest::from_json(req.body());
         if (!dto) {
             res.status(400).body(qbuem::write(ErrorResponse{"required: stage, workers"})); return;
@@ -1128,6 +1141,7 @@ static Handler make_post_scale(GameServer& s) {
 /// POST /api/v1/admin/toggle — enable/disable a DynamicPipeline stage
 static Handler make_post_toggle(GameServer& s) {
     return [&s](const Request& req, Response& res) {
+        if (!is_admin(req, res)) return;
         auto dto = ToggleRequest::from_json(req.body());
         if (!dto) {
             res.status(400).body(qbuem::write(ErrorResponse{"required: stage, enabled"})); return;
@@ -1317,8 +1331,8 @@ int main() {
     app.get ("/api/v1/rooms/:id",            make_get_room(server));
     app.post("/api/v1/rooms/:id/join",       make_post_join(server));
     app.post("/api/v1/rooms/:id/action",     make_post_action(server));
-    app.get ("/api/v1/rooms/:id/events",     make_sse_room_events(server));
-    app.get ("/api/v1/leaderboard",          make_get_leaderboard(server));
+    app.get ("/api/v1/rooms/:id/events",     make_sse_room_events(server, app));
+    app.get ("/api/v1/leaderboard",          make_get_leaderboard(server, app));
     app.get ("/api/v1/stats",                make_get_stats(server));
     app.post("/api/v1/admin/scale",          make_post_scale(server));
     app.post("/api/v1/admin/toggle",         make_post_toggle(server));
@@ -1337,11 +1351,13 @@ int main() {
     });
 
     // ── Run demo simulation then start HTTP server ────────────────────────
-    pipeline_disp.spawn(run_demo(server, pipeline_disp));
+    pipeline_disp.spawn(qbuem::with_stop(run_demo(server, pipeline_disp), server.stopping.get_token()));
 
     std::println("[game-server] HTTP listening on :8080");
     auto listen_result = app.listen(8080);
 
+    server.stopping.request_stop();
+    pipeline_disp.drain(std::chrono::milliseconds(200)); // the stages wait for more until they are stopped
     pipeline_disp.stop();
     pipeline_thread.join();
     return listen_result ? 0 : 1;

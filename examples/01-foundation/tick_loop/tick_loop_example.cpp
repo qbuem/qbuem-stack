@@ -73,6 +73,7 @@ int main() {
   for (auto i : order) { seq += std::to_string(i); seq += ' '; }
   println("    tick order (contiguous, none skipped): {}", seq);
   print_stats("10Hz", sim.stats());
+  println("    (the jitter is the stall: the three ticks were 220, 120 and 20 ms late)");
 
   // ── (3) TickScheduler: multi-rate systems + deterministic RNG + metrics ───
   println("\n== (3) TickScheduler: multi-rate systems, deterministic RNG, metrics ==");

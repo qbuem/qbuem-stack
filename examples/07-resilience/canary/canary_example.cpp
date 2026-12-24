@@ -12,9 +12,18 @@
 #include <qbuem/pipeline/canary.hpp>
 #include <qbuem/compat/print.hpp>
 
-#include <cassert>
+#include <cstdlib>
 #include <string>
 #include <vector>
+
+// Unlike assert() also in a release build.
+#define CHECK(what) \
+  do { \
+    if (!(what)) { \
+      std::println("not so: {}", #what); \
+      std::exit(1); \
+    } \
+  } while (false)
 
 using namespace qbuem;
 
@@ -42,19 +51,19 @@ int main() {
     });
 
     // Initial: canary_pct=0 → all go to stable
-    assert(router.canary_percent() == 0u);
+    CHECK(router.canary_percent() == 0u);
 
     for (int i = 0; i < 10; ++i)
         router.push(Request{i, true});
 
-    assert(stable_received.size() == 10u);
-    assert(canary_received.empty());
+    CHECK(stable_received.size() == 10u);
+    CHECK(canary_received.empty());
     std::println("[CanaryRouter] 0% canary: stable={} canary={}",
                 stable_received.size(), canary_received.size());
 
     // ─── 2. Canary 50% ───────────────────────────────────────────────────────
     router.set_canary_percent(50);
-    assert(router.canary_percent() == 50u);
+    CHECK(router.canary_percent() == 50u);
 
     stable_received.clear();
     canary_received.clear();
@@ -64,22 +73,22 @@ int main() {
         router.push(Request{i, true});
 
     size_t total = stable_received.size() + canary_received.size();
-    assert(total == 1000u);
+    CHECK(total == 1000u);
     // Allow 50% ± 15% (random)
-    assert(canary_received.size() > 300u);
-    assert(canary_received.size() < 700u);
+    CHECK(canary_received.size() > 300u);
+    CHECK(canary_received.size() < 700u);
     std::println("[CanaryRouter] 50% canary: stable={} canary={}",
                 stable_received.size(), canary_received.size());
 
     // ─── 3. Manual rollback ──────────────────────────────────────────────────
     router.rollback_to_stable();
-    assert(router.canary_percent() == 0u);
+    CHECK(router.canary_percent() == 0u);
     stable_received.clear();
     canary_received.clear();
     for (int i = 0; i < 10; ++i)
         router.push(Request{i, true});
-    assert(stable_received.size() == 10u);
-    assert(canary_received.empty());
+    CHECK(stable_received.size() == 10u);
+    CHECK(canary_received.empty());
     std::println("[CanaryRouter] rollback_to_stable: OK");
 
     // ─── 4. CanaryMetrics ────────────────────────────────────────────────────
@@ -89,9 +98,9 @@ int main() {
     metrics.record_error();
 
     double err_rate = metrics.error_rate();
-    assert(err_rate > 0.0 && err_rate < 1.0);
+    CHECK(err_rate > 0.0 && err_rate < 1.0);
     uint64_t avg_lat = metrics.avg_latency_us();
-    assert(avg_lat == 150u);  // (100+200)/2
+    CHECK(avg_lat == 150u);  // (100+200)/2
 
     std::println("[CanaryMetrics] error_rate={:.3f} avg_latency={} us",
                 err_rate, avg_lat);
@@ -103,8 +112,8 @@ int main() {
     canary_received.clear();
     for (int i = 0; i < 10; ++i)
         router.push(Request{i, true});
-    assert(canary_received.size() == 10u);
-    assert(stable_received.empty());
+    CHECK(canary_received.size() == 10u);
+    CHECK(stable_received.empty());
     std::println("[CanaryRouter] 100% canary: OK");
 
     std::println("canary_example: ALL OK");

@@ -103,7 +103,10 @@ Task<void> branches(Dispatcher &threads) {
 }
 ```
 
-`MessageBus` distributes by topic, `DynamicRouter` by conditions or in turn.
+`MessageBus` distributes by topic, `DynamicRouter` by conditions or in turn. After `Subscription::cancel()`, called in the
+thread of the subscriber, its handler is not called again.
+
+The dispatcher has to outlive pipelines and graphs that run on it: declare it before them.
 
 ## When something fails
 
@@ -133,6 +136,9 @@ Task<Result<Order>> buy(Order o) {
   co_return co_await saga.run(o, Context{});
 }
 ```
+
+`compensate` gets what the step had got. If undoing needs what the step has made, such as the number of a booking, set
+`.undo` instead: it gets the result of the step.
 
 ## Time
 

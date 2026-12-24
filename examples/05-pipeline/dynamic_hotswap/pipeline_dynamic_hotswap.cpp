@@ -56,12 +56,13 @@ int main() {
     // DLQ — collect failed items
     auto dlq = std::make_shared<DeadLetterQueue<int>>();
 
+    Dispatcher dispatcher(1); // before the pipeline, which must go first
+
     // Build DynamicPipeline<int>
     DynamicPipeline<int> dp;
     dp.add_stage("validate",  validate);
     dp.add_stage("transform", transform_v1);
 
-    Dispatcher dispatcher(1);
     dp.start(dispatcher);
     std::jthread run_th([&] { dispatcher.run(); });
 

@@ -1,6 +1,7 @@
 # Examples
 
-Complete programs, one per source file. CI builds all of them. What a program shows and how to run it is
+Complete programs, one per source file. CI builds and runs all of them, also with
+sanitizers, and sends requests to the servers (`tool/run_examples.py`). What a program shows and how to run it is
 written at its top.
 
 ```bash
