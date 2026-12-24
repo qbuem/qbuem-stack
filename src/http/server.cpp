@@ -410,7 +410,7 @@ private:
       if (borrowed) c->x = c->w.borrow();
       InputBuffer &in = c->x->in;
       in.reserve();
-      const ssize_t n = ::recv(socket, in.tail(), std::min(in.room(), c->read_size()), MSG_DONTWAIT);
+      const ssize_t n = detail::recv_now(socket, in.tail(), std::min(in.room(), c->read_size()));
       if (n > 0) in.filled(static_cast<size_t>(n));
       const int error = errno;
       if (n <= 0 && borrowed) c->w.give_back(std::move(c->x));
@@ -425,7 +425,7 @@ private:
   struct ReadBodyOp {
     char *to;
     size_t room;
-    ssize_t operator()(int socket) const noexcept { return ::recv(socket, to, room, MSG_DONTWAIT); }
+    ssize_t operator()(int socket) const noexcept { return detail::recv_now(socket, to, room); }
   };
 
   /// Read and forget.
@@ -502,7 +502,7 @@ private:
         const int how = MSG_DONTWAIT | detail::kNoSignal | flags;
         if (head.empty() || body.empty()) { // a call that is a little cheaper
           const std::string_view one = head.empty() ? body : head;
-          n = ::send(socket, one.data(), one.size(), how);
+          n = detail::send_now(socket, one.data(), one.size(), how);
         } else {
           std::array<iovec, 2> parts{iovec{const_cast<char *>(head.data()), head.size()}, // NOLINT
                                      iovec{const_cast<char *>(body.data()), body.size()}}; // NOLINT
@@ -1188,7 +1188,7 @@ struct App::Worker::Http2 final : Http2Events {
     while (!waiting_for_room) {
       session.fill(kBacklog);
       if (out_at == out.size()) break;
-      const ssize_t n = ::send(c.fd, out.data() + out_at, out.size() - out_at, MSG_DONTWAIT | detail::kNoSignal);
+      const ssize_t n = detail::send_now(c.fd, out.data() + out_at, out.size() - out_at, detail::kNoSignal);
       if (n >= 0) {
         out_at += static_cast<size_t>(n);
         c.sent += static_cast<uint64_t>(n);

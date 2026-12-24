@@ -309,6 +309,7 @@ private:
 
   int         status_code_ = 200;
   std::string fields_; // header fields as they are sent: "Name: value\r\n" each
+  uint64_t names_ = 0; // detail::name_bit() of each, and maybe of some that have gone
   std::string body_;
 
   // Zero-copy sendfile path (empty = not set)

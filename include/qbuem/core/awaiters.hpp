@@ -17,6 +17,7 @@
  */
 
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
@@ -342,12 +343,12 @@ namespace detail {
 struct RecvOp {
   void *buf;
   size_t count;
-  ssize_t operator()(int fd) const noexcept { return ::recv(fd, buf, count, MSG_DONTWAIT); }
+  ssize_t operator()(int fd) const noexcept { return recv_now(fd, buf, count); }
 };
 struct SendOp {
   const void *buf;
   size_t count;
-  ssize_t operator()(int fd) const noexcept { return ::send(fd, buf, count, MSG_DONTWAIT | kNoSignal); }
+  ssize_t operator()(int fd) const noexcept { return send_now(fd, buf, count, kNoSignal); }
 };
 template <EventType Type>
 struct MsgOp {
@@ -423,13 +424,13 @@ inline std::error_code error_of_io(int e) noexcept { return {e, std::system_cate
 
 /** @brief Receive from a socket: at once if there is data, else when there is. */
 inline auto async_recv(int fd, void *buf, size_t count) noexcept {
-  return async_try<EventType::Read>(fd, [buf, count](int f) { return ::recv(f, buf, count, MSG_DONTWAIT); });
+  return async_try<EventType::Read>(fd, [buf, count](int f) { return detail::recv_now(f, buf, count); });
 }
 
 /** @brief Send to a socket, maybe less than `count` bytes. A closed peer is an error (EPIPE), not a signal. */
 inline auto async_send(int fd, const void *buf, size_t count) noexcept {
   return async_try<EventType::Write>(
-      fd, [buf, count](int f) { return ::send(f, buf, count, MSG_DONTWAIT | detail::kNoSignal); });
+      fd, [buf, count](int f) { return detail::send_now(f, buf, count, detail::kNoSignal); });
 }
 
 namespace detail {
@@ -537,7 +538,7 @@ struct CallWrite {
 };
 struct CallSend {
   ssize_t operator()(int fd, const char *buf, size_t n) const noexcept {
-    return ::send(fd, buf, n, MSG_DONTWAIT | kNoSignal);
+    return send_now(fd, buf, n, kNoSignal);
   }
 };
 } // namespace detail

@@ -207,7 +207,7 @@ private:
     for (int i = 0; i < 16; ++i) {
       if (state_ == State::Closed) return;
       const bool watched = reactor_->is_watching(fd_, EventType::Read, read_ticket_); // not any more if the end has come
-      const ssize_t n = ::recv(fd_, scratch.data(), scratch.size(), MSG_DONTWAIT);
+      const ssize_t n = detail::recv_now(fd_, scratch.data(), scratch.size());
       if (n < 0 && errno == EINTR) continue;
       if (n < 0 && detail::would_block(errno)) return;
       if (n <= 0) {
@@ -344,7 +344,7 @@ private:
       if (size <= small.size()) { // the copy costs less than what the system does for two parts
         std::memcpy(small.data(), header.data(), header.size());
         if (!payload.empty()) std::memcpy(small.data() + header.size(), payload.data(), payload.size());
-        do n = ::send(fd_, small.data(), size, MSG_DONTWAIT | detail::kNoSignal);
+        do n = detail::send_now(fd_, small.data(), size, detail::kNoSignal);
         while (n < 0 && errno == EINTR);
       } else {
         std::array<iovec, 2> parts{{{const_cast<std::byte*>(header.data()), header.size()},
@@ -379,7 +379,7 @@ private:
   /// Write what the socket takes, and the rest when it takes more.
   void flush() {
     while (sent_ < out_.size()) {
-      const ssize_t n = ::send(fd_, out_.data() + sent_, out_.size() - sent_, MSG_DONTWAIT | detail::kNoSignal);
+      const ssize_t n = detail::send_now(fd_, out_.data() + sent_, out_.size() - sent_, detail::kNoSignal);
       if (n >= 0) {
         sent_ += static_cast<size_t>(n);
       } else if (detail::would_block(errno)) {

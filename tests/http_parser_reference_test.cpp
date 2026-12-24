@@ -3,8 +3,10 @@
 
 #include <gtest/gtest.h>
 #include <qbuem/http/parser.hpp>
+#include <qbuem/http/response.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <random>
 #include <string>
 #include <string_view>
@@ -227,3 +229,60 @@ TEST(HttpParserReference, Random) {
 }
 
 } // namespace
+
+// A set of bits says which names are not there. It must never say so of one that is, in whatever case.
+TEST(FieldNames, AreFoundAsByLookingAtEach) {
+  std::mt19937 g(11);
+  constexpr std::string_view kChars = "abcxyzABCXYZ019-_!#$%&'*+.^`|~";
+  const auto random_name = [&] {
+    std::string s(1 + g() % 6, 'a');
+    for (char &c : s) c = kChars[g() % kChars.size()];
+    return s;
+  };
+  const auto other_case = [&](std::string s) {
+    for (char &c : s)
+      if (g() % 2 == 0) c = static_cast<char>(std::isupper(static_cast<unsigned char>(c)) != 0 ? std::tolower(c) : std::toupper(c));
+    return s;
+  };
+  Request req;
+  Response res;
+  for (int round = 0; round < 20'000; ++round) {
+    req.clear(); // as the server does: the same objects again
+    res.clear();
+    std::vector<std::pair<std::string, std::string>> sent;
+    std::vector<std::pair<std::string, std::string>> set;
+    for (size_t i = g() % 8; i > 0; --i) sent.emplace_back(random_name(), std::to_string(g() % 100));
+    for (const auto &[name, value] : sent) ASSERT_TRUE(req.add_header(name, value));
+    for (const auto &[name, value] : sent) {
+      const std::string key = other_case(name);
+      res.header(key, value); // replaces one of the same name
+      std::erase_if(set, [&](const auto &f) { return ascii_iequals(f.first, key); });
+      set.emplace_back(key, value);
+    }
+    for (int i = 0; i < 12; ++i) {
+      const std::string key = i % 2 == 0 || sent.empty() ? random_name() : other_case(sent[g() % sent.size()].first);
+      const auto is_it = [&](const auto &f) { return ascii_iequals(f.first, key); };
+      const auto in = std::ranges::find_if(sent, is_it);
+      const auto out = std::ranges::find_if(set, is_it);
+      ASSERT_EQ(req.header(key), in == sent.end() ? "" : std::string_view(in->second)) << key;
+      ASSERT_EQ(res.get_header(key), out == set.end() ? "" : std::string_view(out->second)) << key;
+    }
+  }
+  res.clear();
+  res.set_cookie("a", "b");
+  EXPECT_TRUE(res.get_header("set-cookie").starts_with("a=b"));
+}
+
+// Whatever the length and place of a character that would end the line.
+TEST(FieldNames, NoValueEndsTheLine) {
+  for (size_t size = 0; size < 70; ++size)
+    for (size_t at = 0; at < size; ++at)
+      for (const char c : {'\r', '\n', '\0', '\t', '\x01', '\x7f', '\x80'}) {
+        std::string value(size, 'v');
+        value[at] = c;
+        Response res;
+        res.header("X", value);
+        if (c == '\r' || c == '\n' || c == '\0') value[at] = ' ';
+        ASSERT_EQ(res.get_header("X"), value) << size << " " << at;
+      }
+}

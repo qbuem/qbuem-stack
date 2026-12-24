@@ -58,30 +58,13 @@ public:
   ConcurrentHashMap(const ConcurrentHashMap &) = delete;
   ConcurrentHashMap &operator=(const ConcurrentHashMap &) = delete;
 
-  /// Insert or replace. True if the key is new.
-  bool put(K key, V value) {
-    const uint64_t h = hash(key);
-    Part &p = part(h);
-    const Lock lock(p);
-    const size_t i = p.find(h, key);
-    if (i == kNowhere) {
-      p.insert(h, Entry{std::move(key), std::move(value)});
-      return true;
-    }
-    if constexpr (kReadsWithoutLock) p.table.write(i, Entry{key, value});
-    else p.table.entry(i).value = std::move(value);
-    return false;
-  }
+  /// Insert or replace. True if the key is new: only then it is copied.
+  bool put(const K &key, V value) { return put_as(key, std::move(value)); }
+  bool put(K &&key, V value) { return put_as(std::move(key), std::move(value)); }
 
-  /// Insert unless the key is there. True if inserted.
-  bool try_put(K key, V value) {
-    const uint64_t h = hash(key);
-    Part &p = part(h);
-    const Lock lock(p);
-    if (p.find(h, key) != kNowhere) return false;
-    p.insert(h, Entry{std::move(key), std::move(value)});
-    return true;
-  }
+  /// Insert unless the key is there. True if inserted: only then the key is copied.
+  bool try_put(const K &key, V value) { return try_put_as(key, std::move(value)); }
+  bool try_put(K &&key, V value) { return try_put_as(std::move(key), std::move(value)); }
 
   /// A copy of the value.
   [[nodiscard]] std::optional<V> get(const K &key) const {
@@ -369,6 +352,31 @@ private:
     std::atomic<uint64_t> &version_;
     uint64_t at_ = 0;
   };
+
+  template <typename Key>
+  bool put_as(Key &&key, V &&value) {
+    const uint64_t h = hash(key);
+    Part &p = part(h);
+    const Lock lock(p);
+    const size_t i = p.find(h, key);
+    if (i == kNowhere) {
+      p.insert(h, Entry{std::forward<Key>(key), std::move(value)});
+      return true;
+    }
+    if constexpr (kReadsWithoutLock) p.table.write(i, Entry{key, std::move(value)});
+    else p.table.entry(i).value = std::move(value);
+    return false;
+  }
+
+  template <typename Key>
+  bool try_put_as(Key &&key, V &&value) {
+    const uint64_t h = hash(key);
+    Part &p = part(h);
+    const Lock lock(p);
+    if (p.find(h, key) != kNowhere) return false;
+    p.insert(h, Entry{std::forward<Key>(key), std::move(value)});
+    return true;
+  }
 
   /// Who has the lock is through in some nanoseconds, unless its thread has lost the processor.
   static void pause(int tries) noexcept {

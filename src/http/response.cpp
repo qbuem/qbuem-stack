@@ -35,10 +35,8 @@ size_t find_field(std::string_view fields, std::string_view key, size_t &end) no
 void append_text(std::string &out, std::string_view text) {
   const size_t at = out.size();
   out += text;
-  unsigned bad = 0; // nearly always 0, and this loop looks at many characters at a time
-  for (const char c : std::string_view(out).substr(at)) // `text` may have been a part of it
-    bad |= static_cast<unsigned>(c == '\r') | static_cast<unsigned>(c == '\n') | static_cast<unsigned>(c == '\0');
-  if (bad == 0) return;
+  // `text` may have been a part of it. What skip() stops at is nearly always the end.
+  if (syntax::skip<syntax::kText>(out.data() + at, out.data() + out.size()) == out.data() + out.size()) return;
   for (size_t i = at; i < out.size(); ++i)
     if (out[i] == '\r' || out[i] == '\n' || out[i] == '\0') out[i] = ' ';
 }
@@ -65,6 +63,7 @@ void Response::append_field(std::string_view key, std::string_view value) {
     append_field(std::string(key), std::string(value));
     return;
   }
+  names_ |= detail::name_bit(key);
   fields_ += key;
   fields_ += ": ";
   append_text(fields_, value);
@@ -74,7 +73,8 @@ void Response::append_field(std::string_view key, std::string_view value) {
 Response &Response::header(std::string_view key, std::string_view value) {
   if (!is_token(key) || is_framing(key)) return *this;
   size_t end = 0;
-  const size_t at = ascii_iequals(key, "Set-Cookie") ? std::string::npos : find_field(fields_, key, end);
+  const bool is_new = (names_ & detail::name_bit(key)) == 0 || ascii_iequals(key, "Set-Cookie");
+  const size_t at = is_new ? std::string::npos : find_field(fields_, key, end);
   if (at == std::string::npos) {
     append_field(key, value);
     return *this;
@@ -90,6 +90,7 @@ Response &Response::add_header(std::string_view key, std::string_view value) {
 }
 
 std::string_view Response::get_header(std::string_view key) const noexcept {
+  if ((names_ & detail::name_bit(key)) == 0) return {};
   size_t end = 0;
   const size_t at = find_field(fields_, key, end);
   if (at == std::string::npos) return {};
@@ -109,6 +110,7 @@ void Response::clear() noexcept {
     if (s->capacity() > kKeep) *s = std::string();
     else s->clear();
   }
+  names_ = 0;
   status_code_ = 200;
   sendfile_size_ = 0;
   chunked_ = ended_ = false;
@@ -230,6 +232,7 @@ std::string Response::encode_trailers() const { return trailers_ + "\r\n"; }
 
 Response &Response::set_cookie(std::string_view name, std::string_view value,
                                 const CookieOptions& opts) {
+  names_ |= detail::name_bit("Set-Cookie");
   fields_ += "Set-Cookie: ";
   append_text(fields_, name);
   fields_ += '=';
