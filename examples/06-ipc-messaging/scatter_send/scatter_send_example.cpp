@@ -272,7 +272,7 @@ static void demo_benchmark() {
         scattered_span s{vec};
         if (::writev(sv[1], s.iov_data(), s.iov_count()) < 0 && errno == EAGAIN) {
             drain_nonblock(sv[0]);
-            ::writev(sv[1], s.iov_data(), s.iov_count());
+            if (::writev(sv[1], s.iov_data(), s.iov_count()) < 0) break;
         }
     }
     auto t1 = std::chrono::steady_clock::now();
@@ -287,7 +287,7 @@ static void demo_benchmark() {
         gathered.append(body);
         if (::write(sv[1], gathered.data(), gathered.size()) < 0 && errno == EAGAIN) {
             drain_nonblock(sv[0]);
-            ::write(sv[1], gathered.data(), gathered.size());
+            if (::write(sv[1], gathered.data(), gathered.size()) < 0) break;
         }
     }
     auto t3 = std::chrono::steady_clock::now();

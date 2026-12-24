@@ -165,7 +165,7 @@ void web() {
     page.render(ctx, out);
   });
   const std::string path = std::filesystem::temp_directory_path() / "qbuem_bench_parts.txt";
-  { AsyncFile f(::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644)); (void)::write(f.fd(), "hello", 5); }
+  { AsyncFile f(::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644)); if (::write(f.fd(), "hello", 5) != 5) return; }
   Response res;
   each("serve_file", [&](int) {
     res.clear();

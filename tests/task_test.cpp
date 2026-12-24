@@ -214,7 +214,8 @@ TEST(TaskStart, EndsInAnotherThreadAtAnyTime) {
           co_return 1;
         }(d, 1 - here, i);
         const bool finished = t.start();
-        for (volatile int spin = 0; spin < i % 300; spin = spin + 1) {
+        for (int spin = 0; spin < i % 300; ++spin) {
+          asm volatile("" : : "r"(spin)); // or the loop is optimized away
         }
         try {
           sum += finished ? t.await_resume() : co_await t;
