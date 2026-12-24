@@ -301,6 +301,12 @@ class [[nodiscard]] ReceiveAwaiter : public ChannelAwaiter<ReceiveAwaiter<Channe
 public:
   using T = typename Channel::value_type;
   explicit ReceiveAwaiter(Channel &c) noexcept : channel_(&c) {}
+  bool await_suspend(std::coroutine_handle<> h) {
+    has_waited_ = true;
+    return ChannelAwaiter<ReceiveAwaiter>::await_suspend(h);
+  }
+  /// False if the item was there already, so that there may be more.
+  [[nodiscard]] bool has_waited() const noexcept { return has_waited_; }
   ~ReceiveAwaiter() { this->cancel(); }
 
   std::optional<T> await_resume() { return std::move(item_); }
@@ -321,6 +327,7 @@ public:
 private:
   Channel *channel_;
   std::optional<T> item_;
+  bool has_waited_ = false;
 };
 
 /**

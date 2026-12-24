@@ -25,6 +25,7 @@
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 #include <qbuem/tracing/span.hpp>
@@ -165,7 +166,7 @@ private:
 
   SpanRecord prototype_;
   shm::SHMChannel<SpanRecord>::Ptr channel_;
-  alignas(64) std::atomic<uint64_t> started_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> started_{0};
   std::atomic<uint64_t> dropped_{0};
 };
 

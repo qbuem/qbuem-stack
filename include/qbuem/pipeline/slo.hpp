@@ -11,6 +11,7 @@
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 
 #include <algorithm>
@@ -77,7 +78,7 @@ private:
     return microseconds{*at};
   }
 
-  alignas(64) std::atomic<uint64_t> next_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> next_{0};
   std::array<std::atomic<uint64_t>, 4> buckets_{};
   std::array<std::atomic<uint32_t>, kWindow> samples_{};
 };
@@ -141,7 +142,7 @@ private:
   SloConfig cfg_;
   std::string action_name_;
   LatencyHistogram histogram_;
-  alignas(64) std::atomic<uint64_t> total_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> total_{0};
   std::atomic<uint64_t> errors_{0};
   std::atomic<int64_t> recent_errors_{0};
   std::array<std::atomic<uint64_t>, kRollingWindow / 64> recent_{}; ///< One bit per result: was it an error?

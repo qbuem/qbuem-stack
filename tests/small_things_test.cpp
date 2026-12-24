@@ -102,16 +102,20 @@ TEST(GridHelpers, RowsOfCircles) {
 TEST(ErasureHelpers, TablesMultiplyLikeTheField) {
   std::mt19937 rng(3);
   for (unsigned c = 0; c < 256; ++c) {
-    const detail::GfTable table(static_cast<uint8_t>(c));
+    const std::array tables{detail::GfTable(static_cast<uint8_t>(c)), detail::GfTable(static_cast<uint8_t>(c * 7))};
     const size_t n = rng() % 200;
     const size_t skip = rng() % 32;
-    std::vector<std::byte> in(n + skip);
-    std::vector<std::byte> out(n + skip + 1, std::byte{0x5A});
-    for (auto &b : in) b = static_cast<std::byte>(rng());
+    std::vector<uint8_t> in(n + skip);
+    std::vector<uint8_t> also(n);
+    std::vector<uint8_t> out(n + skip + 1, 0x5A);
+    for (auto &b : in) b = static_cast<uint8_t>(rng());
+    for (auto &b : also) b = static_cast<uint8_t>(rng());
     auto expected = out;
-    for (size_t i = skip; i < n + skip; ++i)
-      expected[i] ^= static_cast<std::byte>(gf256::fast_mul(static_cast<uint8_t>(c), static_cast<uint8_t>(in[i])));
-    detail::gf_mul_add(table, in.data() + skip, out.data() + skip, n);
+    for (size_t i = 0; i < n; ++i)
+      expected[skip + i] = static_cast<uint8_t>(gf256::fast_mul(static_cast<uint8_t>(c), in[skip + i]) ^
+                                                gf256::fast_mul(static_cast<uint8_t>(c * 7), also[i]));
+    const std::array<const uint8_t *, 2> from{in.data() + skip, also.data()};
+    detail::gf_sum(tables.data(), from.data(), 2, out.data() + skip, n);
     ASSERT_EQ(out, expected) << c;
   }
 }

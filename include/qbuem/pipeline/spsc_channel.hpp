@@ -11,6 +11,7 @@
  * says that the queue is full or empty. With more than one sender or receiver use AsyncChannel.
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/pipeline/channel_wait.hpp>
 
@@ -127,11 +128,11 @@ private:
   // 128: processors fetch lines in pairs, and those of Apple are that long.
   // Each side keeps its own position for itself, too: to read back what was just stored for the
   // other side takes several times as long as all the rest (Apple M, 15 ns instead of 2).
-  alignas(128) std::atomic<uint64_t> tail_{0};
-  alignas(128) std::atomic<uint64_t> head_{0};
-  alignas(128) uint64_t my_tail_ = 0; // only the sender
+  alignas(kCacheLineSize) std::atomic<uint64_t> tail_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> head_{0};
+  alignas(kCacheLineSize) uint64_t my_tail_ = 0; // only the sender
   uint64_t seen_head_ = 0;
-  alignas(128) uint64_t my_head_ = 0; // only the receiver
+  alignas(kCacheLineSize) uint64_t my_head_ = 0; // only the receiver
   uint64_t seen_tail_ = 0;
 };
 
@@ -255,7 +256,7 @@ private:
   detail::WaitList &senders() noexcept { return senders_; }
 
   detail::SpscRing<T, true> ring_;
-  alignas(64) std::atomic<bool> closed_{false};
+  alignas(kCacheLineSize) std::atomic<bool> closed_{false};
   detail::WaitList receivers_;
   detail::WaitList senders_;
 };

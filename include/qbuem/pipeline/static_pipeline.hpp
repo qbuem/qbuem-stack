@@ -96,6 +96,7 @@ class SourceStage final : public AnyStage {
     std::shared_ptr<ItemChannel<T>> out;
     ItemErrorFn on_error;
     WorkerCount running;
+    std::atomic<bool> ending{false};
   };
 
 public:
@@ -107,31 +108,70 @@ public:
     d.spawn(run(state_));
     return {};
   }
+  /// What has been taken from the source is still handed on.
   Task<void> drain() override {
-    stop();
+    end();
     return wait(state_);
   }
   void stop() override {
-    if constexpr (requires(Source &s) { s.close(); }) state_->source.close();
+    end();
     state_->out->close();
   }
 
 private:
+  void end() {
+    state_->ending.store(true, std::memory_order_relaxed);
+    if constexpr (requires(Source &s) { s.close(); }) state_->source.close();
+  }
+
   static Task<void> run(std::shared_ptr<State> st) {
+    // Items that are there already are handed on together, like in a stage.
+    constexpr size_t kMost = kGroup<ContextualItem<T>>;
+    Group<ContextualItem<T>, kMost> items;
+    GroupPace pace(kMost);
+    size_t wanted = 1;
+    const auto take = [&items](auto &item) {
+      if (!item) return false;
+      if constexpr (std::is_convertible_v<decltype(*std::move(item)), T>) {
+        items.push(ContextualItem<T>{*std::move(item), {}});
+      } else {
+        if (*item == nullptr) return false;
+        items.push(ContextualItem<T>{**item, {}});
+      }
+      return true;
+    };
     try {
-      for (;;) {
-        auto item = co_await st->source.next();
-        if (!item) break;
-        if constexpr (std::is_convertible_v<decltype(*std::move(item)), T>) {
-          if (!co_await st->out->send(ContextualItem<T>{*std::move(item), {}})) break;
+      for (bool more = true; more && !st->ending.load(std::memory_order_relaxed);) {
+        if (items.empty()) {
+          wanted = pace.others() + 1;
+          pace.begin(wanted - 1);
+        }
+        auto &&next = st->source.next();
+        bool had_to_wait = false;
+        if constexpr (requires { next.await_ready(); next.await_resume(); }) {
+          if (next.await_ready()) {
+            auto item = next.await_resume();
+            more = take(item);
+          } else {
+            had_to_wait = true;
+          }
         } else {
-          if (*item == nullptr) break;
-          if (!co_await st->out->send(ContextualItem<T>{**item, {}})) break;
+          had_to_wait = true;
+        }
+        if (had_to_wait) {
+          if (!items.empty() && !co_await hand_on(*st->out, items)) break;
+          auto item = co_await std::forward<decltype(next)>(next);
+          more = take(item);
+        }
+        if (!items.empty() && (had_to_wait || !more || items.size() >= wanted)) {
+          if (!had_to_wait && more) pace.end();
+          if (!co_await hand_on(*st->out, items)) break;
         }
       }
     } catch (...) { // the end of the source, but not like any other
       if (st->on_error) st->on_error(error_of(std::current_exception()), {});
     }
+    if (!items.empty()) (void)co_await hand_on(*st->out, items);
     st->out->close();
     st->running.leave();
   }
@@ -164,7 +204,19 @@ public:
 private:
   static Task<void> run(std::shared_ptr<State> st) {
     const auto in = st->in->get();
-    while (auto item = co_await in->recv()) {
+    Group<ContextualItem<T>, kGroup<ContextualItem<T>>> waiting;
+    for (;;) {
+      std::optional<ContextualItem<T>> item;
+      if (waiting.empty()) {
+        auto receiving = in->recv();
+        item = co_await receiving;
+        if (!item) break;
+        if (!receiving.has_waited())
+          (void)in->try_recv_each(kGroup<ContextualItem<T>> - 1,
+                                  [&](ContextualItem<T> &&i) { waiting.push(std::move(i)); });
+      } else {
+        item.emplace(waiting.pop());
+      }
       std::error_code error;
       try {
         if constexpr (std::is_void_v<decltype(st->sink.sink(item->value).await_resume())>) {

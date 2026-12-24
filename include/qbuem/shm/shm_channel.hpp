@@ -97,7 +97,7 @@ struct SHMHeader {
  * So for each position that was taken and not finished one can tell by whom: see `owner_of()`.
  */
 template <typename T>
-struct alignas(kCacheLineSize) alignas(T) SHMSlot {
+struct alignas(kCacheLineAlign) alignas(T) SHMSlot {
   std::atomic<uint64_t> seq;
   T value;
 };

@@ -20,6 +20,7 @@
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/pipeline/channel_wait.hpp>
 
@@ -155,6 +156,30 @@ public:
     }
   }
 
+  /// Up to `most`, claimed together. `take(T &&)` gets one after the other, and must not throw.
+  template <typename Take, typename Claimed>
+  size_t pop_each(size_t most, Take &take, Claimed claimed) {
+    uint64_t pos = head_.load(std::memory_order_relaxed);
+    for (;;) {
+      const size_t n = ready(pos, 1, most);
+      if (n == 0) {
+        const uint64_t now = head_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (head_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          T *item = std::launder(reinterpret_cast<T *>(slot.storage));
+          take(std::move(*item));
+          item->~T();
+          slot.sequence.store(pos + i + mask_ + 1, std::memory_order_release);
+        }
+        return n;
+      }
+    }
+  }
+
   /// No push succeeds afterwards. False if it was closed already.
   bool close() noexcept { return (tail_.fetch_or(kClosed, std::memory_order_seq_cst) & kClosed) == 0; }
 
@@ -207,8 +232,8 @@ private:
 
   const uint64_t mask_;
   const std::unique_ptr<Slot[]> slots_; // NOLINT(modernize-avoid-c-arrays)
-  alignas(64) std::atomic<uint64_t> tail_{0};
-  alignas(64) std::atomic<uint64_t> head_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> tail_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> head_{0};
 };
 
 } // namespace detail
@@ -256,6 +281,15 @@ public:
     return n;
   }
 
+  /// The same for items that cannot be made without a value: `take(T &&)` gets one after the other. It must not throw.
+  template <typename Take>
+  size_t try_recv_each(size_t most, Take take) {
+    bool wake = false;
+    const size_t n = ring_.pop_each(most, take, [&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake(n);
+    return n;
+  }
+
   /// Send as many as there is room for. The others stay where they are.
   /// @returns How many of the first have been sent.
   size_t send_batch(std::span<T> items) {
@@ -297,7 +331,7 @@ private:
   detail::WaitList &senders() noexcept { return senders_; }
 
   detail::MpmcRing<T> ring_;
-  alignas(64) detail::WaitList receivers_;
+  alignas(kCacheLineSize) detail::WaitList receivers_;
   detail::WaitList senders_;
 };
 

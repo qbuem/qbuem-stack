@@ -135,7 +135,26 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
 
   ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = registry};
 
-  while (auto item = co_await st->in->recv()) {
+  // One that is alone takes and hands on several items at once if they are waiting anyway. More of them would take
+  // them away from each other.
+  constexpr size_t kMost = std::min(kGroup<ContextualItem<In>>, kGroup<ContextualItem<Out>>);
+  Group<ContextualItem<In>, kMost> waiting;
+  Group<ContextualItem<Out>, kMost> results;
+  GroupPace pace(cfg.auto_scale ? 1 : kMost);
+
+  for (;;) {
+    std::optional<ContextualItem<In>> item;
+    if (waiting.empty()) {
+      auto receiving = st->in->recv();
+      item = co_await receiving;
+      if (!item) break;
+      if (!receiving.has_waited() && st->wanted.load(std::memory_order_relaxed) == 1) {
+        if (const size_t others = pace.others(); others != 0)
+          pace.begin(st->in->try_recv_each(others, [&](ContextualItem<In> &&i) { waiting.push(std::move(i)); }));
+      }
+    } else {
+      item.emplace(waiting.pop());
+    }
     if (st->stop.stop_requested()) break;
     const size_t wanted = st->wanted.load(std::memory_order_relaxed);
     if (cfg.auto_scale && st->in->size_approx() > st->in->capacity() / 2) {
@@ -153,7 +172,10 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     env.ctx = std::move(item->ctx);
     std::optional<Result<Out>> result;
     try {
-      result.emplace(co_await st->fn(std::move(item->value), env));
+      auto step = st->fn(std::move(item->value), env);
+      // What is finished does not wait for something that has to wait itself.
+      if (!results.empty() && !step.start() && !co_await hand_on(*st->out, results)) st->in->close();
+      result.emplace(co_await std::move(step));
     } catch (...) {
       result.emplace(unexpected(error_of(std::current_exception())));
     }
@@ -172,10 +194,16 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     }
     if (!*result) {
       if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+    } else if (st->out && (!waiting.empty() || !results.empty())) {
+      results.push(ContextualItem<Out>{std::move(**result), std::move(env.ctx)});
     } else if (st->out) {
       // An error means that nobody wants results any more.
       if (!co_await st->out->send(ContextualItem<Out>{std::move(**result), std::move(env.ctx)})) st->in->close();
     }
+
+    if (!waiting.empty()) continue;
+    if (!results.empty() && !co_await hand_on(*st->out, results)) st->in->close();
+    pace.end();
 
     const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
     if (st->workers.size_approx() > limit && st->retire(number, limit)) {
@@ -183,6 +211,7 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
       co_return;
     }
   }
+  if (!results.empty()) (void)co_await hand_on(*st->out, results); // stopped: what has been done is still handed on
   st->end(number);
 }
 #if defined(__GNUC__) && !defined(__clang__)

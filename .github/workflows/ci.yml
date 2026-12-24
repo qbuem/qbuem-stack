@@ -29,6 +29,8 @@ jobs:
           fi
       - name: No capturing coroutine lambda is started and dropped
         run: bash tool/check_coro_spawn.sh
+      - name: No co_await behind && in the condition of a loop, which GCC gets wrong
+        run: python3 tool/check_coro_loops.py
 
   # ── Build and test, warnings are errors ────────────────────────────────────
   test:

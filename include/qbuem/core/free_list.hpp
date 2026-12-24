@@ -10,6 +10,8 @@
  * exactly a multiple of 2^32 operations.
  */
 
+#include <qbuem/core/cpu_hints.hpp>
+
 #include <atomic>
 #include <cstdint>
 
@@ -44,7 +46,7 @@ private:
     return ((head >> 32) + 1) << 32 | slot;
   }
 
-  alignas(64) std::atomic<uint64_t> head_{kNone};
+  alignas(kCacheLineSize) std::atomic<uint64_t> head_{kNone};
 };
 
 } // namespace qbuem::detail

@@ -19,6 +19,7 @@
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
@@ -102,7 +103,7 @@ private:
     std::function<bool(const T &)> when;
     AsyncChannel<T> *channel;
     bool blocking;
-    alignas(64) std::atomic<uint64_t> routed{0};
+    alignas(kCacheLineSize) std::atomic<uint64_t> routed{0};
     std::atomic<uint64_t> dropped{0};
 
     Route(std::string n, std::function<bool(const T &)> w, AsyncChannel<T> *c, bool b)

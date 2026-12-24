@@ -27,6 +27,8 @@ Task<Result<int>> twice(int id) {
   and without a handler it ends the program.
 - Parameters by reference must live until the task has ended. This matters most for lambdas: a coroutine
   lambda refers to its captures, so the lambda object has to outlive the task. Pass values instead.
+- No `co_await` behind `&&` or `||` in the condition of a loop: `while (more && co_await f())`. GCC 13 and 14 run `f()`
+  even if `more` is false. In an `if` it is right, so put `if (!co_await f()) break;` into the loop.
 
 ## Threads
 

@@ -36,6 +36,7 @@
 #include <qbuem/core/log_level.hpp>
 #include <qbuem/core/text.hpp>
 #include <qbuem/core/thread.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -61,10 +62,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__x86_64__)
-#  include <cpuid.h>
-#  include <x86intrin.h>
-#endif
 
 namespace qbuem {
 
@@ -78,34 +75,6 @@ template <typename Clock, typename D>
 inline constexpr bool kLogByValue<std::chrono::time_point<Clock, D>> = kLogByValue<D>;
 
 namespace detail {
-
-/// The fastest clock there is, in some unit. The same for all threads.
-struct Ticks {
-#if defined(__x86_64__)
-  static bool steady() noexcept {
-    static const bool yes = [] {
-      unsigned a = 0, b = 0, c = 0, d = 0;
-      return __get_cpuid(0x80000007U, &a, &b, &c, &d) != 0 && (d & 0x100U) != 0;
-    }();
-    return yes;
-  }
-  static uint64_t now() noexcept {
-    if (steady()) [[likely]] return __rdtsc();
-    return of_steady_clock();
-  }
-#elif defined(__aarch64__)
-  static uint64_t now() noexcept {
-    uint64_t t = 0;
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
-    return t;
-  }
-#else
-  static uint64_t now() noexcept { return of_steady_clock(); }
-#endif
-  static uint64_t of_steady_clock() noexcept {
-    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-  }
-};
 
 /// Times of the system clock for ticks of the last few seconds.
 class TickTimes {

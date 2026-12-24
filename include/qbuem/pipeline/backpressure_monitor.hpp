@@ -36,6 +36,7 @@
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 
 #include <algorithm>
@@ -90,16 +91,16 @@ public:
   };
 
   // ── Queue counters (cache line 0) ─────────────────────────────────────────
-  alignas(64) std::atomic<int64_t>  queue_depth_{0};   ///< Current queue occupancy (signed: can go negative momentarily)
-  alignas(64) std::atomic<uint64_t> enqueue_total_{0}; ///< Total items enqueued
+  alignas(kCacheLineSize) std::atomic<int64_t>  queue_depth_{0};   ///< Current queue occupancy (signed: can go negative momentarily)
+  alignas(kCacheLineSize) std::atomic<uint64_t> enqueue_total_{0}; ///< Total items enqueued
 
   // ── Latency histogram (cache line 1) ─────────────────────────────────────
-  alignas(64) std::array<std::atomic<uint64_t>, kBuckets> hist_{};
+  alignas(kCacheLineSize) std::array<std::atomic<uint64_t>, kBuckets> hist_{};
 
   // ── Throughput & error counters (cache line 2) ────────────────────────────
-  alignas(64) std::atomic<uint64_t> dequeue_total_{0};  ///< Total items dequeued (= processed)
-  alignas(64) std::atomic<uint64_t> error_total_{0};    ///< Total errors/drops
-  alignas(64) std::atomic<uint64_t> bytes_total_{0};    ///< Total bytes processed (optional)
+  alignas(kCacheLineSize) std::atomic<uint64_t> dequeue_total_{0};  ///< Total items dequeued (= processed)
+  alignas(kCacheLineSize) std::atomic<uint64_t> error_total_{0};    ///< Total errors/drops
+  alignas(kCacheLineSize) std::atomic<uint64_t> bytes_total_{0};    ///< Total bytes processed (optional)
 
   // ── Capacity watermark ────────────────────────────────────────────────────
   uint64_t capacity_{256}; ///< Channel capacity (set once at construction)

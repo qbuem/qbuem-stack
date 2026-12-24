@@ -23,7 +23,9 @@
 
 #include <sys/resource.h>
 
+#include <array>
 #include <atomic>
+#include <optional>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -828,6 +830,186 @@ TEST(PipelineStrain, RegistryFactoriesMayUseTheRegistry) {
   for (auto &th : threads) th.join();
   EXPECT_EQ(made, 1);
   EXPECT_THROW((void)child.require<int>(), std::out_of_range);
+}
+
+// A worker takes and hands on several items at once if they are waiting. Nobody may notice.
+namespace {
+std::atomic<int> g_alive{0};
+template <size_t Bytes>
+struct Heavy { // cannot be made without a value, and only be moved
+  explicit Heavy(uint64_t v) : n(v) { ++g_alive; }
+  Heavy(Heavy &&o) noexcept : n(o.n), text(std::move(o.text)) { ++g_alive; }
+  Heavy &operator=(Heavy &&) = default;
+  ~Heavy() { --g_alive; }
+  uint64_t n;
+  std::string text = "a text that is on the heap, so that a leak is found";
+  std::array<char, Bytes> more{};
+};
+void spin(std::chrono::microseconds t) {
+  for (const auto end = Clock::now() + t; Clock::now() < end;) {}
+}
+template <typename T>
+Task<Result<T>> mixed(T x, ActionEnv) {
+  if (x.n % 7 == 3) co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  if (x.n % 11 == 5) throw std::runtime_error("no");
+  if (x.n % 131 == 9) co_await sleep(20us);
+  if (x.n % 1021 == 1) spin(30us); // the groups become smaller
+  co_return x;
+}
+template <typename T>
+void through_mixed_stages(size_t threads, bool stops) {
+  constexpr uint64_t kN = 20'000;
+  std::atomic<int> errors{0};
+  {
+    Threads t(threads);
+    const ActionConfig cfg{.channel_cap = 64, .on_error = [&](std::error_code, const Context &) { ++errors; }};
+    auto p = PipelineBuilder<T>{}.template add<T>(mixed<T>, cfg).template add<T>([](T x) { return x; }).template add<T>(mixed<T>, cfg).build();
+    ASSERT_TRUE(p.start(t.dispatcher).has_value());
+    uint64_t count = 0;
+    uint64_t last = 0;
+    bool in_order = true;
+    ASSERT_TRUE(t.run([&]() -> Task<void> {
+      TaskGroup g;
+      g.spawn([](auto &pipe) -> Task<Result<void>> {
+        for (uint64_t i = 1; i <= kN; ++i)
+          if (!co_await pipe.push(T(i))) co_return Result<void>{};
+        co_await pipe.drain();
+        co_return Result<void>{};
+      }(p));
+      auto out = p.output();
+      while (auto x = co_await out->recv()) {
+        in_order &= x->value.n > last;
+        last = x->value.n;
+        if (++count == 5000 && stops) p.stop();
+      }
+      (void)co_await g.join();
+    }));
+    EXPECT_TRUE(in_order);
+    if (!stops) {
+      uint64_t good = 0;
+      for (uint64_t i = 1; i <= kN; ++i) good += i % 7 != 3 && i % 11 != 5;
+      EXPECT_EQ(count, good);
+      EXPECT_EQ(static_cast<uint64_t>(errors), kN - good);
+    }
+  }
+  EXPECT_EQ(g_alive, 0);
+}
+} // namespace
+
+TEST(PipelineStrain, GroupsKeepOrderAndLoseNothing) {
+  for (const size_t threads : {1, 4})
+    for (const bool stops : {false, true}) {
+      through_mixed_stages<Heavy<1>>(threads, stops);
+      through_mixed_stages<Heavy<300>>(threads, stops); // fewer at once
+      through_mixed_stages<Heavy<2000>>(threads, stops); // one at a time
+    }
+}
+
+namespace {
+/// Gives numbers from 1: at once, after a wait, or through a Task. What it has given must come out.
+struct Counter {
+  struct Shared {
+    std::atomic<uint64_t> given{0};
+    std::atomic<bool> closed{false};
+  };
+  std::shared_ptr<Shared> shared = std::make_shared<Shared>();
+  uint64_t end = 0;
+  bool throws = false;
+
+  Result<void> init() { return {}; }
+  Step<std::optional<uint64_t>> next() {
+    const uint64_t n = shared->given + 1;
+    if (n > end || shared->closed) {
+      if (throws) throw std::runtime_error("broken");
+      return std::optional<uint64_t>{};
+    }
+    if (n % 97 == 0) return later(shared);
+    shared->given = n;
+    return std::optional<uint64_t>(n);
+  }
+  static Task<std::optional<uint64_t>> later(std::shared_ptr<Shared> s) {
+    if (s->given % 2 == 0) co_await sleep(20us);
+    co_return ++s->given;
+  }
+  void close() { shared->closed = true; }
+};
+struct Adder {
+  std::shared_ptr<Collected> all;
+  Result<void> init() { return {}; }
+  Step<Result<void>> sink(const uint64_t &x) {
+    if (x != ++all->count) return std::unexpected(std::make_error_code(std::errc::bad_message)); // out of order
+    all->sum += x;
+    if (x % 501 == 0) return wait();
+    return Result<void>{};
+  }
+  static Task<Result<void>> wait() {
+    co_await sleep(20us);
+    co_return Result<void>{};
+  }
+};
+} // namespace
+
+TEST(PipelineStrain, SourcesAndSinksInGroupsLoseNothing) {
+  for (const size_t threads : {1, 3})
+    for (const bool throws : {false, true}) {
+      Threads t(threads);
+      Counter from{.end = 30'000, .throws = throws};
+      const auto to = std::make_shared<Collected>();
+      std::atomic<int> errors{0};
+      const auto count = [&](std::error_code, const Context &) { ++errors; };
+      auto p = PipelineBuilder<uint64_t>{}
+                   .with_source(from, 64, count)
+                   .add<uint64_t>([](uint64_t x) { return x; }, {.channel_cap = 16})
+                   .with_sink(Adder{to}, count)
+                   .build();
+      ASSERT_TRUE(p.start(t.dispatcher).has_value());
+      for (const auto end = Clock::now() + 30s; to->count < 30'000 && Clock::now() < end;) std::this_thread::sleep_for(1ms);
+      ASSERT_TRUE(t.run([&] { return p.drain(); }));
+      EXPECT_EQ(to->count, 30'000U);
+      EXPECT_EQ(to->sum, 30'000U * 30'001U / 2);
+      EXPECT_EQ(errors, throws ? 1 : 0);
+    }
+}
+
+TEST(PipelineStrain, DrainHandsOnWhatTheSourceHasGiven) {
+  for (int round = 0; round < 50; ++round) {
+    Threads t(1 + round % 3);
+    Counter from{.end = ~uint64_t{0}};
+    const auto to = std::make_shared<Collected>();
+    auto p = PipelineBuilder<uint64_t>{}
+                 .with_source(from, 32)
+                 .add<uint64_t>([](uint64_t x) { return x; })
+                 .with_sink(Adder{to})
+                 .build();
+    ASSERT_TRUE(p.start(t.dispatcher).has_value());
+    while (to->count < 1000U + static_cast<uint64_t>(round) * 13) std::this_thread::yield();
+    ASSERT_TRUE(t.run([&] { return p.drain(); }));
+    EXPECT_EQ(to->count, from.shared->given);
+  }
+}
+
+TEST(PipelineStrain, ResultsDoNotWaitForAnItemThatWaits) {
+  Threads t(2);
+  AsyncChannel<int> go(2);
+  auto p = PipelineBuilder<int>{}
+               .add<int>([&](int x, ActionEnv) -> Task<Result<int>> {
+                 if (x == 100) (void)co_await go.recv();
+                 co_return x;
+               }, {.channel_cap = 256})
+               .build();
+  ASSERT_TRUE(p.start(t.dispatcher).has_value());
+  int before = 0;
+  int after = 0;
+  ASSERT_TRUE(t.run([&]() -> Task<void> {
+    for (int i = 0; i < 200; ++i) (void)co_await p.push(i);
+    auto out = p.output();
+    for (; before < 100; ++before) // all of those in front of it
+      if (!co_await out->recv()) break;
+    (void)go.try_send(1);
+    for (; after < 100; ++after)
+      if (!co_await out->recv()) break;
+  }, 20s));
+  EXPECT_EQ(before + after, 200);
 }
 
 TEST(PipelineStrain, NamesAreEscaped) {

@@ -332,14 +332,17 @@ Four steps in order that each add one, 256 items under way or a single one:
 | | many, per item | one, p50 / p99 |
 | :-- | --: | --: |
 | `chain()` in one stage | **35** | 83 / 84 |
-| 4 stages, 1 thread | 100 | 167 / 209 |
-| 4 stages, 4 threads with `set_busy_poll()` | 78–108 | 540–580 / 625–2500 |
-| 4 stages, 4 threads | 148 | 40,000 / 61,000 |
+| 4 stages, 1 thread | 74 | 167 / 209 |
+| 4 stages, 4 threads with `set_busy_poll()` | 48–51 | 540–710 / 625–2500 |
+| 4 stages, 4 threads | 127–131 | 40,000 / 61,000 |
 | Taskflow `Pipeline`, 1 thread / 4 | **34** / 83 | **42** / 84 |
 | oneTBB `parallel_pipeline`, 1 thread / 4 | 150 / 400–530 | 125 / 167 |
 
 Taskflow and oneTBB fetch the items themselves, and one thread carries an item through all steps, like `chain()`. A
 stage here can also be fed from outside, wait for something and slow down the one before it.
+
+If items are waiting, a stage with one worker takes up to 16 at once and hands their results on at once. It does so only as long
+as all of them together take a few microseconds, and never lets a result wait for an item that waits itself.
 
 Servers with one thread on the same CPU as the client, HTTP/1.1 and WebSocket echo, epoll. Microseconds, p50; with 64
 connections for all of them. "No library" is a loop around `epoll_wait()` that looks for the end of a request and answers with a

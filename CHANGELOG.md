@@ -29,6 +29,11 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
 - The function of a stage may be a plain one, `Out(In)` or `Result<Out>(In)`: nothing is allocated for it.
 - `chain(f, g, h)` makes one stage of several functions, without channels in between. Four steps on one thread: 32 ns per
   item instead of 163 as four stages of coroutines (macOS).
+- Stages with one worker, sources and sinks take up to 16 items at once if they are waiting, and hand them on at once. Four
+  stages (Linux, per item in a stream): on one thread 100 → 74 ns, on four threads that poll 97–209 → 48–51 ns. From one
+  `SHMChannel` through a stage into another: on one thread 119 → 81 ns, on three that poll 81 → 57 ns, medians. An item that
+  is alone takes as long as before, and no result waits for an item that waits itself.
+- What several threads write is 128 bytes apart on all platforms, and not only on macOS.
 - `PipelineBuilder::add(f)` finds out the type of the results by itself.
 - `Reactor` has new pure virtual functions: `set_busy_poll()`, `add_poller()` and `remove_poller()`. Own reactors should
   derive from `ReactorBase`.
@@ -148,6 +153,7 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   that one. It can be run again.
 - `SocketAddr` knows the scope of link-local addresses, `from_ipv6("fe80::1%en0")`, which cannot be reached without.
 - Rates of errors, of `PipelineMetrics` and `BackpressureMonitor`, are errors / (errors + processed), so never above 1.
+- Fixed: `drain()` of a pipeline with a source could lose the item that had just been taken from the source.
 - `with_source(source, cap, on_error)` reports what `next()` of the source throws.
 
 ### Upgrading from 2.x
@@ -267,7 +273,7 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - From stage to stage: a coroutine that is woken by its own thread no longer goes through `post()`, one that waits alone
   is in no list, and a reactor with `set_busy_poll()` looks at a channel itself. One item through 4 stages: one thread
   334 → 167 ns, `chain()` 167 → 83 ns, four threads that poll 2.2 → 0.55 µs, p99 8 → 0.6–2.5 µs. In exchange a stream
-  through threads that poll may be slower, 57–110 ns per item before and 78–108 now.
+  through threads that poll it takes 48–51 ns per item, and before 57–110.
 - New in `Reactor`, with defaults for own reactors: `run_soon()`, `run_soon_from_any()`, `cancel_soon()`, `prefers_to_look()`.
 - Coroutines use the memory of those that have ended, in each thread: `TaskGroup` 59 → 33 ns per task, `SagaOrchestrator`
   66 → 38 ns; HTTP/2 and gRPC with coroutines, `TcpStream`, `UnixSocket` and stages that are coroutines allocate nothing

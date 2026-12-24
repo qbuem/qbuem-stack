@@ -248,7 +248,7 @@ private:
     }
   };
 
-  struct alignas(kCacheLineSize) Set {
+  struct alignas(kCacheLineAlign) Set {
     std::array<std::atomic<uint64_t>, kWays> tags{}; ///< Hash of the key, 0 if there is no entry.
     std::atomic<bool> locked{false};
     uint64_t writes = 0; ///< With the lock.

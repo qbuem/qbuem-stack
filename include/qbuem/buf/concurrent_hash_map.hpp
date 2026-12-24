@@ -235,7 +235,7 @@ private:
     uintptr_t word_ = 0;
   };
 
-  struct alignas(kCacheLineSize) Part {
+  struct alignas(kCacheLineAlign) Part {
     ~Part() {
       if constexpr (!kReadsWithoutLock)
         for (size_t i = 0; i < table.size(); ++i)

@@ -78,7 +78,7 @@ namespace detail {
  * while they are written: that has to be done with atomics.
  */
 template <typename T>
-struct alignas(kCacheLineSize) BroadcastSlot {
+struct alignas(kCacheLineAlign) BroadcastSlot {
   static constexpr size_t kWords = (sizeof(T) + 7) / 8;
   std::atomic<uint64_t> seq;
   std::array<std::atomic<uint64_t>, kWords> words;
