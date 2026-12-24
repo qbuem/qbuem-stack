@@ -31,7 +31,7 @@ void with_arena() {
 | | |
 | :-- | :-- |
 | `GenerationPool<T>` | objects by handle; a handle notices when its object is gone |
-| `ConcurrentHashMap<K, V>` | for several threads. Slower than `std::unordered_map` with one |
+| `ConcurrentHashMap<K, V>` | for several threads; numbers as keys are read without a lock |
 | `IntrusiveList<T>` | the links are in the objects: no allocation |
 | `inplace_function<Sig, Size>` | a function that never allocates; what does not fit does not compile |
 | `SmartCache<V>` | a cache of fixed size whose readers take no lock |

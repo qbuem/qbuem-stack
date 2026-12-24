@@ -242,6 +242,9 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
 - Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
 - `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- `ConcurrentHashMap`: numbers as keys with plain values are read without a lock. 30 → 10 ns, with a million entries
+  183 → 38, and four threads that read no longer hold each other up: 50–72 → 10. `visit()` looks at a value without a copy.
+- `ErasureCoder`: a quarter faster.
 - `SHMServer` and `SHMClient`: ask another process over shared memory and get its answer, text, bytes or values.
 - A thread without a reactor that waits for shared memory notices `stop()` after 0.1 s instead of 1.
 - `OffloadPool::run()` and `AsyncFile` gave memory back on the wrong thread now and then, so that new memory was taken.

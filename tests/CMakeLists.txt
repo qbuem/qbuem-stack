@@ -199,7 +199,7 @@ target_link_libraries(qbuem_server_e2e_tests PRIVATE qbuem-stack::qbuem GTest::g
 add_test(NAME qbuem_server_e2e_tests COMMAND qbuem_server_e2e_tests)
 
 # ── Channels, pools and the hash map, used by several threads ─────────────────
-add_executable(qbuem_concurrent_tests concurrent_test.cpp ${QBUEM_TLS_FIX})
+add_executable(qbuem_concurrent_tests concurrent_test.cpp concurrent_hash_map_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_concurrent_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_concurrent_tests COMMAND qbuem_concurrent_tests)
 

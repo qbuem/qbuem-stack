@@ -357,6 +357,25 @@ constant, so it shows what the system takes:
 
 So uWebSockets is still 1 to 6 % faster, except with many requests at once. It was built without TLS and compression.
 
+| Hash maps for several threads, ns per operation | `ConcurrentHashMap` | `boost::concurrent_flat_map` 1.83 | `tbb::concurrent_hash_map` |
+| :-- | --: | --: | --: |
+| read a number by a number, 10,000 entries | **10** | 11 | 16–18 |
+| the same with 1,000,000 | **38** | 47 | 116–119 |
+| read by a text of 21 characters | 28 | **23** | 37 |
+| half of them writes | **13** | 14 | 18 |
+| 4 threads read, for each | **10** | 37–46 | 97–107 |
+| 4 threads, 10 % writes | **21–41** | 39–43 | 41–53 |
+| 4 threads, half of them writes | 70–77 | 46–86 | **42** |
+| 4 threads read the same 8 entries | **5** | 70–107 | 171–184 |
+
+Numbers, enums and pointers as keys with plain values of up to 64 bytes are read without a lock. With other types readers
+lock too, and four of them wait for each other as in the other two.
+
+| Restore lost pieces: compute 2 for 4, ns | 1 KB each | 64 KB each |
+| :-- | --: | --: |
+| `ErasureCoder` | 235 | 15,200 |
+| ISA-L 2.31 | **221** | **13,900** |
+
 | Loggers: a message with a number, a price and a name | p50 | p99 | p99.9 | written, per message |
 | :-- | --: | --: | --: | --: |
 | `Logger` | **8** | **26–190** | **190–320** | **186–205** |

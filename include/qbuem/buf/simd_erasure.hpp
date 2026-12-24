@@ -90,41 +90,77 @@ struct GfTable {
   }
 };
 
+// Each of these makes out[i] the sum of table[c] times from[c][i], a block at a time, so that a block of `out` is
+// written once and never read. They return how far they came.
 #if defined(__x86_64__)
-[[gnu::target("avx2")]] inline size_t gf_mul_add_avx2(const GfTable &t, const uint8_t *in, uint8_t *out, size_t n) noexcept {
-  const __m256i low = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(t.low.data())));
-  const __m256i high = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(t.high.data())));
+[[gnu::target("avx2")]] inline size_t gf_sum_avx2(const GfTable *tables, const uint8_t *const *from, size_t count, uint8_t *out,
+                                                  size_t n) noexcept {
   const __m256i nibble = _mm256_set1_epi8(0x0F);
   size_t i = 0;
-  for (; i + 32 <= n; i += 32) {
-    const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(in + i));
-    const __m256i a = _mm256_shuffle_epi8(low, _mm256_and_si256(x, nibble));
-    const __m256i b = _mm256_shuffle_epi8(high, _mm256_and_si256(_mm256_srli_epi16(x, 4), nibble));
-    const __m256i o = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(out + i));
-    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), _mm256_xor_si256(o, _mm256_xor_si256(a, b)));
+  for (; i + 64 <= n; i += 64) {
+    __m256i a = _mm256_setzero_si256();
+    __m256i b = a;
+    for (size_t c = 0; c < count; ++c) {
+      const __m256i low = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[c].low.data())));
+      const __m256i high = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(tables[c].high.data())));
+      const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(from[c] + i));
+      const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(from[c] + i + 32));
+      a = _mm256_xor_si256(a, _mm256_shuffle_epi8(low, _mm256_and_si256(x, nibble)));
+      b = _mm256_xor_si256(b, _mm256_shuffle_epi8(low, _mm256_and_si256(y, nibble)));
+      a = _mm256_xor_si256(a, _mm256_shuffle_epi8(high, _mm256_and_si256(_mm256_srli_epi16(x, 4), nibble)));
+      b = _mm256_xor_si256(b, _mm256_shuffle_epi8(high, _mm256_and_si256(_mm256_srli_epi16(y, 4), nibble)));
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i), a);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(out + i + 32), b);
+  }
+  return i;
+}
+#elif defined(__aarch64__)
+inline size_t gf_sum_neon(const GfTable *tables, const uint8_t *const *from, size_t count, uint8_t *out, size_t n) noexcept {
+  const uint8x16_t nibble = vdupq_n_u8(0x0F);
+  size_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    uint8x16_t s0 = vdupq_n_u8(0);
+    uint8x16_t s1 = s0;
+    uint8x16_t s2 = s0;
+    uint8x16_t s3 = s0;
+    for (size_t c = 0; c < count; ++c) {
+      const uint8x16_t low = vld1q_u8(tables[c].low.data());
+      const uint8x16_t high = vld1q_u8(tables[c].high.data());
+      const auto add = [&](uint8x16_t s, uint8x16_t x) {
+        return veorq_u8(s, veorq_u8(vqtbl1q_u8(low, vandq_u8(x, nibble)), vqtbl1q_u8(high, vshrq_n_u8(x, 4))));
+      };
+      const uint8_t *in = from[c] + i;
+      s0 = add(s0, vld1q_u8(in));
+      s1 = add(s1, vld1q_u8(in + 16));
+      s2 = add(s2, vld1q_u8(in + 32));
+      s3 = add(s3, vld1q_u8(in + 48));
+    }
+    vst1q_u8(out + i, s0);
+    vst1q_u8(out + i + 16, s1);
+    vst1q_u8(out + i + 32, s2);
+    vst1q_u8(out + i + 48, s3);
   }
   return i;
 }
 #endif
 
-/// out[i] += c * in[i]
-inline void gf_mul_add(const GfTable &t, const std::byte *from, std::byte *to, size_t n) noexcept {
-  const auto *in = reinterpret_cast<const uint8_t *>(from);
-  auto *out = reinterpret_cast<uint8_t *>(to);
+inline void gf_sum(const GfTable *tables, const uint8_t *const *from, size_t count, uint8_t *out, size_t n) noexcept {
   size_t i = 0;
 #if defined(__x86_64__)
   static const bool avx2 = static_cast<bool>(__builtin_cpu_supports("avx2"));
-  if (avx2) i = gf_mul_add_avx2(t, in, out, n);
+  if (avx2) i = gf_sum_avx2(tables, from, count, out, n);
 #elif defined(__aarch64__)
-  const uint8x16_t low = vld1q_u8(t.low.data());
-  const uint8x16_t high = vld1q_u8(t.high.data());
-  for (; i + 16 <= n; i += 16) {
-    const uint8x16_t x = vld1q_u8(in + i);
-    const uint8x16_t p = veorq_u8(vqtbl1q_u8(low, vandq_u8(x, vdupq_n_u8(0x0F))), vqtbl1q_u8(high, vshrq_n_u8(x, 4)));
-    vst1q_u8(out + i, veorq_u8(vld1q_u8(out + i), p));
-  }
+  i = gf_sum_neon(tables, from, count, out, n);
 #endif
-  for (; i < n; ++i) out[i] = static_cast<uint8_t>(out[i] ^ t.low[in[i] & 15U] ^ t.high[in[i] >> 4U]);
+  for (; i < n; ++i) {
+    uint8_t sum = 0;
+    for (size_t c = 0; c < count; ++c) {
+      const uint8_t x = from[c][i];
+      sum = static_cast<uint8_t>(sum ^ tables[c].low[x & 15U] ^ tables[c].high[x >> 4U]);
+    }
+    out[i] = sum;
+  }
 }
 
 } // namespace detail
@@ -220,14 +256,13 @@ private:
                       const std::vector<detail::GfTable> &rows) noexcept {
     constexpr size_t kPart = 4096;
     const size_t size = shards[0].size();
+    std::array<const uint8_t *, 256> in; // NOLINT(cppcoreguidelines-pro-type-member-init)
     for (size_t begin = 0; begin < size; begin += kPart) {
-      const size_t n = std::min(kPart, size - begin);
-      for (size_t r = 0; r < to.size(); ++r) {
-        std::byte *const out = shards[static_cast<size_t>(to[r])].data() + begin;
-        std::memset(out, 0, n);
-        for (size_t c = 0; c < from.size(); ++c)
-          detail::gf_mul_add(rows[r * from.size() + c], shards[static_cast<size_t>(from[c])].data() + begin, out, n);
-      }
+      for (size_t c = 0; c < from.size(); ++c)
+        in[c] = reinterpret_cast<const uint8_t *>(shards[static_cast<size_t>(from[c])].data() + begin);
+      for (size_t r = 0; r < to.size(); ++r)
+        detail::gf_sum(rows.data() + r * from.size(), in.data(), from.size(),
+                       reinterpret_cast<uint8_t *>(shards[static_cast<size_t>(to[r])].data() + begin), std::min(kPart, size - begin));
     }
   }
 

@@ -152,8 +152,8 @@ Nobody outside the project has audited the cryptography. Where that is demanded,
 | `GridBitset`, `GridBitset2D` | maps for games and robots: is something here, in this box, in this circle, in sight? | one cell 0.6 ns; count 8×8: 7 ns; circle of radius 20: 270 ns | the size is fixed when you compile |
 | `TiledBitset` | worlds without a border | one cell: 2–11 ns | grows by whole tiles |
 | `SpatialGrid` | which objects are near? | fill with 1000: 4.6 µs; ask: 9 ns | poor if all stand in one place |
-| `ConcurrentHashMap`, `SmartCache` | data that threads share; a cache with a time limit | read a number by a number: 10 ns; by a text of 19 characters, with a time limit: 44 ns, without: 27 ns | `SmartCache` drops entries when it is full |
-| `ErasureCoder` | restoring lost pieces of data | 4+2 pieces of 4 KB: 305 ns | |
+| `ConcurrentHashMap`, `SmartCache` | data that threads share; a cache with a time limit | read a number by a number: 10 ns, also with several threads; by a text of 19 characters, with a time limit: 44 ns, without: 27 ns | `SmartCache` drops entries when it is full |
+| `ErasureCoder` | restoring lost pieces of data | 4+2 pieces of 1 KB: 235 ns | |
 
 ### Operation · [Guide](docs/guide/08-db-tracing-config.md)
 
