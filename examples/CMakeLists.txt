@@ -24,6 +24,7 @@ set(programs
     04-codec-security/security_middleware/security_middleware_example.cpp
     04-codec-security/transport_codec/transport_codec_example.cpp
     04-codec-security/transport_plain/transport_plain_example.cpp
+    05-pipeline/async_sensors/async_sensors_example.cpp
     05-pipeline/backpressure_monitor/backpressure_monitor_example.cpp
     05-pipeline/dynamic_hotswap/pipeline_dynamic_hotswap.cpp
     05-pipeline/dynamic_router/dynamic_router_example.cpp
@@ -81,3 +82,16 @@ foreach(source IN ITEMS
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 endforeach()
+
+# The same program with the GPU of a Mac, or without.
+set(vision 11-advanced-apps/vision)
+add_executable(vision_example ${vision}/vision_example.cpp ${vision}/model_cpu.cpp)
+target_link_libraries(vision_example PRIVATE qbuem-stack::qbuem)
+if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(vision_example PRIVATE ${vision}/model_metal.mm)
+    set_target_properties(vision_example PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    set_source_files_properties(${vision}/model_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(vision_example PRIVATE "-framework Foundation" "-framework Metal"
+        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph")
+endif()

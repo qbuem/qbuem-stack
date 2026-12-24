@@ -27,6 +27,7 @@ REPORT = re.compile(r"ERROR: \w+Sanitizer|WARNING: ThreadSanitizer|runtime error
 
 # Lines that have to be there (regular expressions), for programs that could end with 0 all the same.
 PRINTS = {
+    "async_sensors_example": [r"nothing lost, everything in order", r"the GPS is back"],
     "backpressure_monitor_example": [r"parse: depth=220 .*saturated=YES", r"parse after reset: depth=0"],
     "canary_example": [],
     "hft_matching": [r"Orders submitted: +80000"],
@@ -38,6 +39,7 @@ PRINTS = {
     "sensor_fusion_example": [r"ALL OK"],
     "spatial_fusion_example": [r"any_in_box\(150\.\.170, 90\.\.110, z=25\.\.40\): HIT", r"z=28\.\.63\): clear", r"column is empty"],
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
+    "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
     "windowed_action_example": [r"SlidingWindow result count: 3", r"SessionWindow result count: 2",
                                 r"\[Session\] user=bob count=3"],
 }
