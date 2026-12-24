@@ -96,20 +96,25 @@ public:
     const auto half = std::bit_cast<uint32_t>(key);
     const uint64_t k = uint64_t{half} << 32 | half;
     size_t i = 0;
-    // Not with memcpy(): with _FORTIFY_SOURCE, which Ubuntu sets, that may become a call for every 16 bytes.
-    using Vector [[gnu::vector_size(16), gnu::aligned(1), gnu::may_alias]] = uint64_t;
+    // Not memcpy(): with _FORTIFY_SOURCE, which Ubuntu sets, that may become a call for every 16 bytes. And not a
+    // pointer to a vector type with aligned(1): GCC loses that on the way, and x86-64 then crashes.
+    using Vector [[gnu::vector_size(16)]] = uint64_t;
+    const auto load = [](const uint8_t* at) {
+      Vector x;
+      __builtin_memcpy(&x, at, sizeof(x));
+      return x;
+    };
+    const auto store = [](uint8_t* at, Vector x) { __builtin_memcpy(at, &x, sizeof(x)); };
     const Vector v{k, k};
-    for (; len - i >= 4 * sizeof(v); i += 4 * sizeof(v)) {
-      const auto* from = reinterpret_cast<const Vector*>(src + i);
-      auto* to = reinterpret_cast<Vector*>(dst + i);
-      const Vector a = from[0] ^ v;
-      const Vector b = from[1] ^ v;
-      const Vector c = from[2] ^ v;
-      const Vector d = from[3] ^ v;
-      to[0] = a;
-      to[1] = b;
-      to[2] = c;
-      to[3] = d;
+    for (; len - i >= 64; i += 64) {
+      const Vector a = load(src + i) ^ v;
+      const Vector b = load(src + i + 16) ^ v;
+      const Vector c = load(src + i + 32) ^ v;
+      const Vector d = load(src + i + 48) ^ v;
+      store(dst + i, a);
+      store(dst + i + 16, b);
+      store(dst + i + 32, c);
+      store(dst + i + 48, d);
     }
     for (; len - i >= 8; i += 8) {
       uint64_t w = 0;
