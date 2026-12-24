@@ -401,3 +401,22 @@ TEST(ScatteredSpanTest, WritevPatternCompiles) {
     ::close(sv[0]);
     ::close(sv[1]);
 }
+
+TEST(ScatteredSpan, IteratorsAreRandomAccess) {
+  std::array<char, 6> b{};
+  const std::array<iovec, 3> v{{{b.data(), 1}, {b.data() + 1, 2}, {b.data() + 3, 3}}};
+  const qbuem::scattered_span s{std::span<const iovec>(v)};
+  auto it = s.begin();
+  EXPECT_EQ(it[2].size(), 3U);
+  EXPECT_EQ((*(it + 1)).size(), 2U);
+  EXPECT_EQ((*(1 + it)).size(), 2U);
+  it += 2;
+  EXPECT_EQ((*it--).size(), 3U);
+  EXPECT_EQ((*it).size(), 2U);
+  EXPECT_EQ((*--it).size(), 1U);
+  it = s.end();
+  it -= 1;
+  EXPECT_EQ((*it).size(), 3U);
+  EXPECT_EQ((*(it - 2)).size(), 1U);
+  EXPECT_EQ(s.end() - s.begin(), 3);
+}

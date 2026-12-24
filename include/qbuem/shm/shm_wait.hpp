@@ -1,0 +1,341 @@
+#pragma once
+
+/**
+ * @file qbuem/shm/shm_wait.hpp
+ * @brief How coroutines wait for something that another process does in shared memory.
+ * @ingroup qbuem_shm
+ */
+
+#include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/reactor.hpp>
+#include <qbuem/core/task.hpp>
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <coroutine>
+#include <cstdint>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace qbuem::shm {
+
+namespace detail {
+
+/// The FIFO that wakes one side of a channel: a byte for each sleeper that is to look again.
+class WakeFifo {
+public:
+  WakeFifo() = default;
+  WakeFifo(const WakeFifo &) = delete;
+  WakeFifo &operator=(const WakeFifo &) = delete;
+  ~WakeFifo() {
+    if (fd_ >= 0) ::close(fd_);
+    for (const int fd : idle_) ::close(fd);
+  }
+
+  Result<void> open(const std::string &path, bool create) {
+    if (create && ::mkfifo(path.c_str(), 0600) != 0 && errno != EEXIST) return failure();
+    // For reading and writing, so that it never looks closed.
+    fd_ = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st{};
+    if (fd_ < 0 || ::fstat(fd_, &st) != 0) return failure();
+    if (!S_ISFIFO(st.st_mode) || st.st_uid != ::geteuid())
+      return std::unexpected(std::make_error_code(std::errc::permission_denied));
+    return {};
+  }
+  void wake() const noexcept {
+    const char c = 0;
+    while (::write(fd_, &c, 1) < 0 && errno == EINTR) {} // if it is full, everybody will wake up
+  }
+  static bool take(int fd) noexcept {
+    char c = 0;
+    ssize_t n = 0;
+    do n = ::read(fd, &c, 1);
+    while (n < 0 && errno == EINTR);
+    return n == 1;
+  }
+  /// An fd of its own for each sleeper: a reactor watches an fd for one of them only.
+  int borrow() {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (!idle_.empty()) {
+        const int fd = idle_.back();
+        idle_.pop_back();
+        return fd;
+      }
+    }
+    return ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+  }
+  void give_back(int fd) {
+    const std::scoped_lock lock(mutex_);
+    idle_.push_back(fd);
+  }
+
+private:
+  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
+  int fd_ = -1;
+  std::mutex mutex_;
+  std::vector<int> idle_;
+};
+
+/// For the FIFO of each subscriber of a broadcast.
+inline std::string subscriber_suffix(size_t number) { return "b" + std::to_string(number); }
+
+inline std::string fifo_path(std::string_view name, std::string_view side) {
+#if defined(__ANDROID__)
+  std::string p = "/data/local/tmp/qbuem.";
+#elif defined(__linux__)
+  std::string p = "/dev/shm/qbuem.";
+#else
+  std::string p = "/tmp/qbuem." + std::to_string(::geteuid()) + '.';
+#endif
+  if (name.starts_with('/')) name.remove_prefix(1);
+  for (const char c : name) p += c == '/' ? '_' : c;
+  return p.append(".").append(side);
+}
+
+struct Sleeper : Reactor::Poller, Reactor::Soon {
+  Reactor *reactor = nullptr;
+  uint64_t id = 0;
+  virtual void look_and_wake() = 0;
+
+protected:
+  ~Sleeper() = default;
+};
+struct Sleepers { // may outlive the channel, in callbacks of stop()
+  std::mutex mutex;
+  std::vector<Sleeper *> sleepers;
+  uint64_t next_id = 0;
+};
+
+} // namespace detail
+
+/** @brief What all kinds of channels have in common for those who wait. */
+class Waitable {
+public:
+  /** @brief End all waiting through this object, now and later. Other processes do not notice. */
+  void stop() {
+    stopped_.store(true);
+    const std::scoped_lock lock(local_->mutex);
+    for (const detail::Sleeper *s : local_->sleepers)
+      s->reactor->post([local = local_, id = s->id] {
+        std::unique_lock l(local->mutex);
+        for (detail::Sleeper *w : local->sleepers) {
+          if (w->id != id) continue;
+          l.unlock(); // it can only go away on this thread
+          w->look_and_wake();
+          return;
+        }
+      });
+  }
+
+  /**
+   * @brief How long to look again and again before going to sleep. Default: not at all.
+   *
+   * Going to sleep and being woken takes several microseconds. If messages come closer together
+   * than that, some 10 µs here can make a round trip between two processes many times faster. But
+   * they are spent each time the channel is empty, and nothing else runs in the reactor meanwhile:
+   * for threads that have only this channel to serve.
+   */
+  void set_spin(std::chrono::nanoseconds limit) noexcept { spin_.store(limit, std::memory_order_relaxed); }
+
+protected:
+  Waitable() = default;
+  ~Waitable() = default;
+
+  std::atomic<bool> stopped_{false};
+  std::atomic<std::chrono::nanoseconds> spin_{std::chrono::nanoseconds(0)};
+  std::shared_ptr<detail::Sleepers> local_ = std::make_shared<detail::Sleepers>();
+};
+
+namespace detail {
+
+/**
+ * What a coroutine awaits until `op.attempt(channel)` is true.
+ *
+ * `Channel` derives from `Waitable`, makes this class its friend and has `look_for_ended()`. `Op` also has
+ * `announce(channel)`, after which whoever changes something writes a byte to `fifo(channel)`,
+ * `retract(channel)`, which takes that back if no byte was written, and `take()` for the result.
+ */
+template <typename Channel, typename Op>
+class [[nodiscard]] ShmWait final : private Sleeper {
+public:
+  ShmWait(Channel &c, Op op) noexcept : c_(c), op_(std::move(op)) {}
+  ~ShmWait() {
+    // The coroutine is destroyed while it waits.
+    if (stage_ == Stage::Asleep) {
+      op_.retract(c_);
+      get_up();
+    } else if (stage_ == Stage::Polling) {
+      this->reactor->remove_poller(this);
+      leave();
+    } else if (stage_ == Stage::Posted) {
+      this->reactor->cancel_posted(this);
+    } else if (stage_ == Stage::Soon) {
+      this->reactor->cancel_soon(this);
+    }
+  }
+
+  using Value = decltype(std::declval<Op &>().take());
+  operator Task<Value>() && { // NOLINT(google-explicit-constructor)
+    return [](Channel *c, Op op) -> Task<Value> { co_return co_await ShmWait(*c, std::move(op)); }(&c_, std::move(op_));
+  }
+
+  bool await_ready() noexcept {
+    // Now and then the other work of this thread gets its turn, like with sockets.
+    if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) return false;
+    ++qbuem::detail::t_immediate_io;
+    return spin();
+  }
+  bool await_suspend(std::coroutine_handle<> handle) {
+    handle_ = handle;
+    this->reactor = Reactor::current();
+    if (this->reactor == nullptr) { // there is no other work whose turn it could be
+      qbuem::detail::t_immediate_io = 0;
+      if (!spin()) block();
+      return false;
+    }
+    if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) {
+      stage_ = Stage::Posted;
+      this->reactor->post([this, r = this->reactor] {
+        if (r->was_cancelled(this)) return;
+        stage_ = Stage::Awake;
+        if (spin()) handle_.resume();
+        else wait();
+      });
+      return true;
+    }
+    wait();
+    return true;
+  }
+  Value await_resume() noexcept { return op_.take(); }
+
+private:
+  // Should a process die after it took a byte that was meant for another, that one still finds
+  // its message: it looks by itself after this time.
+  static constexpr int kLookAnywayMs = 1000;
+
+  bool spin() noexcept {
+    if (op_.attempt(c_)) return true;
+    const auto limit = c_.spin_.load(std::memory_order_relaxed);
+    if (limit.count() <= 0) return false;
+    const auto end = std::chrono::steady_clock::now() + limit;
+    do {
+      for (int i = 0; i < 16; ++i) {
+        cpu_pause();
+        if (op_.attempt(c_)) return true;
+      }
+    } while (std::chrono::steady_clock::now() < end);
+    return false;
+  }
+  /// Count this as asleep. True if there is no need to any more.
+  bool announce() noexcept {
+    op_.announce(c_);
+    if (!op_.attempt(c_)) return false;
+    op_.retract(c_); // or its byte is on the way, and wakes somebody for nothing
+    return true;
+  }
+  /// As long as the reactor is awake it calls look(). Only before it sleeps comes before_sleep().
+  void wait() {
+    stage_ = Stage::Polling;
+    {
+      const std::scoped_lock lock(c_.local_->mutex);
+      this->id = ++c_.local_->next_id;
+      c_.local_->sleepers.push_back(this);
+    }
+    this->reactor->add_poller(this);
+  }
+  bool look() override {
+    if (!op_.attempt(c_)) return false;
+    go_on_soon();
+    return true;
+  }
+  void before_sleep() override {
+    c_.look_for_ended();
+    fd_ = op_.fifo(c_).borrow();
+    if (announce()) { // after it is in the list: stop() either finds it there or is seen
+      go_on_soon();
+      return;
+    }
+    const bool watched = fd_ >= 0 && this->reactor->register_event(fd_, EventType::Read, [this](int) {
+      while (detail::WakeFifo::take(fd_))
+        if (op_.attempt(c_) || announce()) return wake();
+    });
+    stage_ = Stage::Asleep;
+    if (!watched) look_after_ms_ = 1; // no more fds
+    start_timer();
+  }
+  void go_on_soon() {
+    leave();
+    stage_ = Stage::Soon;
+    this->run_ = [](Reactor::Soon *s) {
+      auto *me = static_cast<ShmWait *>(s);
+      me->stage_ = Stage::Awake;
+      me->handle_.resume(); // last
+    };
+    this->reactor->run_soon(this);
+  }
+  void start_timer() {
+    const auto t = this->reactor->register_timer(look_after_ms_, [this](int) {
+      timer_ = -1;
+      look_and_wake();
+    });
+    timer_ = t ? *t : -1;
+  }
+  void look_and_wake() override {
+    c_.look_for_ended();
+    if (op_.attempt(c_)) {
+      if (stage_ == Stage::Asleep) op_.retract(c_);
+      else this->reactor->remove_poller(this);
+      return wake();
+    }
+    if (stage_ == Stage::Asleep && timer_ < 0) start_timer();
+  }
+  void wake() {
+    get_up();
+    handle_.resume(); // last: it may destroy this
+  }
+  void get_up() {
+    stage_ = Stage::Awake;
+    if (fd_ >= 0) (void)this->reactor->unregister_event(fd_, EventType::Read);
+    if (timer_ >= 0) (void)this->reactor->unregister_timer(timer_);
+    leave();
+  }
+  void leave() {
+    if (fd_ >= 0) op_.fifo(c_).give_back(std::exchange(fd_, -1));
+    const std::scoped_lock lock(c_.local_->mutex);
+    std::erase(c_.local_->sleepers, static_cast<Sleeper *>(this));
+  }
+  /// For a thread without a reactor. Nobody can tell it of stop(), so it looks more often.
+  void block() {
+    const int fd = op_.fifo(c_).borrow();
+    while (!op_.attempt(c_) && !announce()) {
+      c_.look_for_ended();
+      pollfd p{.fd = fd, .events = POLLIN, .revents = 0};
+      if (::poll(&p, 1, kLookAnywayMs / 10) <= 0 || !detail::WakeFifo::take(fd)) op_.retract(c_);
+    }
+    if (fd >= 0) op_.fifo(c_).give_back(fd);
+  }
+
+  Channel &c_;
+  Op op_;
+  std::coroutine_handle<> handle_;
+  int fd_ = -1;
+  int timer_ = -1;
+  int look_after_ms_ = kLookAnywayMs;
+  enum class Stage : uint8_t { Awake, Posted, Soon, Polling, Asleep } stage_ = Stage::Awake;
+};
+
+} // namespace detail
+} // namespace qbuem::shm

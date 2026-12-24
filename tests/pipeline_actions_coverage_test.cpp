@@ -424,6 +424,50 @@ TEST(MessageBusCoverageTest, CloseTopicMarksTopicClosed) {
     EXPECT_FALSE(bus.try_publish("closer", 1));
 }
 
+TEST(MessageBusCoverageTest, HandlersThatThrowDoNotStopTheOthers) {
+    MessageBus bus;
+    int reached = 0;
+    const auto bad = bus.subscribe("t", [](MessageBus::Msg, Context) -> Result<void> { throw std::system_error(std::make_error_code(std::errc::io_error)); });
+    const auto good = bus.subscribe("t", [&](MessageBus::Msg, Context) -> Result<void> { ++reached; return {}; });
+    auto step = bus.publish("t", 1);
+    ASSERT_TRUE(step.await_ready());
+    EXPECT_EQ(step.await_resume().error(), std::errc::io_error);
+    EXPECT_EQ(reached, 1);
+}
+
+TEST(MessageBusCoverageTest, HandlersThatAreBusyMissMessages) {
+    MessageBus bus;
+    Dispatcher dispatcher(1);
+    int calls = 0;
+    const auto s = bus.subscribe("t", [&](MessageBus::Msg, Context) -> Result<void> { ++calls; throw 1; }, 2);
+    EXPECT_FALSE(bus.try_publish("t", 0)) << "not started";
+    bus.start(dispatcher);
+    EXPECT_TRUE(bus.try_publish("t", 1));
+    EXPECT_TRUE(bus.try_publish("t", 2));
+    EXPECT_FALSE(bus.try_publish("t", 3)) << "two are waiting already";
+    std::jthread t([&] { dispatcher.run(); });
+    for (int i = 0; i < 5000 && dispatcher.in_flight() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(bus.try_publish("t", 4)) << "even if it threw";
+    EXPECT_EQ(dispatcher.drain(std::chrono::seconds(5)), 0U);
+    t.join();
+    EXPECT_EQ(calls, 3);
+}
+
+TEST(MessageBusCoverageTest, SubscriptionsMoveAndDrainClosesAll) {
+    MessageBus bus;
+    const auto handler = [](MessageBus::Msg, Context) -> Result<void> { return {}; };
+    auto a = bus.subscribe("a", handler);
+    a = bus.subscribe("b", handler);
+    EXPECT_EQ(bus.subscriber_count("a"), 0U);
+    EXPECT_EQ(bus.subscriber_count("b"), 1U);
+    const auto stream = bus.subscribe_stream<int>("c");
+    auto all = bus.drain();
+    all.resume();
+    EXPECT_TRUE(all.await_ready());
+    EXPECT_TRUE(stream->is_closed());
+    EXPECT_FALSE(bus.try_publish("b", 1));
+}
+
 TEST(MessageBusCoverageTest, CloseTopicUnknownIsNoOp) {
     MessageBus bus;
     bus.close_topic("does.not.exist"); // must not crash
@@ -519,15 +563,7 @@ TEST(ServiceRegistryCoverageTest, GlobalRegistryIsSingleton) {
 }
 
 // =============================================================================
-// DynamicRouter<T>
-//
-// NOTE: add_route() instantiates std::vector<RouteEntry<T>>::emplace_back, whose
-// growth path requires RouteEntry to be Cpp17MoveInsertable. RouteEntry embeds a
-// RouterStats with std::atomic members (non-movable), so under libc++ the vector
-// reallocation static_asserts at compile time. We therefore exercise only the
-// route-free surface (construction, empty route_count, evaluate_batch on an empty
-// router, stats lookup, and route() falling through to a default channel) which
-// does not instantiate the failing emplace_back path.
+// DynamicRouter<T>: without routes (with routes: pipeline_strain_test.cpp)
 // =============================================================================
 
 TEST(DynamicRouterCoverageTest, EmptyRouterRouteCountAndStats) {
@@ -604,10 +640,10 @@ TEST(StageMetricsCoverageTest, EnqueueDequeueQueueDepth) {
     StageMetrics m(256);
     m.record_enqueue();
     m.record_enqueue();
-    EXPECT_EQ(m.queue_depth_.load(), 2);
+    EXPECT_EQ(m.queue_depth(), 2);
     EXPECT_EQ(m.enqueue_total_.load(), 2u);
     m.record_dequeue(2'000 /*ns -> bucket1*/);
-    EXPECT_EQ(m.queue_depth_.load(), 1);
+    EXPECT_EQ(m.queue_depth(), 1);
     EXPECT_EQ(m.dequeue_total_.load(), 1u);
 }
 
@@ -616,7 +652,7 @@ TEST(StageMetricsCoverageTest, RecordErrorDecrementsDepth) {
     m.record_enqueue();
     m.record_error();
     EXPECT_EQ(m.error_total_.load(), 1u);
-    EXPECT_EQ(m.queue_depth_.load(), 0);
+    EXPECT_EQ(m.queue_depth(), 0);
 }
 
 TEST(StageMetricsCoverageTest, FillRatio) {
@@ -636,14 +672,32 @@ TEST(StageMetricsCoverageTest, PercentileEmptyIsZero) {
 
 TEST(StageMetricsCoverageTest, PercentileWithSamples) {
     StageMetrics m;
-    // All samples land in bucket 0 (< 1µs).
     for (int i = 0; i < 100; ++i) m.observe_latency(500);
-    // p50 of all-small samples: lower bound of bucket containing it = 0.
-    EXPECT_EQ(m.percentile_ns(50.0), 0u);
-    // Add a large sample (>=1ms => last bucket).
+    EXPECT_GE(m.percentile_ns(50.0), 500u);
+    EXPECT_LE(m.percentile_ns(50.0), 562u);
     m.observe_latency(2'000'000);
-    // p99.9 should reflect the histogram, not crash.
-    EXPECT_GE(m.percentile_ns(99.9), 0u);
+    EXPECT_LE(m.percentile_ns(99.0), 562u);
+    EXPECT_GE(m.percentile_ns(99.9), 2'000'000u);
+    EXPECT_LE(m.percentile_ns(99.9), 2'250'000u);
+    for (int i = 0; i < 1000; ++i) m.observe_latency(10'000'000'000);
+    EXPECT_EQ(m.percentile_ns(99.0), UINT64_MAX) << "longer than it can tell";
+}
+
+// Without gaps, in order, and never more than an eighth too high.
+TEST(StageMetricsCoverageTest, BucketsOfAllValues) {
+    using B = detail::LogBuckets;
+    uint64_t lower = 0;
+    for (size_t i = 0; i + 1 < B::kCount; ++i) {
+        const uint64_t upper = B::upper(i);
+        ASSERT_GE(upper, lower);
+        ASSERT_EQ(B::of(lower), i);
+        ASSERT_EQ(B::of(upper), i);
+        ASSERT_LE(upper - lower, lower / 8);
+        lower = upper + 1;
+    }
+    EXPECT_EQ(lower, uint64_t{1} << B::kEnd);
+    EXPECT_EQ(B::of(lower), B::kCount - 1);
+    EXPECT_EQ(B::of(UINT64_MAX), B::kCount - 1);
 }
 
 TEST(BackpressureMonitorCoverageTest, RegisterStageAndSnapshot) {

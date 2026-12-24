@@ -228,31 +228,18 @@ int main() {
     // ── Phase 2: direct GridBitset queries ─────────────────────────────────
     std::println("Phase 2: Direct spatial queries (nanosecond range)...");
 
-    // 2.5D layer-range query: "any obstacle between altitude 5 and 20 at (80, 120)?"
-    {
-        const bool hit = grid.any_in_range(80, 120, 5, 20);
-        std::println("  any_in_range(80,120, z=5..20): {}  [expected: true  — cloud A]",
-                     hit ? "HIT" : "clear");
-    }
-    // Altitude band above cloud A (should be clear)
-    {
-        const bool hit = grid.any_in_range(80, 120, 21, 35);
-        std::println("  any_in_range(80,120, z=21..35): {}  [expected: likely clear above cloud A]",
-                     hit ? "HIT" : "clear");
-    }
-    // Cloud B
-    {
-        const bool hit = grid.any_in_range(160, 100, 25, 40);
-        std::println("  any_in_range(160,100, z=25..40): {}  [expected: true  — cloud B]",
-                     hit ? "HIT" : "clear");
-    }
-
-    // Box query
-    {
-        const bool hit = grid.any_in_box(70, 110, 90, 130, 5, 20);
-        std::println("  any_in_box(70..90, 110..130, z=5..20): {}  [cloud A region]",
-                     hit ? "HIT" : "clear");
-    }
+    // Is there anything between altitude 5 and 20 around (80, 120)? The points are random, so a single column may be empty.
+    std::println("  any_in_box(70..90, 110..130, z=5..20): {}  [expected: HIT, cloud A]",
+                 grid.any_in_box(70, 110, 90, 130, 5, 20) ? "HIT" : "clear");
+    // It ends at altitude 27
+    std::println("  any_in_box(70..90, 110..130, z=28..63): {}  [expected: clear, above cloud A]",
+                 grid.any_in_box(70, 110, 90, 130, 28, 63) ? "HIT" : "clear");
+    std::println("  any_in_box(150..170, 90..110, z=25..40): {}  [expected: HIT, cloud B]",
+                 grid.any_in_box(150, 90, 170, 110, 25, 40) ? "HIT" : "clear");
+    // One column, which is one operation on 64 bits
+    uint32_t column = 70;
+    while (column < 90 && !grid.any_in_range(column, 120, 0, 27)) ++column;
+    std::println("  any_in_range({},120, z=0..27): {}  [expected: HIT]", column, grid.any_in_range(column, 120, 0, 27) ? "HIT" : "clear");
 
     // 2D floor map box query (Morton-ordered super-blocks)
     {
@@ -305,19 +292,19 @@ int main() {
     // ── Phase 5: snapshot and reset ───────────────────────────────────────
     std::println("Phase 5: Snapshot and reset...");
     {
-        const uint64_t col_snapshot = grid.snapshot(80, 120);
-        std::println("  Column snapshot (80,120): 0x{:016x}  (altitude bitmask)",
-                     col_snapshot);
+        const uint64_t col_snapshot = grid.snapshot(column, 120);
+        std::println("  Column snapshot ({},120): 0x{:016x}  (altitude bitmask)",
+                     column, col_snapshot);
         std::println("  Lowest set layer: {}",
                      col_snapshot ? static_cast<int>(std::countr_zero(col_snapshot)) : -1);
         std::println("  Highest set layer: {}",
                      col_snapshot ? 63 - static_cast<int>(std::countl_zero(col_snapshot)) : -1);
     }
 
-    grid.clear_all(80, 120);
-    const bool cleared = !grid.any_in_range(80, 120, 0, kD - 1u);
-    std::println("  After clear_all(80,120): column is {}",
-                 cleared ? "empty" : "still occupied (bug!)");
+    grid.clear_all(column, 120);
+    const bool cleared = !grid.any_in_range(column, 120, 0, kD - 1u);
+    std::println("  After clear_all({},120): column is {}",
+                 column, cleared ? "empty" : "still occupied (bug!)");
     std::println();
 
     std::println("=== Summary ===");

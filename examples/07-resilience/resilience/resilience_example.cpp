@@ -242,10 +242,10 @@ static void demo_cb_with_dlq() {
 
     // Review DLQ contents
     auto letters = dlq->peek(10);
-    for (auto* l : letters) {
+    for (const auto& l : letters) {
         std::println("  [DLQ] payment_id={} attempt={} error={}",
-                    l->item.payment_id, l->attempt_count,
-                    l->error.message());
+                    l.item.payment_id, l.attempt_count,
+                    l.error.message());
     }
 
     // Reprocess DLQ after CB timeout

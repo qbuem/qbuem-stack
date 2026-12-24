@@ -83,7 +83,7 @@ TEST(OtlpEncode, EscapesStrings) {
   SpanData s = make_span();
   s.name = "say \"hi\"\nline";
   const std::string j = encode_one(s, "svc");
-  EXPECT_TRUE(has(j, "say \\\"hi\\\"\\nline")); // quotes + newline escaped
+  EXPECT_TRUE(has(j, "say \\\"hi\\\"\\u000aline")); // quotes + newline escaped
   EXPECT_FALSE(has(j, "say \"hi\""));           // raw unescaped must not appear
 }
 

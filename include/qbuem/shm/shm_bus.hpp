@@ -2,44 +2,34 @@
 
 /**
  * @file qbuem/shm/shm_bus.hpp
- * @brief SHMBus — unified intra/inter-process message bus.
+ * @brief SHMBus — channels by name, within a process or between processes.
  * @defgroup qbuem_shm_bus SHMBus
  * @ingroup qbuem_shm
  *
- * ## Overview
- * `SHMBus` is a unified message bus that abstracts `AsyncChannel<T>`
- * (between threads) and `SHMChannel<T>` (between processes) behind a
- * common API.
+ * | Scope         | Made of           | Reaches |
+ * |---------------|-------------------|---------|
+ * | `LOCAL_ONLY`  | `AsyncChannel<T>` | the threads of this process |
+ * | `SYSTEM_WIDE` | `SHMChannel<T>`   | every process that declares the same topic |
  *
- * ## Topic Scope (TopicScope)
- * | Scope | Backend | Latency | Description |
- * |-------|---------|---------|-------------|
- * | `LOCAL_ONLY`   | `AsyncChannel<T>` | ~50ns | Within the same process |
- * | `SYSTEM_WIDE`  | `SHMChannel<T>`   | ~150ns | Cross-process |
+ * A message goes to **one** of the subscribers of its topic, as with any channel. For a copy to
+ * each of them, use `MessageBus` (within a process) or one topic per subscriber.
  *
- * ## Usage Example
  * @code
- * // Declare topic (once)
  * SHMBus bus;
- * bus.declare<OrderEvent>("trading.orders", TopicScope::SYSTEM_WIDE, 4096);
+ * bus.declare<Order>("orders", TopicScope::SYSTEM_WIDE, 4096); // in each process, in any order
  *
- * // Publish
- * co_await bus.publish("trading.orders", order);
+ * co_await bus.publish("orders", order);
  *
- * // Subscribe
- * auto sub = bus.subscribe<OrderEvent>("trading.orders");
- * while (auto msg = co_await sub->recv()) {
- *     process(*msg);
- * }
+ * auto sub = bus.subscribe<Order>("orders");
+ * while (auto order = co_await sub->recv()) use(**order);
  * @endcode
  *
- * ## Pipeline Integration
- * Can be used as Pipeline Stages via `SHMSource` and `SHMSink`:
+ * `SHMSource` and `SHMSink` connect a pipeline to a channel:
  * @code
- * auto pipeline = PipelineBuilder<OrderEvent>()
- *     .source<SHMSource<OrderEvent>>("trading.raw_orders")
- *     .add<NormalizeAction>()
- *     .sink<SHMSink<NormalizedOrder>>("trading.normalized")
+ * auto pipeline = PipelineBuilder<Order, Order>{}
+ *     .with_source(SHMSource<Order>("orders.raw"))
+ *     .add<Order>(normalize)
+ *     .with_sink(SHMSink<Order>("orders.clean"))
  *     .build();
  * @endcode
  * @{
@@ -48,413 +38,350 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/shm/shm_broadcast.hpp>
+#include <qbuem/shm/shm_byte_channel.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 
 #include <array>
 #include <atomic>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace qbuem::shm {
 
-// ─── TopicScope ───────────────────────────────────────────────────────────────
-
-/** @brief Visibility scope of a topic. */
+/** @brief Who can see a topic. */
 enum class TopicScope : uint8_t {
-    LOCAL_ONLY  = 0, ///< Within the same process (AsyncChannel backend)
-    SYSTEM_WIDE = 1, ///< Cross-process (SHMChannel backend)
+  LOCAL_ONLY = 0, ///< This process.
+  SYSTEM_WIDE = 1 ///< All processes of this user.
 };
 
-// ─── ISubscription<T> ────────────────────────────────────────────────────────
-
-/**
- * @brief Type-safe subscription handle.
- *
- * Subscriptions are managed via RAII — automatically deregistered on destruction.
- */
+/** @brief One reader of a topic. For one coroutine at a time; the bus must outlive it. */
 template <typename T>
 class ISubscription {
 public:
-    virtual ~ISubscription() = default;
+  virtual ~ISubscription() = default;
 
-    /**
-     * @brief Receives the next message.
-     * @returns Message pointer or nullopt (channel closed).
-     */
-    virtual Task<std::optional<const T*>> recv() = 0;
-
-    /**
-     * @brief Non-blocking receive attempt.
-     */
-    virtual std::optional<const T*> try_recv() = 0;
-
-    /** @brief Subscribed topic name. */
-    [[nodiscard]] virtual std::string_view topic() const noexcept = 0;
-
-    /** @brief Subscription scope. */
-    [[nodiscard]] virtual TopicScope scope() const noexcept = 0;
+  /** @brief The next message, or nothing if the topic is closed. Valid until the next call. */
+  virtual Step<std::optional<const T *>> recv() = 0;
+  /** @brief The next message if there is one. Valid until the next call. */
+  virtual std::optional<const T *> try_recv() = 0;
+  [[nodiscard]] virtual std::string_view topic() const noexcept = 0;
+  [[nodiscard]] virtual TopicScope scope() const noexcept = 0;
 };
 
-// ─── TopicDescriptor ─────────────────────────────────────────────────────────
-
-/**
- * @brief Topic metadata (stored internally by SHMBus).
- *
- * Name length is capped at 63 characters to allow stack storage without
- * heap allocation.
- */
-struct TopicDescriptor {
-    static constexpr size_t kMaxNameLen = 63;
-
-    char       name[kMaxNameLen + 1]{}; // NOLINT(modernize-avoid-c-arrays)
-    TopicScope scope{TopicScope::LOCAL_ONLY};
-    uint64_t   type_id{0};          ///< Type identifier (sizeof(T) XOR typeid-based)
-    size_t     capacity{0};         ///< Ring buffer capacity
-    void*      channel_ptr{nullptr};///< AsyncChannel<T>* or SHMChannel<T>* (type-erased)
-    std::function<void(void*)> channel_deleter; ///< Type-safe destructor
-
-    /** @brief Sets the name (up to 63 characters). */
-    void set_name(std::string_view n) noexcept {
-        size_t len = n.size() < kMaxNameLen ? n.size() : kMaxNameLen;
-        std::memcpy(name, n.data(), len);
-        name[len] = '\0';
-    }
-
-    [[nodiscard]] std::string_view get_name() const noexcept { return name; }
-};
-
-// ─── SHMBus ───────────────────────────────────────────────────────────────────
-
-/**
- * @brief Unified message bus.
- *
- * ## Internal Structure
- * - Topic registry: fixed-size array + linear scan (up to `kMaxTopics` topics).
- * - Each topic is backed by either `AsyncChannel<T>` or `SHMChannel<T>`.
- * - Subscribers receive messages via per-topic fan-out.
- *
- * @note It is recommended to use one `SHMBus` instance per process.
- */
+/** @brief See the top of this file. All functions may be called from any thread. */
 class SHMBus {
 public:
-    static constexpr size_t kMaxTopics = 64;
+  static constexpr size_t kMaxTopics = 64;
 
-    SHMBus() = default;
+  SHMBus() = default;
+  SHMBus(const SHMBus &) = delete;
+  SHMBus &operator=(const SHMBus &) = delete;
 
-    ~SHMBus() {
-        size_t n = topic_count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < n; ++i) {
-            auto& desc = topics_[i];
-            if (desc.channel_ptr != nullptr && desc.channel_deleter) {
-                desc.channel_deleter(desc.channel_ptr);
-                desc.channel_ptr = nullptr;
-            }
-        }
+  /**
+   * @brief Add a topic for messages of type `T`.
+   *
+   * With `SYSTEM_WIDE` an existing channel of that name is used, whatever its capacity.
+   *
+   * @returns False if this bus has the topic, or 64 others, or the channel could not be made.
+   */
+  template <typename T>
+  bool declare(std::string_view name, TopicScope scope, size_t capacity = 1024) {
+    const std::scoped_lock lock(mutex_);
+    const size_t n = count_.load(std::memory_order_relaxed);
+    if (n == kMaxTopics || find(name) != nullptr) return false;
+    std::shared_ptr<void> channel;
+    if (scope == TopicScope::LOCAL_ONLY) {
+      channel = std::make_shared<AsyncChannel<T>>(capacity);
+    } else {
+      if constexpr (std::is_trivially_copyable_v<T>) {
+        auto c = SHMChannel<T>::open_or_create(name, capacity);
+        if (!c) return false;
+        channel = std::shared_ptr<SHMChannel<T>>(std::move(*c));
+      } else {
+        return false; // only bytes can be shared between processes
+      }
     }
+    topics_[n] = {std::string(name), scope, type_id<T>(), std::move(channel)};
+    count_.store(n + 1, std::memory_order_release);
+    return true;
+  }
 
-    SHMBus(const SHMBus&) = delete;
-    SHMBus& operator=(const SHMBus&) = delete;
-
-    // ── Topic Declaration ──────────────────────────────────────────────────
-
-    /**
-     * @brief Registers a topic of type `T` on the bus.
-     *
-     * - `LOCAL_ONLY`: creates an `AsyncChannel<T>`.
-     * - `SYSTEM_WIDE`: creates an `SHMChannel<T>` (memfd segment).
-     *
-     * @tparam T     Message type.
-     * @param name   Topic name (e.g. "trading.orders").
-     * @param scope  LOCAL_ONLY | SYSTEM_WIDE.
-     * @param cap    Ring buffer capacity.
-     * @returns true on success, false if already registered or limit exceeded.
-     */
-    template <typename T>
-    bool declare(std::string_view name, TopicScope scope, size_t cap = 1024) {
-        static_assert(std::is_trivially_copyable_v<T> || scope == TopicScope::LOCAL_ONLY,
-                      "SHMChannel requires trivially_copyable T");
-        size_t idx = topic_count_.load(std::memory_order_relaxed);
-        if (idx >= kMaxTopics) return false;
-
-        // Duplicate check
-        if (find_topic(name) != nullptr) return false;
-
-        auto& desc = topics_[idx];
-        desc.set_name(name);
-        desc.scope    = scope;
-        desc.type_id  = make_type_id<T>();
-        desc.capacity = cap;
-
-        if (scope == TopicScope::LOCAL_ONLY) {
-            desc.channel_ptr    = new AsyncChannel<T>(cap);
-            desc.channel_deleter = [](void* p) {
-                delete static_cast<AsyncChannel<T>*>(p);
-            };
-        } else {
-            // SYSTEM_WIDE: create SHMChannel (producer side)
-            auto res = SHMChannel<T>::create(name, cap);
-            if (!res) return false;
-            desc.channel_ptr    = res->release();
-            desc.channel_deleter = [](void* p) {
-                delete static_cast<SHMChannel<T>*>(p);
-            };
-        }
-
-        topic_count_.fetch_add(1, std::memory_order_release);
-        return true;
+  /** @brief Send, and wait for room. Fails if the topic is unknown, of another type or closed. */
+  template <typename T>
+  Step<Result<void>> publish(std::string_view name, T msg) {
+    const Topic *t = find(name);
+    if (t == nullptr) return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
+    if (t->type != type_id<T>()) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      if (t->scope == TopicScope::SYSTEM_WIDE) {
+        if (shared<T>(*t).try_send(msg)) return Result<void>{};
+        return wait_to_send(shared<T>(*t), std::move(msg));
+      }
     }
+    if (local<T>(*t).send_batch({&msg, 1}) == 1) return Result<void>{};
+    return wait_to_send(local<T>(*t), std::move(msg));
+  }
 
-    // ── Publish ─────────────────────────────────────────────────────────────
+  /** @brief Send if there is room. */
+  template <typename T>
+  bool try_publish(std::string_view name, const T &msg) {
+    const Topic *t = find(name);
+    if (t == nullptr || t->type != type_id<T>()) return false;
+    if constexpr (std::is_trivially_copyable_v<T>)
+      if (t->scope == TopicScope::SYSTEM_WIDE) return shared<T>(*t).try_send(msg);
+    return local<T>(*t).try_send(msg);
+  }
 
-    /**
-     * @brief Publishes a message to a topic.
-     *
-     * @tparam T     Message type.
-     * @param name   Topic name.
-     * @param msg    Message to send.
-     * @returns Success or error (topic not registered, type mismatch, channel error).
-     */
-    template <typename T>
-    Task<Result<void>> publish(std::string_view name, const T& msg) {
-        auto* desc = find_topic(name);
-        if (!desc) co_return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
-        if (desc->type_id != make_type_id<T>()) co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+  /** @brief A reader of a topic. Null if the topic is unknown or of another type. */
+  template <typename T>
+  std::unique_ptr<ISubscription<T>> subscribe(std::string_view name) {
+    const Topic *t = find(name);
+    if (t == nullptr || t->type != type_id<T>()) return nullptr;
+    if constexpr (std::is_trivially_copyable_v<T>)
+      if (t->scope == TopicScope::SYSTEM_WIDE) return std::make_unique<Reader<T, SHMChannel<T>, SHMView<T>>>(*t);
+    return std::make_unique<Reader<T, AsyncChannel<T>, T>>(*t);
+  }
 
-        if (desc->scope == TopicScope::LOCAL_ONLY) {
-            auto* ch = static_cast<AsyncChannel<T>*>(desc->channel_ptr);
-            co_return co_await ch->send(T(msg));
-        } else {
-            auto* ch = static_cast<SHMChannel<T>*>(desc->channel_ptr);
-            co_return co_await ch->send(msg);
-        }
-    }
+  /** @brief End a topic, for all processes that use it. Subscribers still get what has been sent. */
+  template <typename T>
+  void close(std::string_view name) {
+    const Topic *t = find(name);
+    if (t == nullptr || t->type != type_id<T>()) return;
+    if constexpr (std::is_trivially_copyable_v<T>)
+      if (t->scope == TopicScope::SYSTEM_WIDE) return shared<T>(*t).close();
+    local<T>(*t).close();
+  }
 
-    /**
-     * @brief Non-blocking publish attempt.
-     */
-    template <typename T>
-    bool try_publish(std::string_view name, const T& msg) {
-        auto* desc = find_topic(name);
-        if (!desc || desc->type_id != make_type_id<T>()) return false;
-
-        if (desc->scope == TopicScope::LOCAL_ONLY) {
-            auto* ch = static_cast<AsyncChannel<T>*>(desc->channel_ptr);
-            return ch->try_send(T(msg));
-        } else {
-            auto* ch = static_cast<SHMChannel<T>*>(desc->channel_ptr);
-            return ch->try_send(msg);
-        }
-    }
-
-    // ── Subscribe ───────────────────────────────────────────────────────────
-
-    /**
-     * @brief Subscribes to a topic.
-     *
-     * @tparam T   Message type.
-     * @param name Topic name.
-     * @returns Subscription handle or nullptr (topic not registered / type mismatch).
-     */
-    template <typename T>
-    std::unique_ptr<ISubscription<T>> subscribe(std::string_view name) {
-        auto* desc = find_topic(name);
-        if (!desc || desc->type_id != make_type_id<T>()) return nullptr;
-
-        if (desc->scope == TopicScope::LOCAL_ONLY) {
-            auto* ch = static_cast<AsyncChannel<T>*>(desc->channel_ptr);
-            return std::make_unique<LocalSub<T>>(ch, name);
-        } else {
-            auto* ch = static_cast<SHMChannel<T>*>(desc->channel_ptr);
-            return std::make_unique<SystemSub<T>>(ch, name);
-        }
-    }
-
-    // ── Utilities ───────────────────────────────────────────────────────────
-
-    /** @brief Returns the number of registered topics. */
-    [[nodiscard]] size_t topic_count() const noexcept {
-        return topic_count_.load(std::memory_order_relaxed);
-    }
-
-    /** @brief Returns whether a topic is registered. */
-    [[nodiscard]] bool has_topic(std::string_view name) const noexcept {
-        return find_topic(name) != nullptr;
-    }
+  [[nodiscard]] size_t topic_count() const noexcept { return count_.load(std::memory_order_acquire); }
+  [[nodiscard]] bool has_topic(std::string_view name) const noexcept { return find(name) != nullptr; }
 
 private:
-    // ── Internal subscription implementations ─────────────────────────────
+  struct Topic {
+    std::string name;
+    TopicScope scope = TopicScope::LOCAL_ONLY;
+    const void *type = nullptr;
+    std::shared_ptr<void> channel;
+  };
 
-    // Copy a topic name into a fixed owned buffer (null-terminated). The
-    // subscription must NOT alias the caller's string_view, which may be a
-    // temporary — `topic()` returning a dangling pointer was a UAF.
-    static void copy_name(std::array<char, 64>& dst, std::string_view n) noexcept {
-        size_t len = n.size() < 63 ? n.size() : 63;
-        if (len > 0) std::memcpy(dst.data(), n.data(), len);
-        dst[len] = '\0';
+  template <typename T, typename Channel, typename Held>
+  class Reader final : public ISubscription<T> {
+  public:
+    explicit Reader(const Topic &t) : topic_(t), channel_(*static_cast<Channel *>(t.channel.get())) {}
+    Step<std::optional<const T *>> recv() override {
+      if (const auto now = try_recv()) return now;
+      return wait();
     }
-
-    template <typename T>
-    struct LocalSub final : ISubscription<T> {
-        AsyncChannel<T>*    ch;
-        std::array<char, 64> name_buf_{};  ///< owned topic name (no dangling alias)
-        T                buf_{};  ///< per-subscriber buffer (avoids static thread_local aliasing)
-
-        LocalSub(AsyncChannel<T>* c, std::string_view n) : ch(c) {
-            copy_name(name_buf_, n);
-        }
-
-        Task<std::optional<const T*>> recv() override {
-            auto item = co_await ch->recv();
-            if (!item) co_return std::nullopt;
-            buf_ = std::move(*item);
-            co_return &buf_;
-        }
-
-        std::optional<const T*> try_recv() override {
-            auto item = ch->try_recv();
-            if (!item) return std::nullopt;
-            buf_ = std::move(*item);
-            return &buf_;
-        }
-
-        [[nodiscard]] std::string_view topic() const noexcept override { return name_buf_.data(); }
-        [[nodiscard]] TopicScope scope() const noexcept override { return TopicScope::LOCAL_ONLY; }
-    };
-
-    template <typename T>
-    struct SystemSub final : ISubscription<T> {
-        SHMChannel<T>*       ch;
-        std::array<char, 64> name_buf_{};  ///< owned topic name (no dangling alias)
-
-        SystemSub(SHMChannel<T>* c, std::string_view n) : ch(c) {
-            copy_name(name_buf_, n);
-        }
-
-        Task<std::optional<const T*>> recv() override { return ch->recv(); }
-        std::optional<const T*> try_recv() override { return ch->try_recv(); }
-        [[nodiscard]] std::string_view topic() const noexcept override { return name_buf_.data(); }
-        [[nodiscard]] TopicScope scope() const noexcept override { return TopicScope::SYSTEM_WIDE; }
-    };
-
-    // ── Topic registry ─────────────────────────────────────────────────────
-
-    [[nodiscard]] TopicDescriptor*       find_topic(std::string_view name) noexcept {
-        size_t n = topic_count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < n; ++i) {
-            if (topics_[i].get_name() == name) return &topics_[i];
-        }
-        return nullptr;
+    std::optional<const T *> try_recv() override {
+      held_.reset();
+      held_ = channel_.try_recv();
+      return message();
     }
+    [[nodiscard]] std::string_view topic() const noexcept override { return topic_.name; }
+    [[nodiscard]] TopicScope scope() const noexcept override { return topic_.scope; }
 
-    [[nodiscard]] const TopicDescriptor* find_topic(std::string_view name) const noexcept {
-        size_t n = topic_count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < n; ++i) {
-            if (topics_[i].get_name() == name) return &topics_[i];
-        }
-        return nullptr;
+  private:
+    Task<std::optional<const T *>> wait() {
+      held_ = co_await channel_.recv();
+      co_return message();
     }
-
-    /** @brief Generates a type ID (sizeof + alignof based, low collision risk). */
-    template <typename T>
-    static constexpr uint64_t make_type_id() noexcept {
-        return (uint64_t(sizeof(T)) << 32) | uint64_t(alignof(T));
+    std::optional<const T *> message() const noexcept {
+      if (!held_) return std::nullopt;
+      if constexpr (std::is_same_v<Held, T>) return &*held_;
+      else return held_->get();
     }
+    const Topic &topic_;
+    Channel &channel_;
+    std::optional<Held> held_;
+  };
 
-    TopicDescriptor      topics_[kMaxTopics]{}; // NOLINT(modernize-avoid-c-arrays)
-    std::atomic<size_t>  topic_count_{0};
+  template <typename Channel, typename T>
+  static Task<Result<void>> wait_to_send(Channel &channel, T msg) {
+    co_return co_await channel.send(std::move(msg));
+  }
+
+  template <typename T>
+  static const void *type_id() noexcept {
+    static const char id = 0;
+    return &id;
+  }
+  template <typename T>
+  static SHMChannel<T> &shared(const Topic &t) noexcept { return *static_cast<SHMChannel<T> *>(t.channel.get()); }
+  template <typename T>
+  static AsyncChannel<T> &local(const Topic &t) noexcept { return *static_cast<AsyncChannel<T> *>(t.channel.get()); }
+
+  [[nodiscard]] const Topic *find(std::string_view name) const noexcept {
+    const size_t n = count_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i)
+      if (topics_[i].name == name) return &topics_[i];
+    return nullptr;
+  }
+
+  std::mutex mutex_; // for declare(). A topic does not change once it is counted.
+  std::array<Topic, kMaxTopics> topics_;
+  std::atomic<size_t> count_{0};
 };
 
-// ─── Pipeline Integration: SHMSource / SHMSink ───────────────────────────────
+// ─── Pipelines ────────────────────────────────────────────────────────────────
 
-/**
- * @brief Pipeline Source action that reads messages from an SHM channel.
- *
- * @tparam T Message type.
- *
- * @code
- * // Consume from an SHM channel at the Pipeline head
- * auto pipeline = PipelineBuilder<MyMsg>()
- *     .source<SHMSource<MyMsg>>("system.ingress")
- *     .add<ProcessAction>()
- *     .build();
- * @endcode
- */
+/** @brief Start of a pipeline: the messages of a channel that another has made. */
 template <typename T>
 class SHMSource {
 public:
-    explicit SHMSource(std::string_view channel_name)
-        : name_(channel_name) {}  ///< Copy the string to prevent dangling
+  explicit SHMSource(std::string_view channel) : name_(channel) {}
 
-    /**
-     * @brief Initializes and opens the channel.
-     * @returns Success or error.
-     */
-    Result<void> init() noexcept {
-        auto res = SHMChannel<T>::open(name_);
-        if (!res) return std::unexpected(res.error());
-        channel_ = std::move(*res);
-        return Result<void>{};
-    }
-
-    /**
-     * @brief Asynchronously reads the next message.
-     * @returns Message pointer (zero-copy) or nullopt.
-     */
-    Task<std::optional<const T*>> next() {
-        return channel_->recv();
-    }
+  Result<void> init() {
+    auto r = SHMChannel<T>::open(name_);
+    if (!r) return std::unexpected(r.error());
+    channel_ = std::move(*r);
+    return {};
+  }
+  /** @brief The next message, or nothing if the channel is closed. */
+  auto next() { return channel_->recv(); }
+  /** @brief Stop reading. The channel stays open for others. */
+  void close() {
+    if (channel_) channel_->stop();
+  }
 
 private:
-    std::string                   name_;   ///< Owning string (prevents string_view dangling)
-    typename SHMChannel<T>::Ptr   channel_;
+  std::string name_;
+  typename SHMChannel<T>::Ptr channel_;
 };
 
-/**
- * @brief Pipeline Sink action that writes messages to an SHM channel.
- *
- * @tparam T Message type.
- *
- * @code
- * auto pipeline = PipelineBuilder<ProcessedMsg>()
- *     .add<TransformAction>()
- *     .sink<SHMSink<ProcessedMsg>>("system.analytics")
- *     .build();
- * @endcode
- */
+/** @brief Start of a pipeline: every message of an SHMPublisher, like for all its other subscribers. */
+template <typename T>
+class SHMBroadcastSource {
+public:
+  explicit SHMBroadcastSource(std::string_view name) : name_(name) {}
+
+  Result<void> init() {
+    auto r = SHMSubscriber<T>::open(name_);
+    if (!r) return std::unexpected(r.error());
+    subscriber_ = std::move(*r);
+    return {};
+  }
+  auto next() { return subscriber_->recv(); }
+  void close() {
+    if (subscriber_) subscriber_->stop();
+  }
+
+private:
+  std::string name_;
+  typename SHMSubscriber<T>::Ptr subscriber_;
+};
+
+/** @brief End of a pipeline: tells everything to all subscribers. Never waits for them. */
+template <typename T>
+class SHMBroadcastSink {
+public:
+  explicit SHMBroadcastSink(std::string_view name, size_t capacity = 1024) : name_(name), capacity_(capacity) {}
+
+  Result<void> init() {
+    auto r = SHMPublisher<T>::create(name_, capacity_);
+    if (!r) return std::unexpected(r.error());
+    publisher_ = std::move(*r);
+    return {};
+  }
+  Step<Result<void>> sink(const T &msg) {
+    publisher_->publish(msg);
+    return Result<void>{};
+  }
+
+private:
+  std::string name_;
+  size_t capacity_;
+  typename SHMPublisher<T>::Ptr publisher_;
+};
+
+/** @brief End of a pipeline: puts everything into a channel, which it makes if there is none. */
 template <typename T>
 class SHMSink {
 public:
-    explicit SHMSink(std::string_view channel_name, size_t capacity = 1024)
-        : name_(channel_name), capacity_(capacity) {}  ///< Copy the string to prevent dangling
+  explicit SHMSink(std::string_view channel, size_t capacity = 1024) : name_(channel), capacity_(capacity) {}
 
-    /**
-     * @brief Initializes and creates the channel.
-     * @returns Success or error.
-     */
-    Result<void> init() noexcept {
-        auto res = SHMChannel<T>::create(name_, capacity_);
-        if (!res) return std::unexpected(res.error());
-        channel_ = std::move(*res);
-        return Result<void>{};
-    }
-
-    /**
-     * @brief Sends a message to the SHM channel.
-     * Applies co_await backpressure when slots are full.
-     * @param msg Message to send.
-     */
-    Task<Result<void>> sink(const T& msg) {
-        return channel_->send(msg);
-    }
+  Result<void> init() {
+    auto r = SHMChannel<T>::open_or_create(name_, capacity_);
+    if (!r) return std::unexpected(r.error());
+    channel_ = std::move(*r);
+    return {};
+  }
+  /** @brief Send, and wait while the channel is full. */
+  Step<Result<void>> sink(const T &msg) {
+    if (channel_->try_send(msg)) return Result<void>{};
+    return Task<Result<void>>(channel_->send(msg));
+  }
 
 private:
-    std::string                   name_;      ///< Owning string (prevents string_view dangling)
-    size_t                        capacity_;
-    typename SHMChannel<T>::Ptr   channel_;
+  std::string name_;
+  size_t capacity_;
+  typename SHMChannel<T>::Ptr channel_;
+};
+
+/**
+ * @brief Start of a pipeline: the messages of an SHMSender, each copied into a `std::string`.
+ *
+ * With `with_source()` of a `PipelineBuilder<std::string, …>`.
+ */
+class SHMBytesSource {
+public:
+  explicit SHMBytesSource(std::string_view name) : name_(name) {}
+
+  Result<void> init() {
+    auto r = SHMReceiver::open(name_);
+    if (!r) return std::unexpected(r.error());
+    receiver_ = std::move(*r);
+    return {};
+  }
+  Step<std::optional<std::string>> next() {
+    if (const auto msg = receiver_->try_recv()) return std::optional<std::string>(msg->text());
+    return wait(*receiver_);
+  }
+  void close() {
+    if (receiver_) receiver_->stop();
+  }
+
+private:
+  static Task<std::optional<std::string>> wait(SHMReceiver &r) {
+    if (const auto msg = co_await r.recv()) co_return std::string(msg->text());
+    co_return std::nullopt;
+  }
+
+  std::string name_;
+  SHMReceiver::Ptr receiver_;
+};
+
+/** @brief End of a pipeline: sends text, or whatever becomes a `std::string_view`, to an SHMReceiver. */
+class SHMBytesSink {
+public:
+  explicit SHMBytesSink(std::string_view name, size_t capacity = size_t{1} << 20U) : name_(name), capacity_(capacity) {}
+
+  Result<void> init() {
+    auto r = SHMSender::create(name_, capacity_);
+    if (!r) return std::unexpected(r.error());
+    sender_ = std::move(*r);
+    return {};
+  }
+  /** @brief Send, and wait for room. `message_size` if it is too long for the capacity. */
+  template <typename T>
+    requires std::convertible_to<const T &, std::string_view>
+  Step<Result<void>> sink(const T &msg) {
+    const std::string_view text = msg;
+    if (sender_->try_send(text)) return Result<void>{};
+    return Task<Result<void>>(sender_->send(text));
+  }
+
+private:
+  std::string name_;
+  size_t capacity_;
+  SHMSender::Ptr sender_;
 };
 
 } // namespace qbuem::shm

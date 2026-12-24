@@ -2,226 +2,253 @@
 
 /**
  * @file qbuem/tracing/span.hpp
- * @brief Span — represents a single unit of work. SpanData, Span (RAII wrapper).
+ * @brief One piece of work in a trace: when it began, how it ended, what is known about it.
  * @defgroup qbuem_tracing_span Span
  * @ingroup qbuem_tracing
  *
- * In distributed tracing, a Span represents a single operation unit.
- * `SpanData` stores the Span's metadata, and `Span` uses the RAII pattern
- * to automatically export to the exporter upon destruction.
- *
- * ## Features
- * - `SpanData::attributes` uses a fixed-size array without heap allocation.
- * - The `Span` destructor records `end_time` and exports to the tracer.
- * - If `Tracer` is nullptr, the export is skipped (noop).
- *
- * ## Usage example
  * @code
- * auto span = tracer.start_span("process_message", "ingest", "parse");
+ * Span span = tracer.start_span("parse", "ingest", "parse");
  * span.set_attribute("queue", "orders");
- * span.set_attribute("message_id", msg_id);
- * // ... perform work ...
- * span.set_status(SpanStatus::Ok);
- * // Automatically exported when the scope ends
+ * if (!ok) span.set_status(SpanStatus::Error, "no such order");
+ * // handed to the exporter when it goes out of scope
  * @endcode
  * @{
  */
 
 #include <qbuem/tracing/trace_context.hpp>
 
-#include <array>
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace qbuem::tracing {
 
-// Forward declaration
 class Tracer;
 
-// ─── SpanStatus ───────────────────────────────────────────────────────────────
-
-/**
- * @brief Completion status of a span.
- *
- * Follows the OpenTelemetry SpanStatus specification.
- * - `Unset`  : Not explicitly set (default value).
- * - `Ok`     : The operation completed successfully.
- * - `Error`  : An error occurred during the operation (details in `error_message`).
- */
 enum class SpanStatus {
-  Ok,     ///< Operation succeeded
-  Error,  ///< Operation failed (see error_message)
-  Unset,  ///< Status not set (default value)
+  Ok,    ///< Worked.
+  Error, ///< Failed, see `SpanData::error_message`.
+  Unset, ///< Nobody said.
 };
 
-// ─── SpanData ─────────────────────────────────────────────────────────────────
+/** @brief Which side of a call the span is. The numbers are those of OTLP. */
+enum class SpanKind : uint8_t { Internal = 1, Server = 2, Client = 3, Producer = 4, Consumer = 5 };
 
 /**
- * @brief Span metadata container.
+ * @brief Names and values in the order in which they were set, all in one piece of memory.
  *
- * Uses a fixed-size array for attributes to minimize heap allocation.
- * Attributes exceeding `kMaxAttributes` (16) are silently ignored.
- *
- * ### Lifetime
- * `SpanData` is a value type. When `Span` is destroyed, `end_time` is set
- * and a copy is passed to `Tracer::export_span()`.
+ * `for (const auto &[key, value] : attributes)`, `attributes[0].value`.
  */
-struct SpanData {
-  TraceId  trace_id;       ///< 128-bit global trace identifier
-  SpanId   span_id;        ///< 64-bit identifier for this span
-  SpanId   parent_span_id; ///< 64-bit identifier of the parent span (invalid if root)
-
-  std::string name;          ///< Operation name (e.g. "process_message")
-  std::string pipeline_name; ///< Name of the pipeline where the span was created
-  std::string action_name;   ///< Name of the action where the span was created
-
-  /** @brief Span start time (UTC). */
-  std::chrono::system_clock::time_point start_time;
-  /** @brief Span end time (UTC). Set when Span is destroyed. */
-  std::chrono::system_clock::time_point end_time;
-
-  SpanStatus  status        = SpanStatus::Unset; ///< Completion status
-  std::string error_message;                     ///< Error message (when status == Error)
-
-  // ── Attributes (key-value) ─────────────────────────────────────────────────
-
-  /** @brief Maximum number of attributes. set_attribute() is ignored when exceeded. */
-  static constexpr size_t kMaxAttributes = 16;
-
-  /**
-   * @brief A single key-value attribute.
-   *
-   * Both members use std::string.
-   * An empty key represents an invalid (unused) slot.
-   */
+class SpanAttributes {
+public:
   struct Attribute {
-    std::string key;   ///< Attribute key
-    std::string value; ///< Attribute value
+    std::string_view key;   ///< Valid until something is set.
+    std::string_view value;
   };
 
-  /** @brief Attribute array (fixed-size, no heap allocation). */
-  std::array<Attribute, kMaxAttributes> attributes{};
-
-  /** @brief Number of attributes currently stored. */
-  size_t attribute_count = 0;
-
-  /**
-   * @brief Add an attribute.
-   *
-   * If `kMaxAttributes` is reached, additional attributes are silently ignored.
-   * If the same key already exists, the value is overwritten.
-   *
-   * @param key   Attribute key (ignored if empty).
-   * @param value Attribute value.
-   */
-  void set_attribute(std::string_view key, std::string_view value) {
-    if (key.empty()) return;
-
-    // Search for existing key — overwrite
-    for (size_t i = 0; i < attribute_count; ++i) {
-      if (attributes[i].key == key) {
-        attributes[i].value = std::string(value);
-        return;
-      }
+  class Iterator {
+  public:
+    using value_type = Attribute;
+    using difference_type = std::ptrdiff_t;
+    Iterator() = default;
+    explicit Iterator(const char *at) noexcept : at_(at) {}
+    Attribute operator*() const noexcept {
+      const Sizes n = sizes(at_);
+      return {{at_ + sizeof(Sizes), n.key}, {at_ + sizeof(Sizes) + n.key, n.value}};
     }
+    Iterator &operator++() noexcept {
+      const Sizes n = sizes(at_);
+      at_ += sizeof(Sizes) + n.key + n.value;
+      return *this;
+    }
+    Iterator operator++(int) noexcept {
+      const Iterator old = *this;
+      ++*this;
+      return old;
+    }
+    bool operator==(const Iterator &) const noexcept = default;
 
-    // New slot
-    if (attribute_count >= kMaxAttributes) return;
-    attributes[attribute_count].key   = std::string(key);
-    attributes[attribute_count].value = std::string(value);
-    ++attribute_count;
+  private:
+    const char *at_ = nullptr;
+  };
+
+  SpanAttributes() = default;
+  SpanAttributes(std::initializer_list<Attribute> all) {
+    for (const auto &[key, value] : all) set(key, value);
   }
-};
-
-// ─── Span ─────────────────────────────────────────────────────────────────────
-
-/**
- * @brief Active span — RAII wrapper that automatically exports upon destruction.
- *
- * `Span` is a move-only type. Copy constructor and copy assignment operator are deleted.
- * When the destructor is called, it records `end_time` and calls `tracer_->export_span(data_)`.
- *
- * If `tracer_` is nullptr, the export is skipped (noop behavior).
- *
- * ### Double-export prevention
- * The `ended_` flag prevents duplicate exports in the destructor.
- */
-class Span {
-public:
-  /**
-   * @brief Constructs a Span from SpanData and a Tracer pointer.
-   *
-   * @param data   Span metadata. Moved in.
-   * @param tracer Tracer pointer responsible for exporting (non-owning, nullable).
-   */
-  Span(SpanData data, Tracer* tracer) // NOLINT(performance-unnecessary-value-param)
-      : data_(std::move(data)), tracer_(tracer) {}
-
-  /**
-   * @brief Ends and exports the span upon destruction.
-   *
-   * If `ended_` is false, sets `end_time` to the current time and calls
-   * `tracer_->export_span(data_)`.
-   */
-  ~Span();
-
-  // Move-only, not copyable
-  Span(Span&& other) noexcept
-      : data_(std::move(other.data_)), tracer_(other.tracer_), ended_(other.ended_) {
-    other.ended_ = true; // Prevent double-export when the original is destroyed
-  }
-  Span& operator=(Span&& other) noexcept {
-    if (this != &other) {
-      if (!ended_ && tracer_ != nullptr) {
-        data_.end_time = std::chrono::system_clock::now();
-        // Explicit flush before move-assignment is the caller's responsibility if needed
-      }
-      data_        = std::move(other.data_);
-      tracer_      = other.tracer_;
-      ended_       = other.ended_;
-      other.ended_ = true;
+  SpanAttributes(const SpanAttributes &) = default;
+  SpanAttributes &operator=(const SpanAttributes &) = default;
+  SpanAttributes(SpanAttributes &&o) noexcept : bytes_(std::move(o.bytes_)), count_(std::exchange(o.count_, 0)) { o.bytes_.clear(); }
+  SpanAttributes &operator=(SpanAttributes &&o) noexcept {
+    if (this != &o) {
+      bytes_ = std::move(o.bytes_);
+      count_ = std::exchange(o.count_, 0);
+      o.bytes_.clear();
     }
     return *this;
   }
+  ~SpanAttributes() = default;
 
-  Span(const Span&)            = delete;
-  Span& operator=(const Span&) = delete;
-
-  /**
-   * @brief Set the completion status of the span.
-   *
-   * @param s   Completion status (`SpanStatus::Ok` or `SpanStatus::Error`).
-   * @param msg Error message (meaningful when status == Error).
-   */
-  void set_status(SpanStatus s, std::string_view msg = {}) {
-    data_.status = s;
-    if (!msg.empty())
-      data_.error_message = std::string(msg);
+  [[nodiscard]] size_t size() const noexcept { return count_; }
+  [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+  [[nodiscard]] Iterator begin() const noexcept { return Iterator(bytes_.data()); }
+  [[nodiscard]] Iterator end() const noexcept { return Iterator(bytes_.data() + bytes_.size()); }
+  /** @param i Less than `size()`. Looks at those before it. */
+  [[nodiscard]] Attribute operator[](size_t i) const noexcept {
+    Iterator at = begin();
+    for (; i > 0; --i) ++at;
+    return *at;
   }
 
-  /**
-   * @brief Add an attribute.
-   *
-   * Calls `SpanData::set_attribute()` internally.
-   *
-   * @param key   Attribute key.
-   * @param value Attribute value.
-   */
-  void set_attribute(std::string_view key, std::string_view value) {
-    data_.set_attribute(key, value);
+  /** @brief Replace the value of @p key. False if there is no such key. */
+  bool replace(std::string_view key, std::string_view value) {
+    for (const Attribute a : *this) {
+      if (a.key != key) continue;
+      const auto at = static_cast<size_t>(a.value.data() - bytes_.data());
+      const Sizes n = sizes_of(key, value);
+      bytes_.replace(at, a.value.size(), value); // may throw, or move the bytes
+      std::memcpy(bytes_.data() + at - key.size() - sizeof(n), &n, sizeof(n));
+      return true;
+    }
+    return false;
   }
-
-  /**
-   * @brief Returns a const reference to the SpanData.
-   * @returns Metadata for this span.
-   */
-  [[nodiscard]] const SpanData& data() const noexcept { return data_; }
+  /** @brief Add @p key, or replace its value. */
+  void set(std::string_view key, std::string_view value) {
+    if (replace(key, value)) return;
+    const Sizes n = sizes_of(key, value);
+    const size_t size = bytes_.size() + sizeof(n) + key.size() + value.size();
+    const auto add = [&](std::string &to) { to.append(reinterpret_cast<const char *>(&n), sizeof(n)).append(key).append(value); };
+    if (size <= bytes_.capacity()) {
+      add(bytes_);
+    } else { // the old bytes stay until the end: key and value may be some of them
+      std::string more;
+      more.reserve(std::max({size, kFirst, 2 * bytes_.capacity()}));
+      add(more.append(bytes_));
+      bytes_ = std::move(more);
+    }
+    ++count_;
+  }
 
 private:
-  SpanData data_;         ///< Span metadata
-  Tracer*  tracer_;       ///< Tracer responsible for exporting (non-owning)
-  bool     ended_{false}; ///< Flag to prevent double-export
+  struct Sizes {
+    uint32_t key;
+    uint32_t value;
+  };
+  static constexpr size_t kFirst = 180; // for the attributes of a request
+  static Sizes sizes(const char *at) noexcept {
+    Sizes n; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    std::memcpy(&n, at, sizeof(n));
+    return n;
+  }
+  static Sizes sizes_of(std::string_view key, std::string_view value) {
+    if (key.size() > UINT32_MAX || value.size() > UINT32_MAX) throw std::length_error("attribute of a span");
+    return {static_cast<uint32_t>(key.size()), static_cast<uint32_t>(value.size())};
+  }
+
+  std::string bytes_; // for each: Sizes, the key, the value
+  size_t count_ = 0;
+};
+
+/** @brief All that is known about a span. */
+struct SpanData {
+  /** @brief Most attributes of a span. */
+  static constexpr size_t kMaxAttributes = 16;
+
+  using Attribute = SpanAttributes::Attribute;
+
+  TraceId trace_id;
+  SpanId span_id;
+  SpanId parent_span_id; ///< Not valid for the first span of a trace.
+  SpanKind kind = SpanKind::Internal;
+  SpanStatus status = SpanStatus::Unset;
+
+  std::string name;
+  std::string pipeline_name;
+  std::string action_name;
+  std::string error_message;
+
+  std::chrono::system_clock::time_point start_time;
+  /// The start plus the time that passed, even if the clock of the system was changed meanwhile.
+  std::chrono::system_clock::time_point end_time;
+
+  SpanAttributes attributes;
+  uint32_t dropped_attributes = 0; ///< Those beyond `kMaxAttributes`.
+
+  /** @brief Add an attribute or replace the one of the same key. An empty key is ignored. */
+  void set_attribute(std::string_view key, std::string_view value) {
+    if (key.empty()) return;
+    if (attributes.size() < kMaxAttributes) attributes.set(key, value);
+    else if (!attributes.replace(key, value)) ++dropped_attributes;
+  }
+};
+
+/**
+ * @brief A span that is going on. Ends when it is destroyed, or with `end()`.
+ *
+ * If nobody records it, setting things on it does nothing; its `context()` is valid all the same.
+ * One thread at a time may use it. The tracer must outlive it.
+ */
+class Span {
+public:
+  /** @param tracer Gets @p data in the end. nullptr: nobody does. */
+  Span(SpanData data, Tracer *tracer) : Span(std::move(data), tracer, tracer != nullptr ? 1 : 0) {}
+  /** @param flags For `context()`. */
+  Span(SpanData data, Tracer *tracer, uint8_t flags)
+      : data_(std::move(data)), tracer_(tracer), flags_(flags) {
+    if (tracer != nullptr) begun_ = std::chrono::steady_clock::now();
+  }
+
+  Span(Span &&o) noexcept
+      : data_(std::move(o.data_)), tracer_(std::exchange(o.tracer_, nullptr)), begun_(o.begun_), flags_(o.flags_) {}
+  /// Ends the span that was here before.
+  Span &operator=(Span &&o) noexcept {
+    if (this != &o) {
+      end();
+      data_ = std::move(o.data_);
+      tracer_ = std::exchange(o.tracer_, nullptr);
+      begun_ = o.begun_;
+      flags_ = o.flags_;
+    }
+    return *this;
+  }
+  Span(const Span &) = delete;
+  Span &operator=(const Span &) = delete;
+  ~Span() { end(); }
+
+  /** @brief Hand the span to the exporter now. Does nothing the second time. */
+  void end() noexcept;
+
+  /** @brief Will the span be exported? If not, there is no need to work out attributes. */
+  [[nodiscard]] bool recording() const noexcept { return tracer_ != nullptr; }
+
+  void set_status(SpanStatus s, std::string_view message = {}) {
+    if (!recording()) return;
+    data_.status = s;
+    if (!message.empty()) data_.error_message = message;
+  }
+  void set_attribute(std::string_view key, std::string_view value) {
+    if (recording()) data_.set_attribute(key, value);
+  }
+  void set_kind(SpanKind kind) noexcept { data_.kind = kind; }
+
+  /** @brief To start children with, here or in another service. */
+  [[nodiscard]] TraceContext context() const noexcept { return {data_.trace_id, data_.span_id, flags_}; }
+
+  /** @brief What is known so far. Without names if the span is not recorded. */
+  [[nodiscard]] const SpanData &data() const noexcept { return data_; }
+
+private:
+  SpanData data_;
+  Tracer *tracer_;
+  std::chrono::steady_clock::time_point begun_;
+  uint8_t flags_; ///< For the context, also after the end.
 };
 
 } // namespace qbuem::tracing

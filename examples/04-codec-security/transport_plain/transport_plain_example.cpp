@@ -39,17 +39,6 @@
  *   - no std::string is constructed on the I/O path; we view bytes as a
  *     string_view only for the final human-readable print.
  *
- * Build standalone (the mandated self-verify command — note PlainTransport's
- * awaiters need the out-of-line Reactor / Dispatcher / kqueue symbols, so the
- * three src/core reactor sources are #included directly into this TU; the
- * QBUEM_TRANSPORT_PLAIN_LINK_LIB guard makes the project's CMake build skip them
- * to avoid duplicate symbols when libqbuem is linked):
- *
- *   clang++ -std=c++23 -O1 -I <repo>/include \
- *     transport_plain_example.cpp -o /tmp/transport_plain && /tmp/transport_plain
- *
- * NOTE: this example targets POSIX (Linux io_uring / macOS kqueue). The inlined
- * reactor is selected by the same #ifdef ladder the library uses.
  */
 
 #include <qbuem/core/dispatcher.hpp>
@@ -69,23 +58,6 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
-
-// ── Out-of-line symbols PlainTransport's awaiters need ──────────────────────────
-// AsyncRead/AsyncWrite reach Reactor::current(); Dispatcher owns the Reactor and
-// the worker poll loop. These are non-inline (src/core/*.cpp). For the standalone
-// compile we pull them straight in. Under the project's CMake (which links the
-// library) define QBUEM_TRANSPORT_PLAIN_LINK_LIB so these are skipped.
-#ifndef QBUEM_TRANSPORT_PLAIN_LINK_LIB
-#include "../../../src/core/reactor.cpp"
-#include "../../../src/core/dispatcher.cpp"
-#if defined(__APPLE__)
-#include "../../../src/core/kqueue_reactor.cpp"
-#elif defined(QBUEM_HAS_IOURING)
-#include "../../../src/core/io_uring_reactor.cpp"
-#else
-#include "../../../src/core/epoll_reactor.cpp"
-#endif
-#endif // QBUEM_TRANSPORT_PLAIN_LINK_LIB
 
 using namespace qbuem;
 using std::println;

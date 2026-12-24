@@ -21,6 +21,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fstream>
+
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 #include <qbuem/http/router.hpp>
@@ -73,13 +75,15 @@ TEST(CorsMiddleware, AddsHeadersOnNormalRequest) {
   bool cont = m(req, res);
   EXPECT_TRUE(cont); // non-OPTIONS continues the chain
   EXPECT_EQ(res.get_header("Access-Control-Allow-Origin"), "*");
-  EXPECT_FALSE(res.get_header("Access-Control-Allow-Methods").empty());
-  EXPECT_FALSE(res.get_header("Access-Control-Allow-Headers").empty());
+  EXPECT_TRUE(res.get_header("Access-Control-Allow-Methods").empty()); // only for a preflight
 }
 
 TEST(CorsMiddleware, PreflightOptionsHalts204) {
   Middleware m = mw::cors();
   Request req = make_request(Method::Options, "/api");
+  const std::string names[] = {"Origin", "Access-Control-Request-Method"};
+  const std::string values[] = {"https://a.example", "PUT"};
+  for (int i = 0; i < 2; ++i) req.add_header(names[i], values[i]);
   Response res;
 
   bool cont = m(req, res);
@@ -95,6 +99,8 @@ TEST(CorsMiddleware, CredentialsHeaderEmitted) {
   Middleware m = mw::cors(cfg);
 
   Request req = make_request(Method::Get, "/x");
+  const std::string name = "Origin";
+  req.add_header(name, cfg.allow_origin);
   Response res;
   EXPECT_TRUE(m(req, res));
   EXPECT_EQ(res.get_header("Access-Control-Allow-Origin"), "https://example.com");
@@ -363,14 +369,9 @@ TEST(StaticFiles, ServeExistingTempFile) {
   EXPECT_FALSE(res.get_header("ETag").empty());
   EXPECT_FALSE(res.get_header("Last-Modified").empty());
 
-#ifdef __linux__
-  // Linux uses the zero-copy sendfile() path: body stays empty, path stored.
+  // The file goes out with sendfile(): the body stays empty.
   EXPECT_TRUE(res.has_sendfile());
   EXPECT_EQ(res.sendfile_size(), contents.size());
-#else
-  // macOS / portable fallback reads the file into the body.
-  EXPECT_EQ(res.get_body(), contents);
-#endif
 
   std::remove(path);
 }
@@ -407,7 +408,7 @@ namespace {
 class UpperEncoder final : public mw::IBodyEncoder {
 public:
   bool encode(std::string_view src, std::string &dst) noexcept override {
-    dst.assign(src.begin(), src.end());
+    dst = src.size() < 10 ? src : src.substr(1); // or it would not pay
     for (char &c : dst)
       if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     return true;
@@ -443,7 +444,29 @@ TEST(BodyEncoder, CompressResponseAppliesWhenEligible) {
   mw::compress_response(enc, req, res, 256);
   EXPECT_EQ(res.get_header("Content-Encoding"), "x-upper");
   EXPECT_EQ(res.get_header("Vary"), "Accept-Encoding");
-  EXPECT_EQ(res.get_body(), std::string(300, 'A')); // uppercased by encoder
+  EXPECT_EQ(res.get_body(), std::string(299, 'A')); // uppercased by encoder
+}
+
+// The memory goes back and forth between responses: nothing of one may show up in another.
+TEST(BodyEncoder, ResponsesAfterEachOther) {
+  UpperEncoder enc;
+  std::string key = "Accept-Encoding";
+  std::string value = "x-upper";
+  Request req = make_request(Method::Get, "/x");
+  req.add_header(key, value);
+  Response res;
+  Response other;
+  for (const size_t size : {size_t{5000}, size_t{300}, size_t{200'000}, size_t{257}, size_t{1000}}) {
+    res.clear();
+    res.header("Content-Type", "text/plain").body(std::string(size, 'a'));
+    mw::compress_response(enc, req, res, 256);
+    EXPECT_TRUE(res.get_body() == std::string(size - 1, 'A')) << size;
+    other.clear();
+    other.header("Content-Type", "text/plain").body(std::string(size + 1, 'b'));
+    mw::compress_response(enc, req, other, 256);
+    EXPECT_TRUE(other.get_body() == std::string(size, 'B')) << size;
+    EXPECT_TRUE(res.get_body() == std::string(size - 1, 'A')) << size;
+  }
 }
 
 TEST(BodyEncoder, CompressResponseSkipsBelowMinSize) {
@@ -534,7 +557,7 @@ TEST(TokenAuth, InvalidTokenReturns401) {
             std::string_view::npos);
 }
 
-TEST(TokenAuth, ValidTokenForwardsClaimsAsHeaders) {
+TEST(TokenAuth, ValidTokenBecomesAttributes) {
   auto v = std::make_shared<FixedVerifier>();
   Middleware m = mw::bearer_auth(v);
   std::string auth_key = "Authorization";
@@ -543,10 +566,11 @@ TEST(TokenAuth, ValidTokenForwardsClaimsAsHeaders) {
   req.add_header(auth_key, auth_val);
   Response res;
   EXPECT_TRUE(m(req, res)); // continue
-  EXPECT_EQ(res.get_header("X-Auth-Sub"), "user-42");
-  EXPECT_EQ(res.get_header("X-Auth-Iss"), "qbuem-test");
-  EXPECT_EQ(res.get_header("X-Auth-Aud"), "test-aud");
-  EXPECT_EQ(res.get_header("X-Auth-role"), "admin"); // custom claim forwarded
+  EXPECT_EQ(req.attribute("X-Auth-Sub"), "user-42");
+  EXPECT_EQ(req.attribute("X-Auth-Iss"), "qbuem-test");
+  EXPECT_EQ(req.attribute("X-Auth-Aud"), "test-aud");
+  EXPECT_EQ(req.attribute("X-Auth-role"), "admin");
+  EXPECT_TRUE(res.get_header("X-Auth-Sub").empty()); // nobody else learns it
 }
 
 TEST(TokenAuth, ReferenceOverloadWorks) {
@@ -558,7 +582,7 @@ TEST(TokenAuth, ReferenceOverloadWorks) {
   req.add_header(auth_key, auth_val);
   Response res;
   EXPECT_TRUE(m(req, res));
-  EXPECT_EQ(res.get_header("X-Auth-Sub"), "user-42");
+  EXPECT_EQ(req.attribute("X-Auth-Sub"), "user-42");
 }
 
 TEST(TokenAuth, BearerPrefixWithoutTokenRejected) {

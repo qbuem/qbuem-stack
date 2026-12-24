@@ -67,6 +67,8 @@ static T sync_value(Task<T>&& t) {
   t.handle.resume();
   return std::move(*t.handle.promise().value);
 }
+template <typename T>
+T sync_value(Step<T> s) { return sync_value(Task<T>(std::move(s))); }
 
 static void sync_void(Task<void>&& t) {
   t.handle.resume();
@@ -205,7 +207,8 @@ TEST(CoreAwaiters, AsyncSleepReadyForNonPositiveTimeout) {
 
 TEST(CoreAwaiters, SleepFactoryProducesAwaiter) {
   AsyncSleep s = qbuem::sleep(25);
-  EXPECT_EQ(s.timeout_ms, 25);
+  EXPECT_EQ(s.time, std::chrono::milliseconds(25));
+  EXPECT_EQ(qbuem::sleep(std::chrono::microseconds(3)).time, std::chrono::microseconds(3));
 }
 
 TEST(CoreAwaiters, AsyncSleepReadyPathRunsInline) {
@@ -265,14 +268,6 @@ TEST(CoreCpuHints, CacheLinePadHasCacheLineSize) {
   EXPECT_EQ(sizeof(CacheLinePad), kCacheLineSize);
 }
 
-TEST(CoreCpuHints, LikelyUnlikelyMacrosEvaluateCondition) {
-  int x = 5;
-  if (QBUEM_LIKELY(x == 5)) SUCCEED();
-  else FAIL();
-  if (QBUEM_UNLIKELY(x == 6)) FAIL();
-  else SUCCEED();
-}
-
 // ===========================================================================
 // session_store.hpp — tiny in-process mock implementing ISessionStore
 // ===========================================================================
@@ -282,14 +277,14 @@ namespace {
 // interface delegates to get(); we keep it inherited to cover that default.
 class MemorySessionStore : public ISessionStore {
  public:
-  Task<Result<std::optional<std::string>>> get(
+  Step<Result<std::optional<std::string>>> get(
       std::string_view session_id) override {
     auto it = data_.find(std::string{session_id});
     if (it == data_.end()) co_return std::optional<std::string>{std::nullopt};
     co_return std::optional<std::string>{it->second};
   }
 
-  Task<Result<void>> set(std::string_view session_id, std::string value,
+  Step<Result<void>> set(std::string_view session_id, std::string value,
                          std::chrono::seconds ttl =
                              std::chrono::seconds{3600}) override {
     (void)ttl;
@@ -297,12 +292,12 @@ class MemorySessionStore : public ISessionStore {
     co_return Result<void>{};
   }
 
-  Task<Result<void>> del(std::string_view session_id) override {
+  Step<Result<void>> del(std::string_view session_id) override {
     data_.erase(std::string{session_id});  // deleting absent key is fine
     co_return Result<void>{};
   }
 
-  Task<Result<void>> touch(std::string_view session_id,
+  Step<Result<void>> touch(std::string_view session_id,
                            std::chrono::seconds ttl =
                                std::chrono::seconds{3600}) override {
     (void)ttl;
@@ -385,6 +380,23 @@ TEST(CoreSessionStore, ExistsDefaultDelegatesToGet) {
 TEST(CorePlainTransport, ConstructionStoresFd) {
   PlainTransport t{7};
   EXPECT_EQ(t.fd(), 7);
+}
+
+TEST(CorePlainTransport, TryReadDoesNotWait) {
+  std::array<int, 2> fd{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd.data()), 0);
+  PlainTransport t{fd[0]};
+  std::array<std::byte, 8> b{};
+  EXPECT_EQ(t.try_read(b).error(), std::errc::operation_would_block);
+  EXPECT_EQ(t.try_read({}), size_t{0});
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(::write(fd[1], "abc", 3), 3);
+    EXPECT_EQ(t.try_read(b), size_t{3});
+    EXPECT_EQ(t.try_read(b).error(), std::errc::operation_would_block);
+  }
+  ::close(fd[1]);
+  EXPECT_EQ(t.try_read(b), size_t{0});
+  ::close(fd[0]);
 }
 
 TEST(CorePlainTransport, HandshakeIsNoOpOk) {
@@ -529,50 +541,4 @@ TEST(CoreHugePages, CapacityIsConstexpr) {
   SUCCEED();
 }
 
-// ===========================================================================
-// numa.hpp — graceful fallback on every platform
-// ===========================================================================
 
-TEST(CoreNuma, NodeCountIsAtLeastOne) {
-  EXPECT_GE(numa_node_count(), 1);
-}
-
-TEST(CoreNuma, CpuToNumaMapSizeMatchesHardwareConcurrency) {
-  auto m = cpu_to_numa_map();
-  // Map size equals hardware_concurrency(); each entry is a valid node index.
-  EXPECT_EQ(m.size(), static_cast<size_t>(std::thread::hardware_concurrency()));
-  for (int node : m) {
-    EXPECT_GE(node, 0);
-    EXPECT_LT(node, numa_node_count());
-  }
-}
-
-TEST(CoreNuma, PinOutOfRangeIndexReturnsFalse) {
-  Dispatcher dispatcher(1);
-  // Worker index past thread_count() must be rejected (false), never crash.
-  EXPECT_FALSE(pin_reactor_to_cpu(dispatcher, /*idx=*/999, /*cpu=*/0));
-}
-
-TEST(CoreNuma, AutoNumaBindReturnsCleanly) {
-  Dispatcher dispatcher(1);
-  // On non-Linux this is a no-op returning 0; on Linux it returns a bound
-  // count <= thread_count(). Either way it must return cleanly.
-  size_t bound = auto_numa_bind(dispatcher);
-  EXPECT_LE(bound, dispatcher.thread_count());
-}
-
-TEST(CorePerfCounters, AvailabilityAndSnapshotAreSafe) {
-  PerfCounters pc;
-  // available() reflects whether the PMU could be opened; on most CI/sandbox
-  // environments and all non-Linux platforms this is false. Either value is OK.
-  bool avail = pc.available();
-  pc.start();
-  auto snap = pc.stop();
-  // ipc() must not divide by zero when cycles == 0 (graceful degradation).
-  if (snap.cycles == 0) {
-    EXPECT_DOUBLE_EQ(snap.ipc(), 0.0);
-  } else {
-    EXPECT_GE(snap.ipc(), 0.0);
-  }
-  (void)avail;
-}

@@ -27,7 +27,7 @@ public:
             s.status == SpanStatus::Ok ? "OK"
             : s.status == SpanStatus::Error ? "ERR" : "Unset",
             dur.count());
-        for (size_t i = 0; i < s.attribute_count; ++i) {
+        for (size_t i = 0; i < s.attributes.size(); ++i) {
             std::println("        {}={}", s.attributes[i].key, s.attributes[i].value);
         }
     }
@@ -137,6 +137,9 @@ void sampler_example() {
     // LoggingSpanExporter direct usage
     LoggingSpanExporter log_exp;
     SpanData sd;
+    const TraceContext here = TraceContext::generate();
+    sd.trace_id      = here.trace_id;
+    sd.span_id       = here.parent_span_id;
     sd.name          = "test_span";
     sd.pipeline_name = "test-pipeline";
     sd.action_name   = "test-action";

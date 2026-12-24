@@ -2,9 +2,8 @@
 # qbuem-stack unit tests
 # ============================================================================
 
-# ARM64 Bionic requires TLS segment alignment ≥ 64 bytes (PT_TLS p_align).
-# tls_align_fix.cpp provides an alignas(64) thread_local that satisfies this.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+# Android on ARM64 wants the TLS segment aligned to 64 bytes: see tls_align_fix.cpp.
+if(CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   add_library(qbuem_tls_fix OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/tls_align_fix.cpp)
   set(QBUEM_TLS_FIX $<TARGET_OBJECTS:qbuem_tls_fix>)
 else()
@@ -44,10 +43,10 @@ target_link_libraries(qbuem_ext_tests
     GTest::gtest_main
 )
 
-# ── v1.4.0: DB Abstraction + SHM Messaging tests ─────────────────────────────
+# ── v1.4.0: DB Abstraction tests ─────────────────────────────
 add_executable(qbuem_v14_tests
     db_value_test.cpp
-    shm_layout_test.cpp
+    db_coverage_test.cpp
     ${QBUEM_TLS_FIX}
 )
 target_link_libraries(qbuem_v14_tests
@@ -56,16 +55,63 @@ target_link_libraries(qbuem_v14_tests
     GTest::gtest_main
 )
 
-# ── v1.5.0: Security & TLS tests ─────────────────────────────────────────────
-add_executable(qbuem_v15_tests
-    security_v15_test.cpp
-    ${QBUEM_TLS_FIX}
-)
-target_link_libraries(qbuem_v15_tests
-    PRIVATE
-    qbuem-stack::qbuem
-    GTest::gtest_main
-)
+add_executable(qbuem_connection_pool_tests connection_pool_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_connection_pool_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_connection_pool_tests COMMAND qbuem_connection_pool_tests)
+
+add_executable(qbuem_stage_fn_tests stage_fn_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_stage_fn_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_stage_fn_tests COMMAND qbuem_stage_fn_tests)
+
+add_executable(qbuem_stage_step_tests stage_step_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_stage_step_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_stage_step_tests COMMAND qbuem_stage_step_tests)
+
+add_executable(qbuem_small_things_tests small_things_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_small_things_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_small_things_tests COMMAND qbuem_small_things_tests)
+
+add_executable(qbuem_run_ahead_tests run_ahead_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_run_ahead_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_run_ahead_tests COMMAND qbuem_run_ahead_tests)
+
+add_executable(qbuem_cancel_tests cancel_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_cancel_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_cancel_tests COMMAND qbuem_cancel_tests)
+
+add_executable(qbuem_datagram_tests datagram_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_datagram_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_datagram_tests COMMAND qbuem_datagram_tests)
+
+add_executable(qbuem_fetch_tests fetch_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_fetch_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_fetch_tests COMMAND qbuem_fetch_tests)
+
+if(TARGET qbuem-stack::tls)
+    add_executable(qbuem_tls_tests tls_test.cpp ${QBUEM_TLS_FIX})
+    target_link_libraries(qbuem_tls_tests PRIVATE qbuem-stack::qbuem qbuem-stack::tls GTest::gtest_main)
+    add_test(NAME qbuem_tls_tests COMMAND qbuem_tls_tests)
+endif()
+
+add_executable(qbuem_logger_tests logger_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_logger_tests COMMAND qbuem_logger_tests)
+
+add_executable(qbuem_core_tools_tests core_tools_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_core_tools_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_core_tools_tests COMMAND qbuem_core_tools_tests)
+
+add_executable(qbuem_buf_model_tests buf_model_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_buf_model_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_buf_model_tests COMMAND qbuem_buf_model_tests)
+
+add_executable(qbuem_file_tests file_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_file_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_file_tests COMMAND qbuem_file_tests)
+
+add_executable(qbuem_rudp_tests rudp_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_rudp_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_rudp_tests COMMAND qbuem_rudp_tests)
 
 # ── Crypto primitives: SHA, HMAC, Base64, PBKDF2, HKDF, ChaCha20-Poly1305, AES-GCM
 add_executable(qbuem_crypto_tests
@@ -78,7 +124,7 @@ target_link_libraries(qbuem_crypto_tests
     GTest::gtest_main
 )
 
-# ── LockFreeConnectionPool + FutexSync + JwtAuthAction tests ──────────────────
+# ── LockFreeConnectionPool + FutexSync tests ──────────────────
 add_executable(qbuem_enhancement_tests
     enhancement_test.cpp
     ${QBUEM_TLS_FIX}
@@ -152,6 +198,40 @@ add_executable(qbuem_server_e2e_tests server_e2e_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_server_e2e_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_server_e2e_tests COMMAND qbuem_server_e2e_tests)
 
+# ── Channels, pools and the hash map, used by several threads ─────────────────
+add_executable(qbuem_concurrent_tests concurrent_test.cpp concurrent_hash_map_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_concurrent_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_concurrent_tests COMMAND qbuem_concurrent_tests)
+
+# ── Task and Dispatcher ───────────────────────────────────────────────────────
+add_executable(qbuem_task_tests task_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_task_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_task_tests COMMAND qbuem_task_tests)
+
+# ── HTTP/2 ────────────────────────────────────────────────────────────────────
+add_executable(qbuem_http2_tests http2_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http2_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http2_tests COMMAND qbuem_http2_tests)
+
+add_executable(qbuem_grpc_tests grpc_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_grpc_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_grpc_tests COMMAND qbuem_grpc_tests)
+
+# ── HTTP/2 ────────────────────────────────────────────────────────────────────
+add_executable(qbuem_hpack_tests hpack_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_hpack_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_hpack_tests COMMAND qbuem_hpack_tests)
+
+# ── Pipelines under load, while they change and when things go wrong ───────────
+add_executable(qbuem_pipeline_strain_tests pipeline_strain_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_pipeline_strain_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_pipeline_strain_tests COMMAND qbuem_pipeline_strain_tests)
+
+# ── AcceptLoop and Task ───────────────────────────────────────────────────────
+add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_accept_loop_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_accept_loop_tests COMMAND qbuem_accept_loop_tests)
+
 # ── High-level WsServer (handshake / framing / rooms / backpressure) ───────────
 add_executable(qbuem_ws_server_tests ws_server_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_ws_server_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
@@ -172,10 +252,10 @@ add_executable(qbuem_app_ws_tests app_ws_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_app_ws_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_app_ws_tests COMMAND qbuem_app_ws_tests)
 
-# ── HTTP/2 SETTINGS negotiation + flow control (RFC 7540 §6.5/§6.9) ────────────
-add_executable(qbuem_http2_flow_control_tests http2_flow_control_test.cpp ${QBUEM_TLS_FIX})
-target_link_libraries(qbuem_http2_flow_control_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
-add_test(NAME qbuem_http2_flow_control_tests COMMAND qbuem_http2_flow_control_tests)
+# ── HTTP/1.x request framing + connection loop (parser unit + end-to-end) ──────
+add_executable(qbuem_http_connection_tests http_connection_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http_connection_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http_connection_tests COMMAND qbuem_http_connection_tests)
 
 # ── RS256 (RSASSA-PKCS1-v1.5 + SHA-256) signature verification ─────────────────
 add_executable(qbuem_rsa_verify_tests rsa_verify_test.cpp ${QBUEM_TLS_FIX})
@@ -191,6 +271,25 @@ add_test(NAME qbuem_rs256_jwt_tests COMMAND qbuem_rs256_jwt_tests)
 add_executable(qbuem_quota_tests quota_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_quota_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_quota_tests COMMAND qbuem_quota_tests)
+
+# ── Templates, settings, tagged entities ───────────────────────────────────────
+add_executable(qbuem_template_config_tests template_config_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_template_config_tests PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json GTest::gtest_main)
+add_test(NAME qbuem_template_config_tests COMMAND qbuem_template_config_tests)
+
+# ── Tracing against its rules, with many threads and strangers ────────────────
+add_executable(qbuem_tracing_rules_tests tracing_rules_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_tracing_rules_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_tracing_rules_tests COMMAND qbuem_tracing_rules_tests)
+
+# ── Tokens, limits per client and the other middlewares, against hostile input ─
+add_executable(qbuem_auth_tests auth_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_auth_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_auth_tests COMMAND qbuem_auth_tests)
+
+add_executable(qbuem_middleware_rules_tests middleware_rules_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_middleware_rules_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_middleware_rules_tests COMMAND qbuem_middleware_rules_tests)
 
 # ── OTLP/JSON span exporter (off-process tracing) ──────────────────────────────
 add_executable(qbuem_otlp_exporter_tests otlp_exporter_test.cpp ${QBUEM_TLS_FIX})
@@ -212,7 +311,6 @@ add_executable(qbuem_infra_tests
     tracing_test.cpp
     timer_wheel_test.cpp
     arena_test.cpp
-    async_logger_test.cpp
     socket_addr_test.cpp
     ${QBUEM_TLS_FIX}
 )
@@ -246,6 +344,9 @@ target_link_libraries(qbuem_pipeline_advanced_tests
 
 # ── SHMChannel + SHMBus functional tests ──────────────────────────────────────
 add_executable(qbuem_shm_tests
+    shm_broadcast_test.cpp
+    shm_byte_channel_test.cpp
+    shm_call_test.cpp
     shm_channel_test.cpp
     ${QBUEM_TLS_FIX}
 )
@@ -254,6 +355,24 @@ target_link_libraries(qbuem_shm_tests
     qbuem-stack::qbuem
     GTest::gtest_main
 )
+
+add_executable(qbuem_http_parser_reference_tests http_parser_reference_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_http_parser_reference_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_http_parser_reference_tests COMMAND qbuem_http_parser_reference_tests)
+add_executable(qbuem_allocation_tests allocation_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_allocation_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_allocation_tests COMMAND qbuem_allocation_tests)
+add_executable(qbuem_batch_channel_tests batch_channel_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_batch_channel_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_batch_channel_tests COMMAND qbuem_batch_channel_tests)
+
+add_executable(qbuem_channel_wake_tests channel_wake_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_channel_wake_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_channel_wake_tests COMMAND qbuem_channel_wake_tests)
+
+add_executable(qbuem_message_logger_tests message_logger_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_message_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_message_logger_tests COMMAND qbuem_message_logger_tests)
 
 # ── CanaryRouter + ScatterGatherAction / DebounceAction / ThrottleAction ──────
 add_executable(qbuem_canary_scatter_tests
@@ -278,20 +397,8 @@ target_link_libraries(qbuem_pipeline_ipc_tests
     GTest::gtest_main
 )
 
-# ── Kqueue Enhancement tests (macOS only) ────────────────────────────────────
-if(APPLE)
-add_executable(qbuem_kqueue_tests
-    kqueue_test.cpp
-)
-target_link_libraries(qbuem_kqueue_tests
-    PRIVATE
-    qbuem-stack::qbuem
-    GTest::gtest_main
-)
-endif()
-
 # ── Expanded coverage (2026-06-14): net loopback, JWT verify+tamper, router,
-#    buf pools (GenerationPool/LockFreeHashMap/simd_erasure), io buffers,
+#    buf pools (GenerationPool/ConcurrentHashMap/simd_erasure), io buffers,
 #    content-type/body-encoder middleware. Authored + self-verified. ──────────
 add_executable(qbuem_coverage_tests
     net_loopback_test.cpp
@@ -313,14 +420,13 @@ target_link_libraries(qbuem_coverage_tests
 target_compile_definitions(qbuem_coverage_tests PRIVATE QBUEM_ROUTER_TEST_LINK_LIB)
 add_test(NAME qbuem_coverage_tests COMMAND qbuem_coverage_tests)
 
-# reactor_loop_test inline-#includes src/core/kqueue_reactor.cpp (real macOS
-# kqueue event-loop behavior) → macOS-only; links only gtest (no reactor lib).
-if(APPLE)
-  add_executable(qbuem_reactor_loop_tests reactor_loop_test.cpp ${QBUEM_TLS_FIX})
-  target_include_directories(qbuem_reactor_loop_tests PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(qbuem_reactor_loop_tests PRIVATE GTest::gtest_main)
-  add_test(NAME qbuem_reactor_loop_tests COMMAND qbuem_reactor_loop_tests)
-endif()
+# What every reactor of the platform must do, whichever it is.
+add_executable(qbuem_io_uring_transfer_tests io_uring_transfer_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_io_uring_transfer_tests PRIVATE qbuem GTest::gtest_main)
+add_test(NAME qbuem_io_uring_transfer_tests COMMAND qbuem_io_uring_transfer_tests)
+add_executable(qbuem_reactor_conformance_tests reactor_conformance_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_reactor_conformance_tests PRIVATE qbuem GTest::gtest_main)
+add_test(NAME qbuem_reactor_conformance_tests COMMAND qbuem_reactor_conformance_tests)
 
 # Use add_test (not gtest_discover_tests) to avoid running binaries at build
 # time.  On ARM64 Bionic (Termux) some executables have TLS alignment issues
@@ -331,7 +437,6 @@ add_test(NAME qbuem_canary_scatter_tests   COMMAND qbuem_canary_scatter_tests)
 add_test(NAME qbuem_tests                  COMMAND qbuem_tests)
 add_test(NAME qbuem_ext_tests              COMMAND qbuem_ext_tests)
 add_test(NAME qbuem_v14_tests              COMMAND qbuem_v14_tests)
-add_test(NAME qbuem_v15_tests              COMMAND qbuem_v15_tests)
 add_test(NAME qbuem_crypto_tests           COMMAND qbuem_crypto_tests)
 add_test(NAME qbuem_enhancement_tests      COMMAND qbuem_enhancement_tests)
 add_test(NAME qbuem_pipeline_guide_tests   COMMAND qbuem_pipeline_guide_tests)
@@ -352,19 +457,11 @@ target_link_libraries(qbuem_grid_spatial_tests
     GTest::gtest_main
 )
 add_test(NAME qbuem_grid_spatial_tests COMMAND qbuem_grid_spatial_tests)
-if(APPLE)
-add_test(NAME qbuem_kqueue_tests           COMMAND qbuem_kqueue_tests)
-endif()
 
-# SIMD correctness validation (standalone, no umbrella library)
-# Only build on ARM64 where NEON is available
-if(QBUEM_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-  add_executable(qbuem_neon_validation
-      ${CMAKE_CURRENT_SOURCE_DIR}/neon_validation.cpp
-      ${QBUEM_TLS_FIX}
-  )
-  target_include_directories(qbuem_neon_validation PRIVATE
-      ${PROJECT_SOURCE_DIR}/include)
-  target_compile_options(qbuem_neon_validation PRIVATE -march=native)
-  add_test(NAME neon_validation COMMAND qbuem_neon_validation)
-endif()
+
+add_subdirectory(conformance)
+
+# ── App: probes, metrics, logs, errors, signals, StackController ───────────────
+add_executable(qbuem_app_tests app_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_app_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_app_tests COMMAND qbuem_app_tests)

@@ -1,34 +1,61 @@
 cmake_minimum_required(VERSION 3.20)
 
-# ============================================================================
-# qbuem-stack — Zero Latency · Zero Cost · Zero Dependency WAS Layer
-# ============================================================================
+file(STRINGS include/qbuem/version.hpp _version REGEX "define QBUEM_VERSION_STRING")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" _version "${_version}")
 project(qbuem-stack
-    VERSION 2.1.0
+    VERSION ${_version}
     LANGUAGES CXX
-    DESCRIPTION "qbuem-stack: zero-dependency C++23 async server / IPC / pipeline framework (HTTP/1.1 server, WebSocket, pipelines, SHM, crypto)"
+    DESCRIPTION "C++23 coroutine framework: reactors, HTTP/1.1, HTTP/2, WebSocket, gRPC, pipelines, shared memory"
+    HOMEPAGE_URL "https://github.com/qbuem/qbuem-stack"
 )
+
+if(WIN32)
+    message(FATAL_ERROR "qbuem-stack needs a POSIX system: Linux, macOS or BSD.")
+endif()
+
+# Without a build type compilers do not optimize, and everything here is several times as slow.
+get_property(_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(PROJECT_IS_TOP_LEVEL AND NOT _multi_config AND NOT CMAKE_BUILD_TYPE)
+    message(STATUS "[qbuem-stack] No CMAKE_BUILD_TYPE given: Release")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Type of the build" FORCE)
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
-set(QBUEM_JSON_TAG "main" CACHE STRING "qbuem-json git tag / SHA (examples only)")
-
-# ============================================================================
-# Platform Check
-# ============================================================================
-if(WIN32 OR MSVC)
-    message(FATAL_ERROR "qbuem-stack does not support Windows (POSIX only).")
+if(NOT DEFINED CMAKE_POSITION_INDEPENDENT_CODE)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON) # so that it can become part of a shared library
 endif()
 
-# ============================================================================
-# Build Options
-# ============================================================================
-option(QBUEM_BUILD_TESTS    "Build unit tests"      ON)
-option(QBUEM_BUILD_EXAMPLES "Build examples"        ON)
-option(QBUEM_BUILD_BENCH    "Build benchmarks"      ON)
-option(QBUEM_INSTALL        "Generate install rules" ON)
+include(CMakePackageConfigHelpers)
+include(CheckCXXCompilerFlag)
+include(FetchContent)
+include(GNUInstallDirs)
+
+# ── Options ──────────────────────────────────────────────────────────────────
+# A project that adds this one with add_subdirectory() or FetchContent only wants the libraries.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(QBUEM_TOP_LEVEL ON)
+else()
+    set(QBUEM_TOP_LEVEL OFF)
+endif()
+
+option(QBUEM_BUILD_TESTS    "Build the tests"           ${QBUEM_TOP_LEVEL})
+option(QBUEM_BUILD_EXAMPLES "Build the examples"        ${QBUEM_TOP_LEVEL})
+option(QBUEM_BUILD_BENCH    "Build the benchmarks"      ${QBUEM_TOP_LEVEL})
+option(QBUEM_INSTALL        "Generate install rules"    ${QBUEM_TOP_LEVEL})
+option(QBUEM_WERROR         "Treat warnings as errors"  OFF)
+option(QBUEM_IOURING        "Linux: add the io_uring reactor if liburing is there" ON)
+set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests, examples and benchmarks only")
+
+option(QBUEM_ENABLE_LTO "Link-time optimization of the libraries" OFF)
+if(QBUEM_ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT QBUEM_IPO_SUPPORTED OUTPUT _qbuem_ipo)
+    if(NOT QBUEM_IPO_SUPPORTED)
+        message(WARNING "[qbuem-stack] LTO is not supported here: ${_qbuem_ipo}")
+    endif()
+endif()
 
 # ── PGO (Profile-Guided Optimization) ───────────────────────────────────────
 # Usage:
@@ -104,484 +131,214 @@ if(QBUEM_COVERAGE)
     add_link_options(--coverage)
 endif()
 
-# Position-Independent Code — required for shared library builds and
-# harmless for static builds (enables downstream shared-lib linking).
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-
-# ============================================================================
-include(FetchContent)
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
-
-# ============================================================================
-# Optional Link-Time Optimization (opt-in, OFF by default)
-# ----------------------------------------------------------------------------
-# LTO is left OFF by default for build portability and correctness:
-#   * clang emits LTO objects as LLVM bitcode; archived into a .a they are
-#     unreadable by a GNU ld whose LTO plugin is a different LLVM version
-#     ("file format not recognized"), which breaks clang+GNU-ld toolchains.
-#   * LTO links are memory-hungry and can OOM CI runners on large test suites.
-# When enabled, it is applied via CMake's INTERPROCEDURAL_OPTIMIZATION property
-# so the correct -flto flags, archiver (llvm-ar/gcc-ar) and linker plugin are
-# selected for the active compiler — the portable way to do LTO.
-# ============================================================================
-option(QBUEM_ENABLE_LTO "Enable interprocedural optimization (LTO) for library targets" OFF)
-set(QBUEM_IPO_SUPPORTED OFF)
-if(QBUEM_ENABLE_LTO)
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT QBUEM_IPO_SUPPORTED OUTPUT _qbuem_ipo_msg)
-    if(QBUEM_IPO_SUPPORTED)
-        message(STATUS "[qbuem-stack] LTO: enabled (interprocedural optimization)")
-    else()
-        message(WARNING "[qbuem-stack] LTO requested but unsupported: ${_qbuem_ipo_msg}")
-    endif()
-endif()
-
-# ============================================================================
-# Hardware crypto (opt-in, like LTO above)
-# ----------------------------------------------------------------------------
-# The crypto module (header-only) has hardware paths for SHA-2 (ARM SHA2 /
-# x86 SHA-NI) and AES (ARM AES / x86 AES-NI) that are gated on the compiler's
-# __ARM_FEATURE_SHA2 / __SHA__ / etc. feature macros. Those macros are NOT set
-# by the default Release flags on every toolchain (notably Apple clang's
-# -march=native does not enable them on Apple Silicon), so the scalar fallback
-# is used unless this option turns the instruction sets on — measured ~11x
-# faster SHA-256/HMAC. OFF by default because it makes the produced binary
-# require those CPU features (host-targeting build).
-# ============================================================================
-option(QBUEM_ENABLE_NATIVE_CRYPTO
-    "Compile the crypto module with the host CPU's hardware SHA-2/AES instructions (host-targeting; ~11x SHA-256)"
-    OFF)
+# ── Hardware crypto ──────────────────────────────────────────────────────────
+# The crypto headers use SHA-2 and AES instructions if the compiler may emit them. With this
+# option it may, here and in everything that links to the libraries: the programs then only run
+# on processors like that of the machine they were built on.
+option(QBUEM_ENABLE_NATIVE_CRYPTO "Use the SHA-2 and AES instructions of this machine" OFF)
 set(QBUEM_NATIVE_CRYPTO_FLAGS "")
-if(QBUEM_ENABLE_NATIVE_CRYPTO AND NOT MSVC)
-    include(CheckCXXCompilerFlag)
+if(QBUEM_ENABLE_NATIVE_CRYPTO)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        # Candidates ordered to enable +crypto WITHOUT downgrading the native
-        # baseline. The first that the compiler accepts wins.
-        set(_qbuem_crypto_candidates "-march=native+crypto" "-mcpu=native" "-march=armv8.2-a+crypto")
+        set(_qbuem_candidates "-march=native+crypto" "-mcpu=native" "-march=armv8.2-a+crypto")
     else()
-        # x86: -march=native enables SHA-NI/AES-NI when the host has them.
-        set(_qbuem_crypto_candidates "-march=native")
+        set(_qbuem_candidates "-march=native")
     endif()
-    foreach(_f IN LISTS _qbuem_crypto_candidates)
-        string(MAKE_C_IDENTIFIER "QBUEM_CRYPTO_FLAG${_f}" _id)
-        check_cxx_compiler_flag("${_f}" ${_id})
+    foreach(_flag IN LISTS _qbuem_candidates)
+        string(MAKE_C_IDENTIFIER "QBUEM_HAS_${_flag}" _id)
+        check_cxx_compiler_flag("${_flag}" ${_id})
         if(${_id})
-            set(QBUEM_NATIVE_CRYPTO_FLAGS "${_f}")
+            set(QBUEM_NATIVE_CRYPTO_FLAGS "${_flag}")
             break()
         endif()
     endforeach()
     if(QBUEM_NATIVE_CRYPTO_FLAGS)
-        message(STATUS "[qbuem-stack] native crypto: enabled via ${QBUEM_NATIVE_CRYPTO_FLAGS}")
+        message(STATUS "[qbuem-stack] Native crypto: ${QBUEM_NATIVE_CRYPTO_FLAGS}")
     else()
-        message(WARNING "[qbuem-stack] QBUEM_ENABLE_NATIVE_CRYPTO is ON but no supported crypto flag was found for this compiler/arch")
+        message(WARNING "[qbuem-stack] QBUEM_ENABLE_NATIVE_CRYPTO: the compiler takes none of ${_qbuem_candidates}")
     endif()
 endif()
 
-# ============================================================================
-# Helper: compile options (PRIVATE — never leak to consumers)
-# ----------------------------------------------------------------------------
-# Optimization level follows CMAKE_BUILD_TYPE (Release => -O3 -DNDEBUG via the
-# toolchain default); do NOT hardcode -O3 here, as that would also optimize
-# Debug / sanitizer builds and degrade their diagnostics.
-# ============================================================================
-function(qbuem_compile_options target)
-    if(NOT MSVC)
-        target_compile_options(${target} PRIVATE
-            -Wall -Wextra -Wpedantic -Werror
-            $<$<CONFIG:Release>:-march=native>
-        )
+# ── Modules ──────────────────────────────────────────────────────────────────
+# qbuem_module(<name> [SOURCES <file>...] [DEPS <module or library>...])
+#
+# Makes the target qbuem_<name>, known to users as qbuem-stack::<name>, with or without
+# installation. Without sources it consists of headers only.
+# Shared libraries are installed side by side and find each other wherever that is.
+if(APPLE)
+    set(QBUEM_RPATH "@loader_path")
+else()
+    set(QBUEM_RPATH "$ORIGIN")
+endif()
+
+set(QBUEM_MODULES "")
+function(qbuem_module name)
+    cmake_parse_arguments(ARG "" "" "SOURCES;DEPS" ${ARGN})
+    if(name STREQUAL "qbuem")
+        set(target qbuem)
+    else()
+        string(REPLACE "-" "_" target "qbuem_${name}")
     endif()
-    if(QBUEM_ENABLE_LTO AND QBUEM_IPO_SUPPORTED)
-        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    if(ARG_SOURCES)
+        set(scope PUBLIC)
+        add_library(${target} ${ARG_SOURCES})
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${QBUEM_WERROR}>:-Werror>)
+        set_target_properties(${target} PROPERTIES
+            VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR}
+            INSTALL_RPATH "${QBUEM_RPATH}"
+            INTERPROCEDURAL_OPTIMIZATION $<BOOL:${QBUEM_IPO_SUPPORTED}>)
+    else()
+        set(scope INTERFACE)
+        add_library(${target} INTERFACE)
     endif()
+    add_library(qbuem-stack::${name} ALIAS ${target})
+    set_target_properties(${target} PROPERTIES EXPORT_NAME ${name})
+    target_include_directories(${target} ${scope}
+        $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_compile_features(${target} ${scope} cxx_std_23)
+    foreach(dep IN LISTS ARG_DEPS)
+        if(TARGET qbuem-stack::${dep})
+            string(REPLACE "-" "_" dep "qbuem_${dep}")
+            string(REPLACE "qbuem_qbuem" "qbuem" dep "${dep}")
+        endif()
+        target_link_libraries(${target} ${scope} ${dep})
+    endforeach()
+    set(QBUEM_MODULES ${QBUEM_MODULES} ${target} PARENT_SCOPE)
 endfunction()
 
-# Public include dir (used by all targets)
-set(QBUEM_INCLUDE_DIR $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-set(QBUEM_INSTALL_INCLUDE $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-
-# ============================================================================
-# ── Level 0: Foundation (header-only, zero dependencies) ────────────────────
-# ============================================================================
-
-# qbuem::result — Result<T>, unexpected<E>, errc
-add_library(qbuem_result INTERFACE)
-add_library(qbuem-stack::result ALIAS qbuem_result)
-target_include_directories(qbuem_result INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_result INTERFACE cxx_std_23)
-# libc++ portability: std::jthread / std::stop_token / std::expected are gated
-# behind -fexperimental-library on libc++ (Apple clang, clang <= 18). Every
-# qbuem-stack target links qbuem_result (directly or transitively), so adding the
-# flag here propagates across the whole library AND to consumers. GCC/libstdc++
-# expose these unconditionally → restrict the flag to Clang/AppleClang.
-target_compile_options(qbuem_result INTERFACE
-    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fexperimental-library>)
-target_link_options(qbuem_result INTERFACE
-    $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fexperimental-library>)
-
-# qbuem::arena — Arena, FixedPoolResource, MmapArena, HugePages
-add_library(qbuem_arena INTERFACE)
-add_library(qbuem-stack::arena ALIAS qbuem_arena)
-target_include_directories(qbuem_arena INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_arena INTERFACE cxx_std_23)
-target_link_libraries(qbuem_arena INTERFACE qbuem_result)
-
-# qbuem::crypto — CSPRNG, constant_time_equal, csrf_token
-add_library(qbuem_crypto INTERFACE)
-add_library(qbuem-stack::crypto ALIAS qbuem_crypto)
-target_include_directories(qbuem_crypto INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_crypto INTERFACE cxx_std_23)
-target_link_libraries(qbuem_crypto INTERFACE qbuem_result)
-# Hardware crypto instruction sets (opt-in via QBUEM_ENABLE_NATIVE_CRYPTO).
-# INTERFACE so the header-only crypto compiles with the feature macros set in
-# every consuming TU (it propagates transitively through reactor → umbrella).
-if(QBUEM_NATIVE_CRYPTO_FLAGS)
-    target_compile_options(qbuem_crypto INTERFACE ${QBUEM_NATIVE_CRYPTO_FLAGS})
+# Foundations
+qbuem_module(result)
+# libc++ has std::jthread and std::stop_token only behind this flag.
+check_cxx_compiler_flag(-fexperimental-library QBUEM_HAS_EXPERIMENTAL_LIBRARY)
+if(QBUEM_HAS_EXPERIMENTAL_LIBRARY)
+    target_compile_options(qbuem_result INTERFACE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fexperimental-library>)
+    target_link_options(qbuem_result INTERFACE $<$<CXX_COMPILER_ID:Clang,AppleClang>:-fexperimental-library>)
 endif()
+qbuem_module(arena  DEPS result)
+qbuem_module(crypto DEPS result)
+target_compile_options(qbuem_crypto INTERFACE ${QBUEM_NATIVE_CRYPTO_FLAGS})
+qbuem_module(task   DEPS result)
+qbuem_module(buf    DEPS result)
 
-# ============================================================================
-# ── Level 1: Async Core ─────────────────────────────────────────────────────
-# ============================================================================
-
-# qbuem::task — Task<T>, promise_type, symmetric transfer (header-only)
-add_library(qbuem_task INTERFACE)
-add_library(qbuem-stack::task ALIAS qbuem_task)
-target_include_directories(qbuem_task INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_task INTERFACE cxx_std_23)
-target_link_libraries(qbuem_task INTERFACE qbuem_result)
-
-# qbuem::reactor — Reactor interface + TimerWheel + Dispatcher (static lib)
-set(CORE_SOURCES
-    src/core/reactor.cpp
-    src/core/dispatcher.cpp
-)
-
-if(APPLE)
-    list(APPEND CORE_SOURCES src/core/kqueue_reactor.cpp)
-    message(STATUS "[qbuem-stack] Platform: macOS → KqueueReactor")
-else()
-    find_path(LIBURING_INCLUDE_DIR liburing.h)
-    find_library(LIBURING_LIB NAMES uring)
-    if(LIBURING_INCLUDE_DIR AND LIBURING_LIB)
-        message(STATUS "[qbuem-stack] io_uring found → IOUringReactor")
-        set(QBUEM_HAS_IOURING TRUE)
-        list(APPEND CORE_SOURCES src/core/io_uring_reactor.cpp)
-    else()
-        message(STATUS "[qbuem-stack] io_uring not found → EpollReactor fallback")
-        list(APPEND CORE_SOURCES src/core/epoll_reactor.cpp)
+# The reactors: kqueue, or epoll and maybe io_uring
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp)
+set(QBUEM_HAS_IOURING OFF)
+if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
+    list(APPEND _reactor src/core/epoll_reactor.cpp)
+    if(QBUEM_IOURING)
+        find_path(LIBURING_INCLUDE_DIR liburing.h)
+        find_library(LIBURING_LIB NAMES uring)
+        if(LIBURING_INCLUDE_DIR AND LIBURING_LIB)
+            set(QBUEM_HAS_IOURING ON)
+            list(APPEND _reactor src/core/io_uring_reactor.cpp)
+        endif()
     endif()
+    message(STATUS "[qbuem-stack] Reactors: epoll, io_uring: ${QBUEM_HAS_IOURING}")
+else()
+    list(APPEND _reactor src/core/kqueue_reactor.cpp)
 endif()
-
-add_library(qbuem_reactor ${CORE_SOURCES})
-add_library(qbuem-stack::reactor ALIAS qbuem_reactor)
-target_include_directories(qbuem_reactor
-    PUBLIC ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_reactor PUBLIC cxx_std_23)
-target_link_libraries(qbuem_reactor PUBLIC qbuem_task qbuem_arena qbuem_crypto)
-qbuem_compile_options(qbuem_reactor)
-
+qbuem_module(reactor SOURCES ${_reactor} DEPS task arena crypto Threads::Threads)
 if(QBUEM_HAS_IOURING)
     target_compile_definitions(qbuem_reactor PUBLIC QBUEM_HAS_IOURING)
-    target_link_libraries(qbuem_reactor PUBLIC ${LIBURING_LIB})
+    target_include_directories(qbuem_reactor PRIVATE ${LIBURING_INCLUDE_DIR})
+    # By name in the installed package: there the library may be somewhere else.
+    target_link_libraries(qbuem_reactor PUBLIC $<BUILD_INTERFACE:${LIBURING_LIB}> $<INSTALL_INTERFACE:uring>)
 endif()
-
-# ============================================================================
-# ── Level 2: Reactor Implementations (platform aliases) ─────────────────────
-# Platform-specific reactor impls are compiled into qbuem_reactor above.
-# Provide named aliases for explicit component linking.
-# ============================================================================
-add_library(qbuem-stack::epoll   ALIAS qbuem_reactor)
-add_library(qbuem-stack::kqueue  ALIAS qbuem_reactor)
-add_library(qbuem-stack::iouring ALIAS qbuem_reactor)
-
-# ============================================================================
-# ── Level 3: IO Primitives (all header-only) ─────────────────────────────────
-# ============================================================================
-
-# qbuem::buf — IOSlice, MutableIOSlice, IOVec<N>, ReadBuf<N>, WriteBuf
-add_library(qbuem_buf INTERFACE)
-add_library(qbuem-stack::buf ALIAS qbuem_buf)
-target_include_directories(qbuem_buf INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_buf INTERFACE cxx_std_23)
-target_link_libraries(qbuem_buf INTERFACE qbuem_result)
-
-# qbuem::net — SocketAddr, TcpListener, TcpStream, UdpSocket, UnixSocket
-add_library(qbuem_net INTERFACE)
-add_library(qbuem-stack::net ALIAS qbuem_net)
-target_include_directories(qbuem_net INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_net INTERFACE cxx_std_23)
-target_link_libraries(qbuem_net INTERFACE qbuem_reactor qbuem_buf)
-
-# qbuem::io — AsyncFile, DirectFile, ZeroCopy, SocketOpts, kTLS, io_uring ops
-add_library(qbuem_io INTERFACE)
-add_library(qbuem-stack::io ALIAS qbuem_io)
-target_include_directories(qbuem_io INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_io INTERFACE cxx_std_23)
-target_link_libraries(qbuem_io INTERFACE qbuem_reactor qbuem_buf qbuem_net)
-
-# ============================================================================
-# ── Level 4: Transport + Codec + Server (header-only) ───────────────────────
-# ============================================================================
-
-# qbuem::transport — ITransport (abstract), PlainTransport
-add_library(qbuem_transport INTERFACE)
-add_library(qbuem-stack::transport ALIAS qbuem_transport)
-target_include_directories(qbuem_transport INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_transport INTERFACE cxx_std_23)
-target_link_libraries(qbuem_transport INTERFACE qbuem_net qbuem_task qbuem_result)
-
-# qbuem::codec — IFrameCodec, LengthPrefixCodec, LineCodec, Http1Codec
-add_library(qbuem_codec INTERFACE)
-add_library(qbuem-stack::codec ALIAS qbuem_codec)
-target_include_directories(qbuem_codec INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_codec INTERFACE cxx_std_23)
-target_link_libraries(qbuem_codec INTERFACE qbuem_buf qbuem_result)
-
-# qbuem::server-base — ConnectionHandler base, connection lifecycle
-add_library(qbuem_server_base INTERFACE)
-add_library(qbuem-stack::server-base ALIAS qbuem_server_base)
-target_include_directories(qbuem_server_base INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_server_base INTERFACE cxx_std_23)
-target_link_libraries(qbuem_server_base INTERFACE
-    qbuem_net qbuem_transport qbuem_codec qbuem_reactor qbuem_arena)
-
-# ============================================================================
-# ── Level 5: HTTP ────────────────────────────────────────────────────────────
-# ============================================================================
-
-# qbuem::http — SIMD HTTP/1.1 FSM parser, Radix Tree router, Request/Response
-add_library(qbuem_http
-    src/http/parser.cpp
-    src/http/request.cpp
-    src/http/response.cpp
-    src/http/router.cpp
-)
-add_library(qbuem-stack::http ALIAS qbuem_http)
-# http/ headers also include net/, io/, pipeline/ and tracing/ — declare them so
-# `qbuem-stack::http` is independently linkable (matches the actual #includes).
-target_link_libraries(qbuem_http PUBLIC
-    qbuem_reactor qbuem_buf qbuem_net qbuem_io qbuem_pipeline qbuem_tracing)
-qbuem_compile_options(qbuem_http)
-
-# qbuem::http-server — Http1Handler + App + middleware chain
-add_library(qbuem_http_server INTERFACE)
-add_library(qbuem-stack::http-server ALIAS qbuem_http_server)
-target_include_directories(qbuem_http_server INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_http_server INTERFACE cxx_std_23)
-target_link_libraries(qbuem_http_server INTERFACE
-    qbuem_http qbuem_server_base qbuem_transport qbuem_arena)
-
-# ============================================================================
-# ── Level 6: Pipeline (all header-only) ─────────────────────────────────────
-# ============================================================================
-
-# qbuem::context — Context (persistent K/V list), ServiceRegistry, ActionEnv, Concepts
-add_library(qbuem_context INTERFACE)
-add_library(qbuem-stack::context ALIAS qbuem_context)
-target_include_directories(qbuem_context INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_context INTERFACE cxx_std_23)
-target_link_libraries(qbuem_context INTERFACE qbuem_task qbuem_result)
-
-# qbuem::channel — AsyncChannel<T> (MPMC), SpscChannel, PriorityChannel, Stream<T>, TaskGroup
-add_library(qbuem_channel INTERFACE)
-add_library(qbuem-stack::channel ALIAS qbuem_channel)
-target_include_directories(qbuem_channel INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_channel INTERFACE cxx_std_23)
-target_link_libraries(qbuem_channel INTERFACE qbuem_task qbuem_reactor qbuem_context)
-
-# qbuem::pipeline — Action<In,Out>, StaticPipeline, DynamicPipeline, PipelineBuilder
-add_library(qbuem_pipeline INTERFACE)
-add_library(qbuem-stack::pipeline ALIAS qbuem_pipeline)
-target_include_directories(qbuem_pipeline INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_pipeline INTERFACE cxx_std_23)
-target_link_libraries(qbuem_pipeline INTERFACE qbuem_channel qbuem_context qbuem_reactor)
-
-# ============================================================================
-# ── Level 7: Pipeline Extensions (all header-only) ──────────────────────────
-# ============================================================================
-
-# qbuem::pipeline-graph — PipelineGraph (DAG), MessageBus, HotSwap, ArenaChannel
-add_library(qbuem_pipeline_graph INTERFACE)
-add_library(qbuem-stack::pipeline-graph ALIAS qbuem_pipeline_graph)
-target_include_directories(qbuem_pipeline_graph INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_pipeline_graph INTERFACE cxx_std_23)
-target_link_libraries(qbuem_pipeline_graph INTERFACE qbuem_pipeline)
-
-# qbuem::resilience — RetryPolicy, CircuitBreaker, DeadLetterQueue,
-#                     Saga, IdempotencyFilter, CheckpointStore, Canary, SLO,
-#                     WindowedAction, BatchAction, EventActions
-add_library(qbuem_resilience INTERFACE)
-add_library(qbuem-stack::resilience ALIAS qbuem_resilience)
-target_include_directories(qbuem_resilience INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_resilience INTERFACE cxx_std_23)
-target_link_libraries(qbuem_resilience INTERFACE qbuem_pipeline qbuem_context)
-
-# qbuem::tracing — W3C TraceContext, Span, Sampler, SpanExporter, PipelineTracer
-add_library(qbuem_tracing INTERFACE)
-add_library(qbuem-stack::tracing ALIAS qbuem_tracing)
-target_include_directories(qbuem_tracing INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_tracing INTERFACE cxx_std_23)
-# tracing/trace_context.hpp uses qbuem::random_bytes (crypto) for span/trace IDs.
-target_link_libraries(qbuem_tracing INTERFACE qbuem_context qbuem_crypto)
-
-# qbuem::metrics — ActionMetrics, PipelineMetrics, PipelineObserver
-add_library(qbuem_metrics INTERFACE)
-add_library(qbuem-stack::metrics ALIAS qbuem_metrics)
-target_include_directories(qbuem_metrics INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_metrics INTERFACE cxx_std_23)
-target_link_libraries(qbuem_metrics INTERFACE qbuem_pipeline qbuem_context)
-
-# ============================================================================
-# ── Level 8: Protocol Handlers (header-only — implementation is in headers) ─
-# ============================================================================
-
-# qbuem::ws — WebSocketHandler (RFC 6455)
-add_library(qbuem_ws INTERFACE)
-add_library(qbuem-stack::ws ALIAS qbuem_ws)
-target_include_directories(qbuem_ws INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_ws INTERFACE cxx_std_23)
-target_link_libraries(qbuem_ws INTERFACE qbuem_http_server qbuem_server_base qbuem_buf)
-
-# qbuem::http2 — Http2Handler (HPACK encoder/decoder, stream multiplexing)
-add_library(qbuem_http2 INTERFACE)
-add_library(qbuem-stack::http2 ALIAS qbuem_http2)
-target_include_directories(qbuem_http2 INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_http2 INTERFACE cxx_std_23)
-target_link_libraries(qbuem_http2 INTERFACE qbuem_http_server qbuem_server_base qbuem_buf qbuem_arena)
-
-# qbuem::grpc — GrpcHandler<Req,Res> (Unary/Server/Client/Bidi streaming)
-add_library(qbuem_grpc INTERFACE)
-add_library(qbuem-stack::grpc ALIAS qbuem_grpc)
-target_include_directories(qbuem_grpc INTERFACE ${QBUEM_INCLUDE_DIR} ${QBUEM_INSTALL_INCLUDE})
-target_compile_features(qbuem_grpc INTERFACE cxx_std_23)
-target_link_libraries(qbuem_grpc INTERFACE qbuem_http2 qbuem_pipeline qbuem_channel)
-
-# ============================================================================
-# ── Level 9: Umbrella — qbuem-stack::qbuem (everything) ─────────────────────
-# ============================================================================
-
-# Full-stack App + StackController (qbuem_stack.cpp)
-add_library(qbuem src/qbuem_stack.cpp)
-add_library(qbuem-stack::qbuem ALIAS qbuem)
-target_link_libraries(qbuem PUBLIC
-    qbuem_reactor
-    qbuem_http
-    qbuem_http_server
-    qbuem_pipeline
-    qbuem_pipeline_graph
-    qbuem_resilience
-    qbuem_tracing
-    qbuem_metrics
-    qbuem_ws
-    qbuem_http2
-    qbuem_grpc
-    qbuem_io
-    qbuem_net
-    qbuem_buf
-    qbuem_codec
-    qbuem_transport
-    qbuem_arena
-    qbuem_crypto
-    qbuem_result
-)
-# SHMChannel uses shm_open/shm_unlink — link librt on Linux (glibc < 2.17 requires it)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(qbuem PUBLIC rt)
+    target_link_libraries(qbuem_reactor PUBLIC rt) # shm_open() with glibc before 2.34
 endif()
-qbuem_compile_options(qbuem)
 
-# ============================================================================
-# ── Backward-compatible alias targets ────────────────────────────────────────
-# Maintain aliases so that existing CMake consumers need no changes.
-#
-#   qbuem-stack::core    →  qbuem-stack::reactor  (IO core layer)
-#   qbuem-stack::stack   →  qbuem-stack::qbuem    (full stack)
-#   qbuem-stack::net     (already registered as qbuem_net ALIAS)
-# ============================================================================
-add_library(qbuem_core_compat INTERFACE)
-target_link_libraries(qbuem_core_compat INTERFACE qbuem_reactor)
-add_library(qbuem-stack::core ALIAS qbuem_core_compat)
+# Sockets, files, codecs
+qbuem_module(net         DEPS reactor buf)
+qbuem_module(io          DEPS reactor buf net)
+qbuem_module(transport   DEPS net)
+qbuem_module(codec       DEPS buf)
+qbuem_module(server-base DEPS net transport codec)
 
-add_library(qbuem_stack_compat INTERFACE)
-target_link_libraries(qbuem_stack_compat INTERFACE qbuem)
-add_library(qbuem-stack::stack ALIAS qbuem_stack_compat)
+# Pipelines
+qbuem_module(context        DEPS task)
+qbuem_module(channel        DEPS reactor context)
+qbuem_module(pipeline       DEPS channel)
+qbuem_module(pipeline-graph DEPS pipeline)
+qbuem_module(resilience     DEPS pipeline)
+qbuem_module(tracing        DEPS channel crypto)
+qbuem_module(metrics        DEPS pipeline)
 
-# ============================================================================
-# Install & CMake Package Export
-# ============================================================================
+# HTTP: parser, router, request and response, HPACK, the HTTP/2 protocol
+qbuem_module(http
+    SOURCES src/http/parser.cpp src/http/request.cpp src/http/response.cpp src/http/router.cpp
+            src/http/hpack.cpp src/http/http2.cpp src/http/url.cpp src/http/fetch.cpp
+    DEPS reactor net io pipeline tracing)
+
+# App and everything else
+qbuem_module(qbuem
+    SOURCES src/qbuem_stack.cpp src/http/server.cpp
+    DEPS http server-base pipeline-graph resilience metrics)
+
+# ── TLS for clients: the only part that needs another library, so it is on its own ───────────────
+# OFF if OpenSSL is not there. Nothing else changes with it.
+find_package(OpenSSL 3.0 QUIET)
+option(QBUEM_TLS "Add qbuem-stack::tls, TLS for clients with OpenSSL" ${OPENSSL_FOUND})
+if(QBUEM_TLS)
+    find_package(OpenSSL 3.0 REQUIRED)
+    qbuem_module(tls DEPS net OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(qbuem_tls INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tls/include>)
+endif()
+message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
+
+# What needs an App. All of it is in the headers.
+qbuem_module(http-server DEPS qbuem)
+qbuem_module(ws          DEPS qbuem)
+qbuem_module(http2       DEPS qbuem)
+qbuem_module(grpc        DEPS qbuem)
+
+# Names of earlier versions
+qbuem_module(core  DEPS reactor)
+qbuem_module(stack DEPS qbuem)
+
+# ── Installation ─────────────────────────────────────────────────────────────
 if(QBUEM_INSTALL)
-    # All installable targets
-    set(QBUEM_INSTALL_TARGETS
-        qbuem_result
-        qbuem_arena
-        qbuem_crypto
-        qbuem_task
-        qbuem_reactor
-        qbuem_buf
-        qbuem_net
-        qbuem_io
-        qbuem_transport
-        qbuem_codec
-        qbuem_server_base
-        qbuem_http
-        qbuem_http_server
-        qbuem_context
-        qbuem_channel
-        qbuem_pipeline
-        qbuem_pipeline_graph
-        qbuem_resilience
-        qbuem_tracing
-        qbuem_metrics
-        qbuem_ws
-        qbuem_http2
-        qbuem_grpc
-        qbuem
-        qbuem_core_compat
-        qbuem_stack_compat
-    )
-
-    install(TARGETS ${QBUEM_INSTALL_TARGETS}
-        EXPORT  qbuemTargets
+    set(_package ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-stack)
+    install(TARGETS ${QBUEM_MODULES} EXPORT qbuem-stack-targets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
-    install(DIRECTORY include/qbuem
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    )
-    install(EXPORT qbuemTargets
-        FILE      qbuem-stack-targets.cmake
-        NAMESPACE qbuem-stack::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-stack
-    )
-    configure_package_config_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/qbuem-stack-config.cmake.in
-        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config.cmake
-        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-stack
-    )
-    write_basic_package_version_file(
-        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config-version.cmake
-        VERSION     ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion
-    )
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    if(QBUEM_TLS)
+        install(DIRECTORY tls/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    endif()
+    install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-stack)
+    install(EXPORT qbuem-stack-targets NAMESPACE qbuem-stack:: DESTINATION ${_package})
+    configure_package_config_file(cmake/qbuem-stack-config.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config.cmake INSTALL_DESTINATION ${_package})
+    write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config-version.cmake
+        VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
     install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config.cmake
         ${CMAKE_CURRENT_BINARY_DIR}/qbuem-stack-config-version.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/qbuem-stack
-    )
+        DESTINATION ${_package})
 endif()
 
-# ============================================================================
-# Tests, Benchmarks & Examples
-# ============================================================================
+# ── Tests, benchmarks, examples ──────────────────────────────────────────────
+if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES OR QBUEM_BUILD_BENCH) AND NOT TARGET qbuem_json::qbuem_json)
+    # Only its headers: its own CMakeLists.txt would add itself to our installation.
+    FetchContent_Declare(qbuem_json
+        GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git
+        GIT_TAG        ${QBUEM_JSON_TAG}
+        SOURCE_SUBDIR  include/headers-only)
+    FetchContent_MakeAvailable(qbuem_json)
+    add_library(qbuem_json::qbuem_json INTERFACE IMPORTED GLOBAL)
+    target_include_directories(qbuem_json::qbuem_json INTERFACE ${qbuem_json_SOURCE_DIR}/include)
+endif()
+
 if(QBUEM_BUILD_TESTS)
     enable_testing()
     FetchContent_Declare(googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
         GIT_TAG        v1.14.0
     )
-    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
     add_subdirectory(tests)
 endif()

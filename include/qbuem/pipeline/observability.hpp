@@ -12,7 +12,7 @@
  * - `PipelineMetrics`  : Aggregate metrics for an entire pipeline
  * - `PipelineObserver` : Event hook interface
  * - `LoggingObserver`  : Standard output logging implementation
- * - `NoopObserver`     : Zero-overhead inactive implementation
+ * - `NoopObserver`     : does nothing
  *
  * @{
  */
@@ -22,12 +22,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <qbuem/compat/print.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -57,9 +59,9 @@ public:
    * @brief Constructs a histogram with user-defined upper boundaries (in µs).
    *
    * @param upper_bounds List of bucket upper bounds in µs (sorted in ascending order).
-   *                     The last bucket captures all observations >= the maximum value.
+   *                     The last bucket captures all observations above the maximum value.
    *
-   * Example: `{1000, 10000, 100000}` → buckets: [0,1ms), [1ms,10ms), [10ms,100ms), [100ms,∞)
+   * Example: `{1000, 10000, 100000}` → buckets: up to and with 1ms, 10ms, 100ms (like `le` of Prometheus), and above
    */
   explicit HistogramMetrics(std::initializer_list<uint64_t> upper_bounds)
       : bounds_(upper_bounds), buckets_(upper_bounds.size() + 1) {
@@ -219,15 +221,22 @@ struct alignas(64) ActionMetrics {
 struct PipelineMetrics {
   /** @brief Pipeline name. */
   std::string name;
-  /** @brief Per-action metric list (action name, metric reference). */
-  std::vector<std::pair<std::string, ActionMetrics>> actions;
+  /** @brief Name and metrics of each action. They stay where they are when more are added. */
+  std::deque<std::pair<std::string, ActionMetrics>> actions;
+
+  /** @brief Add an action. The reference is valid as long as this object. */
+  ActionMetrics &add(std::string action) {
+    return actions
+        .emplace_back(std::piecewise_construct, std::forward_as_tuple(std::move(action)), std::forward_as_tuple())
+        .second;
+  }
 
   /**
    * @brief Returns the total number of processed items across all actions.
    */
   [[nodiscard]] uint64_t total_processed() const noexcept {
     uint64_t total = 0;
-    for (const auto &[name, m] : actions)
+    for (const auto &[action, m] : actions)
       total += m.items_processed.load(std::memory_order_relaxed);
     return total;
   }
@@ -237,21 +246,17 @@ struct PipelineMetrics {
    */
   [[nodiscard]] uint64_t total_errors() const noexcept {
     uint64_t total = 0;
-    for (const auto &[name, m] : actions)
+    for (const auto &[action, m] : actions)
       total += m.errors.load(std::memory_order_relaxed);
     return total;
   }
 
   /**
-   * @brief Returns the error rate (0.0 if no items have been processed).
-   *
-   * @returns `total_errors() / total_processed()`. Returns 0.0 when processed count is 0.
+   * @brief The share of items that failed, from 0 to 1. `items_processed` counts only those that did not.
    */
   [[nodiscard]] double error_rate() const noexcept {
-    uint64_t processed = total_processed();
-    if (processed == 0) return 0.0;
-    return static_cast<double>(total_errors()) /
-           static_cast<double>(processed);
+    const auto failed = static_cast<double>(total_errors());
+    return failed == 0 ? 0.0 : failed / (failed + static_cast<double>(total_processed()));
   }
 };
 
@@ -436,7 +441,7 @@ public:
 // ─── NoopObserver ─────────────────────────────────────────────────────────────
 
 /**
- * @brief Zero-overhead implementation used when observability is disabled.
+ * @brief An observer that does nothing.
  *
  * All methods are empty virtual functions, so the compiler can fully inline/eliminate them.
  * Using this class instead of leaving `PipelineObserver*` as nullptr allows safe

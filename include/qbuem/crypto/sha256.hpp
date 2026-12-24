@@ -2,38 +2,23 @@
 
 /**
  * @file qbuem/crypto/sha256.hpp
- * @brief SHA-256 and SHA-224 hash functions (FIPS 180-4 / RFC 6234).
+ * @brief SHA-256 and SHA-224 (FIPS 180-4).
  * @ingroup qbuem_crypto
  *
- * Provides a streaming context (`Sha256Context`) and one-shot helpers
- * (`sha256()`, `sha224()`).  Three hardware-accelerated paths are selected
- * at compile time:
+ * Uses the SHA-256 instructions of the processor if it has them (x86 SHA extensions,
+ * ARMv8 cryptography extensions), whatever the program was compiled for.
  *
- * | Path          | Macro              | Throughput      |
- * |---------------|--------------------|-----------------|
- * | Intel SHA-NI  | `__SHA__`          | ~4 GB/s         |
- * | ARM SHA2      | `__ARM_FEATURE_SHA2`| ~3 GB/s         |
- * | Scalar (C++23)| fallback           | ~200–400 MB/s   |
+ * @code
+ * Sha256Digest d = sha256("abc");
  *
- * ### Streaming usage
- * ```cpp
- * qbuem::crypto::Sha256Context ctx;
- * ctx.update(header);
- * ctx.update(body);
- * auto digest = ctx.finalize();  // std::array<uint8_t, 32>
- * ```
- *
- * ### One-shot usage
- * ```cpp
- * auto digest = qbuem::crypto::sha256(data);
- * auto digest224 = qbuem::crypto::sha224(data);
- * ```
- *
- * ### Zero-allocation guarantee
- * All internal state fits in the `Sha256Context` struct (no heap).
- * `finalize()` returns `std::array<uint8_t, 32>` — no allocation.
+ * Sha256Context h;                  // in parts
+ * h.update(first);
+ * h.update(second);
+ * Sha256Digest both = h.finalize(); // h can go on after this
+ * @endcode
  */
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -41,35 +26,20 @@
 #include <span>
 #include <string_view>
 
-// ─── SIMD detection ───────────────────────────────────────────────────────────
-#if defined(__SHA__) && (defined(__x86_64__) || defined(__i386__))
-#  if __has_include(<immintrin.h>)
-#    include <immintrin.h>
-#    define QBUEM_SHA256_SHA_NI 1
-#  endif
-#endif
-
-#if defined(__ARM_FEATURE_SHA2) && defined(__aarch64__)
-#  include <arm_neon.h>
-#  define QBUEM_SHA256_ARM_SHA2 1
-#endif
+#include <qbuem/crypto/detail.hpp>
 
 namespace qbuem::crypto {
 
-// ─── Digest types ─────────────────────────────────────────────────────────────
-
 /** @brief 256-bit SHA-256 digest. */
 using Sha256Digest = std::array<uint8_t, 32>;
-
-/** @brief 224-bit SHA-224 digest (SHA-256 variant, truncated). */
+/** @brief 224-bit SHA-224 digest. */
 using Sha224Digest = std::array<uint8_t, 28>;
-
-// ─── SHA-256 constants ────────────────────────────────────────────────────────
 
 namespace detail::sha256 {
 
-// First 32 bits of fractional parts of cube roots of the first 64 primes.
-inline constexpr std::array<uint32_t, 64> K = {
+using State = std::array<uint32_t, 8>;
+
+alignas(64) inline constexpr std::array<uint32_t, 64> K = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -88,479 +58,219 @@ inline constexpr std::array<uint32_t, 64> K = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
 };
 
-// SHA-256 initial hash values (first 32 bits of fractional parts of sqrt of first 8 primes).
-inline constexpr std::array<uint32_t, 8> H0_256 = {
+inline constexpr State H0_256 = {
     0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
 };
-
-// SHA-224 initial hash values (differ from SHA-256).
-inline constexpr std::array<uint32_t, 8> H0_224 = {
+inline constexpr State H0_224 = {
     0xc1059ed8u, 0x367cd507u, 0x3070dd17u, 0xf70e5939u,
     0xffc00b31u, 0x68581511u, 0x64f98fa7u, 0xbefa4fa4u,
 };
 
-// ─── Scalar round operations ──────────────────────────────────────────────────
-
-[[nodiscard]] inline constexpr uint32_t Ch(uint32_t e, uint32_t f, uint32_t g) noexcept {
-    return (e & f) ^ (~e & g);
-}
-[[nodiscard]] inline constexpr uint32_t Maj(uint32_t a, uint32_t b, uint32_t c) noexcept {
-    return (a & b) ^ (a & c) ^ (b & c);
-}
-[[nodiscard]] inline constexpr uint32_t Sigma0(uint32_t x) noexcept {
-    return std::rotr(x, 2u) ^ std::rotr(x, 13u) ^ std::rotr(x, 22u);
-}
-[[nodiscard]] inline constexpr uint32_t Sigma1(uint32_t x) noexcept {
-    return std::rotr(x, 6u) ^ std::rotr(x, 11u) ^ std::rotr(x, 25u);
-}
-[[nodiscard]] inline constexpr uint32_t sigma0(uint32_t x) noexcept {
-    return std::rotr(x, 7u) ^ std::rotr(x, 18u) ^ (x >> 3u);
-}
-[[nodiscard]] inline constexpr uint32_t sigma1(uint32_t x) noexcept {
-    return std::rotr(x, 17u) ^ std::rotr(x, 19u) ^ (x >> 10u);
-}
-
-// ─── Big-endian helpers ───────────────────────────────────────────────────────
-
-[[nodiscard]] inline uint32_t load_be32(const uint8_t* p) noexcept {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    if constexpr (std::endian::native == std::endian::little)
-        v = std::byteswap(v);
-    return v;
-}
-
-inline void store_be32(uint8_t* p, uint32_t v) noexcept {
-    if constexpr (std::endian::native == std::endian::little)
-        v = std::byteswap(v);
-    std::memcpy(p, &v, 4);
-}
-
-// ─── Scalar block compression ─────────────────────────────────────────────────
-
-inline void compress_scalar(std::array<uint32_t, 8>& state,
-                             const uint8_t* block) noexcept {
-    std::array<uint32_t, 64> W{};
-
-    // Message schedule: first 16 words from block (big-endian)
+inline void compress_scalar(State &state, const uint8_t *p, size_t blocks) noexcept {
+  for (; blocks != 0; --blocks, p += 64) {
+    std::array<uint32_t, 16> w;
     for (size_t i = 0; i < 16; ++i)
-        W[i] = load_be32(block + i * 4);
-
-    // Extend to 64 words
-    for (size_t i = 16; i < 64; ++i)
-        W[i] = sigma1(W[i - 2]) + W[i - 7] + sigma0(W[i - 15]) + W[i - 16];
-
-    // Working variables
+      w[i] = load<uint32_t, std::endian::big>(p + i * 4);
     auto [a, b, c, d, e, f, g, h] = state;
-
-    // 64 rounds
     for (size_t i = 0; i < 64; ++i) {
-        const uint32_t T1 = h + Sigma1(e) + Ch(e, f, g) + K[i] + W[i];
-        const uint32_t T2 = Sigma0(a) + Maj(a, b, c);
-        h = g; g = f; f = e; e = d + T1;
-        d = c; c = b; b = a; a = T1 + T2;
+      if (i >= 16) {
+        const uint32_t x = w[(i + 1) & 15];
+        const uint32_t y = w[(i + 14) & 15];
+        w[i & 15] += w[(i + 9) & 15] + (std::rotr(x, 7) ^ std::rotr(x, 18) ^ (x >> 3)) +
+                     (std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10));
+      }
+      const uint32_t t1 = h + (std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25)) +
+                          ((e & f) ^ (~e & g)) + K[i] + w[i & 15];
+      const uint32_t t2 =
+          (std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+      h = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
     }
-
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+  }
 }
 
-// ─── ARM SHA2 block compression ───────────────────────────────────────────────
-
-#if defined(QBUEM_SHA256_ARM_SHA2)
-inline void compress_arm_sha2(std::array<uint32_t, 8>& state,
-                               const uint8_t* block) noexcept {
-    // Load state into two 128-bit registers: {abcd} and {efgh}
-    uint32x4_t abcd = vld1q_u32(state.data());
-    uint32x4_t efgh = vld1q_u32(state.data() + 4);
-
-    // Save original state for final addition
+#if defined(QBUEM_CRYPTO_ARM)
+QBUEM_TARGET_SHA2 inline void compress_hw(State &state, const uint8_t *p, size_t blocks) noexcept {
+  uint32x4_t abcd = vld1q_u32(state.data());
+  uint32x4_t efgh = vld1q_u32(state.data() + 4);
+  for (; blocks != 0; --blocks, p += 64) {
     const uint32x4_t abcd0 = abcd;
     const uint32x4_t efgh0 = efgh;
-
-    // Load message block (16 × 32-bit words), big-endian to little-endian swap
-    static const uint8x16_t shuf = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
-    uint32x4_t w0 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(block +  0), shuf));
-    uint32x4_t w1 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(block + 16), shuf));
-    uint32x4_t w2 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(block + 32), shuf));
-    uint32x4_t w3 = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(block + 48), shuf));
-
-    // Precompute message + round constant
-    const uint32x4_t k0  = vld1q_u32(&K[ 0]);
-    const uint32x4_t k1  = vld1q_u32(&K[ 4]);
-    const uint32x4_t k2  = vld1q_u32(&K[ 8]);
-    const uint32x4_t k3  = vld1q_u32(&K[12]);
-    const uint32x4_t k4  = vld1q_u32(&K[16]);
-    const uint32x4_t k5  = vld1q_u32(&K[20]);
-    const uint32x4_t k6  = vld1q_u32(&K[24]);
-    const uint32x4_t k7  = vld1q_u32(&K[28]);
-    const uint32x4_t k8  = vld1q_u32(&K[32]);
-    const uint32x4_t k9  = vld1q_u32(&K[36]);
-    const uint32x4_t k10 = vld1q_u32(&K[40]);
-    const uint32x4_t k11 = vld1q_u32(&K[44]);
-    const uint32x4_t k12 = vld1q_u32(&K[48]);
-    const uint32x4_t k13 = vld1q_u32(&K[52]);
-    const uint32x4_t k14 = vld1q_u32(&K[56]);
-    const uint32x4_t k15 = vld1q_u32(&K[60]);
-
-    // Macro for 4 rounds: schedule expansion + hash rounds
-#define SHA256_ARM_ROUNDS4(w_new, wa, wb, wc, wd, k) \
-    do { \
-        w_new = vsha256su1q_u32(vsha256su0q_u32(wa, wb), wc, wd); \
-        uint32x4_t wk = vaddq_u32(w_new, k); \
-        uint32x4_t tmp = vsha256hq_u32(abcd, efgh, wk); \
-        efgh = vsha256h2q_u32(efgh, abcd, wk); \
-        abcd = tmp; \
-    } while (0)
-
-    // Rounds 0–15: no message schedule expansion needed
-    {
-        uint32x4_t wk = vaddq_u32(w0, k0);
-        uint32x4_t tmp = vsha256hq_u32(abcd, efgh, wk);
-        efgh = vsha256h2q_u32(efgh, abcd, wk);
-        abcd = tmp;
+    uint32x4_t w[4];
+#pragma GCC unroll 4
+    for (size_t i = 0; i < 4; ++i)
+      w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+#pragma GCC unroll 16
+    for (size_t i = 0; i < 16; ++i) {
+      if (i >= 4)
+        w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3],
+                                   w[(i + 3) & 3]);
+      const uint32x4_t wk = vaddq_u32(w[i & 3], vld1q_u32(&K[i * 4]));
+      const uint32x4_t t = vsha256hq_u32(abcd, efgh, wk);
+      efgh = vsha256h2q_u32(efgh, abcd, wk);
+      abcd = t;
     }
-    {
-        uint32x4_t wk = vaddq_u32(w1, k1);
-        uint32x4_t tmp = vsha256hq_u32(abcd, efgh, wk);
-        efgh = vsha256h2q_u32(efgh, abcd, wk);
-        abcd = tmp;
-    }
-    {
-        uint32x4_t wk = vaddq_u32(w2, k2);
-        uint32x4_t tmp = vsha256hq_u32(abcd, efgh, wk);
-        efgh = vsha256h2q_u32(efgh, abcd, wk);
-        abcd = tmp;
-    }
-    {
-        uint32x4_t wk = vaddq_u32(w3, k3);
-        uint32x4_t tmp = vsha256hq_u32(abcd, efgh, wk);
-        efgh = vsha256h2q_u32(efgh, abcd, wk);
-        abcd = tmp;
-    }
-
-    // Rounds 16–63: schedule expansion with vsha256su0q/su1q
-    SHA256_ARM_ROUNDS4(w0, w0, w1, w2, w3, k4);
-    SHA256_ARM_ROUNDS4(w1, w1, w2, w3, w0, k5);
-    SHA256_ARM_ROUNDS4(w2, w2, w3, w0, w1, k6);
-    SHA256_ARM_ROUNDS4(w3, w3, w0, w1, w2, k7);
-    SHA256_ARM_ROUNDS4(w0, w0, w1, w2, w3, k8);
-    SHA256_ARM_ROUNDS4(w1, w1, w2, w3, w0, k9);
-    SHA256_ARM_ROUNDS4(w2, w2, w3, w0, w1, k10);
-    SHA256_ARM_ROUNDS4(w3, w3, w0, w1, w2, k11);
-    SHA256_ARM_ROUNDS4(w0, w0, w1, w2, w3, k12);
-    SHA256_ARM_ROUNDS4(w1, w1, w2, w3, w0, k13);
-    SHA256_ARM_ROUNDS4(w2, w2, w3, w0, w1, k14);
-    SHA256_ARM_ROUNDS4(w3, w3, w0, w1, w2, k15);
-
-#undef SHA256_ARM_ROUNDS4
-
-    // Add back original state
     abcd = vaddq_u32(abcd, abcd0);
     efgh = vaddq_u32(efgh, efgh0);
-
-    vst1q_u32(state.data(),     abcd);
-    vst1q_u32(state.data() + 4, efgh);
+  }
+  vst1q_u32(state.data(), abcd);
+  vst1q_u32(state.data() + 4, efgh);
 }
-#endif  // QBUEM_SHA256_ARM_SHA2
-
-// ─── Intel SHA-NI block compression ──────────────────────────────────────────
-
-#if defined(QBUEM_SHA256_SHA_NI)
-inline void compress_sha_ni(std::array<uint32_t, 8>& state,
-                             const uint8_t* block) noexcept {
-    // SHA-NI state layout:
-    //   state0 = [e, f, b, a]  (words packed into XMM, little-endian uint32)
-    //   state1 = [g, h, d, c]
-    static const __m128i SHUF_MASK =
-        _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
-
-    // Load and arrange state: SHA-NI expects {a,b,e,f} and {c,d,g,h}
-    __m128i abef = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data()));
-    __m128i cdgh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state.data() + 4));
-
-    // Shuffle state: abcd → [d,c,b,a] and efgh → [h,g,f,e]
-    __m128i tmp = _mm_shuffle_epi32(abef, 0xB1);  // [b,a,d,c] → ...
-    cdgh        = _mm_shuffle_epi32(cdgh, 0x1B);  // [h,g,f,e]
-    abef        = _mm_alignr_epi8(tmp, cdgh, 8);  // [b,a,h,g]
-    cdgh        = _mm_blend_epi16(cdgh, tmp, 0xF0); // [d,c,f,e]
-
+#elif defined(QBUEM_CRYPTO_X86)
+QBUEM_TARGET_SHA2 inline void compress_hw(State &state, const uint8_t *p, size_t blocks) noexcept {
+  const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+  auto *s = reinterpret_cast<__m128i *>(state.data());
+  // The instructions want the words as {a,b,e,f} and {c,d,g,h}.
+  __m128i t = _mm_shuffle_epi32(_mm_loadu_si128(s), 0xB1);
+  __m128i cdgh = _mm_shuffle_epi32(_mm_loadu_si128(s + 1), 0x1B);
+  __m128i abef = _mm_alignr_epi8(t, cdgh, 8);
+  cdgh = _mm_blend_epi16(cdgh, t, 0xF0);
+  for (; blocks != 0; --blocks, p += 64) {
     const __m128i abef0 = abef;
     const __m128i cdgh0 = cdgh;
-
-    // Load message, convert to big-endian
-    __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block +  0)), SHUF_MASK);
-    __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16)), SHUF_MASK);
-    __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32)), SHUF_MASK);
-    __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48)), SHUF_MASK);
-
-    // Round macro: add K, perform 2 rounds, advance message schedule
-#define SHA256_NI_ROUND(msg_cur, msg_a, msg_b, msg_c, ki) \
-    do { \
-        __m128i wk = _mm_add_epi32(msg_cur, _mm_load_si128(reinterpret_cast<const __m128i*>(&K[ki]))); \
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk); \
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0xEE)); \
-        msg_cur = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(msg_cur, msg_a), \
-                      _mm_alignr_epi8(msg_b, msg_a, 4)), msg_c); \
-    } while (0)
-
-    // Rounds 0–15 (no schedule for rounds 0–3)
-    {
-        __m128i wk = _mm_add_epi32(msg0, _mm_load_si128(reinterpret_cast<const __m128i*>(&K[0])));
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0xEE));
-        msg0 = _mm_sha256msg1_epu32(msg0, msg1);
+    __m128i w[4];
+#pragma GCC unroll 4
+    for (size_t i = 0; i < 4; ++i)
+      w[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i * 16)), swap);
+#pragma GCC unroll 16
+    for (size_t i = 0; i < 16; ++i) {
+      if (i >= 4) {
+        const __m128i w1 = w[(i + 3) & 3];
+        const __m128i x = _mm_add_epi32(_mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]),
+                                        _mm_alignr_epi8(w1, w[(i + 2) & 3], 4));
+        w[i & 3] = _mm_sha256msg2_epu32(x, w1);
+      }
+      const __m128i wk =
+          _mm_add_epi32(w[i & 3], _mm_load_si128(reinterpret_cast<const __m128i *>(&K[i * 4])));
+      cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+      abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
     }
-    {
-        __m128i wk = _mm_add_epi32(msg1, _mm_load_si128(reinterpret_cast<const __m128i*>(&K[4])));
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0xEE));
-        msg1 = _mm_sha256msg1_epu32(msg1, msg2);
-    }
-    {
-        __m128i wk = _mm_add_epi32(msg2, _mm_load_si128(reinterpret_cast<const __m128i*>(&K[8])));
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0xEE));
-        msg2 = _mm_sha256msg1_epu32(msg2, msg3);
-    }
-    {
-        __m128i wk = _mm_add_epi32(msg3, _mm_load_si128(reinterpret_cast<const __m128i*>(&K[12])));
-        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0xEE));
-        __m128i tmp2 = _mm_alignr_epi8(msg3, msg2, 4);
-        msg0 = _mm_add_epi32(msg0, tmp2);
-        msg0 = _mm_sha256msg2_epu32(msg0, msg3);
-    }
-
-    // Rounds 16–63
-    SHA256_NI_ROUND(msg1, msg2, msg3, msg0, 16);
-    SHA256_NI_ROUND(msg2, msg3, msg0, msg1, 20);
-    SHA256_NI_ROUND(msg3, msg0, msg1, msg2, 24);
-    SHA256_NI_ROUND(msg0, msg1, msg2, msg3, 28);
-    SHA256_NI_ROUND(msg1, msg2, msg3, msg0, 32);
-    SHA256_NI_ROUND(msg2, msg3, msg0, msg1, 36);
-    SHA256_NI_ROUND(msg3, msg0, msg1, msg2, 40);
-    SHA256_NI_ROUND(msg0, msg1, msg2, msg3, 44);
-    SHA256_NI_ROUND(msg1, msg2, msg3, msg0, 48);
-    SHA256_NI_ROUND(msg2, msg3, msg0, msg1, 52);
-    SHA256_NI_ROUND(msg3, msg0, msg1, msg2, 56);
-    SHA256_NI_ROUND(msg0, msg1, msg2, msg3, 60);
-
-#undef SHA256_NI_ROUND
-
-    // Add saved state
     abef = _mm_add_epi32(abef, abef0);
     cdgh = _mm_add_epi32(cdgh, cdgh0);
-
-    // Unscramble back to natural order [a,b,c,d,e,f,g,h]
-    tmp  = _mm_shuffle_epi32(abef, 0x1B);   // [a,b,e,f] → [f,e,b,a]
-    abef = _mm_shuffle_epi32(cdgh, 0xB1);   // [c,d,g,h] → [h,g,d,c]
-    cdgh = _mm_blend_epi16(tmp, abef, 0xF0);// [h,g,b,a]
-    abef = _mm_alignr_epi8(abef, tmp, 8);   // [d,c,f,e]
-
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data()),     cdgh);
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(state.data() + 4), abef);
+  }
+  t = _mm_shuffle_epi32(abef, 0x1B);
+  cdgh = _mm_shuffle_epi32(cdgh, 0xB1);
+  _mm_storeu_si128(s, _mm_blend_epi16(t, cdgh, 0xF0));
+  _mm_storeu_si128(s + 1, _mm_alignr_epi8(cdgh, t, 8));
 }
-#endif  // QBUEM_SHA256_SHA_NI
-
-// ─── Unified block dispatch ───────────────────────────────────────────────────
-
-inline void compress_block(std::array<uint32_t, 8>& state,
-                            const uint8_t* block) noexcept {
-#if defined(QBUEM_SHA256_SHA_NI)
-    compress_sha_ni(state, block);
-#elif defined(QBUEM_SHA256_ARM_SHA2)
-    compress_arm_sha2(state, block);
-#else
-    compress_scalar(state, block);
 #endif
+
+/** Takes @p blocks blocks of 64 bytes into @p state. */
+inline void compress(State &state, const uint8_t *p, size_t blocks) noexcept {
+#if defined(QBUEM_CRYPTO_ARM) || defined(QBUEM_CRYPTO_X86)
+  if (has_sha256()) [[likely]]
+    return compress_hw(state, p, blocks);
+#endif
+  compress_scalar(state, p, blocks);
 }
 
-}  // namespace detail::sha256
+} // namespace detail::sha256
 
-// ─── Sha256Context ────────────────────────────────────────────────────────────
-
-/**
- * @brief Streaming SHA-256 hash context.
- *
- * Maintains internal state across multiple `update()` calls.
- * Call `finalize()` to retrieve the digest without consuming the context
- * (the original context is preserved; you can continue hashing after finalizing
- * a copy by using `Sha256Context copy = ctx; copy.finalize()`).
- *
- * The context is 128 bytes — fits entirely in two L1 cache lines.
- */
-class alignas(64) Sha256Context {
+/** @brief SHA-256 or SHA-224 over data that comes in parts. */
+class Sha256Context {
 public:
-    /** @brief Construct and initialise for SHA-256. */
-    constexpr Sha256Context() noexcept { reset_256(); }
+  static constexpr size_t kBlockSize = 64;
+  static constexpr size_t kDigestSize = 32;
+  using DigestType = Sha256Digest;
 
-    /** @brief Reset to the SHA-256 initial state. */
-    void reset() noexcept { reset_256(); }
+  enum class Variant : uint8_t { SHA256, SHA224 };
 
-    /**
-     * @brief Feed @p data into the hash.
-     * May be called any number of times before `finalize()`.
-     */
-    void update(std::span<const uint8_t> data) noexcept {
-        const uint8_t* src = data.data();
-        size_t         len = data.size();
-        if (len == 0) return;  // empty update is a no-op; also avoids memcpy(dst, nullptr, 0) UB
+  explicit constexpr Sha256Context(Variant v = Variant::SHA256) noexcept
+      : state_(v == Variant::SHA224 ? detail::sha256::H0_224 : detail::sha256::H0_256) {}
 
-        // Fill partial block if one is buffered
-        if (buf_len_ > 0) {
-            const size_t space = 64u - buf_len_;
-            const size_t take  = len < space ? len : space;
-            std::memcpy(buf_.data() + buf_len_, src, take);
-            buf_len_ += take;
-            src += take;
-            len -= take;
-            if (buf_len_ == 64) {
-                detail::sha256::compress_block(state_, buf_.data());
-                total_bits_ += 512;
-                buf_len_ = 0;
-            }
-        }
+  /** @brief Starts again, as SHA-256. */
+  void reset() noexcept { *this = Sha256Context{}; }
 
-        // Process full blocks directly from input (zero-copy)
-        while (len >= 64) {
-            detail::sha256::compress_block(state_, src);
-            total_bits_ += 512;
-            src += 64;
-            len -= 64;
-        }
-
-        // Buffer remainder
-        if (len > 0) {
-            std::memcpy(buf_.data(), src, len);
-            buf_len_ = len;
-        }
+  void update(std::span<const uint8_t> data) noexcept {
+    if (data.empty())
+      return;
+    const uint8_t *p = data.data();
+    size_t n = data.size();
+    const size_t held = static_cast<size_t>(total_ % 64);
+    total_ += n;
+    if (held != 0) {
+      const size_t take = std::min(n, 64 - held);
+      std::memcpy(buf_.data() + held, p, take);
+      if (held + take < 64)
+        return;
+      detail::sha256::compress(state_, buf_.data(), 1);
+      p += take;
+      n -= take;
     }
-
-    /** @brief Convenience overload for string data. */
-    void update(std::string_view sv) noexcept {
-        update({reinterpret_cast<const uint8_t*>(sv.data()), sv.size()});
+    if (n >= 64) {
+      detail::sha256::compress(state_, p, n / 64);
+      p += n / 64 * 64;
+      n %= 64;
     }
+    if (n != 0)
+      std::memcpy(buf_.data(), p, n);
+  }
+  void update(std::string_view s) noexcept { update(detail::bytes(s)); }
 
-    /**
-     * @brief Compute and return the final SHA-256 digest.
-     *
-     * This method **copies** the context state before padding so the
-     * original context may still be used (call `reset()` to reuse).
-     *
-     * @returns 32-byte SHA-256 digest.
-     */
-    [[nodiscard]] Sha256Digest finalize() const noexcept {
-        // Work on a copy so this context remains usable
-        Sha256Context tmp = *this;
-        tmp.pad_and_compress();
-        Sha256Digest out{};
-        for (size_t i = 0; i < 8; ++i)
-            detail::sha256::store_be32(out.data() + i * 4, tmp.state_[i]);
-        return out;
-    }
+  /** @brief The digest of what came so far. The context is not changed. */
+  [[nodiscard]] Sha256Digest finalize() const noexcept { return finish<32>(); }
 
-    /**
-     * @brief Compute the SHA-224 digest (truncated SHA-256).
-     *
-     * Only valid when the context was created with `Sha256Context(Variant::SHA224)`.
-     * @returns 28-byte SHA-224 digest.
-     */
-    [[nodiscard]] Sha224Digest finalize_224() const noexcept {
-        Sha256Context tmp = *this;
-        tmp.pad_and_compress();
-        Sha224Digest out{};
-        for (size_t i = 0; i < 7; ++i)
-            detail::sha256::store_be32(out.data() + i * 4, tmp.state_[i]);
-        return out;
-    }
+  /** @brief The digest of a context made with `Variant::SHA224`. */
+  [[nodiscard]] Sha224Digest finalize_224() const noexcept { return finish<28>(); }
 
-    /** @brief Select the hash variant for construction. */
-    enum class Variant : uint8_t { SHA256, SHA224 };
-
-    /** @brief Construct with explicit variant selection. */
-    explicit constexpr Sha256Context(Variant v) noexcept {
-        if (v == Variant::SHA224) reset_224();
-        else reset_256();
-    }
+  /** @brief The state after whole blocks, for HMAC and PBKDF2. */
+  [[nodiscard]] const detail::sha256::State &state() const noexcept { return state_; }
 
 private:
-    std::array<uint32_t, 8>  state_{};
-    std::array<uint8_t,  64> buf_{};
-    uint64_t                 total_bits_ = 0;
-    size_t                   buf_len_    = 0;
+  template <size_t N>
+  [[nodiscard]] std::array<uint8_t, N> finish() const noexcept {
+    detail::sha256::State st = state_;
+    std::array<uint8_t, 128> last{};
+    const size_t held = static_cast<size_t>(total_ % 64);
+    std::memcpy(last.data(), buf_.data(), held);
+    last[held] = 0x80;
+    const size_t blocks = held < 56 ? 1 : 2;
+    detail::store<std::endian::big>(last.data() + blocks * 64 - 8, total_ * 8);
+    detail::sha256::compress(st, last.data(), blocks);
+    std::array<uint8_t, N> out;
+    for (size_t i = 0; i < N / 4; ++i)
+      detail::store<std::endian::big>(out.data() + i * 4, st[i]);
+    return out;
+  }
 
-    constexpr void reset_256() noexcept {
-        state_      = detail::sha256::H0_256;
-        total_bits_ = 0;
-        buf_len_    = 0;
-        buf_.fill(0);
-    }
-    constexpr void reset_224() noexcept {
-        state_      = detail::sha256::H0_224;
-        total_bits_ = 0;
-        buf_len_    = 0;
-        buf_.fill(0);
-    }
-
-    void pad_and_compress() noexcept {
-        // Account for buffered bytes not yet included in total_bits_
-        const uint64_t msg_bits = total_bits_ + buf_len_ * 8u;
-
-        // Append bit '1' (0x80 byte)
-        buf_[buf_len_++] = 0x80u;
-
-        // If not enough room for the 8-byte length field, flush
-        if (buf_len_ > 56) {
-            std::memset(buf_.data() + buf_len_, 0, 64u - buf_len_);
-            detail::sha256::compress_block(state_, buf_.data());
-            buf_len_ = 0;
-        }
-
-        // Zero-pad up to byte 56
-        std::memset(buf_.data() + buf_len_, 0, 56u - buf_len_);
-
-        // Append message length in bits as big-endian 64-bit integer
-        for (int i = 7; i >= 0; --i)
-            buf_[56 + static_cast<size_t>(7 - i)] = static_cast<uint8_t>(msg_bits >> (i * 8));
-
-        detail::sha256::compress_block(state_, buf_.data());
-    }
+  detail::sha256::State state_;
+  uint64_t total_ = 0;
+  std::array<uint8_t, 64> buf_{};
 };
 
-// ─── One-shot helpers ─────────────────────────────────────────────────────────
-
-/**
- * @brief Compute SHA-256 of the given data in one call.
- * @param data  Input bytes.
- * @returns 32-byte digest.
- */
+/** @brief SHA-256 of @p data. */
 [[nodiscard]] inline Sha256Digest sha256(std::span<const uint8_t> data) noexcept {
-    Sha256Context ctx;
-    ctx.update(data);
-    return ctx.finalize();
+  Sha256Context h;
+  h.update(data);
+  return h.finalize();
+}
+[[nodiscard]] inline Sha256Digest sha256(std::string_view s) noexcept {
+  return sha256(detail::bytes(s));
 }
 
-/** @brief Compute SHA-256 of a string. */
-[[nodiscard]] inline Sha256Digest sha256(std::string_view sv) noexcept {
-    return sha256({reinterpret_cast<const uint8_t*>(sv.data()), sv.size()});
-}
-
-/**
- * @brief Compute SHA-224 of the given data in one call.
- * @param data  Input bytes.
- * @returns 28-byte digest.
- */
+/** @brief SHA-224 of @p data. */
 [[nodiscard]] inline Sha224Digest sha224(std::span<const uint8_t> data) noexcept {
-    Sha256Context ctx{Sha256Context::Variant::SHA224};
-    ctx.update(data);
-    return ctx.finalize_224();
+  Sha256Context h{Sha256Context::Variant::SHA224};
+  h.update(data);
+  return h.finalize_224();
+}
+[[nodiscard]] inline Sha224Digest sha224(std::string_view s) noexcept {
+  return sha224(detail::bytes(s));
 }
 
-/** @brief Compute SHA-224 of a string. */
-[[nodiscard]] inline Sha224Digest sha224(std::string_view sv) noexcept {
-    return sha224({reinterpret_cast<const uint8_t*>(sv.data()), sv.size()});
-}
-
-}  // namespace qbuem::crypto
+} // namespace qbuem::crypto

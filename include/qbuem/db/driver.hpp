@@ -8,11 +8,7 @@
  *
  * `IDBDriver` is the top-level interface of the unified DB abstraction layer in qbuem-stack.
  *
- * ## Design Principles
- * - **O(1) Connection Handover**: Connection acquisition uses lock-free ring buffer indexing.
- * - **Stateless Protocol Parsing**: Parser processes only the buffer without external state.
- * - **Zero Allocation**: No heap allocation during query preparation or result streaming.
- * - **Reactor Alignment**: All I/O is based on `IReactor` / `io_uring`.
+ * There are only interfaces here, and `ConnectionPool` for any of them. qbuem-db has drivers.
  *
  * ## Implementation Layers
  * ```
@@ -48,6 +44,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <system_error>
 
 namespace qbuem::db {
 
@@ -99,8 +96,10 @@ public:
 /**
  * @brief Async result stream interface.
  *
- * `next()` co_awaits until the next row is ready.
- * Returns `nullptr` when no more rows are available.
+ * @code
+ * while (const db::IRow *row = co_await rows->next()) use(*row);
+ * if (rows->error()) co_return std::unexpected(rows->error());   // those were not all
+ * @endcode
  */
 class IResultSet {
 public:
@@ -108,9 +107,13 @@ public:
 
     /**
      * @brief Asynchronously fetches the next row.
-     * @returns `IRow*` if a row exists (lifetime managed by ResultSet), otherwise `nullptr`.
+     * @returns The row, valid until the next call; `nullptr` after the last one, or if the query
+     *          or the connection failed half-way: see `error()`.
      */
-    virtual Task<const IRow*> next() = 0;
+    virtual Step<const IRow*> next() = 0;
+
+    /** @brief Why there are no more rows. No error if there were no more. */
+    [[nodiscard]] virtual std::error_code error() const noexcept { return {}; }
 
     /** @brief Number of rows affected (INSERT/UPDATE/DELETE). */
     [[nodiscard]] virtual uint64_t affected_rows() const noexcept = 0;
@@ -136,11 +139,11 @@ public:
      * @param params Array of `db::Value` (created via BoundParams::span()).
      * @returns Async result stream.
      */
-    virtual Task<Result<std::unique_ptr<IResultSet>>>
+    virtual Step<Result<std::unique_ptr<IResultSet>>>
     execute(std::span<const Value> params = {}) = 0;
 
     /** @brief Executes without a result set (INSERT/UPDATE/DELETE). */
-    virtual Task<Result<uint64_t>>
+    virtual Step<Result<uint64_t>>
     execute_dml(std::span<const Value> params = {}) = 0;
 };
 
@@ -156,28 +159,28 @@ public:
     virtual ~ITransaction() = default;
 
     /** @brief Commits the transaction. */
-    virtual Task<Result<void>> commit() = 0;
+    virtual Step<Result<void>> commit() = 0;
 
     /** @brief Rolls back the transaction. */
-    virtual Task<Result<void>> rollback() = 0;
+    virtual Step<Result<void>> rollback() = 0;
 
     /** @brief Creates a savepoint. */
-    virtual Task<Result<void>> savepoint(std::string_view name) = 0;
+    virtual Step<Result<void>> savepoint(std::string_view name) = 0;
 
     /** @brief Rolls back to a savepoint. */
-    virtual Task<Result<void>> rollback_to(std::string_view name) = 0;
+    virtual Step<Result<void>> rollback_to(std::string_view name) = 0;
 
     /** @brief Executes a query directly within this transaction context. */
-    virtual Task<Result<uint64_t>>
+    virtual Step<Result<uint64_t>>
     execute(std::string_view sql, std::span<const Value> params = {}) = 0;
 };
 
 // ─── Connection ───────────────────────────────────────────────────────────────
 
 /**
- * @brief Single DB connection interface.
+ * @brief One session with a database. It does one thing at a time.
  *
- * Acquired from a ConnectionPool and automatically returned to the pool on RAII destruction.
+ * One from a pool goes back there when it is destroyed.
  */
 class IConnection {
 public:
@@ -190,7 +193,7 @@ public:
      * @brief Creates a Prepared Statement.
      * @param sql SQL string. Parameters use `$1`, `$2` ... or `?` placeholders.
      */
-    virtual Task<Result<std::unique_ptr<IStatement>>>
+    virtual Step<Result<std::unique_ptr<IStatement>>>
     prepare(std::string_view sql) = 0;
 
     /**
@@ -198,36 +201,42 @@ public:
      * @param sql SQL string.
      * @param params Binding parameters.
      */
-    virtual Task<Result<std::unique_ptr<IResultSet>>>
+    virtual Step<Result<std::unique_ptr<IResultSet>>>
     query(std::string_view sql, std::span<const Value> params = {}) = 0;
 
     /**
      * @brief Begins a transaction.
      * @param level Isolation level.
      */
-    virtual Task<Result<std::unique_ptr<ITransaction>>>
+    virtual Step<Result<std::unique_ptr<ITransaction>>>
     begin(IsolationLevel level = IsolationLevel::ReadCommitted) = 0;
 
     /** @brief Closes the connection (returns to pool). */
-    virtual Task<Result<void>> close() = 0;
+    virtual Step<Result<void>> close() = 0;
 
-    /** @brief Connection health check (ping). Used for O(1) handover validation. */
-    [[nodiscard]] virtual Task<bool> ping() = 0;
+    /** @brief Ask the server whether it is still there. */
+    [[nodiscard]] virtual Step<bool> ping() = 0;
+
+    /**
+     * @brief The pool calls this when the connection comes back, on the thread that used it.
+     *
+     * The next user may be on another one: a driver calls `Reactor::forget()` for its socket here.
+     */
+    virtual void rest() noexcept {}
+
+    /**
+     * @brief What the database said about the last error of this connection, for a log.
+     *
+     * Valid until the next operation. It may contain values out of the query: do not send it to
+     * a client.
+     */
+    [[nodiscard]] virtual std::string_view error_message() const noexcept { return {}; }
 };
 
 // ─── ConnectionPool ───────────────────────────────────────────────────────────
 
 /**
- * @brief DB connection pool interface.
- *
- * ## O(1) Connection Handover
- * Uses an internal lock-free ring buffer to guarantee O(1) connection acquisition.
- * If the pool is empty, co_awaits until a connection is returned.
- *
- * ## Pool Size Policy
- * - `min_size`: Number of connections pre-created during warmup.
- * - `max_size`: Maximum number of concurrent connections.
- * - Excess connections are automatically released when usage drops below `min_size`.
+ * @brief DB connection pool interface. `ConnectionPool` implements it for any kind of connection.
  */
 class IConnectionPool {
 public:
@@ -236,12 +245,11 @@ public:
     /**
      * @brief Acquires a connection.
      *
-     * Returns immediately if a connection is available (O(1) lock-free).
-     * Otherwise co_awaits until a connection is returned.
+     * Waits if all connections are in use.
      *
-     * @returns Connection handle (automatically returned to pool on destruction).
+     * @returns A connection that goes back to the pool when it is destroyed.
      */
-    virtual Task<Result<std::unique_ptr<IConnection>>> acquire() = 0;
+    virtual Step<Result<std::unique_ptr<IConnection>>> acquire() = 0;
 
     /** @brief Current number of active connections. */
     [[nodiscard]] virtual size_t active_count() const noexcept = 0;
@@ -255,7 +263,7 @@ public:
     /** @brief Drains the pool (closes all connections). */
     virtual Task<void> drain() = 0;
 
-    /** @brief Returns a connection to the pool. Called from the PooledConnection destructor. */
+    /** @brief The same as destroying the connection. */
     virtual void return_connection(std::unique_ptr<IConnection>) noexcept {}
 };
 
@@ -267,6 +275,8 @@ struct PoolConfig {
     size_t   max_size{16};         ///< Maximum number of connections
     uint32_t connect_timeout_ms{5000};  ///< Connection timeout (ms)
     uint32_t idle_timeout_ms{60000};    ///< Idle connection release time (ms)
+    uint32_t acquire_timeout_ms{5000};  ///< How long to wait for a connection if all are in use (ms)
+    uint32_t check_after_ms{1000};      ///< Ping a connection first if it has been idle for this long (ms)
     uint32_t query_timeout_ms{30000};   ///< Query timeout (ms)
     bool     tls{false};                ///< Whether TLS is enabled
 };
@@ -294,7 +304,7 @@ public:
      * @param dsn Data Source Name (e.g. "postgresql://user:pass@host:5432/db").
      * @param config Pool configuration.
      */
-    virtual Task<Result<std::unique_ptr<IConnectionPool>>>
+    virtual Step<Result<std::unique_ptr<IConnectionPool>>>
     pool(std::string_view dsn, PoolConfig config = {}) = 0;
 
     /**
@@ -322,14 +332,11 @@ public:
 
     /** @brief Registers a driver. */
     static bool register_driver(IDBDriver* driver) noexcept {
-        auto& reg = instance();
-        size_t idx = reg.count_.fetch_add(1, std::memory_order_relaxed);
-        if (idx >= kMaxDrivers) {
-            reg.count_.fetch_sub(1, std::memory_order_relaxed);
-            return false;
+        for (auto& slot : instance().drivers_) {
+            IDBDriver* none = nullptr;
+            if (slot.compare_exchange_strong(none, driver, std::memory_order_release)) return true;
         }
-        reg.drivers_[idx].store(driver, std::memory_order_release);
-        return true;
+        return false;
     }
 
     /**
@@ -338,10 +345,8 @@ public:
      * @returns Driver pointer, or nullptr if not found.
      */
     static IDBDriver* find(std::string_view dsn) noexcept {
-        auto& reg = instance();
-        size_t n = reg.count_.load(std::memory_order_acquire);
-        for (size_t i = 0; i < n; ++i) {
-            auto* d = reg.drivers_[i].load(std::memory_order_acquire);
+        for (auto& slot : instance().drivers_) {
+            auto* d = slot.load(std::memory_order_acquire);
             if (d != nullptr && d->accepts(dsn))
                 return d;
         }
@@ -356,7 +361,6 @@ private:
     }
 
     std::array<std::atomic<IDBDriver*>, kMaxDrivers> drivers_{};
-    std::atomic<size_t>     count_{0};
 };
 
 } // namespace qbuem::db

@@ -2,216 +2,253 @@
 
 /**
  * @file qbuem/core/offload_pool.hpp
- * @brief Worker-thread pool for offloading blocking / CPU-bound work off reactors.
+ * @brief Threads for work that would block a reactor, or keep it busy for long.
  * @ingroup qbuem_core
  *
- * The reactor threads must never block (Pillar 1, L1: no blocking syscalls on a
- * reactor thread). But real systems still need to run synchronous third-party
- * libraries, CPU-bound transforms (compression, hashing large buffers, image /
- * media encoding), or file I/O on platforms without io_uring. `OffloadPool` is
- * the sanctioned home for that work.
- *
- * From inside a reactor coroutine:
  * @code
- * OffloadPool pool;                      // create once, share across the app
+ * OffloadPool pool(4);                      // one for the application
  *
- * Task<Result<void>> handler(Request req, std::stop_token) {
- *   // Heavy/blocking work runs on a pool thread; the reactor keeps serving
- *   // other connections. The coroutine resumes on its ORIGINAL reactor.
- *   std::string digest = co_await pool.run([buf = std::move(req).body()] {
- *     return expensive_blocking_hash(buf);   // safe: not on a reactor thread
+ * Task<Response> handler(const Request &req) {
+ *   // In a thread of the pool. This thread goes on with its other connections meanwhile.
+ *   std::string hash = co_await pool.run([password = std::string(req.body())] {
+ *     return crypto::password_hash(password);
  *   });
- *   co_return Response{}.body(digest);
+ *   // here again in the thread of before
  * }
  * @endcode
  *
- * ### Mechanics
- * `co_await pool.run(fn)`:
- *  1. captures the awaiting coroutine's current Reactor (`Reactor::current()`),
- *  2. submits `fn` to a pool worker — runs it without blocking any reactor,
- *  3. on completion, posts the coroutine's resume back to its origin reactor
- *     (so reactor affinity is preserved; no cross-reactor resume), and
- *  4. hands `fn()`'s return value back to the awaiting coroutine.
+ * Going there and back costs two wake-ups of a thread, some 5 to 50 µs: not worth it for less
+ * than about 50 µs of work. `set_busy_poll()` here and at the dispatcher saves both, for the
+ * price of processors that are never idle.
  *
- * ### Lifetime
- * The pool must outlive every in-flight `run()` whose coroutine has not yet
- * resumed. Shut the pool down (or let it destruct) only after the reactors that
- * own those coroutines have drained — otherwise a queued resume would target a
- * dead reactor. `shutdown()` drains and runs every already-queued job before
- * joining, so pending resumes are still posted.
- *
- * The pool's queue uses a mutex + condition variable: that is appropriate here
- * because the work being offloaded is, by definition, not latency-critical — the
- * point is to keep it OFF the latency-critical reactor threads.
+ * The coroutine may be destroyed while it waits. The function cannot be interrupted and runs to
+ * its end; so it must not refer to variables of the coroutine then. Let it own what it needs.
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/recycler.hpp>
+#include <qbuem/core/ring_queue.hpp>
+#include <qbuem/core/thread.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <coroutine>
 #include <cstddef>
-#include <deque>
-#include <functional>
+#include <cstdint>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
-#include <qbuem/core/thread.hpp>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace qbuem {
 
-class OffloadPool;
-
-/**
- * @brief Awaitable produced by `OffloadPool::run()`. Runs a callable on a pool
- *        thread and resumes the awaiting coroutine on its origin reactor.
- * @tparam F Nullary callable. Its result type `R` is returned by `co_await`.
- */
-template <typename F>
-struct [[nodiscard]] OffloadAwaiter {
-  using R = std::invoke_result_t<F &>;
-
-  OffloadPool         *pool;
-  F                    fn;
-  Reactor             *origin = nullptr;
-  std::coroutine_handle<> waiter{};
-  struct Empty {};
-  std::conditional_t<std::is_void_v<R>, Empty, std::optional<R>> result{};
-
-  bool await_ready() const noexcept { return false; }
-
-  // Defined out of line below (needs the full OffloadPool definition).
-  void await_suspend(std::coroutine_handle<> h);
-
-  R await_resume() {
-    if constexpr (std::is_void_v<R>)
-      return;
-    else
-      return std::move(*result);
-  }
-};
-
-/**
- * @brief Fixed-size pool of worker threads for offloaded blocking / CPU work.
- *
- * Construct one and share it; submit work via `run()` (awaitable, preferred) or
- * `submit()` (fire-and-forget). Not copyable or movable.
- */
+/** @brief See the top of this file. May be used from any thread. */
 class OffloadPool {
+  using Job = UniqueFunction<void()>;
+
 public:
   /**
-   * @brief Construct the pool.
-   * @param threads Worker thread count. Defaults to hardware concurrency
-   *                (CPU-bound work scales with cores); minimum 1.
+   * @param threads How many functions can run at the same time. For work that computes the number
+   *        of processors (the default), for work that waits as many as you want to have waiting.
+   *        They are created when they are needed.
    */
-  explicit OffloadPool(std::size_t threads = default_threads()) {
-    if (threads == 0) threads = 1;
-    workers_.reserve(threads);
-    for (std::size_t i = 0; i < threads; ++i)
-      workers_.emplace_back([this] { worker_loop(); });
-  }
-
+  explicit OffloadPool(std::size_t threads = default_threads()) : limit_(std::max<std::size_t>(threads, 1)) {}
   ~OffloadPool() { shutdown(); }
-
-  OffloadPool(const OffloadPool &)            = delete;
+  OffloadPool(const OffloadPool &) = delete;
   OffloadPool &operator=(const OffloadPool &) = delete;
-  OffloadPool(OffloadPool &&)                 = delete;
-  OffloadPool &operator=(OffloadPool &&)      = delete;
 
-  /// @brief Default worker count: the hardware concurrency (min 1).
-  static std::size_t default_threads() noexcept {
-    std::size_t n = std::thread::hardware_concurrency();
-    return n == 0 ? 1 : n;
-  }
-
-  /// @brief Number of worker threads.
-  [[nodiscard]] std::size_t thread_count() const noexcept {
-    return workers_.size();
-  }
+  static std::size_t default_threads() noexcept { return std::max(1U, std::thread::hardware_concurrency()); }
 
   /**
-   * @brief Enqueue a fire-and-forget job to run on a pool thread.
+   * @brief Let a thread look for the next function for so long before it sleeps. 0, the default: not at all.
    *
-   * Prefer `run()` from a coroutine. Use `submit()` only when you do not need
-   * the result and are not resuming a coroutine.
+   * Going there then costs well below a microsecond instead of a wake-up. For pools that have a
+   * processor to spare for each of their threads.
    */
-  void submit(std::function<void()> job) {
-    {
-      std::lock_guard lock(mutex_);
-      if (stopping_) return; // pool is shutting down; drop late submissions
-      queue_.push_back(std::move(job));
-    }
-    cv_.notify_one();
+  void set_busy_poll(std::chrono::nanoseconds t) noexcept { busy_ns_.store(t.count(), std::memory_order_relaxed); }
+
+  /** @brief How many threads there can be. */
+  [[nodiscard]] std::size_t thread_count() const noexcept { return limit_; }
+
+  /** @brief Functions that wait for a thread. */
+  [[nodiscard]] std::size_t queued() const {
+    const std::scoped_lock lock(mutex_);
+    return queue_.size();
   }
 
   /**
-   * @brief Run @p fn on a pool thread; resume the caller on its origin reactor.
+   * @brief Run `job` some time. It must not throw.
+   * @returns false after `shutdown()`: it will not run.
+   * @throws std::system_error if the first thread cannot be created.
+   */
+  bool submit(Job job) {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (stopping_) return false;
+      queue_.push_back(std::move(job));
+      waiting_.store(queue_.size(), std::memory_order_release);
+      if (queue_.size() > idle_ && workers_.size() < limit_) {
+        try {
+          workers_.emplace_back([this] { work(); });
+        } catch (const std::system_error &) { // no more threads: go on with those there are
+          if (workers_.empty()) {
+            queue_.pop_back();
+            waiting_.store(queue_.size(), std::memory_order_release);
+            throw;
+          }
+        }
+      }
+      if (looking_ >= queue_.size()) return true; // enough are awake and will find it
+    }
+    wake_.notify_one();
+    return true;
+  }
+
+  /**
+   * @brief `co_await` the result of `fn()`, called in a thread of the pool.
    *
-   * @return An awaitable whose `co_await` yields `fn()`'s result. Must be
-   *         awaited from a reactor coroutine for correct resume affinity.
+   * What it throws is thrown here. After `shutdown()` it throws `std::system_error` with
+   * `operation_canceled`. The coroutine goes on in the reactor where it was, or in the thread of
+   * the pool if there was none.
    */
   template <typename F>
-  [[nodiscard]] OffloadAwaiter<F> run(F fn) {
-    return OffloadAwaiter<F>{.pool = this, .fn = std::move(fn)};
+  [[nodiscard]] auto run(F fn) {
+    return Awaiter<F>(*this, std::move(fn));
   }
 
-  /**
-   * @brief Stop accepting new work, run everything already queued, then join.
-   *
-   * Idempotent. Called automatically by the destructor.
-   */
+  /** @brief Take no more, do what is queued, and end the threads. Not from one of them. */
   void shutdown() {
     {
-      std::lock_guard lock(mutex_);
-      if (stopping_) return;
+      const std::scoped_lock lock(mutex_);
       stopping_ = true;
+      waiting_.store(queue_.size() + 1, std::memory_order_release); // for those that look
     }
-    cv_.notify_all();
-    workers_.clear(); // qbuem::Thread destructors join each worker
+    wake_.notify_all();
+    workers_.clear(); // joins
   }
 
 private:
-  void worker_loop() {
-    for (;;) {
-      std::function<void()> job;
+  template <typename F>
+  class [[nodiscard]] Awaiter {
+    using R = std::invoke_result_t<F &>;
+    struct Nothing {};
+    using Value = std::conditional_t<std::is_void_v<R>, Nothing, R>;
+
+    /// Shared with the thread that runs it, which cannot be stopped if the awaiter goes away.
+    struct State {
+      explicit State(F f) : fn(std::move(f)) {}
+      std::optional<F> fn;
+      std::optional<Value> value;
+      std::exception_ptr error;
+      std::coroutine_handle<> waiter;
+
+      void call() noexcept {
+        try {
+          if constexpr (std::is_void_v<R>) {
+            (*fn)();
+            value.emplace();
+          } else {
+            value.emplace((*fn)());
+          }
+        } catch (...) {
+          error = std::current_exception();
+        }
+        fn.reset(); // here, where it ran
+      }
+    };
+
+    using Memory = std::conditional_t<alignof(State) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__, detail::RecyclingAllocator<std::byte>, std::allocator<std::byte>>;
+
+  public:
+    Awaiter(OffloadPool &pool, F fn) : pool_(&pool), state_(std::allocate_shared<State>(Memory{}, std::move(fn))) {}
+    Awaiter(const Awaiter &) = delete;
+    Awaiter &operator=(const Awaiter &) = delete;
+    Awaiter(Awaiter &&) noexcept = default; // before it is awaited
+    Awaiter &operator=(Awaiter &&) = delete;
+    ~Awaiter() {
+      if (state_) state_->waiter = nullptr;
+    }
+
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<> h) {
+      const auto state = state_; // without a reactor this may be gone before submit() returns
+      state->waiter = h;
+      const bool taken = pool_->submit([state = state_, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
+        state->call();
+        if (reactor == nullptr) return state->waiter.resume();
+        (void)reactor->post([s = std::move(state)] {
+          if (s->waiter) s->waiter.resume();
+        });
+      });
+      if (!taken) state->error = std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled)));
+      return taken;
+    }
+    R await_resume() {
+      const auto state = std::move(state_);
+      state->waiter = nullptr;
+      if (state->error) std::rethrow_exception(state->error);
+      if constexpr (!std::is_void_v<R>) return std::move(*state->value);
+    }
+
+  private:
+    OffloadPool *pool_;
+    std::shared_ptr<State> state_;
+  };
+
+  void look_around(std::chrono::nanoseconds time) const noexcept {
+    const auto until = std::chrono::steady_clock::now() + time;
+    do {
+      std::this_thread::yield(); // to those that have something to do
+      for (int i = 0; i < 32; ++i) {
+        if (waiting_.load(std::memory_order_acquire) != 0) return;
+        cpu_pause();
+      }
+    } while (std::chrono::steady_clock::now() < until);
+  }
+
+  void work() {
+    while (true) {
+      Job job;
       {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-        if (queue_.empty()) return; // stopping_ && drained
+        ++idle_;
+        const auto is_over = [this] { return stopping_ || !queue_.empty(); };
+        if (const auto busy = busy_ns_.load(std::memory_order_relaxed); busy > 0 && !is_over()) {
+          ++looking_;
+          lock.unlock();
+          look_around(std::chrono::nanoseconds(busy));
+          lock.lock();
+          --looking_; // with the lock: who submits after this wakes somebody up
+        }
+        wake_.wait(lock, is_over);
+        --idle_;
+        if (queue_.empty()) return;
         job = std::move(queue_.front());
         queue_.pop_front();
+        waiting_.store(queue_.size() + (stopping_ ? 1 : 0), std::memory_order_release);
       }
       job();
     }
   }
 
-  std::mutex                        mutex_;
-  std::condition_variable           cv_;
-  std::deque<std::function<void()>> queue_;
-  bool                              stopping_ = false;
-  std::vector<qbuem::Thread>         workers_;
+  mutable std::mutex mutex_;
+  std::condition_variable wake_;
+  detail::RingQueue<Job> queue_;
+  bool stopping_ = false;
+  std::size_t limit_;
+  std::size_t idle_ = 0;    ///< Without work, asleep or not.
+  std::size_t looking_ = 0; ///< Of these, those in look_around().
+  std::atomic<std::size_t> waiting_{0}; ///< Size of the queue, for them. Not 0 after shutdown().
+  std::atomic<std::int64_t> busy_ns_{0};
+  std::vector<Thread> workers_;
 };
-
-// ─── OffloadAwaiter::await_suspend (needs the full OffloadPool) ───────────────
-template <typename F>
-void OffloadAwaiter<F>::await_suspend(std::coroutine_handle<> h) {
-  waiter = h;
-  origin = Reactor::current(); // captured on the reactor thread, before offload
-  pool->submit([this] {
-    if constexpr (std::is_void_v<R>)
-      fn();
-    else
-      result.emplace(fn());
-    // Resume on the origin reactor (no cross-reactor resume). If there is no
-    // reactor (awaited off a reactor thread, e.g. in a unit test), resume here.
-    auto w = waiter;
-    if (origin)
-      origin->post([w]() mutable { w.resume(); });
-    else
-      w.resume();
-  });
-}
 
 } // namespace qbuem

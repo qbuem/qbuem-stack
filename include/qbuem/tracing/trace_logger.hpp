@@ -2,357 +2,200 @@
 
 /**
  * @file qbuem/tracing/trace_logger.hpp
- * @brief Trace-aware async logger — correlates log events with trace spans.
+ * @brief Log messages that say to which trace they belong.
  * @defgroup qbuem_trace_logger Trace Logger
  * @ingroup qbuem_tracing
  *
- * ## Overview
- *
- * `TraceLogger` extends `AsyncLogger` to embed W3C `TraceContext` (trace_id,
- * span_id) into every log record. This enables the `qbuem-inspector` to
- * display log events precisely on the request timeline, eliminating the
- * traditional log/trace correlation problem.
- *
- * ## Log record format
- * ```
- * [2026-03-19T14:23:01.123456789Z] [INFO ] [00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01]
- *   [order-service] process_order: Validation passed for order_id=ORD-001
- *  └──────────────────────────────────────────────┘
- *          W3C traceparent embedded in every line
- * ```
- *
- * ## Zero-allocation design
- * All formatting happens on the **flush thread** (the `AsyncLogger` consumer),
- * not on the caller thread. Hot-path cost is:
- * - Acquire a ring buffer slot (CAS, ~3 ns)
- * - Copy TraceContext + log message into the slot (memcpy, ~5 ns)
- * - Total: < 10 ns per log call on the hot path
- *
- * ## Usage
  * @code
- * TraceLogger logger(LifecycleTracer::global(), "order-service");
+ * TraceLogger logger("orders");
  * logger.start();
- *
- * // In a coroutine with an active span context
- * auto span = tracer.start_lifecycle("process_order");
- * auto ctx = span.context();
- *
- * logger.info(ctx, "Received order: {}", order.id);
- * logger.warn(ctx, "Validation latency high: {} µs", latency_us);
- * logger.error(ctx, "DB timeout after {} ms", timeout_ms);
+ * logger.info(span.context(), "received");
+ * logger.warnf(span.context(), "took {} µs", us);
  * @endcode
  *
+ * gives, with the W3C traceparent by which the trace can be found,
+ *
+ *     [2026-01-31T23:59:59.123456Z] [INFO ] [00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01] [orders] received
  * @{
  */
 
-#include <qbuem/common.hpp>
-#include <qbuem/core/async_logger.hpp>
-#include <qbuem/core/thread.hpp>
+#include <qbuem/core/log_level.hpp>
+#include <qbuem/core/background_queue.hpp>
+#include <qbuem/core/text.hpp>
 #include <qbuem/tracing/trace_context.hpp>
 
+#include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <format>
-#include <qbuem/compat/print.hpp>
-#include <span>
+#include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace qbuem::tracing {
 
-// ─── LogLevel ────────────────────────────────────────────────────────────────
+using qbuem::level_str;
+using qbuem::LogLevel;
 
-/**
- * @brief Log severity levels.
- */
-enum class LogLevel : uint8_t {
-    Trace = 0,  ///< Verbose trace (disabled in Release builds)
-    Debug = 1,  ///< Debug-only information
-    Info  = 2,  ///< Normal operational events
-    Warn  = 3,  ///< Recoverable anomalies
-    Error = 4,  ///< Errors that require attention
-    Fatal = 5,  ///< Critical failures — process may terminate
-};
-
-/**
- * @brief Returns a short string representation of a `LogLevel`.
- */
-[[nodiscard]] constexpr std::string_view level_str(LogLevel l) noexcept {
-    switch (l) {
-    case LogLevel::Trace: return "TRACE";
-    case LogLevel::Debug: return "DEBUG";
-    case LogLevel::Info:  return "INFO ";
-    case LogLevel::Warn:  return "WARN ";
-    case LogLevel::Error: return "ERROR";
-    case LogLevel::Fatal: return "FATAL";
-    }
-    return "?????";
-}
-
-// ─── TraceLogRecord (ring buffer slot) ───────────────────────────────────────
-
-/**
- * @brief Fixed-size ring buffer record for the trace-aware logger.
- *
- * Trivially copyable — placed directly into the async ring buffer.
- * Max message length is `kMsgLen - 1` characters (including NUL).
- */
 struct TraceLogRecord {
-    static constexpr size_t kMsgLen = 256;
+  static constexpr size_t kMsgLen = 256;
 
-    uint64_t    timestamp_ns{0};       ///< Nanoseconds since epoch (CLOCK_REALTIME)
-    uint64_t    trace_id{0};           ///< W3C trace_id (low 64 bits)
-    uint64_t    span_id{0};            ///< W3C span_id
-    LogLevel    level{LogLevel::Info}; ///< Severity
-    std::array<char, 16>      service{}; ///< Service name (NUL-terminated)
-    std::array<char, kMsgLen> msg{};     ///< Formatted message (NUL-terminated)
+  uint64_t timestamp_ns = 0; ///< Since 1970
+  TraceContext context;
+  LogLevel level = LogLevel::Info;
+  uint16_t size = 0;
+  std::array<char, 16> service{}; ///< Ends with a 0
+  std::array<char, kMsgLen> msg{};
 
-    /** @brief Set message, truncating if necessary. */
-    void set_message(std::string_view m) noexcept {
-        size_t n = std::min(m.size(), kMsgLen - 1);
-        std::memcpy(msg.data(), m.data(), n);
-        msg[n] = '\0';
-    }
+  [[nodiscard]] std::string_view message() const noexcept { return {msg.data(), size}; }
+  /** @brief What is longer than kMsgLen is cut off. */
+  void set_message(std::string_view m) noexcept {
+    size = static_cast<uint16_t>(std::min(m.size(), kMsgLen));
+    std::memcpy(msg.data(), m.data(), size);
+  }
 };
 static_assert(std::is_trivially_copyable_v<TraceLogRecord>);
 
-// ─── TraceLogRing ─────────────────────────────────────────────────────────────
-
-/**
- * @brief Lock-free MPSC ring buffer of `TraceLogRecord` entries.
- *
- * @tparam Cap  Number of slots (power of 2).
- */
-template<size_t Cap = 8192>
-struct TraceLogRing {
-    static_assert((Cap & (Cap - 1)) == 0);
-    static constexpr size_t kMask = Cap - 1;
-
-    alignas(64) std::atomic<uint64_t>    head{0};
-    alignas(64) std::atomic<uint64_t>    tail{0};
-    alignas(64) std::array<TraceLogRecord, Cap> slots{};
-
-    bool try_push(const TraceLogRecord& rec) noexcept {
-        uint64_t t = tail.load(std::memory_order_relaxed);
-        if (t - head.load(std::memory_order_acquire) >= Cap) return false;
-        slots[t & kMask] = rec;
-        tail.store(t + 1, std::memory_order_release);
-        return true;
-    }
-
-    bool try_pop(TraceLogRecord& out) noexcept {
-        uint64_t h = head.load(std::memory_order_relaxed);
-        if (h >= tail.load(std::memory_order_acquire)) return false;
-        out = slots[h & kMask];
-        head.store(h + 1, std::memory_order_release);
-        return true;
-    }
-
-    [[nodiscard]] uint64_t size() const noexcept {
-        return tail.load(std::memory_order_acquire) - head.load(std::memory_order_acquire);
-    }
-};
-
-// ─── ILogSink ─────────────────────────────────────────────────────────────────
-
-/**
- * @brief Sink interface for flushed log records.
- *
- * Implement for file, stderr, OTLP, or custom backends.
- * The flush thread calls `write()` — no reactor constraints.
- */
+/** @brief Where the messages go. Called by the logger's thread only, so it may take its time. */
 class ILogSink {
 public:
-    virtual ~ILogSink() = default;
-    virtual void write(const TraceLogRecord& rec) noexcept = 0;
-    virtual void flush() noexcept {}
+  virtual ~ILogSink() = default;
+  virtual void write(const TraceLogRecord &rec) noexcept = 0;
+  /** @brief There are no more for now. */
+  virtual void flush() noexcept {}
 };
 
-/**
- * @brief Default stderr sink — prints formatted trace-aware log lines.
- *
- * Format:
- * ```
- * [YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ] [LEVEL] [traceparent] [service] message
- * ```
- */
+/** @brief Lines as above, to stderr or another open file. */
 class StderrLogSink final : public ILogSink {
 public:
-    void write(const TraceLogRecord& rec) noexcept override {
-        // Format timestamp as ISO-8601
-        time_t sec = static_cast<time_t>(rec.timestamp_ns / 1'000'000'000ULL);
-        uint32_t ns = static_cast<uint32_t>(rec.timestamp_ns % 1'000'000'000ULL);
-        struct tm tm_buf{};
-        ::gmtime_r(&sec, &tm_buf);
-        char ts[32]{}; // NOLINT(modernize-avoid-c-arrays)
-        ::strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
-
-        // W3C traceparent: 00-<trace_id_128_hex>-<span_id_hex>-01
-        // We use trace_id (64-bit) zero-padded to 32 hex chars
-        std::print(stderr,
-            "[{}.{:09}Z] [{}] [00-{:016x}0000000000000000-{:016x}-01] [{}] {}\n",
-            ts, ns,
-            level_str(rec.level),
-            rec.trace_id, rec.span_id,
-            rec.service.data(),
-            rec.msg.data());
-    }
-};
-
-// ─── TraceLogger ─────────────────────────────────────────────────────────────
-
-/**
- * @brief Trace-aware async logger.
- *
- * Embeds W3C TraceContext into every log record and flushes via a background
- * thread using the injected `ILogSink`. The hot-path cost is a ring buffer
- * CAS + memcpy — no format string processing, no I/O, no mutex.
- *
- * ### Thread safety
- * The ring buffer is MPSC — multiple producers (any thread) to single consumer
- * (the flush thread started by `start()`).
- *
- * @tparam Cap  Ring buffer capacity (power of 2, default 8192 records).
- */
-template<size_t Cap = 8192>
-class TraceLogger {
-public:
-    static constexpr LogLevel kDefaultLevel = LogLevel::Info;
-
-    /**
-     * @brief Construct with a service name and optional log sink.
-     *
-     * @param service_name  Service identifier embedded in every record.
-     * @param sink          Log sink (defaults to `StderrLogSink` if null).
-     * @param min_level     Minimum level to record (records below are dropped).
-     */
-    explicit TraceLogger(std::string_view service_name,
-                         ILogSink* sink = nullptr,
-                         LogLevel min_level = kDefaultLevel)
-        : min_level_(min_level)
-        , sink_(sink != nullptr ? sink : &default_sink_)
-    {
-        size_t n = std::min(service_name.size(), size_t{15});
-        std::memcpy(service_.data(), service_name.data(), n);
-        service_[n] = '\0';
-    }
-
-    /**
-     * @brief Start the background flush thread.
-     */
-    void start() noexcept {
-        if (running_.exchange(true)) return;
-        flush_thread_ = qbuem::Thread([this](std::stop_token st) {
-            flush_loop(st);
-        });
-    }
-
-    /**
-     * @brief Stop the flush thread and drain remaining records.
-     */
-    void stop() noexcept {
-        running_.store(false);
-        flush_thread_.request_stop();
-    }
-
-    // ── Logging API (hot path) ────────────────────────────────────────────────
-
-    /**
-     * @brief Log a message with trace context.
-     *
-     * @param level  Log severity.
-     * @param ctx    Ambient trace context (from `ActiveSpan::context()`).
-     * @param msg    Pre-formatted message string.
-     */
-    void log(LogLevel level, const TraceContext& ctx, std::string_view msg) noexcept {
-        if (level < min_level_) return;
-        TraceLogRecord rec;
-        rec.timestamp_ns = now_ns();
-        // Extract low 64 bits from TraceId (stored as bytes[16])
-        std::memcpy(&rec.trace_id, ctx.trace_id.bytes.data() + 8, 8);
-        // Extract uint64_t from SpanId (stored as bytes[8])
-        std::memcpy(&rec.span_id, ctx.parent_span_id.bytes.data(), 8);
-        rec.level        = level;
-        std::memcpy(rec.service.data(), service_.data(), service_.size());
-        rec.set_message(msg);
-        if (!ring_.try_push(rec))
-            dropped_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    /** @brief Log at INFO level. */
-    void info(const TraceContext& ctx, std::string_view msg) noexcept {
-        log(LogLevel::Info, ctx, msg);
-    }
-    /** @brief Log at WARN level. */
-    void warn(const TraceContext& ctx, std::string_view msg) noexcept {
-        log(LogLevel::Warn, ctx, msg);
-    }
-    /** @brief Log at ERROR level. */
-    void error(const TraceContext& ctx, std::string_view msg) noexcept {
-        log(LogLevel::Error, ctx, msg);
-    }
-    /** @brief Log at DEBUG level. */
-    void debug(const TraceContext& ctx, std::string_view msg) noexcept {
-        log(LogLevel::Debug, ctx, msg);
-    }
-
-    // ── Formatted logging (std::format on the caller thread) ─────────────────
-
-    /**
-     * @brief Log a formatted message (format string evaluated on caller thread).
-     *
-     * @note Use sparingly on the hot path — `std::format` allocates.
-     *       Prefer pre-formatted `std::string_view` overloads on hot paths.
-     */
-    template<typename... Args>
-    void logf(LogLevel level, const TraceContext& ctx,
-              std::format_string<Args...> fmt, Args&&... args) noexcept {
-        if (level < min_level_) return;
-        // format() allocates — acceptable for non-hot-path use
-        auto s = std::format(fmt, std::forward<Args>(args)...);
-        log(level, ctx, s);
-    }
-
-    template<typename... Args>
-    void infof(const TraceContext& ctx, std::format_string<Args...> fmt, Args&&... args) noexcept {
-        logf(LogLevel::Info, ctx, fmt, std::forward<Args>(args)...);
-    }
-
-    // ── Stats ─────────────────────────────────────────────────────────────────
-
-    [[nodiscard]] uint64_t dropped()    const noexcept { return dropped_.load(); }
-    [[nodiscard]] uint64_t ring_size()  const noexcept { return ring_.size(); }
+  explicit StderrLogSink(std::FILE *out = stderr) noexcept : out_(out) {}
+  void write(const TraceLogRecord &r) noexcept override {
+    buffer_ += '[';
+    times_.append(buffer_, std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                               std::chrono::nanoseconds(r.timestamp_ns))), 6);
+    buffer_ += "] [";
+    buffer_ += level_str(r.level);
+    buffer_ += "] [";
+    buffer_ += r.context.to_traceparent();
+    buffer_ += "] [";
+    detail::append_line(buffer_, r.service.data());
+    buffer_ += "] ";
+    detail::append_line(buffer_, r.message());
+    buffer_ += '\n';
+    if (buffer_.size() >= size_t{64} * 1024) flush();
+  }
+  void flush() noexcept override {
+    std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
+    std::fflush(out_);
+    buffer_.clear();
+  }
 
 private:
-    static uint64_t now_ns() noexcept {
-        timespec ts{};
-        ::clock_gettime(CLOCK_REALTIME, &ts);
-        return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
-               static_cast<uint64_t>(ts.tv_nsec);
-    }
+  std::FILE *out_;
+  detail::Timestamps times_;
+  std::string buffer_;
+};
 
-    void flush_loop(const std::stop_token& st) noexcept {
-        while (!st.stop_requested() || ring_.size() > 0) {
-            TraceLogRecord rec;
-            while (ring_.try_pop(rec)) sink_->write(rec);
-            std::this_thread::sleep_for(std::chrono::microseconds{100});
-        }
-        sink_->flush();
-    }
+/**
+ * @brief Takes messages from any thread without making it wait. If there is no room they are
+ *        dropped and counted.
+ */
+class TraceLogger {
+public:
+  /**
+   * @param service At most 15 characters.
+   * @param sink Has to outlive the logger. Without one: stderr.
+   * @param min_level Messages below that are ignored.
+   * @param capacity Messages that may wait, some 320 bytes each. Rounded up to a power of two.
+   */
+  explicit TraceLogger(std::string_view service, ILogSink *sink = nullptr, LogLevel min_level = LogLevel::Info,
+                       size_t capacity = 4096)
+      : queue_(capacity), min_level_(min_level), sink_(sink != nullptr ? sink : &stderr_) {
+    std::memcpy(service_.data(), service.data(), std::min(service.size(), service_.size() - 1));
+  }
+  ~TraceLogger() { stop(); }
+  TraceLogger(const TraceLogger &) = delete;
+  TraceLogger &operator=(const TraceLogger &) = delete;
 
-    LogLevel                           min_level_;
-    ILogSink*                          sink_;
-    StderrLogSink                      default_sink_;
-    std::array<char, 16>               service_{};
-    TraceLogRing<Cap>                  ring_;
-    alignas(64) std::atomic<uint64_t>  dropped_{0};
-    std::atomic<bool>                  running_{false};
-    qbuem::Thread                       flush_thread_;
+  /** @brief Start the thread. Messages before that wait in the ring. */
+  void start() {
+    queue_.start([this](const TraceLogRecord &r) { sink_->write(r); }, [this] { sink_->flush(); });
+  }
+  /** @brief Write everything and end the thread. No other thread may log any more. */
+  void stop() {
+    queue_.stop([this] {
+      auto each = [this](const TraceLogRecord &r) { sink_->write(r); };
+      auto after = [this] { sink_->flush(); };
+      queue_.drain(each, after);
+    });
+  }
+
+  void log(LogLevel level, const TraceContext &ctx, std::string_view msg) noexcept {
+    if (level < min_level_) return;
+    push(level, ctx, [msg](TraceLogRecord &r) { r.set_message(msg); });
+  }
+  void debug(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Debug, ctx, msg); }
+  void info(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Info, ctx, msg); }
+  void warn(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Warn, ctx, msg); }
+  void error(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Error, ctx, msg); }
+
+  /** @brief With `std::format`, by the calling thread, but without allocating anything. */
+  template <typename... Args>
+  void logf(LogLevel level, const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
+    if (level < min_level_) return;
+    push(level, ctx, [&](TraceLogRecord &r) {
+      try {
+        const auto n = std::format_to_n(r.msg.data(), r.msg.size(), fmt, std::forward<Args>(args)...).size;
+        r.size = static_cast<uint16_t>(std::min<size_t>(static_cast<size_t>(n), r.msg.size()));
+      } catch (...) {
+        r.set_message("(a message that cannot be formatted)");
+      }
+    });
+  }
+  template <typename... Args>
+  void debugf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
+    logf(LogLevel::Debug, ctx, fmt, std::forward<Args>(args)...);
+  }
+  template <typename... Args>
+  void infof(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
+    logf(LogLevel::Info, ctx, fmt, std::forward<Args>(args)...);
+  }
+  template <typename... Args>
+  void warnf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
+    logf(LogLevel::Warn, ctx, fmt, std::forward<Args>(args)...);
+  }
+  template <typename... Args>
+  void errorf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
+    logf(LogLevel::Error, ctx, fmt, std::forward<Args>(args)...);
+  }
+
+  [[nodiscard]] uint64_t dropped() const noexcept { return queue_.dropped(); }
+
+private:
+  template <typename F>
+  void push(LogLevel level, const TraceContext &ctx, F &&message) noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    queue_.push([&](TraceLogRecord &r) {
+      r.timestamp_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+      r.context = ctx;
+      r.level = level;
+      r.service = service_;
+      message(r);
+    });
+  }
+
+  detail::BackgroundQueue<TraceLogRecord> queue_;
+  LogLevel min_level_;
+  StderrLogSink stderr_;
+  ILogSink *sink_;
+  std::array<char, 16> service_{};
 };
 
 } // namespace qbuem::tracing
 
-/** @} */ // end of qbuem_trace_logger
+/** @} */

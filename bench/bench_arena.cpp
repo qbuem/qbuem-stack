@@ -7,11 +7,6 @@
  * - Arena: throughput after reset()
  * - FixedPoolResource: fixed-size alloc/dealloc round-trip
  * - Arena: mixed-size allocation
- *
- * ### Performance Goals (v1.0)
- * - Arena small alloc  : < 5 ns/alloc (bump-pointer)
- * - vs. malloc         : > 5x faster
- * - FixedPool round-trip: < 10 ns/round-trip
  */
 
 #include "bench_common.hpp"
@@ -48,11 +43,6 @@ static void bench_arena_small_alloc() {
             }
         );
         res.print();
-        if (res.avg_ns() < 20.0) {
-            bench::pass("Arena alloc goal met: < 20 ns/alloc");
-        } else {
-            bench::fail("Arena alloc goal missed: >= 20 ns/alloc");
-        }
     }
 
     // vs. malloc
@@ -161,11 +151,6 @@ static void bench_fixed_pool() {
             }
         );
         res.print();
-        if (res.avg_ns() < 20.0) {
-            bench::pass("FixedPool round-trip goal met: < 20 ns");
-        } else {
-            bench::fail("FixedPool round-trip goal missed: >= 20 ns");
-        }
     }
 }
 

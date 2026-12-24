@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/checkpoint.hpp>
@@ -287,6 +288,22 @@ TEST(SagaOrchestratorTest, AllStepsSucceed) {
     });
 }
 
+// With nothing to undo the caller gets what the first step has thrown, also if the step does not wait.
+TEST(SagaOrchestratorTest, TheFirstStepThrows) {
+    RunGuard rg;
+    rg.run_and_wait([]() -> Task<void> {
+        for (const bool waits : {false, true}) {
+            SagaOrchestrator<int> saga;
+            const auto undo = [](int) -> Task<void> { ADD_FAILURE(); co_return; };
+            if (waits) saga.add_step({.name = "1", .execute = [](int) -> Task<Result<int>> { co_await qbuem::sleep(1); throw std::runtime_error("no"); co_return 1; }, .compensate = undo});
+            else saga.add_step({.name = "1", .execute = [](int) -> int { throw std::runtime_error("no"); }, .compensate = undo});
+            std::string what;
+            try { (void)co_await saga.run(1); } catch (const std::runtime_error& e) { what = e.what(); }
+            EXPECT_EQ(what, "no") << waits;
+        }
+    });
+}
+
 TEST(SagaOrchestratorTest, FailureTriggersCompensation) {
     RunGuard rg;
     rg.run_and_wait([]() -> Task<void> {
@@ -318,7 +335,49 @@ TEST(SagaOrchestratorTest, FailureTriggersCompensation) {
     });
 }
 
+// `undo` gets what the step gave, `compensate` what it was given; with and without waiting.
+TEST(SagaOrchestratorTest, UndoReceivesTheResult) {
+    RunGuard rg;
+    rg.run_and_wait([]() -> Task<void> {
+        for (const bool waits : {false, true}) {
+            std::vector<std::string> seen;
+            SagaOrchestrator<int> saga;
+            for (const int n : {1, 2, 3, 4, 5, 6}) { // more than are kept in place
+                SagaStep<int, int> step{.name = std::to_string(n), .execute = [](int x) -> int { return x * 2; }, .compensate = {}};
+                if (waits) step.execute = [](int x) -> Task<Result<int>> { co_await qbuem::sleep(1); co_return x * 2; };
+                step.compensate = [&seen, n](int x) -> Task<void> { seen.push_back("c" + std::to_string(n) + ":" + std::to_string(x)); co_return; };
+                if (n % 2 == 0) step.undo = [&seen, n](int x) -> Task<void> { seen.push_back("u" + std::to_string(n) + ":" + std::to_string(x)); co_return; };
+                saga.add_step(std::move(step));
+            }
+            saga.add_step({.name = "no", .execute = [](int) -> Result<int> { return unexpected(std::make_error_code(std::errc::io_error)); }, .compensate = {}});
+            const auto r = co_await saga.run(1);
+            EXPECT_FALSE(r.has_value());
+            const std::vector<std::string> want{"u6:64", "c5:16", "u4:16", "c3:4", "u2:4", "c1:1"};
+            EXPECT_EQ(seen, want) << waits;
+        }
+    });
+}
+
 // ─── MessageBus ───────────────────────────────────────────────────────────────
+
+// Calls that are waiting for their turn when the subscription ends are not made any more.
+TEST(MessageBusTest, NoCallAfterCancel) {
+    RunGuard rg;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    rg.run_and_wait([&rg, calls]() -> Task<void> {
+        MessageBus bus;
+        bus.start(rg.dispatcher);
+        auto sub = bus.subscribe("t", [calls](MessageBus::Msg, Context) -> Task<Result<void>> {
+            calls->fetch_add(1);
+            co_return Result<void>{};
+        });
+        for (int i = 0; i < 10; ++i) EXPECT_TRUE(bus.try_publish("t", i));
+        sub.cancel(); // on the thread that would call it
+        const int before = calls->load();
+        co_await qbuem::sleep(20);
+        EXPECT_EQ(calls->load(), before);
+    });
+}
 
 TEST(MessageBusTest, SubscribeAndPublish) {
     RunGuard rg(2);
@@ -439,4 +498,42 @@ TEST(TaskGroupTest, SpawnAndJoinAll) {
         co_await group.join();
         EXPECT_EQ(total->load(), 1 + 2 + 3 + 4 + 5);
     });
+}
+
+// A token that is asked for before or after the end of everything says the same.
+TEST(TaskGroupTest, TokensBeforeAndAfter) {
+    const auto fails = []() -> Task<Result<void>> { co_return unexpected(std::make_error_code(std::errc::io_error)); };
+    TaskGroup early;
+    int calls = 0;
+    const std::stop_callback on_stop(early.stop_token(), [&] {
+        ++calls;
+        EXPECT_TRUE(early.stop_token().stop_requested()); // no lock is held here
+    });
+    EXPECT_FALSE(early.stop_token().stop_requested());
+    early.spawn(fails());
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(early.join().await_resume().error(), std::errc::io_error);
+
+    TaskGroup late;
+    late.spawn(fails());
+    EXPECT_TRUE(late.stop_token().stop_requested());
+
+    TaskGroup cancelled;
+    cancelled.cancel();
+    cancelled.cancel();
+    EXPECT_TRUE(cancelled.stop_token().stop_requested());
+    EXPECT_TRUE(cancelled.join().await_resume().has_value()) << "to be cancelled is not an error";
+}
+
+TEST(TaskGroupTest, ValuesWithoutWaiting) {
+    TaskGroup g;
+    for (int i = 0; i < 20; ++i) g.spawn([](int n) -> Task<Result<int>> { co_return n; }(i));
+    auto values = g.join_all<int>();
+    ASSERT_TRUE(values.await_ready());
+    const auto all = values.await_resume();
+    ASSERT_TRUE(all.has_value());
+    ASSERT_EQ(all->size(), 20u);
+    for (int i = 0; i < 20; ++i) EXPECT_EQ((*all)[static_cast<size_t>(i)], i);
+    g.spawn([]() -> Task<Result<int>> { co_return 7; }()); // and again
+    EXPECT_EQ(g.join_all<int>().await_resume().value(), std::vector{7});
 }

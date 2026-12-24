@@ -1,145 +1,47 @@
-# Production Checklist
+# Before you go live
 
-Practical guidance for running the **Stable** parts of qbuem-stack in production:
-the built-in resource limits, timeouts, back-pressure behavior, and shutdown
-semantics — with the **actual default values from the code** and whether each is
-configurable. Use this to decide your tuning and to know what protects you out of
-the box.
+## What the server does by itself
 
-> Scope: the modules marked **Stable** in the [feature-maturity matrix](../README.md#feature-maturity).
-> Every value below is the real constant at this version — grep the cited symbol
-> to confirm.
+| | Default | Change it |
+| :-- | :-- | :-- |
+| Body of a request | 1 MiB, then 413. No limit for `App::stream()` | `set_max_body_size()` |
+| Header | 8 KiB and 64 lines, then 431 | fixed |
+| Time for a request, from its first byte | 10 s, then 408 | `set_timeouts()` |
+| Connection without a request | 30 s | `set_timeouts()` |
+| Client that takes no byte of the response | 10 s | `set_timeouts()` |
+| Streams of an HTTP/2 connection | 128 | fixed |
+| Connections | **no limit** | `set_max_connections()`, then 503 |
+| WebSocket: message, waiting output | 16 MiB, 8 MiB | `WsServerConfig` |
+| WebSocket: Ping, answer to it | after 30 s of silence, within 10 s | `WsServerConfig` |
+| gRPC message | 4 MiB | `grpc::Limits` |
+| End, after SIGTERM or `stop()` | up to 5 s for running requests | `stop(ms)` |
 
----
+## List
 
-## HTTP/1.1 server (`App`)
+- [ ] A **proxy with TLS** is in front. The servers here have none.
+- [ ] `set_max_connections()` is set, and `ulimit -n` is well above it.
+- [ ] `trusted_proxies` of `rate_limit()` and `quota()` is the number of your proxies. Left at 0, all clients share
+      one limit.
+- [ ] The timeout for idle connections is longer here than in the proxy. Otherwise a request can meet a connection
+      that is just being closed.
+- [ ] The orchestrator asks `readiness_endpoint()`, and waits longer than `stop()` before it kills.
+- [ ] `metrics_endpoint()` and `health_check_detailed()` cannot be reached from outside.
+- [ ] Nothing blocks a reactor: files, databases without an asynchronous driver, `password_hash()`. Use `OffloadPool`.
+- [ ] If `set_busy_poll()` is used: every such thread has a CPU of its own, also within the limits of the container.
+- [ ] WebSockets check `Origin` if they rely on cookies.
+- [ ] Tokens: issuer, audience and expiry are demanded. Secrets are not in the code.
+- [ ] The build type is `Release`, the version of the library is fixed.
+- [ ] Your own tests have run with ASan, UBSan and TSan (`-fsanitize=address,undefined`, `-fsanitize=thread`),
+      and with the load that you expect, for hours.
 
-| Concern | Default | Configurable? | Source |
-|---|---|---|---|
-| Max request **body** | 1 MiB → `413` | no (compile-time) | `HttpParser::MAX_BODY_SIZE` |
-| Max request **header** section | 8 KiB → `400` | no (compile-time) | `HttpParser::MAX_HEADER_SIZE` |
-| **Idle** timeout (between requests) | 30 s → close | no (compile-time) | `ConnCtx::IDLE_TIMEOUT_MS` |
-| **Read** timeout (slowloris: time to finish one request) | 10 s → `408` | no (compile-time) | `ConnCtx::READ_TIMEOUT_MS` |
-| Max requests per keep-alive connection | 100 → close | no (compile-time) | `ConnCtx::MAX_REQUESTS` |
-| Max concurrent connections | unlimited (0) → `503` when set | **yes** — `app.set_max_connections(n)` | `App::set_max_connections` |
-| Write-stall budget (slow client, full send buffer) | 5 s, then drop the connection | no (compile-time) | `kWriteStallBudgetMs` |
+## Things to know
 
-**Back-pressure / slow clients.** Accepted sockets are non-blocking. When the
-kernel send buffer fills, the write path waits up to the 5 s stall budget for the
-socket to drain (it does **not** truncate the response — fixed in v1.2.0); past
-that, the connection is dropped. Path-traversal (`../`, percent-encoded variants)
-is rejected with `400`.
-
-**Teardown.** `app.stop(drain_timeout_ms = 5000)` flips the readiness probe to
-`503`, stops accepting new connections, and drains in-flight ones before
-returning. Wire it to `SIGTERM`/`SIGINT` (the App installs these handlers in
-`listen()`).
-
-**Deploy notes.** Run behind a reverse proxy for **TLS** (there is no TLS in the
-core — see the maturity matrix). The proxy should also enforce any
-larger-than-default body limits you actually want, since the 1 MiB body cap is
-compile-time.
-
----
-
-## WebSocket (`WsServer`, and `App::ws()`)
-
-All knobs live in `WsServerConfig` and are **configurable** when you construct a
-standalone `WsServer{handlers, cfg}`. (`App::ws()` uses the defaults.)
-
-| Concern | Default | Source |
-|---|---|---|
-| Max reassembled **message** size | 16 MiB → close `1009` | `WsServerConfig::max_message_size` |
-| Per-connection **send queue** cap (back-pressure) | 8 MiB → drop/close `1013` | `WsServerConfig::max_send_queue` |
-| **Heartbeat** ping interval | 30 s (0 disables) | `WsServerConfig::ping_interval_ms` |
-| **Pong** deadline (dead-peer detection) | 10 s → close `1001` | `WsServerConfig::pong_timeout_ms` |
-| Max concurrent connections | 65 536 → reject | `WsServerConfig::max_connections` |
-| **Handshake** (pre-upgrade slowloris) timeout | 10 s → close | `WsServerConfig::handshake_timeout_ms` |
-| UTF-8 validation of text frames | on | `WsServerConfig::validate_utf8` |
-| Single inbound frame cap (codec DoS guard) | 16 MiB → reject | `kMaxFramePayload` (websocket_handler) |
-
-**Back-pressure policy.** A connection whose send queue exceeds `max_send_queue`
-is **dropped** (closed `1013`), not buffered without bound — the correct policy
-for real-time servers. Strict RFC 6455 framing is enforced (RSV/opcode/mask,
-control-frame size, fragmentation reassembly).
-
-**Threading.** `WsServer` is single-reactor / shared-nothing — its registry and
-rooms are not locked. Scale across cores with one `WsServer` per reactor behind
-`SO_REUSEPORT`. With `App::ws()` this is automatic, but rooms/broadcast are then
-**per-reactor** (see `App::ws()` docs).
-
-**Teardown.** `~WsServer` hard-terminates all connections on its reactor thread.
-Destroy it on its reactor thread, before the reactor.
-
----
-
-## HTTP/2 & gRPC handlers — **codec-only**
-
-`Http2Handler` / `GrpcHandler` are **not turnkey servers** (no wired transport —
-see the maturity matrix). If you embed them yourself, the DoS guards that exist
-are:
-
-| Guard | Default | Source |
-|---|---|---|
-| Max concurrent streams | 128 → `REFUSED_STREAM` | `Http2Handler::MAX_CONCURRENT_STREAMS` |
-| Max request body per stream | 8 MiB → `RST_STREAM` | `Http2Handler::MAX_REQUEST_BODY` |
-| Max header block (HEADERS+CONTINUATION) | 64 KiB → `GOAWAY` | `Http2Handler::MAX_HEADER_BLOCK` |
-| RST_STREAM rate limit (Rapid Reset) | 200 → `GOAWAY` | `Http2Handler::MAX_RST_STREAMS` |
-| gRPC message size | 64 MiB → reject | `kMaxGrpcMessage` (grpc_handler) |
-
-> HTTP/2 flow control, dynamic HPACK, and SETTINGS negotiation are **not
-> implemented**. Do not expose `Http2Handler` to arbitrary public clients.
-
----
-
-## Pipelines, channels & messaging
-
-| Concern | Behavior | Source |
-|---|---|---|
-| `AsyncChannel` / `SpscChannel` | **bounded** ring; `send` applies back-pressure (`co_await`), `try_send` drops when full | channel headers |
-| `MessageBus` publish | fan-out with back-pressure; O(1) RCU subscriber snapshot, no per-message alloc (v1.7.1) | `message_bus.hpp` |
-| `RetryAction` / `CircuitBreaker` / `DeadLetterQueue` | resilience triad; breaker Closed-path is lock-free (v1.2.0) | `pipeline/resilience/` |
-| `InMemoryIdempotencyStore` | **capacity-bounded** (default ~1M keys) with eviction — distinct-key OOM defense | `idempotency.hpp` |
-| Worker teardown | `DynamicPipeline`/`PipelineGraph`/action wrappers drain in-flight items on destruction (no use-after-free) | tested in `action_lifetime_test` |
-
-**Rule:** every channel is bounded. Choose `send` (apply back-pressure) vs
-`try_send` (shed load) deliberately per stage.
-
----
-
-## Crypto
-
-- **PBKDF2** iterations are clamped to `kMaxPbkdf2Iterations` (100 M) as a DoS
-  backstop, and PBKDF2/`password_hash` are CPU-bound — run them on an
-  `OffloadPool` thread, never inline on a reactor.
-- AEAD: prefer `seal_easy`/`open_easy` (random nonce) over raw `seal` to avoid
-  nonce reuse. JWT: `verify_jwt_hs256` rejects `alg=none` and compares the
-  signature in constant time.
-
----
-
-## Reactor / runtime
-
-- **Thread-per-core, shared-nothing.** A reactor and everything it owns
-  (`Arena`, `TimerWheel`, `Task` frames) live on one thread and are not
-  thread-safe. Touch another reactor only via `Reactor::post()`.
-- `App` uses **`SO_REUSEPORT`** (one listen socket per reactor) — no accept-storm.
-- Set `SIGPIPE` is ignored by `listen()`; writes to peer-closed sockets fail with
-  `EPIPE` rather than killing the process.
-
----
-
-## Pre-deploy checklist
-
-- [ ] **TLS** terminated at a reverse proxy (no TLS in core).
-- [ ] `app.set_max_connections(...)` set to your capacity (default is unlimited).
-- [ ] Reverse proxy enforces the body/header/timeout limits you actually want
-      (core defaults are 1 MiB body / 8 KiB headers / 30 s idle / 10 s read).
-- [ ] `WsServerConfig` tuned for your workload (message size, send-queue cap,
-      heartbeat) if using a standalone `WsServer`.
-- [ ] `SIGTERM`/`SIGINT` → `app.stop()` graceful drain wired (App does this).
-- [ ] PBKDF2 / `password_hash` run via `OffloadPool`, not on a reactor thread.
-- [ ] Built `Release` (`-O3`); optionally `-DQBUEM_ENABLE_NATIVE_CRYPTO=ON` for
-      hardware SHA-2/AES on hosts that support it.
-- [ ] Health (`/health`) and metrics (`/metrics`) endpoints registered if you use
-      them for orchestration.
+- **One slow handler delays all connections of its thread.** Watch the latency, not only the load.
+- Limits, quotas, caches and WebSocket rooms live in one process, the last even in one thread. Several servers know
+  nothing of each other.
+- macOS holds at most 128 connections that are not accepted yet, and resets the others. Linux: `net.core.somaxconn`.
+- io_uring is often forbidden in containers. The library then uses epoll; the log at the start does not tell, but
+  `Reactor::name()` does.
+- What has been tested: every change runs the tests with GCC 13 and 14, Clang 18 and Apple clang, on x86-64 and
+  arm64, with ASan, UBSan, leak detection and TSan, h2spec, `curl` and `h2load`, and a short round of fuzzing. What
+  has **not**: months in production, a security audit from outside, machines with more than one socket, BSD.

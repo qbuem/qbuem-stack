@@ -1,9 +1,6 @@
 /**
  * @file tests/pipeline_guide_test.cpp
- * @brief Pipeline Master Guide pattern validation tests.
- *
- * This test file validates each pattern and recipe introduced in
- * `docs/pipeline-master-guide.md`.
+ * @brief The patterns of pipelines: graphs, hot swap, dead letters, sensor fusion.
  *
  * ## Coverage
  * §3-2  DynamicPipeline basic operation / hot_swap
@@ -283,7 +280,7 @@ TEST(PipelineGraph, FanOutBroadcast) {
         .sink("audit_sink");
 
     RunGuard g(2);
-    graph.start(g.dispatcher);
+    ASSERT_TRUE(graph.start(g.dispatcher));
 
     constexpr size_t kItems = 5;
     for (size_t i = 0; i < kItems; ++i)
@@ -329,7 +326,7 @@ TEST(PipelineGraph, FanInMerge) {
         .sink("merge_sink");
 
     RunGuard g(2);
-    graph.start(g.dispatcher);
+    ASSERT_TRUE(graph.start(g.dispatcher));
 
     // Push 5 items to each source → 10 total outputs
     constexpr size_t kEach = 5;
@@ -366,7 +363,7 @@ TEST(PipelineGraph, ConditionalEdgeRouting) {
         .sink("odd_sink");
 
     RunGuard g(2);
-    graph.start(g.dispatcher);
+    ASSERT_TRUE(graph.start(g.dispatcher));
 
     for (int i = 1; i <= 6; ++i)
         graph.try_push(i); // 2,4,6 → ×10 ; 1,3,5 → ×100

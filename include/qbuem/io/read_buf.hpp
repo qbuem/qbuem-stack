@@ -2,15 +2,14 @@
 
 /**
  * @file qbuem/io/read_buf.hpp
- * @brief Compile-time fixed-size ring buffer for socket receive operations.
+ * @brief A buffer of fixed size for what a socket receives.
  * @ingroup qbuem_io_buffers
  *
- * `ReadBuf<N>` holds an N-byte ring buffer on the stack.
- * It can be used as a socket receive buffer without heap allocation, and
- * prevents false sharing via cache-line alignment (`alignas(64)`).
+ * `ReadBuf<N>` holds N bytes inside itself: on the stack, in a coroutine frame or in the object
+ * it is part of. It is filled from the front to the end and does not wrap around: `compact()`
+ * moves what is left to the front, which copies it.
  *
  * ### Design Principles
- * - N is a compile-time constant — fixed-size array allocated on the stack
  * - `write_head()` -> `commit()` -> `readable()` -> `consume()` cycle
  * - `compact()` moves remaining data to the front when write_pos reaches the end
  * @{
@@ -26,7 +25,7 @@
 namespace qbuem {
 
 /**
- * @brief Compile-time fixed-size ring buffer for socket receive operations.
+ * @brief A buffer of fixed size for what a socket receives.
  *
  * Internal storage is aligned to a cache line (`alignas(64)`) and
  * incurs no heap allocation whatsoever.
@@ -54,8 +53,7 @@ struct ReadBuf {
   /**
    * @brief Internal storage.
    *
-   * Aligned to a cache line (64 bytes) to prevent false sharing and
-   * SIMD load penalties.
+   * Aligned to a cache line (64 bytes).
    */
   alignas(64) std::byte storage[N];
 

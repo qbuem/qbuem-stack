@@ -2,446 +2,334 @@
 
 /**
  * @file qbuem/core/timer_wheel.hpp
- * @brief 4-level hierarchical timing wheel — O(1) schedule/cancel
+ * @brief Hierarchical timing wheel: O(1) schedule and cancel.
  * @defgroup qbuem_timer TimerWheel
  * @ingroup qbuem_core
  *
- * A 4-level × 256-slot hierarchical timing wheel implementation.
+ * Four levels of 256 slots, of 1, 256, 65536 and 16.7 million units each. A timer waits on the
+ * level that fits its delay and moves down when its slot comes up, so it fires in exactly the
+ * unit it was scheduled for. Bitmaps of the occupied slots let the clock jump over empty time.
  *
- * ## Slot Resolution
- * - Level 0: 1 ms granularity  (max 256 ms)
- * - Level 1: 256 ms granularity (max 65.536 s)
- * - Level 2: 65.536 s granularity (max ~4.7 hours)
- * - Level 3: ~4.7 hour granularity (max ~49.7 days)
+ * A unit is what its owner takes it for. The functions say milliseconds, which suits most; the
+ * reactors count in 1.024 µs.
  *
- * ## Complexity
- * - schedule(): O(1)
- * - cancel():   O(entries in slot) worst case, practically O(1)
- * - tick():     O(fired_count)
- *
- * ## Thread Safety
- * TimerWheel is **single-threaded only**. `schedule()`, `cancel()`, `tick()`,
- * and `next_expiry_ms()` must all be called from the same thread (the Reactor
- * event loop). Concurrent access from multiple threads causes TSan data races.
- *
- * ## FixedPoolResource Integration
- * Internal `Entry` objects are allocated from `FixedPoolResource` defined in
- * `<qbuem/core/arena.hpp>`, achieving O(1) allocation/deallocation without
- * heap fragmentation. The pool size is specified via the `pool_capacity`
- * constructor argument.
- *
- * ## Reactor Integration
- * Used as a high-performance timer backend replacing `Reactor::register_timer()`.
- * Reactor implementations call `tick(elapsed_ms)` in the `poll()` loop and
- * pass `next_expiry_ms()` as the poll timeout.
- *
- * @code
- * // Integration pattern in the Reactor event loop:
- * TimerWheel wheel;
- * while (running) {
- *     uint64_t timeout = wheel.next_expiry_ms();
- *     int n = epoll_wait(epfd, events, MAX_EVENTS, (int)std::min(timeout, (uint64_t)INT_MAX));
- *     uint64_t now = monotonic_ms();
- *     wheel.tick(now - last_tick_ms);
- *     last_tick_ms = now;
- *     // process fd events ...
- * }
- * @endcode
+ * Not thread-safe: use a wheel from the thread that owns it.
  * @{
  */
 
-#include <qbuem/common.hpp>
-#include <qbuem/core/arena.hpp>
+#include <qbuem/core/slab.hpp>
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <memory>
-#include <unordered_map>
+#include <type_traits>
+#include <utility>
 
 namespace qbuem {
 
 /**
- * @brief 4-level hierarchical timing wheel.
+ * @brief The wheel, for callbacks of type `Fn`: called with the timer's id if it takes one.
  *
- * A timer structure supporting O(1) schedule/cancel without heap fragmentation.
- * Internally uses `FixedPoolResource` to allocate Entry objects from a pool.
- * Integrated with the Reactor event loop for timeout handling.
- *
- * ### Usage Example
- * @code
- * TimerWheel wheel;
- * auto id = wheel.schedule(100, []{ std::puts("100 ms elapsed"); });
- * wheel.tick(50);   // 50 ms elapsed
- * wheel.tick(50);   // 100 ms elapsed — callback fired
- * wheel.cancel(id); // already fired, returns false
- * @endcode
+ * Callbacks may schedule and cancel any timer, their own included.
  */
-class TimerWheel {
+template <typename Fn>
+class BasicTimerWheel {
 public:
-  /** @brief Timer callback type. */
-  using Callback = std::function<void()>;
-  /** @brief Timer identifier type. */
+  using Callback = Fn;
   using TimerId = uint64_t;
 
-  /** @brief Number of timing wheel levels. */
   static constexpr size_t LEVELS = 4;
-  /** @brief Number of slots per level. */
   static constexpr size_t SLOTS_PER_LEVEL = 256;
-  /** @brief Invalid timer ID sentinel. */
+  /** @brief Never returned for a scheduled timer. */
   static constexpr TimerId kInvalid = 0;
 
-  /**
-   * @brief Initialize the timer wheel.
-   *
-   * @param pool_capacity Maximum number of Entry objects in the FixedPoolResource pool.
-   *                      Set this higher than the maximum number of simultaneously
-   *                      active timers. Default: 4096.
-   */
-  explicit TimerWheel(size_t pool_capacity = 4096)
-      : pool_(pool_capacity) { index_.reserve(pool_capacity); }
+  BasicTimerWheel() noexcept { heads_.fill(kNil); }
+  /** @brief The argument is accepted for compatibility: the wheel grows as needed. */
+  explicit BasicTimerWheel(size_t /*pool_capacity*/) noexcept : BasicTimerWheel() {}
 
-  // Copy and move are disabled (pointer-based internal link structure).
-  TimerWheel(const TimerWheel &) = delete;
-  TimerWheel &operator=(const TimerWheel &) = delete;
-  TimerWheel(TimerWheel &&) = delete;
-  TimerWheel &operator=(TimerWheel &&) = delete;
-
-  /** @brief Destructor: returns all unexpired timer entries to the pool. */
-  ~TimerWheel() { clear(); }
+  BasicTimerWheel(const BasicTimerWheel &) = delete;
+  BasicTimerWheel &operator=(const BasicTimerWheel &) = delete;
+  BasicTimerWheel(BasicTimerWheel &&) = delete;
+  BasicTimerWheel &operator=(BasicTimerWheel &&) = delete;
+  ~BasicTimerWheel() = default;
 
   /**
-   * @brief Schedule a callback to fire after the specified delay (ms).
+   * @brief Run `fn` once, `delay_ms` from the wheel's current time.
    *
-   * Allocates an Entry from FixedPoolResource in O(1).
-   * Returns kInvalid if the pool is exhausted.
+   * With a delay of 0 it runs in the next call of `tick()`, whatever its argument.
    *
-   * @param delay_ms Delay in milliseconds. 0 fires on the next tick.
-   * @param fn       Callback to invoke on expiry.
-   * @returns TimerId for use with cancel(). Returns kInvalid on pool exhaustion.
+   * @param limit Fail instead of holding more timers than this.
+   * @returns The timer's id, or `kInvalid` if there is no memory.
    */
-  [[nodiscard]] TimerId schedule(uint64_t delay_ms, Callback fn) {
-    void *raw = pool_.allocate();
-    if (raw == nullptr) [[unlikely]] return kInvalid;
-
-    auto *e = new (raw) Entry{};
-    e->fn        = std::move(fn);
-    // Guard BEFORE assignment: if wrap-around already brought next_id_ to 0,
-    // skip it here so kInvalid (0) is never returned as a valid TimerId.
-    if (next_id_ == kInvalid) next_id_ = 1;
-    e->id        = next_id_++;
-    e->expiry_ms = current_ms_ + delay_ms;
-
-    insert(e);
-    ++count_;
-    // Keep the cached minimum exact: a new timer can only lower it.
-    if (min_valid_ && e->expiry_ms < cached_min_expiry_)
-      cached_min_expiry_ = e->expiry_ms;
-    return e->id;
+  [[nodiscard]] TimerId schedule(uint64_t delay_ms, Callback fn, uint32_t limit = Pool::kNone) {
+    const uint32_t i = nodes_.allocate(limit);
+    if (i == kNil) [[unlikely]] return kInvalid;
+    Node &n = nodes_[i];
+    n.fn = std::move(fn);
+    n.expiry = current_ms_ + delay_ms;
+    first_ = std::min(first_, n.expiry);
+    if (delay_ms == 0) link(kDue, i);
+    else wake_at_ = std::min(wake_at_, place(i));
+    return make_id(i);
   }
 
-  /**
-   * @brief Cancel a timer.
-   *
-   * Uses the TimerId → Entry* index to remove the entry directly in O(1).
-   *
-   * @param id TimerId returned by schedule().
-   * @returns true if the timer was cancelled before expiry; false if already
-   *          fired or not found.
-   */
+  /** @returns true if the timer was still waiting; false if it fired, was cancelled or never existed. */
   bool cancel(TimerId id) {
-    if (id == kInvalid) return false;
-    auto it = index_.find(id);
-    if (it == index_.end()) return false;
-    Entry *e = it->second;
-    index_.erase(it);
-    unlink(e->level_, e->slot_, e);
-    // Removing the (or a) minimum invalidates the cache → recompute on next query.
-    if (min_valid_ && e->expiry_ms <= cached_min_expiry_) min_valid_ = false;
-    e->~Entry();
-    pool_.deallocate(e);
-    --count_;
+    const auto i = static_cast<uint32_t>(id);
+    if (!nodes_.used(i) || make_id(i) != id) return false;
+    unlink(i);
+    if (heads_[nodes_[i].list] == kNil) wake_known_ = false; // it may have been the first
+    if (nodes_[i].expiry == first_) first_known_ = false;
+    const Callback released = std::move(nodes_[i].fn); // destroyed last: it may call back
+    nodes_.free(i);
     return true;
   }
 
   /**
-   * @brief Advance the clock by elapsed_ms and fire all expired callbacks.
-   *
-   * Processes level 0 every ms; higher levels are processed on cascade conditions.
-   *
-   * @param elapsed_ms Time elapsed since the last tick (milliseconds).
-   * @returns Number of callbacks fired.
+   * @brief Move the clock and run what has expired, in order of expiry.
+   * @returns Number of callbacks that ran.
    */
   size_t tick(uint64_t elapsed_ms) {
-    uint64_t target = current_ms_ + elapsed_ms;
-    size_t fired = 0;
-
+    const uint64_t target = current_ms_ + elapsed_ms;
+    size_t fired = run_firing(); // left over if a callback threw
+    fired += fire(kDue);
     while (current_ms_ < target) {
-      ++current_ms_;
-      // Process level 0 slot
-      size_t slot0 = static_cast<size_t>(current_ms_ & (SLOTS_PER_LEVEL - 1));
-      fired += fire_slot(0, slot0);
-
-      // Level cascade: redistribute entries from upper levels to lower ones
-      for (size_t lv = 1; lv < LEVELS; ++lv) {
-        uint64_t divisor = kSlotMs[lv];
-        if ((current_ms_ % divisor) == 0) {
-          size_t sl = static_cast<size_t>((current_ms_ / divisor) & (SLOTS_PER_LEVEL - 1));
-          cascade(lv, sl);
-        } else {
-          break;
-        }
-      }
-    }
-    return fired;
-  }
-
-  /**
-   * @brief Return the time remaining until the next expiry (ms), for use as a poll timeout.
-   *
-   * Use as the timeout value in the Reactor `poll()` call:
-   * @code
-   * uint64_t timeout = wheel.next_expiry_ms();
-   * epoll_wait(epfd, events, N, (int)std::min(timeout, (uint64_t)INT_MAX));
-   * @endcode
-   *
-   * @returns `UINT64_MAX` if no timers are pending; otherwise remaining ms (minimum 0).
-   *
-   * @warning **Thread safety**: TimerWheel is NOT thread-safe. This method
-   *   iterates `index_` without a lock. It MUST be called from the same
-   *   thread as `tick()`, `schedule()`, and `cancel()` (i.e., the Reactor
-   *   event loop thread). Calling it concurrently with any of those methods
-   *   causes a data race (TSan violation).
-   */
-  [[nodiscard]] uint64_t next_expiry_ms() const noexcept {
-    if (count_ == 0) return std::numeric_limits<uint64_t>::max();
-
-    // Cache the earliest expiry across polls. The previous implementation
-    // walked all of `index_` on EVERY poll — O(active-timers), which collapses
-    // at tens of thousands of connection timers. The minimum only changes when
-    // a timer is scheduled below it (handled in schedule()) or when the current
-    // minimum is fired/cancelled (which clears `min_valid_`), so the recompute
-    // scan runs at most once per min-consumption and every other poll is O(1).
-    if (!min_valid_) {
-      uint64_t earliest = std::numeric_limits<uint64_t>::max();
-      for (const auto &[id, e] : index_) {
-        if (e->expiry_ms < earliest) earliest = e->expiry_ms;
-      }
-      cached_min_expiry_ = earliest;
-      min_valid_ = true;
-    }
-    if (cached_min_expiry_ <= current_ms_) return 0;
-    return cached_min_expiry_ - current_ms_;
-  }
-
-  /**
-   * @brief Return the current virtual clock value (ms).
-   *
-   * Accumulated elapsed time since construction via tick() calls.
-   * @returns Milliseconds elapsed since construction.
-   */
-  [[nodiscard]] uint64_t now_ms() const noexcept { return current_ms_; }
-
-  /** @brief Return the number of pending timers. */
-  [[nodiscard]] size_t count() const noexcept { return count_; }
-
-private:
-  /**
-   * @brief Timer entry — doubly linked list node.
-   *
-   * Created via placement new from FixedPoolResource.
-   */
-  struct Entry {
-    Callback  fn;
-    TimerId   id        = kInvalid;
-    uint64_t  expiry_ms = 0;
-    Entry    *next      = nullptr;
-    Entry    *prev      = nullptr;
-    uint8_t   level_    = 0;   ///< Current level (for O(1) cancel)
-    uint8_t   slot_     = 0;   ///< Current slot  (for O(1) cancel)
-  };
-
-  /** @brief Slot resolution per level (ms): 1 ms, 256 ms, 65536 ms, 16777216 ms. */
-  static constexpr std::array<uint64_t, LEVELS> kSlotMs = {1, 256, 65536, 16777216};
-
-  /**
-   * @brief Insert an entry into the appropriate level/slot.
-   *
-   * Determines the level based on the difference between expiry_ms and current_ms_.
-   * @param e Entry pointer to insert.
-   */
-  void insert(Entry *e) { // NOLINT(readability-make-member-function-const)
-    uint64_t delta = (e->expiry_ms > current_ms_) ? (e->expiry_ms - current_ms_) : 0;
-
-    size_t lv = 0;
-    for (size_t l = LEVELS - 1; l > 0; --l) {
-      if (delta >= kSlotMs[l]) {
-        lv = l;
+      const uint64_t stop = wake_at();
+      if (stop > target) {
+        current_ms_ = target;
         break;
       }
-    }
-
-    size_t sl;
-    if (lv == 0) {
-      sl = static_cast<size_t>(e->expiry_ms & (SLOTS_PER_LEVEL - 1));
-    } else {
-      sl = static_cast<size_t>((e->expiry_ms / kSlotMs[lv]) & (SLOTS_PER_LEVEL - 1));
-    }
-
-    // Record position for O(1) cancel
-    e->level_ = static_cast<uint8_t>(lv);
-    e->slot_  = static_cast<uint8_t>(sl);
-    index_[e->id] = e;
-
-    // Insert at head
-    e->next = slots_[lv][sl];
-    e->prev = nullptr;
-    if (slots_[lv][sl] != nullptr)
-      slots_[lv][sl]->prev = e;
-    slots_[lv][sl] = e;
-  }
-
-  /**
-   * @brief Remove an Entry from a specific level/slot (O(1) via doubly linked list).
-   *
-   * @param lv  Level the entry belongs to.
-   * @param sl  Slot index the entry belongs to.
-   * @param e   Entry pointer to remove.
-   */
-  void unlink(size_t lv, size_t sl, Entry *e) noexcept {
-    if (e->prev != nullptr)
-      e->prev->next = e->next;
-    else
-      slots_[lv][sl] = e->next; // update head
-    if (e->next != nullptr)
-      e->next->prev = e->prev;
-    e->next = nullptr;
-    e->prev = nullptr;
-  }
-
-  /**
-   * @brief Fire all expired entries in a slot and return the count.
-   *
-   * Non-expired entries are re-inserted into the correct slot.
-   *
-   * @param level Level to process.
-   * @param slot  Slot index to process.
-   * @returns Number of callbacks fired.
-   */
-  size_t fire_slot(size_t level, size_t slot) {
-    size_t fired = 0;
-    Entry *e = slots_[level][slot];
-    slots_[level][slot] = nullptr;
-
-    while (e != nullptr) {
-      Entry *nxt = e->next;
-      e->next = nullptr;
-      e->prev = nullptr;
-
-      if (e->expiry_ms <= current_ms_) {
-        // Expired — remove from index, fire callback, return to pool
-        index_.erase(e->id);
-        if (min_valid_ && e->expiry_ms <= cached_min_expiry_) min_valid_ = false;
-        if (e->fn) e->fn();
-        e->~Entry();
-        pool_.deallocate(e);
-        --count_;
-        ++fired;
-      } else {
-        // Not yet expired — re-insert into the correct slot (insert updates index_)
-        insert(e);
+      current_ms_ = stop;
+      wake_known_ = false;
+      for (size_t lv = LEVELS - 1; lv > 0; --lv) {
+        const uint64_t mask = (uint64_t{1} << (8 * lv)) - 1;
+        if ((current_ms_ & mask) == 0) cascade(lv, slot_at(current_ms_, lv));
       }
-      e = nxt;
+      fired += fire(slot_at(current_ms_, 0));
     }
     return fired;
   }
 
   /**
-   * @brief Cascade entries from an upper level slot down to lower levels.
+   * @returns Milliseconds until the first timer expires, or UINT64_MAX without timers.
    *
-   * Redistributes entries from the upper level slot into the correct lower-level
-   * slots when the timing wheel level transitions.
-   *
-   * @param level Level to cascade from (must be >= 1).
-   * @param slot  Slot index to cascade.
+   * The answer is kept until that timer has fired or was cancelled. Then it is looked for: at once
+   * if a timer expires within 256 ms, else among those that expire at about the same time.
    */
-  void cascade(size_t level, size_t slot) {
-    Entry *e = slots_[level][slot];
-    slots_[level][slot] = nullptr;
-
-    while (e != nullptr) {
-      Entry *nxt = e->next;
-      e->next = nullptr;
-      e->prev = nullptr;
-      insert(e); // re-insert into lower level
-      e = nxt;
+  [[nodiscard]] uint64_t next_expiry_ms() const noexcept {
+    if (heads_[kDue] != kNil || heads_[kFiring] != kNil) return 0;
+    if (!first_known_) {
+      first_ = find_first();
+      first_known_ = true;
     }
+    return first_ == kNever ? kNever : first_ - current_ms_;
   }
 
   /**
-   * @brief Return all entries to the pool (used by the destructor).
+   * @brief When `tick()` next has something to do, at the latest at the next expiry.
+   *
+   * Constant time, unlike `next_expiry_ms()`. May be early for a timer that is more than
+   * 256 ms away, which then only moves down a level.
    */
-  void clear() noexcept {
-    for (size_t lv = 0; lv < LEVELS; ++lv) {
-      for (size_t sl = 0; sl < SLOTS_PER_LEVEL; ++sl) {
-        Entry *e = slots_[lv][sl];
-        while (e != nullptr) {
-          Entry *nxt = e->next;
-          e->~Entry();
-          pool_.deallocate(e);
-          e = nxt;
-        }
-        slots_[lv][sl] = nullptr;
+  [[nodiscard]] uint64_t next_wakeup_ms() const noexcept {
+    if (heads_[kDue] != kNil || heads_[kFiring] != kNil) return 0;
+    const uint64_t at = wake_at();
+    return at == kNever ? kNever : at - current_ms_;
+  }
+
+  /** @returns The id of the waiting timer stored at an index (the low 32 bits of its id), or `kInvalid`. */
+  [[nodiscard]] TimerId id_at(uint32_t index) const noexcept {
+    return nodes_.used(index) ? make_id(index) : kInvalid;
+  }
+
+  /** @brief The wheel's clock: the sum of all ticks. */
+  [[nodiscard]] uint64_t now_ms() const noexcept { return current_ms_; }
+  /** @brief Number of waiting timers. */
+  [[nodiscard]] size_t count() const noexcept { return nodes_.size(); }
+
+private:
+  struct Node {
+    Callback fn{};
+    uint64_t expiry = 0;
+    uint32_t next = 0; // circular list, so the last node is head.prev
+    uint32_t prev = 0;
+    uint16_t list = 0;
+  };
+  using Pool = detail::Slab<Node>;
+
+  static constexpr uint32_t kNil = Pool::kNone;
+  static constexpr uint64_t kNever = std::numeric_limits<uint64_t>::max();
+  static constexpr size_t kDue = LEVELS * SLOTS_PER_LEVEL; // delay 0
+  static constexpr size_t kFiring = kDue + 1;              // expired, about to run
+
+  [[nodiscard]] TimerId make_id(uint32_t i) const noexcept {
+    return (static_cast<uint64_t>(nodes_.generation(i)) << 32) | i;
+  }
+
+  static constexpr size_t slot_at(uint64_t ms, size_t lv) noexcept {
+    return static_cast<size_t>(ms >> (8 * lv)) & 255;
+  }
+
+  void link(size_t list, uint32_t i) noexcept {
+    Node &n = nodes_[i];
+    n.list = static_cast<uint16_t>(list);
+    uint32_t &head = heads_[list];
+    if (head == kNil) {
+      head = n.next = n.prev = i;
+      if (list < kDue) bits_[list / 64] |= uint64_t{1} << (list % 64);
+      return;
+    }
+    n.next = head;
+    n.prev = nodes_[head].prev;
+    nodes_[n.prev].next = i;
+    nodes_[head].prev = i;
+  }
+
+  void unlink(uint32_t i) noexcept {
+    const Node &n = nodes_[i];
+    uint32_t &head = heads_[n.list];
+    if (n.next == i) {
+      head = kNil;
+      if (n.list < kDue) bits_[n.list / 64] &= ~(uint64_t{1} << (n.list % 64));
+      return;
+    }
+    nodes_[n.prev].next = n.next;
+    nodes_[n.next].prev = n.prev;
+    if (head == i) head = n.next;
+  }
+
+  // Level and slot for the time that is left. A timer beyond the last level's range waits in
+  // its farthest slot and is placed again from there. Returns when the slot comes up.
+  uint64_t place(uint32_t i) noexcept {
+    const uint64_t left = nodes_[i].expiry - current_ms_;
+    size_t lv = 0;
+    while (lv + 1 < LEVELS && left >= (uint64_t{1} << (8 * (lv + 1)))) ++lv;
+    const uint64_t farthest = (uint64_t{255} << 24);
+    const uint64_t at = left > farthest ? current_ms_ + farthest : nodes_[i].expiry;
+    link(lv * SLOTS_PER_LEVEL + slot_at(at, lv), i);
+    return at >> (8 * lv) << (8 * lv);
+  }
+
+  // Slots from the current one to the next occupied one of a level: 1..256, or 0 if none is.
+  [[nodiscard]] size_t distance(size_t lv) const noexcept {
+    const size_t from = (slot_at(current_ms_, lv) + 1) & 255;
+    const uint64_t *w = &bits_[lv * 4];
+    if ((w[0] | w[1] | w[2] | w[3]) == 0) return 0;
+    for (size_t k = 0; k <= 4; ++k) {
+      uint64_t bits = w[(from / 64 + k) & 3];
+      if (k == 0) bits &= ~uint64_t{0} << (from % 64);
+      if (bits != 0) {
+        const size_t slot = ((from / 64 + k) & 3) * 64 + static_cast<size_t>(std::countr_zero(bits));
+        return ((slot - from) & 255) + 1;
       }
     }
-    index_.clear();
-    count_ = 0;
-    min_valid_ = false;
+    return 0;
   }
 
-  /**
-   * @brief Entry object pool — O(1) allocation/deallocation backed by FixedPoolResource.
-   *
-   * Pre-allocates `pool_capacity` slots of `sizeof(Entry)` bytes.
-   * Timer entries are recycled without heap fragmentation.
-   */
-  FixedPoolResource<sizeof(Entry), alignof(Entry)> pool_;
+  // When the next occupied slot of any level comes up. Kept, since it is asked for all the time.
+  [[nodiscard]] uint64_t wake_at() const noexcept {
+    if (wake_known_) return wake_at_;
+    uint64_t best = kNever;
+    for (size_t lv = 0; lv < LEVELS; ++lv) {
+      const size_t d = distance(lv);
+      if (d == 0) continue;
+      const uint64_t at = ((current_ms_ >> (8 * lv)) + d) << (8 * lv);
+      best = std::min(best, at);
+    }
+    wake_at_ = best;
+    wake_known_ = true;
+    return best;
+  }
 
-  /** @brief Slot array [level][slot] → doubly linked list head. */
-  std::array<std::array<Entry*, SLOTS_PER_LEVEL>, LEVELS> slots_ = {};
+  [[nodiscard]] uint64_t find_first() const noexcept {
+    uint64_t best = kNever;
+    // All in a slot of the first level expire together.
+    if (const size_t d = distance(0); d != 0) best = current_ms_ + d;
+    for (size_t lv = 1; lv + 1 < LEVELS; ++lv) {
+      const size_t d = distance(lv);
+      if (d == 0 || ((current_ms_ >> (8 * lv)) + d) << (8 * lv) >= best) continue; // the slot begins later
+      best = std::min(best, earliest(lv * SLOTS_PER_LEVEL + ((slot_at(current_ms_, lv) + d) & 255)));
+    }
+    // On the last level a slot may hold timers that expire a full turn or more later.
+    constexpr size_t last = LEVELS - 1;
+    if (const size_t d = distance(last); d != 0 && ((current_ms_ >> (8 * last)) + d) << (8 * last) < best) {
+      for (size_t slot = 0; slot < SLOTS_PER_LEVEL; ++slot)
+        best = std::min(best, earliest(last * SLOTS_PER_LEVEL + slot));
+    }
+    return best;
+  }
 
-  /** @brief TimerId → Entry* index — supports O(1) cancel() and next_expiry_ms(). */
-  std::unordered_map<TimerId, Entry *> index_;
+  // When the first in a list expires, UINT64_MAX if it is empty.
+  [[nodiscard]] uint64_t earliest(size_t list) const noexcept {
+    uint64_t best = kNever;
+    if (heads_[list] == kNil) return best;
+    uint32_t i = heads_[list];
+    do {
+      best = std::min(best, nodes_[i].expiry);
+      i = nodes_[i].next;
+    } while (i != heads_[list]);
+    return best;
+  }
 
-  /** @brief Virtual clock accumulated since construction (ms). */
+  void cascade(size_t lv, size_t slot) noexcept {
+    const size_t list = lv * SLOTS_PER_LEVEL + slot;
+    // Nodes may return to the same list (a full turn away), so count them first.
+    size_t n = 0;
+    if (heads_[list] != kNil) {
+      uint32_t i = heads_[list];
+      do { ++n; i = nodes_[i].next; } while (i != heads_[list]);
+    }
+    for (; n > 0; --n) {
+      const uint32_t i = heads_[list];
+      unlink(i);
+      place(i);
+    }
+  }
+
+  size_t fire(size_t list) {
+    if (heads_[list] != kNil) first_known_ = false;
+    // Set apart first: callbacks may add to this slot or to kDue.
+    while (heads_[list] != kNil) {
+      const uint32_t i = heads_[list];
+      unlink(i);
+      link(kFiring, i);
+    }
+    return run_firing();
+  }
+
+  size_t run_firing() {
+    size_t fired = 0;
+    while (heads_[kFiring] != kNil) {
+      const uint32_t i = heads_[kFiring];
+      const TimerId id = make_id(i);
+      unlink(i);
+      Callback fn = std::move(nodes_[i].fn);
+      nodes_.free(i); // before the call: the id is dead from here on
+      ++fired;
+      if (fn) {
+        if constexpr (std::is_invocable_v<Callback &, TimerId>) fn(id);
+        else fn();
+      }
+    }
+    return fired;
+  }
+
+  Pool nodes_;
+  std::array<uint32_t, LEVELS * SLOTS_PER_LEVEL + 2> heads_;
+  std::array<uint64_t, LEVELS * 4> bits_{};
   uint64_t current_ms_ = 0;
-
-  /** @brief Next timer ID to issue. kInvalid (0) is skipped. */
-  TimerId  next_id_ = 1;
-
-  /** @brief Total number of timers currently registered in slots. */
-  size_t   count_ = 0;
-
-  /** @brief Cached earliest expiry (absolute ms) for O(1) next_expiry_ms().
-   *  `mutable` because next_expiry_ms() is const but lazily recomputes. */
-  mutable uint64_t cached_min_expiry_ = std::numeric_limits<uint64_t>::max();
-  /** @brief Whether cached_min_expiry_ is current; cleared when the min is removed. */
-  mutable bool     min_valid_ = false;
-
-  /**
-   * @brief Compute the bit-shift value for slot advancement at each level.
-   *
-   * Level `l` covers `2^(l*8)` ms units.
-   * This static function is provided for documentation purposes.
-   *
-   * @param level Level index (0 ~ LEVELS-1).
-   * @returns Bit shift value for the given level.
-   */
-  static constexpr uint64_t level_shift(size_t level) noexcept {
-    return level * 8; // each level covers 2^8=256 slots
-  }
+  mutable uint64_t wake_at_ = kNever;
+  mutable bool wake_known_ = true;
+  mutable uint64_t first_ = kNever; ///< The first expiry; while it is not known, not later than that.
+  mutable bool first_known_ = true;
 };
+
+/** @brief A wheel for `void()` callbacks. */
+using TimerWheel = BasicTimerWheel<std::function<void()>>;
 
 } // namespace qbuem
 

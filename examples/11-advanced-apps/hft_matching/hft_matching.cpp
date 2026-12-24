@@ -1,25 +1,27 @@
 /**
  * @file examples/11-advanced-apps/hft_matching/hft_matching.cpp
- * @brief HFT matching engine: Lock-Free Order Book with MicroTicker-driven feed.
+ * @brief A small matching engine: order books that a MicroTicker feeds, on one thread.
  *
  * ## Architecture
  *
  *   [MicroTicker @ 100 µs]
  *       │
  *       ├─ tick A: ingest incoming price updates from SimFeed
- *       │          └─ LockFreeHashMap<symbol_hash, OrderBook*>  O(1) lookup
+ *       │          └─ ConcurrentHashMap<symbol_hash, OrderBook*>  O(1) lookup
  *       │
- *       └─ tick B: match best bid/ask in each active book
- *                  └─ IntrusiveList<Order> per price level        O(1) ops
+ *       ├─ tick B: match best bid/ask in each active book
+ *       │          └─ IntrusiveList<Order> per price level        O(1) ops
+ *       │
+ *       └─ tick C: cancel what has waited for 80 ms
+ *                  └─ by its handle, which no longer resolves if the order has been filled
  *
  *   [GenerationPool<Order>]
  *       └─ ABA-safe order lifecycle; no malloc/free on hot path
  *
  * ## Performance Properties
  *   - Order insertion / cancellation: O(1), zero heap allocation.
- *   - Symbol lookup:                  O(1) wait-free (LockFreeHashMap).
+ *   - Symbol lookup:                  O(1) (ConcurrentHashMap).
  *   - Matching loop:                  O(filled orders) per tick.
- *   - All hot-path code satisfies Pillar 1-3 (Zero Latency/Copy/Alloc).
  *
  * ## Build
  *   cmake --build build --target hft_matching
@@ -34,19 +36,16 @@
  *   Feed interval: 100 µs  |  Run duration: 2 s
  *
  *   Tick stats after 2 s:
- *     Total ticks:       20000
- *     Orders submitted:  19843
- *     Trades matched:     4712
- *     Avg match latency:   312 ns
+ *     Total ticks:           20000
+ *     Orders submitted:      80000
+ *     ... and then trades, cancellations, what a tick took, and the books.
  *
- *   Order book snapshot — AAPL:
- *     Best bid: 182.40 × 300   Best ask: 182.45 × 200
- *     Spread:    0.05
+ * Ends with 1 if an order got lost: each must be filled, cancelled or still in a book.
  */
 
 #include <qbuem/buf/generation_pool.hpp>
 #include <qbuem/buf/intrusive_list.hpp>
-#include <qbuem/buf/lock_free_hash_map.hpp>
+#include <qbuem/buf/concurrent_hash_map.hpp>
 #include <qbuem/core/micro_ticker.hpp>
 
 #include <algorithm>
@@ -59,6 +58,7 @@
 #include <random>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -118,17 +118,18 @@ struct HalfBook {
      * Bids: sorted descending (best = highest price first).
      * Asks: sorted ascending  (best = lowest  price first).
      */
-    void insert(Order* o) noexcept {
+    /// @returns False if there is no room for one more price: the order is refused.
+    [[nodiscard]] bool insert(Order* o) noexcept {
         // Find existing level or insertion point.
         for (size_t i = 0; i < count; ++i) {
             if (levels[i].price_cents == o->price_cents) {
                 levels[i].orders.push_back(o);
                 levels[i].total_qty += o->qty;
-                return;
+                return true;
             }
         }
         // New level — insert sorted.
-        if (count >= kMaxLevels) return; // level cap exceeded — drop order
+        if (count >= kMaxLevels) return false;
         levels[count] = PriceLevel{.price_cents = o->price_cents, .total_qty = o->qty};
         levels[count].orders.push_back(o);
         ++count;
@@ -139,16 +140,27 @@ struct HalfBook {
                            ? a.price_cents > b.price_cents
                            : a.price_cents < b.price_cents;
                   });
+        return true;
     }
 
-    /** @brief Remove empty levels from the front after matching. */
-    void compact() noexcept {
-        while (count > 0 && levels[0].empty()) {
-            // Shift left.
-            for (size_t i = 0; i + 1 < count; ++i)
-                levels[i] = std::move(levels[i + 1]);
-            --count;
+    /** @brief Take out an order, and its level if it was the last there. */
+    void remove(Order* o) noexcept {
+        for (size_t i = 0; i < count; ++i) {
+            if (levels[i].price_cents != o->price_cents) continue;
+            levels[i].total_qty -= o->qty;
+            levels[i].orders.remove(o);
+            if (levels[i].empty()) {
+                for (; i + 1 < count; ++i) levels[i] = std::move(levels[i + 1]);
+                --count;
+            }
+            return;
         }
+    }
+
+    [[nodiscard]] size_t orders() const noexcept {
+        size_t n = 0;
+        for (size_t i = 0; i < count; ++i) n += levels[i].orders.size();
+        return n;
     }
 
     [[nodiscard]] PriceLevel* best() noexcept {
@@ -172,11 +184,10 @@ struct OrderBook {
     std::atomic<uint64_t> trades_matched{0};
     std::atomic<uint64_t> volume_traded{0};
 
-    /** @brief Add an order to the appropriate side. */
-    void add(Order* o) noexcept {
-        if (o->side == Side::Bid) bids.insert(o);
-        else                       asks.insert(o);
-    }
+    [[nodiscard]] HalfBook& side_of(const Order* o) noexcept { return o->side == Side::Bid ? bids : asks; }
+    /** @brief Add an order to the appropriate side, if there is room. */
+    [[nodiscard]] bool add(Order* o) noexcept { return side_of(o).insert(o); }
+    void cancel(Order* o) noexcept { side_of(o).remove(o); }
 
     /**
      * @brief Run one matching iteration.
@@ -184,20 +195,13 @@ struct OrderBook {
      * @param pool Used to release matched orders back to the pool.
      * @returns Number of trades executed.
      */
-    uint32_t match(qbuem::GenerationPool<Order>& pool,
-                   const std::array<qbuem::GenerationHandle, 4096>& handles,
-                   size_t /*handle_count*/) noexcept {
+    uint32_t match(qbuem::GenerationPool<Order>& pool) noexcept {
         uint32_t fills = 0;
         while (true) {
             PriceLevel* bid_level = bids.best();
             PriceLevel* ask_level = asks.best();
             if (!bid_level || !ask_level) break;
             if (bid_level->price_cents < ask_level->price_cents) break;
-            // best() can return a level whose last order was just filled and
-            // removed (levels are only compacted after this loop). Guard front()
-            // against an empty level — compact() below removes it, and the next
-            // per-tick match() resumes on the cleaned book.
-            if (bid_level->orders.empty() || ask_level->orders.empty()) break;
 
             // Match at ask price (passive side determines trade price).
             Order* bid = bid_level->orders.front();
@@ -213,22 +217,20 @@ struct OrderBook {
             volume_traded.fetch_add(fill, std::memory_order_relaxed);
             ++fills;
 
-            // Remove fully filled orders.
+            // Remove fully filled orders. The next pass looks at the best levels again.
             if (bid->qty == 0) {
-                bid_level->orders.remove(bid);
+                bids.remove(bid);
                 pool.release(qbuem::GenerationHandle{
                     static_cast<uint32_t>(bid->id & 0xFFFF'FFFFu),
                     static_cast<uint32_t>(bid->id >> 32)});
             }
             if (ask->qty == 0) {
-                ask_level->orders.remove(ask);
+                asks.remove(ask);
                 pool.release(qbuem::GenerationHandle{
                     static_cast<uint32_t>(ask->id & 0xFFFF'FFFFu),
                     static_cast<uint32_t>(ask->id >> 32)});
             }
         }
-        bids.compact();
-        asks.compact();
         return fills;
     }
 };
@@ -328,6 +330,8 @@ struct EngineStats {
     std::atomic<uint64_t> ticks{0};
     std::atomic<uint64_t> orders_submitted{0};
     std::atomic<uint64_t> total_trades{0};
+    std::atomic<uint64_t> cancelled{0};
+    std::atomic<uint64_t> refused{0}; // no order free, or no room in the book
     std::atomic<int64_t>  match_latency_ns_sum{0};
     std::atomic<int64_t>  match_latency_max_ns{0};
 };
@@ -344,13 +348,15 @@ int main() {
     // Order pool: pre-allocates all Order objects; zero malloc on hot path.
     constexpr size_t kPoolSize = 4096;
     qbuem::GenerationPool<Order> pool(kPoolSize);
-    std::array<qbuem::GenerationHandle, kPoolSize> handle_store{};
+    // The handles of the last ticks. An order that is still there after so many is cancelled.
+    constexpr size_t kLifetime = 800;
+    std::vector<std::array<qbuem::GenerationHandle, kNumSymbols>> recent(kLifetime);
 
     // One order book per symbol.
     std::array<OrderBook, kNumSymbols> books;
 
-    // Symbol hash map: symbol_hash → symbol index (wait-free O(1) lookup).
-    qbuem::LockFreeHashMap<uint64_t, uint32_t> symbol_map(64);
+    // Symbol hash map: symbol_hash → symbol index (O(1) lookup).
+    qbuem::ConcurrentHashMap<uint64_t, uint32_t> symbol_map(64);
     for (size_t i = 0; i < kNumSymbols; ++i)
         (void)symbol_map.put(symbol_hash(kSymbols[i]), static_cast<uint32_t>(i));
 
@@ -380,24 +386,40 @@ int main() {
 
         const auto t_start = std::chrono::steady_clock::now();
 
+        // ── [C] Cancel what was sent kLifetime ticks ago ────────────────
+        auto& handles = recent[tick % kLifetime];
+        for (size_t sym = 0; sym < kNumSymbols; ++sym) {
+            if (Order* o = pool.resolve(handles[sym])) { // null if it has been filled
+                books[sym].cancel(o);
+                pool.release(handles[sym]);
+                stats.cancelled.fetch_add(1, std::memory_order_relaxed);
+            }
+            handles[sym] = {};
+        }
+
         // ── [A] Ingest one order per symbol ─────────────────────────────
         for (size_t sym = 0; sym < kNumSymbols; ++sym) {
             auto ar = feeds[sym].next_order(pool, tick);
-            if (!ar) continue; // pool exhausted — skip this tick
-
             stats.orders_submitted.fetch_add(1, std::memory_order_relaxed);
+            if (!ar) { // all orders are in use
+                stats.refused.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
 
-            // O(1) wait-free symbol → book lookup.
+            // O(1) symbol → book lookup.
             const uint64_t h = symbol_hash(kSymbols[sym]);
             auto idx_r = symbol_map.get(h);
-            if (!idx_r) { pool.release(ar->handle); continue; }
-
-            books[*idx_r].add(ar->ptr);
+            if (!idx_r || !books[*idx_r].add(ar->ptr)) {
+                pool.release(ar->handle);
+                stats.refused.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            handles[sym] = ar->handle;
         }
 
         // ── [B] Match all books ──────────────────────────────────────────
         for (auto& book : books) {
-            const uint32_t fills = book.match(pool, handle_store, 0);
+            const uint32_t fills = book.match(pool);
             stats.total_trades.fetch_add(fills, std::memory_order_relaxed);
         }
 
@@ -431,6 +453,8 @@ int main() {
     std::println("  Total ticks:        {:>8}", total_ticks);
     std::println("  Orders submitted:   {:>8}", total_orders);
     std::println("  Trades matched:     {:>8}", total_trades);
+    std::println("  Cancelled:          {:>8}", stats.cancelled.load());
+    std::println("  Refused:            {:>8}", stats.refused.load());
     std::println("  Avg match latency:  {:>8.0f} ns/tick", avg_lat_ns);
     std::println("  Max match latency:  {:>8} ns/tick", max_lat_ns);
     std::println();
@@ -456,11 +480,28 @@ int main() {
     }
     std::println();
 
-    std::println("=== Zero-Allocation Properties ===");
-    std::println("  Order pool (GenerationPool<Order>): {} slots, 0 malloc calls on hot path",
+    std::println("=== What it is made of ===");
+    std::println("  Order pool (GenerationPool<Order>): {} slots, allocated once",
                  kPoolSize);
-    std::println("  LockFreeHashMap: O(1) wait-free symbol lookup");
+    std::println("  ConcurrentHashMap: O(1) symbol lookup");
     std::println("  IntrusiveList<Order>: O(1) insert/remove per price level");
-    std::println("  MicroTicker @ 100 µs: <5 µs jitter vs. ±500 µs for poll()");
+
+    // Nothing may get lost: what the pool has given out is in the books, and no book is crossed.
+    size_t in_books = 0;
+    bool crossed = false;
+    for (const auto& book : books) {
+        in_books += book.bids.orders() + book.asks.orders();
+        const auto* bid = book.bids.best();
+        const auto* ask = book.asks.best();
+        crossed = crossed || (bid && ask && bid->price_cents >= ask->price_cents);
+    }
+    size_t in_use = 0;
+    for (const auto& handles : recent)
+        for (const auto h : handles)
+            if (pool.resolve(h)) ++in_use;
+    if (in_books != in_use || crossed || total_trades == 0 || stats.refused.load() != 0) {
+        std::println("NOT as it should be: {} orders in the books, {} in the pool, crossed: {}", in_books, in_use, crossed);
+        return 1;
+    }
     return 0;
 }

@@ -4,6 +4,7 @@
 #
 # Usage:
 #   CXX=clang++ TIME=20 fuzz/run_fuzz.sh          # 20s per target (default 20)
+#   JOBS=4 ONLY=fuzz/fuzz_url.cpp fuzz/run_fuzz.sh
 #   CXX=/opt/homebrew/opt/llvm/bin/clang++ fuzz/run_fuzz.sh   # macOS (brew LLVM)
 #
 # Requires a clang with libFuzzer (Apple clang does NOT ship it — use Homebrew
@@ -29,36 +30,57 @@ if ! $CXX $COMMON $SAN "$OUT/probe.cpp" -o "$OUT/probe" 2>"$OUT/probe.err"; then
   exit 2
 fi
 
+core_src() {
+  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
+}
+
 # target name -> extra source files (http parser needs its .cpp implementation).
 extra_src() {
   case "$1" in
+    fields) echo "src/http/parser.cpp src/http/request.cpp" ;;
+    http_framing) echo "src/http/parser.cpp" ;;
     http_parser) echo "src/http/parser.cpp src/http/request.cpp" ;;
+    url) echo "src/http/url.cpp" ;;
+    response) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
+    shm_call) echo "$(core_src)" ;;
+    hpack) echo "src/http/hpack.cpp" ;;
+    http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
+    grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;
     *) echo "" ;;
   esac
 }
 
-fail=0
-for h in fuzz/fuzz_*.cpp; do
+run_one() {
+  local h="$1" name bin rc bug cov
   name="$(basename "$h" .cpp | sed 's/^fuzz_//')"
   bin="$OUT/fz_$name"
   if ! $CXX $COMMON $SAN "$h" $(extra_src "$name") -o "$bin" 2>"$OUT/${name}.cc"; then
-    echo "  ✗ $name: build failed"; sed 's/^/      /' "$OUT/${name}.cc" | grep -m2 error: || true
-    fail=$((fail+1)); continue
+    echo "  ✗ $name: build failed"; grep -m2 error: "$OUT/${name}.cc" | sed 's/^/      /'
+    return 1
   fi
-  ASAN_OPTIONS=detect_leaks=0 "$bin" -max_total_time="$TIME" -timeout=5 -rss_limit_mb=2048 \
-      -print_final_stats=1 > "$OUT/${name}.run" 2>&1
+  mkdir -p "$OUT/$name.d"; cd "$OUT/$name.d" || return 1
+  "$bin" -max_total_time="$TIME" -timeout=5 -rss_limit_mb=2048 -max_len=8192 -print_final_stats=1 > "$OUT/${name}.run" 2>&1
   rc=$?
-  bug="$(grep -oE 'ERROR: AddressSanitizer: [a-z-]+|ERROR: libFuzzer: (timeout|deadly signal|out-of-memory)|runtime error:' "$OUT/${name}.run" | head -1)"
-  cov="$(grep -oE 'cov: [0-9]+' "$OUT/${name}.run" | tail -1)"
-  if [ "$rc" = 0 ] && [ -z "$bug" ]; then
-    echo "  ✓ $name  ($cov)"
-  else
-    echo "  ✗ $name  rc=$rc  ${bug:-unknown}"
-    # surface any crash/timeout reproducer libFuzzer wrote
-    for art in crash-* timeout-* oom-*; do [ -f "$art" ] && echo "      reproducer: $art"; done
-    fail=$((fail+1))
-  fi
+  bug="$(grep -oE 'ERROR: (Address|Leak)Sanitizer: [a-z-]+|ERROR: libFuzzer: (timeout|deadly signal|out-of-memory)|runtime error:.*' "$OUT/${name}.run" | head -1)"
+  cov="$(grep -oE 'cov: [0-9]+' "$OUT/${name}.run" | tail -1), $(grep -oE 'number_of_executed_units: [0-9]+' "$OUT/${name}.run" | grep -oE '[0-9]+') runs"
+  if [ "$rc" = 0 ] && [ -z "$bug" ]; then echo "  ✓ $name  ($cov)"; return 0; fi
+  echo "  ✗ $name  rc=$rc  ${bug:-unknown}"
+  for art in crash-* timeout-* oom-* leak-*; do
+    [ -f "$art" ] && { mkdir -p "$HERE/fuzz/found"; cp "$art" "$HERE/fuzz/found/$name-$art"; echo "      input: fuzz/found/$name-$art"; }
+  done
+  return 1
+}
+
+# As many at a time as JOBS says (default: number of processors).
+HERE="$PWD"
+JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
+fail=0
+pids=()
+for h in ${ONLY:-fuzz/fuzz_*.cpp}; do
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.2; done
+  run_one "$h" & pids+=($!)
 done
+for p in "${pids[@]}"; do wait "$p" || fail=$((fail+1)); done
 
 echo "fuzz: $fail target(s) failed."
 [ "$fail" -eq 0 ]

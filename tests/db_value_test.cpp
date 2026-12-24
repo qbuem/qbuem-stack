@@ -113,10 +113,10 @@ TEST(DbValue, TypeMismatchNotEqual) {
 
 TEST(DbValue, BoundParamsStack) {
     BoundParams<4> params;
-    params.bind(int64_t{1});
-    params.bind(std::string_view{"user"});
-    params.bind(3.14);
-    params.bind(null);
+    EXPECT_TRUE(params.bind(int64_t{1}));
+    EXPECT_TRUE(params.bind(std::string_view{"user"}));
+    EXPECT_TRUE(params.bind(3.14));
+    EXPECT_TRUE(params.bind(null));
 
     auto sp = params.span();
     EXPECT_EQ(sp.size(), 4u);
@@ -128,14 +128,41 @@ TEST(DbValue, BoundParamsStack) {
 
 TEST(DbValue, BoundParamsOverflowSafe) {
     BoundParams<2> params;
-    params.bind(int64_t{1});
-    params.bind(int64_t{2});
-    params.bind(int64_t{3}); // overflow — silently dropped
+    EXPECT_TRUE(params.bind(int64_t{1}));
+    EXPECT_TRUE(params.bind(int64_t{2}));
+    EXPECT_FALSE(params.bind(int64_t{3}));
     EXPECT_EQ(params.span().size(), 2u);
 }
 
 TEST(DbValue, BoundParamsDefaultCapacity) {
     BoundParams<> params; // default N=8
-    for (int i = 0; i < 8; ++i) params.bind(int64_t{i});
+    for (int i = 0; i < 8; ++i) EXPECT_TRUE(params.bind(int64_t{i}));
     EXPECT_EQ(params.span().size(), 8u);
+}
+
+TEST(DbValue, LiteralsAndStringsAreText) {
+    const std::string s = "str";
+    EXPECT_EQ(Value("abc").get<std::string_view>(), "abc"); // and not true
+    EXPECT_EQ(Value(s).get<std::string_view>().data(), s.data());
+    static_assert(!std::is_constructible_v<Value, int *>);
+    static_assert(!std::is_constructible_v<Value, uint64_t>);
+}
+
+TEST(DbValue, EveryIntegerThatFits) {
+    EXPECT_EQ(Value(int8_t{-1}).get<int64_t>(), -1);
+    EXPECT_EQ(Value(uint16_t{65535}).get<int64_t>(), 65535);
+    EXPECT_EQ(Value(uint32_t{4294967295U}).get<int64_t>(), 4294967295);
+    EXPECT_EQ(Value(5L).get<int64_t>(), 5);
+    EXPECT_EQ(Value(6LL).get<int64_t>(), 6);
+}
+
+TEST(DbValue, TheWrongTypeGivesNothing) {
+    const Value values[] = {null, 7, 1.5, true, "text", qbuem::BufferView{}};
+    for (const Value &v : values) {
+        EXPECT_EQ(v.get<int64_t>(), v.is<int64_t>() ? 7 : 0);
+        EXPECT_EQ(v.get<double>(), v.is<double>() ? 1.5 : 0.0);
+        EXPECT_EQ(v.get<bool>(), v.is<bool>());
+        EXPECT_EQ(v.get<std::string_view>(), v.is<std::string_view>() ? "text" : "");
+        EXPECT_TRUE(v.get<qbuem::BufferView>().empty());
+    }
 }

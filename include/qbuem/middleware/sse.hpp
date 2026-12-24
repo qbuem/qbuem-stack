@@ -2,144 +2,136 @@
 
 /**
  * @file qbuem/middleware/sse.hpp
- * @brief Server-Sent Events (SSE) helper — text/event-stream streaming.
+ * @brief Server-Sent Events: a response that goes on, for a browser's `EventSource`.
+ * @ingroup qbuem_middleware
  *
- * Server-Sent Events allow a server to push data to a browser client over a
- * persistent HTTP/1.1 connection using chunked transfer encoding.
+ * @code
+ * app.get("/prices", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+ *   SseStream sse(res);
+ *   while (sse.is_open()) {                       // false when the client has gone
+ *     co_await sse.send_async(next_price(), "price");
+ *     co_await sleep(1000);
+ *   }
+ * }));
+ * @endcode
  *
- * Usage (sync handler example):
- *   app.get("/events", Handler([](const Request &, Response &res) {
- *     SseStream sse(res);
- *     sse.send("hello", "message");      // event: message\ndata: hello\n\n
- *     sse.send("42",    "counter", "1"); // event: counter\ndata: 42\nid: 1\n\n
- *     sse.heartbeat();                   // ": ping\n\n"
- *     sse.close();
- *   }));
- *
- * Two modes:
- *   - send() (sync): buffers via Response::chunk(); the buffer reaches the socket
- *     when the handler RETURNS. Fine for a bounded burst, NOT for live streaming.
- *   - send_async() (co_await, since v1.4.1): flushes each event to the socket
- *     mid-handler via Response::flush(), so a long-lived
- *       for(;;){ co_await sse.send_async(json,"ev"); co_await qbuem::sleep(1000); }
- *     loop streams live. Use this for SSE push. Requires an AsyncHandler (the
- *     connection injects the socket fd for async routes). End with close_async().
+ * `send_async()` sends an event at once. `send()` only adds it to the response, which is sent when
+ * the handler returns; this is for handlers that are not coroutines.
  */
 
-#include <qbuem/http/response.hpp>
-#include <qbuem/core/task.hpp>   // Task<void> for send_async/close_async
-
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
 
+#include <qbuem/core/task.hpp>
+#include <qbuem/http/response.hpp>
+
 namespace qbuem {
 
-/**
- * @brief SSE stream builder.
- *
- * Wraps a Response and provides send(), heartbeat(), and close() helpers.
- * Automatically sets Content-Type: text/event-stream and Cache-Control:
- * no-cache on the first send.
- */
+/** @brief Writes events into a response. The response must live longer. */
 class SseStream {
 public:
   explicit SseStream(Response &res) : res_(res) {
     res_.status(200)
         .header("Content-Type", "text/event-stream; charset=utf-8")
         .header("Cache-Control", "no-cache")
-        .header("X-Accel-Buffering", "no"); // disable nginx buffering
+        .header("X-Accel-Buffering", "no"); // nginx would collect the events
   }
-
-  /**
-   * @brief Send an SSE event.
-   *
-   * @param data   Payload (may contain newlines; each line is prefixed with "data: ").
-   * @param event  Optional event type (sets the "event:" field).
-   * @param id     Optional event ID (sets the "id:" field for last-event-id).
-   * @param retry  Optional reconnect interval in milliseconds (sets "retry:").
-   */
-  SseStream &send(std::string_view data,
-                  std::string_view event = {},
-                  std::string_view id    = {},
-                  int              retry = -1) {
-    res_.chunk(build_frame(data, event, id, retry));   // buffered — flushes at return
-    return *this;
-  }
-
-  /**
-   * @brief Send an SSE event AND flush it to the socket immediately (streaming).
-   *
-   * Unlike send() (which buffers until the handler returns), send_async() writes
-   * the event to the socket mid-handler via Response::flush(), so a long-lived
-   * `for(;;){ send_async(...); co_await sleep(...); }` loop streams live. Requires
-   * an async handler whose connection injected the socket fd (App::listen does so
-   * for AsyncHandler routes). On the connection's reactor thread.
-   */
-  Task<void> send_async(std::string_view data,
-                        std::string_view event = {},
-                        std::string_view id    = {},
-                        int              retry = -1) {
-    res_.chunk(build_frame(data, event, id, retry));
-    co_await res_.flush();
-  }
-
-  /** @brief Flush the terminal chunk to close a streamed SSE response. */
-  Task<void> close_async() {
-    if (!closed_) {
-      co_await res_.flush_end();
-      closed_ = true;
-    }
-  }
-
-  /**
-   * @brief Send a heartbeat comment to keep the connection alive.
-   *
-   * Browsers reconnect after ~30 s of silence; send a heartbeat every ~15 s.
-   */
-  SseStream &heartbeat() {
-    res_.chunk(": ping\n\n");
-    return *this;
-  }
-
-  /**
-   * @brief Finalize the stream.
-   *
-   * Appends the terminal chunked-encoding terminator.  After close(), no more
-   * events can be sent.  The response is sent when the handler returns.
-   */
-  void close() {
-    if (!closed_) {
-      res_.end_chunks();
-      closed_ = true;
-    }
-  }
-
+  SseStream(const SseStream &) = delete;
+  SseStream &operator=(const SseStream &) = delete;
   ~SseStream() { close(); }
 
+  /**
+   * @brief Add an event.
+   *
+   * @param data  The text. It may have several lines; the browser gets them with "\n" between.
+   * @param event The type of the event; "message" if empty.
+   * @param id    The browser sends the last one as `Last-Event-ID` when it connects again.
+   * @param retry After how many milliseconds it should do that, or -1.
+   *
+   * Line ends in @p event and @p id are left out, since they would begin another field. If there is
+   * only an id or a time, the browser takes note of it without telling the page.
+   */
+  SseStream &send(std::string_view data, std::string_view event = {}, std::string_view id = {},
+                  int retry = -1) {
+    if (closed_) return *this;
+    frame_.clear();
+    frame(frame_, data, event, id, retry);
+    res_.chunk(frame_);
+    return *this;
+  }
+
+  /** @brief Add an event and send it. Returns when the kernel has taken it. */
+  Step<void> send_async(std::string_view data, std::string_view event = {},
+                        std::string_view id = {}, int retry = -1) {
+    send(data, event, id, retry);
+    return res_.flush();
+  }
+
+  /** @brief Add a line that browsers ignore, so that proxies do not take the connection for dead. */
+  SseStream &heartbeat() {
+    if (!closed_)
+      res_.chunk(": ping\n\n");
+    return *this;
+  }
+
+  /** @brief Add such a line and send it. */
+  Step<void> heartbeat_async() {
+    heartbeat();
+    return res_.flush();
+  }
+
+  /** @brief Can `send_async()` still send something? */
+  [[nodiscard]] bool is_open() const noexcept { return !closed_ && res_.is_stream_open(); }
+
+  /** @brief End the response. The destructor does it too. */
+  void close() {
+    if (!closed_)
+      res_.end_chunks();
+    closed_ = true;
+  }
+
+  /** @brief End the response and send what is left. */
+  Step<void> close_async() {
+    closed_ = true;
+    return res_.flush_end();
+  }
+
 private:
-  // Build the raw SSE wire frame (event:/id:/retry: lines + data: line(s) + blank).
-  static std::string build_frame(std::string_view data, std::string_view event,
-                                 std::string_view id, int retry) {
-    std::string frame;
-    frame.reserve(16 + event.size() + id.size() + data.size());
-    if (!event.empty()) { frame += "event: "; frame += event; frame += '\n'; }
-    if (!id.empty())    { frame += "id: ";    frame += id;    frame += '\n'; }
-    if (retry >= 0)     { frame += "retry: "; frame += std::to_string(retry); frame += '\n'; }
-    size_t start = 0;
-    while (start < data.size()) {
-      auto nl = data.find('\n', start);
-      frame += "data: ";
-      if (nl == std::string_view::npos) { frame += data.substr(start); start = data.size(); }
-      else { frame += data.substr(start, nl - start); start = nl + 1; }
-      frame += '\n';
+  static void field(std::string &out, std::string_view name, std::string_view value) {
+    out += name;
+    while (!value.empty()) {
+      const size_t n = std::min(value.find_first_of(std::string_view("\r\n\0", 3)), value.size());
+      out += value.substr(0, n);
+      value.remove_prefix(std::min(n + 1, value.size()));
     }
-    frame += '\n'; // blank line terminates the event
-    return frame;
+    out += '\n';
+  }
+
+  static void frame(std::string &out, std::string_view data, std::string_view event, std::string_view id, int retry) {
+    out.reserve(48 + event.size() + id.size() + data.size());
+    if (!event.empty())
+      field(out, "event: ", event);
+    if (!id.empty())
+      field(out, "id: ", id);
+    if (retry >= 0)
+      field(out, "retry: ", std::to_string(retry));
+    if (!data.empty() || !event.empty() || (id.empty() && retry < 0)) {
+      for (;;) { // CR, LF and CR LF all end a line
+        const size_t end = data.find_first_of("\r\n");
+        field(out, "data: ", data.substr(0, end));
+        if (end == std::string_view::npos)
+          break;
+        data.remove_prefix(end + (data.substr(end).starts_with("\r\n") ? 2 : 1));
+      }
+    }
+    out += '\n';
   }
 
   Response &res_;
-  bool      closed_ = false;
+  std::string frame_; ///< Memory for the next one.
+  bool closed_ = false;
 };
 
 } // namespace qbuem

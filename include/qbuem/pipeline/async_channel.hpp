@@ -2,369 +2,92 @@
 
 /**
  * @file qbuem/pipeline/async_channel.hpp
- * @brief MPMC async channel — Dmitry Vyukov ring buffer
+ * @brief A bounded queue between coroutines, for any number of senders and receivers.
  * @defgroup qbuem_async_channel AsyncChannel
  * @ingroup qbuem_pipeline
  *
- * AsyncChannel<T> is a multiple-producer/multiple-consumer async channel.
+ * The queue is Dmitry Vyukov's ring buffer. A sender or receiver claims a place with one
+ * compare-and-swap; it never takes a lock unless somebody has to wait or be woken.
  *
- * ## Implementation
- * Based on Dmitry Vyukov's MPMC ring buffer algorithm.
- * - `head_`/`tail_` cache-line separation (`alignas(64)`)
- * - `send()` / `recv()` — backpressure: co_await when full/empty
- * - `try_send()` / `try_recv()` — wait-free, non-blocking
- * - `close()` + EOS propagation
- * - Cross-reactor wakeup: `waiter.reactor->post([h]{h.resume();})`
- *
- * ## MPMC memory ordering (Dmitry Vyukov specification)
- * - send: `sequence.load(acquire)` → CAS(relaxed,relaxed) → data write
- *         → `sequence.store(tail+1, release)`
- * - recv: `sequence.load(acquire)` → data read
- *         → `sequence.store(head+capacity, release)`
- *
- * ## Usage example
  * @code
  * AsyncChannel<int> chan(1024);
- *
- * // Producer (another coroutine):
- * co_await chan.send(42);
- *
- * // Consumer:
- * auto item = co_await chan.recv(); // std::optional<int>
- * if (!item) { // EOS
- * }
+ * co_await chan.send(42);                          // waits while the channel is full
+ * while (auto item = co_await chan.recv()) { ... } // until it is closed and empty
  * @endcode
+ *
+ * Coroutines are resumed on the reactor they waited on. The channel has to outlive them. What
+ * waits without a reactor is resumed on the thread that wakes it.
  * @{
  */
 
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
-#include <qbuem/core/reactor.hpp>
-#include <qbuem/core/task.hpp>
+#include <qbuem/pipeline/channel_wait.hpp>
 
+#include <algorithm>
 #include <atomic>
-#include <coroutine>
+#include <bit>
+#include <chrono>
 #include <cstddef>
-#include <mutex>
+#include <cstdint>
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
-#include <vector>
+#include <type_traits>
+#include <utility>
+
+#if defined(__SANITIZE_THREAD__)
+#  define QBUEM_RING_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define QBUEM_RING_TSAN 1
+#  endif
+#endif
 
 namespace qbuem {
 
-/**
- * @brief MPMC async channel.
- *
- * @tparam T Type of value to transmit (must be movable).
- */
+namespace detail {
+
+/// The ring buffer, without waiting. The highest bit of the tail says that it is closed.
 template <typename T>
-class AsyncChannel { // NOLINT(clang-analyzer-optin.performance.Padding)
+class MpmcRing {
+  static_assert(std::is_nothrow_move_constructible_v<T>, "an exception would leave a hole in the queue");
+
+  struct Nothing {
+    void operator()() const noexcept {}
+  };
+
 public:
-  /**
-   * @brief Creates the channel with the specified capacity.
-   *
-   * @param capacity Ring buffer capacity. Power of two recommended (rounded up internally).
-   */
-  explicit AsyncChannel(size_t capacity)
-      : capacity_(next_pow2(std::max(capacity, size_t{2}))) {
-    slots_ = new Slot[capacity_];
-    for (size_t i = 0; i < capacity_; ++i)
-      slots_[i].sequence.store(i, std::memory_order_relaxed);
+  explicit MpmcRing(size_t capacity)
+      : mask_(std::bit_ceil(std::max(capacity, size_t{2})) - 1), slots_(std::make_unique<Slot[]>(mask_ + 1)) {
+    for (size_t i = 0; i <= mask_; ++i) slots_[i].sequence.store(i, std::memory_order_relaxed);
   }
+  ~MpmcRing() {
+    while (pop()) {}
+  }
+  MpmcRing(const MpmcRing &) = delete;
+  MpmcRing &operator=(const MpmcRing &) = delete;
 
-  ~AsyncChannel() { delete[] slots_; }
+  // All four call `claimed()` when they have moved their end and before they touch the slots. To look
+  // at something of another CPU only after that would mean to wait until the slot has come from there.
 
-  AsyncChannel(const AsyncChannel &) = delete;
-  AsyncChannel &operator=(const AsyncChannel &) = delete;
-
-  // -------------------------------------------------------------------------
-  // try_send / try_recv (lock-free, wait-free)
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Attempts to push an item into the channel (non-blocking).
-   *
-   * @returns `true` on success, `false` if the ring is full or the channel is closed.
-   */
-  bool try_send(T value) {
-    if (closed_.load(std::memory_order_relaxed)) [[unlikely]]
-      return false;
-
-    size_t pos = tail_.load(std::memory_order_relaxed);
+  /// `value` is left alone if this fails.
+  template <typename Claimed = Nothing>
+  bool push(T &value, Claimed claimed = {}) {
+    uint64_t pos = tail_.load(std::memory_order_relaxed);
     for (;;) {
-      Slot &slot = slots_[pos & (capacity_ - 1)];
-      size_t seq = slot.sequence.load(std::memory_order_acquire);
-      intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
-
-      if (diff == 0) [[likely]] {
-        // Slot is free: try to claim it
-        if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed,
-                                        std::memory_order_relaxed)) [[likely]] {
-          slot.storage = std::move(value);
-          slot.sequence.store(pos + 1, std::memory_order_release);
-          // Inline fast-path: skip function call when no waiters (common case).
-          if (recv_waiter_count_.load(std::memory_order_relaxed) != 0) [[unlikely]]
-            wake_one_receiver_slow();
-          return true;
-        }
-      } else if (diff < 0) [[unlikely]] {
-        return false; // ring full
-      } else {
-        pos = tail_.load(std::memory_order_relaxed);
-      }
-    }
-  }
-
-  /**
-   * @brief Attempts to pop an item from the channel (non-blocking).
-   *
-   * @returns `std::optional<T>` if an item is available, `std::nullopt` if empty.
-   *          `std::nullopt` on a closed empty channel (EOS).
-   */
-  std::optional<T> try_recv() {
-    size_t pos = head_.load(std::memory_order_relaxed);
-    for (;;) {
-      Slot &slot = slots_[pos & (capacity_ - 1)];
-      size_t seq = slot.sequence.load(std::memory_order_acquire);
-      intptr_t diff =
-          static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
-
-      if (diff == 0) [[likely]] {
-        // Slot has data: try to claim it
-        if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed,
-                                         std::memory_order_relaxed)) [[likely]] {
-          T value = std::move(slot.storage);
-          slot.sequence.store(pos + capacity_, std::memory_order_release);
-          // Inline fast-path: skip function call when no waiters (common case).
-          if (send_waiter_count_.load(std::memory_order_relaxed) != 0) [[unlikely]]
-            wake_one_sender_slow();
-          return value;
-        }
-      } else if (diff < 0) [[unlikely]] {
-        return std::nullopt; // ring empty
-      } else {
-        pos = head_.load(std::memory_order_relaxed);
-      }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Async send / recv (backpressure via co_await)
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Sends an item. co_awaits if the channel is full.
-   *
-   * Returns an error immediately if the channel is closed.
-   *
-   * @returns `Result<void>{}` or `errc::broken_pipe` (channel closed).
-   */
-  Task<Result<void>> send(T value) {
-    for (;;) {
-      if (closed_.load(std::memory_order_relaxed))
-        co_return std::unexpected(std::make_error_code(std::errc::broken_pipe));
-
-      if (try_send_inner(value)) {
-        wake_one_receiver();
-        co_return Result<void>{};
-      }
-
-      // Channel full — wait until a consumer frees space
-      co_await SendAwaiter{.chan = this, .waiter = {}};
-    }
-  }
-
-  /**
-   * @brief Receives an item. co_awaits if the channel is empty.
-   *
-   * Returns `std::nullopt` (EOS) when the channel is closed and empty.
-   *
-   * @returns An item or `std::nullopt` (EOS).
-   */
-  Task<std::optional<T>> recv() {
-    for (;;) {
-      auto item = try_recv();
-      if (item)
-        co_return item;
-
-      if (closed_.load(std::memory_order_acquire))
-        co_return std::nullopt; // EOS
-
-      // Channel empty — wait for an item to arrive
-      co_await RecvAwaiter{.chan = this, .waiter = {}};
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Batch operations
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Pops up to `max_n` items in a batch (non-blocking).
-   *
-   * @param out   Buffer to fill with results.
-   * @param max_n Maximum number of items to pop (0 means out.size()).
-   * @returns Actual number of items popped.
-   */
-  size_t try_recv_batch(std::span<T> out, size_t max_n = 0) {
-    if (max_n == 0 || max_n > out.size())
-      max_n = out.size();
-    size_t n = 0;
-    while (n < max_n) {
-      auto item = try_recv();
-      if (!item)
-        break;
-      out[n++] = std::move(*item);
-    }
-    return n;
-  }
-
-  /**
-   * @brief Sends multiple items in a batch (non-blocking).
-   *
-   * @param items Items to send.
-   * @returns Actual number of items sent.
-   */
-  size_t send_batch(std::span<T> items) {
-    size_t n = 0;
-    for (auto &item : items) {
-      if (!try_send(std::move(item)))
-        break;
-      ++n;
-    }
-    return n;
-  }
-
-  // -------------------------------------------------------------------------
-  // Lifecycle
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Closes the channel (EOS propagation).
-   *
-   * After `close()`, `send()` returns an error.
-   * `recv()` returns `std::nullopt` once remaining items are exhausted.
-   */
-  void close() {
-    closed_.store(true, std::memory_order_release);
-    wake_all_receivers();
-    wake_all_senders();
-  }
-
-  /**
-   * @brief Returns whether the channel is closed.
-   */
-  [[nodiscard]] bool is_closed() const noexcept {
-    return closed_.load(std::memory_order_relaxed);
-  }
-
-  /**
-   * @brief Returns the current channel capacity.
-   */
-  [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
-
-  /**
-   * @brief Returns an approximate count of items currently in the channel.
-   *
-   * @note In a multi-threaded environment this value may change immediately after it is returned.
-   */
-  [[nodiscard]] size_t size_approx() const noexcept {
-    size_t head = head_.load(std::memory_order_relaxed);
-    size_t tail = tail_.load(std::memory_order_relaxed);
-    return tail >= head ? tail - head : 0;
-  }
-
-private:
-  // -------------------------------------------------------------------------
-  // Ring buffer slot
-  // -------------------------------------------------------------------------
-  struct alignas(64) Slot {
-    std::atomic<size_t> sequence{0};
-    T storage;
-  };
-
-  // -------------------------------------------------------------------------
-  // Awaiter Waiter (send/recv)
-  // -------------------------------------------------------------------------
-  struct Waiter {
-    std::coroutine_handle<> handle;
-    Reactor                *reactor;
-    Waiter                 *next = nullptr;
-  };
-
-  // -------------------------------------------------------------------------
-  // Send awaiter (waits for space)
-  // -------------------------------------------------------------------------
-  struct SendAwaiter {
-    AsyncChannel<T> *chan;
-    Waiter           waiter;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-      return !chan->is_full() || chan->is_closed();
-    }
-
-    bool await_suspend(std::coroutine_handle<> h) {
-      waiter.handle  = h;
-      waiter.reactor = Reactor::current();
-      chan->add_send_waiter(&waiter);
-      // Re-check: space may have appeared after adding waiter
-      if (!chan->is_full() || chan->is_closed()) {
-        // If remove returns false, someone already removed us and will resume us
-        if (chan->remove_send_waiter(&waiter))
-          return false; // we removed ourselves — continue inline
-        // else: already removed by wake_one_sender — stay suspended, it will resume us
-      }
-      return true;
-    }
-
-    void await_resume() noexcept {}
-  };
-
-  // -------------------------------------------------------------------------
-  // Recv awaiter (waits for item)
-  // -------------------------------------------------------------------------
-  struct RecvAwaiter {
-    AsyncChannel<T> *chan;
-    Waiter           waiter;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-      return !chan->is_empty() || chan->is_closed();
-    }
-
-    bool await_suspend(std::coroutine_handle<> h) {
-      waiter.handle  = h;
-      waiter.reactor = Reactor::current();
-      chan->add_recv_waiter(&waiter);
-      if (!chan->is_empty() || chan->is_closed()) {
-        // If remove returns false, someone already removed us and will resume us
-        if (chan->remove_recv_waiter(&waiter))
-          return false; // we removed ourselves — continue inline
-        // else: already removed by wake_one_receiver — stay suspended, it will resume us
-      }
-      return true;
-    }
-
-    void await_resume() noexcept {}
-  };
-
-  // -------------------------------------------------------------------------
-  // Internal helpers
-  // -------------------------------------------------------------------------
-
-  bool try_send_inner(T &value) {
-    size_t pos = tail_.load(std::memory_order_relaxed);
-    for (;;) {
-      Slot &slot = slots_[pos & (capacity_ - 1)];
-      size_t seq = slot.sequence.load(std::memory_order_acquire);
-      intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
-
-      if (diff == 0) {
-        if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed,
-                                        std::memory_order_relaxed)) {
-          slot.storage = std::move(value);
+      if ((pos & kClosed) != 0) [[unlikely]] return false;
+      Slot &slot = slots_[pos & mask_];
+      const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - pos);
+      if (ahead == 0) {
+        if (claim(tail_, pos, 1)) {
+          claimed();
+          ::new (static_cast<void *>(slot.storage)) T(std::move(value));
           slot.sequence.store(pos + 1, std::memory_order_release);
           return true;
         }
-      } else if (diff < 0) {
+      } else if (ahead < 0) {
         return false;
       } else {
         pos = tail_.load(std::memory_order_relaxed);
@@ -372,173 +95,271 @@ private:
     }
   }
 
-  [[nodiscard]] bool is_full() const noexcept {
-    size_t tail = tail_.load(std::memory_order_relaxed);
-    size_t head = head_.load(std::memory_order_relaxed);
-    return (tail - head) >= capacity_;
-  }
-
-  [[nodiscard]] bool is_empty() const noexcept {
-    size_t tail = tail_.load(std::memory_order_relaxed);
-    size_t head = head_.load(std::memory_order_relaxed);
-    return tail == head;
-  }
-
-  void add_send_waiter(Waiter *w) {
-    std::lock_guard lock(send_waiters_mutex_);
-    w->next         = send_waiters_;
-    send_waiters_   = w;
-    send_waiter_count_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  bool remove_send_waiter(Waiter *w) {
-    std::lock_guard lock(send_waiters_mutex_);
-    Waiter **p = &send_waiters_;
-    while (*p) {
-      if (*p == w) {
-        *p = w->next;
-        send_waiter_count_.fetch_sub(1, std::memory_order_relaxed);
-        return true;
-      }
-      p = &(*p)->next;
-    }
-    return false;
-  }
-
-  void add_recv_waiter(Waiter *w) {
-    std::lock_guard lock(recv_waiters_mutex_);
-    w->next         = recv_waiters_;
-    recv_waiters_   = w;
-    recv_waiter_count_.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  bool remove_recv_waiter(Waiter *w) {
-    std::lock_guard lock(recv_waiters_mutex_);
-    Waiter **p = &recv_waiters_;
-    while (*p) {
-      if (*p == w) {
-        *p = w->next;
-        recv_waiter_count_.fetch_sub(1, std::memory_order_relaxed);
-        return true;
-      }
-      p = &(*p)->next;
-    }
-    return false;
-  }
-
-  // Slow paths (mutex lock) — called only when there are waiters.
-  // Marked noinline so the fast path (try_send/try_recv) stays compact.
-  [[gnu::noinline]] void wake_one_receiver_slow() noexcept {
-    Waiter *w = nullptr;
-    {
-      std::lock_guard lock(recv_waiters_mutex_);
-      if (recv_waiters_) {
-        w             = recv_waiters_;
-        recv_waiters_ = w->next;
-        recv_waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+  template <typename Claimed = Nothing>
+  std::optional<T> pop(Claimed claimed = {}) {
+    uint64_t pos = head_.load(std::memory_order_relaxed);
+    for (;;) {
+      Slot &slot = slots_[pos & mask_];
+      const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - (pos + 1));
+      if (ahead == 0) {
+        if (claim(head_, pos, 1)) {
+          claimed();
+          T *item = std::launder(reinterpret_cast<T *>(slot.storage));
+          std::optional<T> out(std::move(*item));
+          item->~T();
+          slot.sequence.store(pos + mask_ + 1, std::memory_order_release);
+          return out;
+        }
+      } else if (ahead < 0) {
+        return std::nullopt;
+      } else {
+        pos = head_.load(std::memory_order_relaxed);
       }
     }
-    if (w) resume_waiter(w);
   }
 
-  [[gnu::noinline]] void wake_one_sender_slow() noexcept {
-    Waiter *w = nullptr;
-    {
-      std::lock_guard lock(send_waiters_mutex_);
-      if (send_waiters_) {
-        w             = send_waiters_;
-        send_waiters_ = w->next;
-        send_waiter_count_.fetch_sub(1, std::memory_order_relaxed);
+  /// Up to `items.size()`, claimed together. @returns How many of the first have been moved.
+  template <typename Claimed = Nothing>
+  size_t push(std::span<T> items, Claimed claimed = {}) {
+    uint64_t pos = tail_.load(std::memory_order_relaxed);
+    for (;;) {
+      if ((pos & kClosed) != 0) [[unlikely]] return 0;
+      const size_t n = ready(pos, 0, items.size());
+      if (n == 0) {
+        const uint64_t now = tail_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (claim(tail_, pos, n)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          ::new (static_cast<void *>(slot.storage)) T(std::move(items[i]));
+          slot.sequence.store(pos + i + 1, std::memory_order_release);
+        }
+        return n;
       }
     }
-    if (w) resume_waiter(w);
   }
-
-  // Called from async send()/recv() coroutine paths (not hot path).
-  void wake_one_receiver() {
-    if (recv_waiter_count_.load(std::memory_order_relaxed) == 0) return;
-    wake_one_receiver_slow();
-  }
-
-  void wake_one_sender() {
-    if (send_waiter_count_.load(std::memory_order_relaxed) == 0) return;
-    wake_one_sender_slow();
-  }
-
-  void wake_all_receivers() {
-    if (recv_waiter_count_.load(std::memory_order_relaxed) == 0) return;
-    Waiter *list = nullptr;
-    {
-      std::lock_guard lock(recv_waiters_mutex_);
-      list           = recv_waiters_;
-      recv_waiters_  = nullptr;
-      recv_waiter_count_.store(0, std::memory_order_relaxed);
-    }
-    while (list) {
-      Waiter *next = list->next;
-      resume_waiter(list);
-      list = next;
+  template <typename Claimed = Nothing>
+  size_t pop(std::span<T> out, Claimed claimed = {}) {
+    static_assert(std::is_nothrow_move_assignable_v<T>, "an exception would leave items that nobody gets");
+    uint64_t pos = head_.load(std::memory_order_relaxed);
+    for (;;) {
+      const size_t n = ready(pos, 1, out.size());
+      if (n == 0) {
+        const uint64_t now = head_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (claim(head_, pos, n)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          T *item = std::launder(reinterpret_cast<T *>(slot.storage));
+          out[i] = std::move(*item);
+          item->~T();
+          slot.sequence.store(pos + i + mask_ + 1, std::memory_order_release);
+        }
+        return n;
+      }
     }
   }
 
-  void wake_all_senders() {
-    if (send_waiter_count_.load(std::memory_order_relaxed) == 0) return;
-    Waiter *list = nullptr;
-    {
-      std::lock_guard lock(send_waiters_mutex_);
-      list          = send_waiters_;
-      send_waiters_ = nullptr;
-      send_waiter_count_.store(0, std::memory_order_relaxed);
+  /// Up to `most`, claimed together. `take(T &&)` gets one after the other, and must not throw.
+  template <typename Take, typename Claimed>
+  size_t pop_each(size_t most, Take &take, Claimed claimed) {
+    uint64_t pos = head_.load(std::memory_order_relaxed);
+    for (;;) {
+      const size_t n = ready(pos, 1, most);
+      if (n == 0) {
+        const uint64_t now = head_.load(std::memory_order_relaxed);
+        if (now == pos) return 0;
+        pos = now;
+      } else if (claim(head_, pos, n)) {
+        claimed();
+        for (size_t i = 0; i < n; ++i) {
+          Slot &slot = slots_[(pos + i) & mask_];
+          T *item = std::launder(reinterpret_cast<T *>(slot.storage));
+          take(std::move(*item));
+          item->~T();
+          slot.sequence.store(pos + i + mask_ + 1, std::memory_order_release);
+        }
+        return n;
+      }
     }
-    while (list) {
-      Waiter *next = list->next;
-      resume_waiter(list);
-      list = next;
-    }
   }
 
-  static void resume_waiter(Waiter *w) {
-    // Must resume on the owning Reactor thread — cross-reactor safe
-    if (w->reactor)
-      w->reactor->post([h = w->handle]() mutable { h.resume(); });
-    else
-      w->handle.resume();
+  /// No push succeeds afterwards. False if it was closed already.
+  bool close() noexcept { return (tail_.fetch_or(kClosed, std::memory_order_seq_cst) & kClosed) == 0; }
+
+  [[nodiscard]] bool is_closed() const noexcept { return (tail_.load(std::memory_order_seq_cst) & kClosed) != 0; }
+  /// Closed, and everything has been received.
+  [[nodiscard]] bool is_drained() const noexcept {
+    const uint64_t head = head_.load(std::memory_order_seq_cst);
+    return tail_.load(std::memory_order_seq_cst) == (head | kClosed);
+  }
+  /// Is something claimed that has not been received? Not necessarily written yet.
+  [[nodiscard]] bool has_items() const noexcept {
+    const uint64_t head = head_.load(std::memory_order_seq_cst);
+    return (tail_.load(std::memory_order_seq_cst) & ~kClosed) != head;
+  }
+  [[nodiscard]] bool has_room() const noexcept {
+    const uint64_t tail = tail_.load(std::memory_order_seq_cst) & ~kClosed;
+    return static_cast<int64_t>(tail - head_.load(std::memory_order_seq_cst)) <= static_cast<int64_t>(mask_);
+  }
+  /// Look only at one's own end and at the slot: not at what the other side writes all the time.
+  [[nodiscard]] bool next_is_there() const noexcept {
+    const uint64_t pos = head_.load(std::memory_order_relaxed);
+    return slots_[pos & mask_].sequence.load(std::memory_order_acquire) == pos + 1;
+  }
+  [[nodiscard]] bool next_is_free() const noexcept {
+    const uint64_t pos = tail_.load(std::memory_order_relaxed);
+    return slots_[pos & mask_].sequence.load(std::memory_order_acquire) == pos;
+  }
+  [[nodiscard]] size_t size() const noexcept {
+    const uint64_t head = head_.load(std::memory_order_relaxed);
+    const uint64_t tail = tail_.load(std::memory_order_relaxed) & ~kClosed;
+    return tail > head ? static_cast<size_t>(tail - head) : 0;
+  }
+  [[nodiscard]] size_t capacity() const noexcept { return mask_ + 1; }
+
+private:
+  static constexpr uint64_t kClosed = uint64_t{1} << 63;
+
+  /**
+   * Moves an end. Whoever looks for sleepers afterwards must not do so before this can be seen, or both sides miss each
+   * other. x86 has that with every CAS. On ARM a fence after a plain one costs half as much as one with an order:
+   * 7 instead of 13 ns for sending and receiving on one thread (Apple M), and about the same on a Neoverse N2.
+   */
+  static bool claim(std::atomic<uint64_t> &end, uint64_t &pos, uint64_t n) noexcept {
+#if defined(__aarch64__) && !defined(QBUEM_RING_TSAN) // TSan knows nothing of fences, so it checks the other way
+    if (!end.compare_exchange_weak(pos, pos + n, std::memory_order_relaxed)) return false;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return true;
+#else
+    return end.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed);
+#endif
   }
 
-  static size_t next_pow2(size_t n) {
-    if (n == 0) return 1;
-    size_t p = 1;
-    while (p < n) p <<= 1;
-    return p;
+  /// How many slots from `pos` on can be written (0) or read (1). They stay so until `pos` is claimed.
+  [[nodiscard]] size_t ready(uint64_t pos, uint64_t what, size_t most) const noexcept {
+    most = std::min<size_t>(most, mask_ + 1);
+    size_t n = 0;
+    while (n < most && slots_[(pos + n) & mask_].sequence.load(std::memory_order_acquire) == pos + n + what) ++n;
+    return n;
   }
 
-  // -------------------------------------------------------------------------
-  // Data members
-  // -------------------------------------------------------------------------
-  const size_t capacity_;
-  Slot        *slots_;
+  struct Slot {
+    std::atomic<uint64_t> sequence{0};
+    alignas(T) std::byte storage[sizeof(T)]; // NOLINT(modernize-avoid-c-arrays)
+  };
 
-  // Producer cache line: tail_ + closed_ + recv_waiter_count_
-  // try_send reads all three — single cache-line touch on the hot path.
-  alignas(64) std::atomic<size_t>   tail_{0};         // producers write
-  std::atomic<bool>                 closed_{false};   // co-located with tail_ (no alignas)
-  char                              _pad_p_[3]; // NOLINT(modernize-avoid-c-arrays)  // align recv_waiter_count_ to 4B
-  std::atomic<uint32_t>             recv_waiter_count_{0}; // producers read in wake_one_receiver
+  const uint64_t mask_;
+  const std::unique_ptr<Slot[]> slots_; // NOLINT(modernize-avoid-c-arrays)
+  alignas(kCacheLineSize) std::atomic<uint64_t> tail_{0};
+  alignas(kCacheLineSize) std::atomic<uint64_t> head_{0};
+};
 
-  // Consumer cache line: head_ + send_waiter_count_
-  // try_recv reads both — single cache-line touch on the hot path.
-  alignas(64) std::atomic<size_t>   head_{0};         // consumers write
-  std::atomic<uint32_t>             send_waiter_count_{0}; // consumers read in wake_one_sender
-  char                              _pad_c_[64 - sizeof(size_t) - sizeof(uint32_t)]; // NOLINT(modernize-avoid-c-arrays)
+} // namespace detail
 
-  // Waiter lists (cold path only — protected by their respective mutexes)
-  std::mutex              send_waiters_mutex_;
-  Waiter                 *send_waiters_ = nullptr;
+/**
+ * @tparam T Movable without exceptions. Need not be default constructible.
+ */
+template <typename T>
+class AsyncChannel {
+public:
+  using value_type = T;
 
-  std::mutex              recv_waiters_mutex_;
-  Waiter                 *recv_waiters_ = nullptr;
+  /// @param capacity Rounded up to a power of two, at least 2.
+  explicit AsyncChannel(size_t capacity) : ring_(capacity) {}
+
+  /// False if the channel is full or closed.
+  bool try_send(T value) { return push(value); }
+
+  std::optional<T> try_recv() {
+    bool wake = false;
+    std::optional<T> item = ring_.pop([&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake_first();
+    return item;
+  }
+
+  /// `co_await` gives `Result<void>`: an error if the channel is closed.
+  [[nodiscard]] detail::SendAwaiter<AsyncChannel> send(T value) { return {*this, std::move(value)}; }
+
+  /// `co_await` gives `std::optional<T>`: nothing if the channel is closed and empty.
+  [[nodiscard]] detail::ReceiveAwaiter<AsyncChannel> recv() noexcept {
+    return detail::ReceiveAwaiter<AsyncChannel>(*this);
+  }
+
+  /// The same, but gives up at `until`, to the millisecond. Needs a reactor.
+  [[nodiscard]] detail::TimedReceiveAwaiter<AsyncChannel> recv_until(std::chrono::steady_clock::time_point until) noexcept {
+    return {*this, until};
+  }
+
+  /// Receive what is there, up to `out.size()` items, or `max_n` if that is less and not 0.
+  size_t try_recv_batch(std::span<T> out, size_t max_n = 0) {
+    if (max_n == 0 || max_n > out.size()) max_n = out.size();
+    bool wake = false;
+    const size_t n = ring_.pop(out.first(max_n), [&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake(n);
+    return n;
+  }
+
+  /// The same for items that cannot be made without a value: `take(T &&)` gets one after the other. It must not throw.
+  template <typename Take>
+  size_t try_recv_each(size_t most, Take take) {
+    bool wake = false;
+    const size_t n = ring_.pop_each(most, take, [&] { wake = senders_.somebody_waits(); });
+    if (wake) [[unlikely]] senders_.wake(n);
+    return n;
+  }
+
+  /// Send as many as there is room for. The others stay where they are.
+  /// @returns How many of the first have been sent.
+  size_t send_batch(std::span<T> items) {
+    bool wake = false;
+    const size_t n = ring_.push(items, [&] { wake = receivers_.somebody_waits(); });
+    if (wake) [[unlikely]] receivers_.wake(n);
+    return n;
+  }
+
+  /// Sending fails from now on. What has been sent can still be received.
+  void close() {
+    if (!ring_.close()) return;
+    receivers_.wake_all();
+    senders_.wake_all();
+  }
+
+  [[nodiscard]] bool is_closed() const noexcept { return ring_.is_closed(); }
+  [[nodiscard]] size_t capacity() const noexcept { return ring_.capacity(); }
+  /// Of interest for statistics only: other threads may be changing it.
+  [[nodiscard]] size_t size_approx() const noexcept { return ring_.size(); }
+
+private:
+  friend class detail::ReceiveAwaiter<AsyncChannel>;
+  friend class detail::TimedReceiveAwaiter<AsyncChannel>;
+  friend class detail::SendAwaiter<AsyncChannel>;
+
+  bool push(T &value) {
+    bool wake = false;
+    if (!ring_.push(value, [&] { wake = receivers_.somebody_waits(); })) return false;
+    if (wake) [[unlikely]] receivers_.wake_first();
+    return true;
+  }
+  [[nodiscard]] bool is_drained() const noexcept { return ring_.is_drained(); }
+  [[nodiscard]] bool may_receive() const noexcept { return ring_.has_items() || ring_.is_closed(); }
+  [[nodiscard]] bool may_send() const noexcept { return ring_.has_room() || ring_.is_closed(); }
+  [[nodiscard]] bool next_is_there() const noexcept { return ring_.next_is_there(); }
+  [[nodiscard]] bool next_is_free() const noexcept { return ring_.next_is_free(); }
+  detail::WaitList &receivers() noexcept { return receivers_; }
+  detail::WaitList &senders() noexcept { return senders_; }
+
+  detail::MpmcRing<T> ring_;
+  alignas(kCacheLineSize) detail::WaitList receivers_;
+  detail::WaitList senders_;
 };
 
 } // namespace qbuem
+
+#undef QBUEM_RING_TSAN
 
 /** @} */

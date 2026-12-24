@@ -86,18 +86,33 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 // ── SIMD / BMI2 detection ─────────────────────────────────────────────────────
-#if defined(__AVX512F__) && defined(__AVX512VL__)
+// Several cells are loaded with one instruction. On the CPUs below that is as good as relaxed atomic
+// loads, since no 8 byte part of an aligned load is ever torn, but C++ has no word for it and the
+// thread sanitizer reports it: there the cells are loaded one by one.
+#if defined(__SANITIZE_THREAD__)
+#  define QBUEM_GRID_ONE_BY_ONE 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define QBUEM_GRID_ONE_BY_ONE 1
+#  endif
+#endif
+
+#if defined(QBUEM_GRID_ONE_BY_ONE)
+#elif defined(__AVX512F__) && defined(__AVX512VL__)
 #  include <immintrin.h>
 #  define QBUEM_GRID_SIMD_AVX512 1
 #elif defined(__AVX2__)
@@ -106,12 +121,15 @@
 #elif defined(__ARM_NEON)
 #  include <arm_neon.h>
 #  define QBUEM_GRID_SIMD_NEON   1
+#elif defined(__SSE2__)
+#  include <emmintrin.h>
+#  define QBUEM_GRID_SIMD_SSE2   1
 #endif
 
 #if defined(__BMI2__)
 #  ifndef QBUEM_GRID_SIMD_AVX512
 #  ifndef QBUEM_GRID_SIMD_AVX2
-#    include <immintrin.h>   // BMI2 only — immintrin not yet included above
+#    include <immintrin.h>
 #  endif
 #  endif
 #  define QBUEM_HAS_BMI2 1
@@ -211,22 +229,38 @@ inline void morton2d_decode(uint32_t m, uint32_t& x, uint32_t& y) noexcept {
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #elif defined(QBUEM_GRID_SIMD_AVX2)
     const __m256i vmask = _mm256_set1_epi64x(static_cast<long long>(mask));
+    const auto load = [row](uint32_t k) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k)); };
     uint32_t i = 0u;
-    for (; i + 4u <= len; i += 4u) {
-        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + i));
-        __m256i r = _mm256_and_si256(v, vmask);
-        if (!_mm256_testz_si256(r, r)) return true;
+    for (; i + 16u <= len; i += 16u) {
+        const __m256i v = _mm256_or_si256(_mm256_or_si256(load(i), load(i + 4u)), _mm256_or_si256(load(i + 8u), load(i + 12u)));
+        if (!_mm256_testz_si256(v, vmask)) return true;
     }
+    for (; i + 4u <= len; i += 4u)
+        if (!_mm256_testz_si256(load(i), vmask)) return true;
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #elif defined(QBUEM_GRID_SIMD_NEON)
     const uint64x2_t vmask = vdupq_n_u64(mask);
+    const auto load = [row](uint32_t k) { return vld1q_u64(reinterpret_cast<const uint64_t*>(row + k)); };
+    const auto hits = [&vmask](uint64x2_t v) { return vmaxvq_u32(vreinterpretq_u32_u64(vandq_u64(v, vmask))) != 0u; };
     uint32_t i = 0u;
-    for (; i + 2u <= len; i += 2u) {
-        uint64x2_t v = vld1q_u64(reinterpret_cast<const uint64_t*>(row + i));
-        uint64x2_t r = vandq_u64(v, vmask);
-        if (vmaxvq_u32(vreinterpretq_u32_u64(r))) return true;
-    }
+    for (; i + 8u <= len; i += 8u) // to look at the result takes longer than to load
+        if (hits(vorrq_u64(vorrq_u64(load(i), load(i + 2u)), vorrq_u64(load(i + 4u), load(i + 6u))))) return true;
+    for (; i + 2u <= len; i += 2u)
+        if (hits(load(i))) return true;
+    for (; i < len; ++i)
+        if (row[i].load(std::memory_order_relaxed) & mask) return true;
+#elif defined(QBUEM_GRID_SIMD_SSE2)
+    const __m128i vmask = _mm_set1_epi64x(static_cast<long long>(mask));
+    const auto load = [row](uint32_t k) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + k)); };
+    const auto hits = [&vmask](__m128i v) {
+        return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(v, vmask), _mm_setzero_si128())) != 0xFFFF;
+    };
+    uint32_t i = 0u;
+    for (; i + 8u <= len; i += 8u)
+        if (hits(_mm_or_si128(_mm_or_si128(load(i), load(i + 2u)), _mm_or_si128(load(i + 4u), load(i + 6u))))) return true;
+    for (; i + 2u <= len; i += 2u)
+        if (hits(load(i))) return true;
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) return true;
 #else
@@ -273,13 +307,17 @@ inline void morton2d_decode(uint32_t m, uint32_t& x, uint32_t& y) noexcept {
         if (row[i].load(std::memory_order_relaxed) & mask) ++count;
 #elif defined(QBUEM_GRID_SIMD_NEON)
     const uint64x2_t vmask = vdupq_n_u64(mask);
+    // vtstq gives all ones, which is -1, for each cell that has one of the bits.
+    const auto hits = [row, &vmask](uint32_t k) { return vtstq_u64(vld1q_u64(reinterpret_cast<const uint64_t*>(row + k)), vmask); };
+    uint64x2_t a = vdupq_n_u64(0u);
+    uint64x2_t b = vdupq_n_u64(0u);
     uint32_t i = 0u;
-    for (; i + 2u <= len; i += 2u) {
-        uint64x2_t v = vld1q_u64(reinterpret_cast<const uint64_t*>(row + i));
-        uint64x2_t r = vandq_u64(v, vmask);
-        count += static_cast<uint32_t>(vgetq_lane_u64(r, 0) != 0u)
-               + static_cast<uint32_t>(vgetq_lane_u64(r, 1) != 0u);
+    for (; i + 4u <= len; i += 4u) {
+        a = vsubq_u64(a, hits(i));
+        b = vsubq_u64(b, hits(i + 2u));
     }
+    for (; i + 2u <= len; i += 2u) a = vsubq_u64(a, hits(i));
+    count = static_cast<uint32_t>(vaddvq_u64(vaddq_u64(a, b)));
     for (; i < len; ++i)
         if (row[i].load(std::memory_order_relaxed) & mask) ++count;
 #else
@@ -287,6 +325,13 @@ inline void morton2d_decode(uint32_t m, uint32_t& x, uint32_t& y) noexcept {
         if (row[i].load(std::memory_order_relaxed) & mask) ++count;
 #endif
     return count;
+}
+
+/// The cells of row `dy` of a circle around `c`, clipped to [0, size).
+[[nodiscard]] inline std::pair<uint32_t, uint32_t> circle_row(uint32_t c, uint64_t r, uint64_t dy, uint32_t size) noexcept {
+    const auto half = static_cast<uint64_t>(std::sqrt(static_cast<double>(r * r - dy * dy)));
+    return {static_cast<uint32_t>(half > c ? 0 : c - half),
+            static_cast<uint32_t>(std::min<uint64_t>(uint64_t{c} + half, size - 1U))};
 }
 
 } // namespace detail
@@ -315,6 +360,8 @@ class GridBitset {
     static_assert(D >= 1u && D <= 64u, "Layer count D must be in [1, 64]");
 
     // Effective bit mask for the D active layers (prevents stray bit writes).
+    // A circle this large covers the grid from anywhere in it.
+    static constexpr uint64_t kFarthest = uint64_t{W} + H;
     static constexpr uint64_t kLayerMask =
         (D == 64u) ? ~uint64_t{0} : ((uint64_t{1} << D) - 1u);
 
@@ -518,25 +565,10 @@ public:
                                      uint32_t from, uint32_t to) const noexcept {
         assert(cx < W && cy < H && from <= to && to < D);
         const uint64_t mask = detail::layer_range_mask(from, to);
-        const int32_t  icx  = static_cast<int32_t>(cx);
-        const int32_t  icy  = static_cast<int32_t>(cy);
-        const int64_t  r2   = static_cast<int64_t>(r) * r;
-        const int32_t  y_lo = std::max(0, icy - static_cast<int32_t>(r));
-        const int32_t  y_hi = std::min(static_cast<int32_t>(H) - 1,
-                                       icy + static_cast<int32_t>(r));
-
-        for (int32_t ry = y_lo; ry <= y_hi; ++ry) {
-            const int64_t  dy   = static_cast<int64_t>(ry - icy);
-            const uint32_t half = static_cast<uint32_t>(
-                std::sqrt(static_cast<double>(r2 - dy * dy)));
-            const uint32_t x_lo = static_cast<uint32_t>(
-                std::max(0, icx - static_cast<int32_t>(half)));
-            const uint32_t x_hi = static_cast<uint32_t>(
-                std::min(static_cast<int32_t>(W) - 1,
-                         icx + static_cast<int32_t>(half)));
-            if (detail::scan_row_any(
-                    cells_ + static_cast<size_t>(ry) * W + x_lo,
-                    x_hi - x_lo + 1u, mask)) return true;
+        const uint64_t far  = std::min<uint64_t>(r, kFarthest);
+        for (uint32_t y = far > cy ? 0U : cy - static_cast<uint32_t>(far); y < H && y <= cy + far; ++y) {
+            const auto [x_lo, x_hi] = detail::circle_row(cx, far, y > cy ? y - cy : cy - y, W);
+            if (detail::scan_row_any(row_ptr(y) + x_lo, x_hi - x_lo + 1u, mask)) return true;
         }
         return false;
     }
@@ -553,26 +585,11 @@ public:
                                            uint32_t from, uint32_t to) const noexcept {
         assert(cx < W && cy < H && from <= to && to < D);
         const uint64_t mask = detail::layer_range_mask(from, to);
-        const int32_t  icx  = static_cast<int32_t>(cx);
-        const int32_t  icy  = static_cast<int32_t>(cy);
-        const int64_t  r2   = static_cast<int64_t>(r) * r;
-        const int32_t  y_lo = std::max(0, icy - static_cast<int32_t>(r));
-        const int32_t  y_hi = std::min(static_cast<int32_t>(H) - 1,
-                                       icy + static_cast<int32_t>(r));
-
+        const uint64_t far  = std::min<uint64_t>(r, kFarthest);
         uint32_t count = 0u;
-        for (int32_t ry = y_lo; ry <= y_hi; ++ry) {
-            const int64_t  dy   = static_cast<int64_t>(ry - icy);
-            const uint32_t half = static_cast<uint32_t>(
-                std::sqrt(static_cast<double>(r2 - dy * dy)));
-            const uint32_t x_lo = static_cast<uint32_t>(
-                std::max(0, icx - static_cast<int32_t>(half)));
-            const uint32_t x_hi = static_cast<uint32_t>(
-                std::min(static_cast<int32_t>(W) - 1,
-                         icx + static_cast<int32_t>(half)));
-            count += detail::scan_row_count(
-                cells_ + static_cast<size_t>(ry) * W + x_lo,
-                x_hi - x_lo + 1u, mask);
+        for (uint32_t y = far > cy ? 0U : cy - static_cast<uint32_t>(far); y < H && y <= cy + far; ++y) {
+            const auto [x_lo, x_hi] = detail::circle_row(cx, far, y > cy ? y - cy : cy - y, W);
+            count += detail::scan_row_count(row_ptr(y) + x_lo, x_hi - x_lo + 1u, mask);
         }
         return count;
     }
@@ -590,29 +607,12 @@ public:
                                 uint32_t from, uint32_t to,
                                 Fn&& fn) const noexcept(noexcept(fn(0u, 0u, 0ull))) {
         assert(cx < W && cy < H && from <= to && to < D);
-        const uint64_t range_mask = detail::layer_range_mask(from, to);
-        const int32_t  icx        = static_cast<int32_t>(cx);
-        const int32_t  icy        = static_cast<int32_t>(cy);
-        const int64_t  r2         = static_cast<int64_t>(r) * r;
-        const int32_t  y_lo       = std::max(0, icy - static_cast<int32_t>(r));
-        const int32_t  y_hi       = std::min(static_cast<int32_t>(H) - 1,
-                                             icy + static_cast<int32_t>(r));
-
-        for (int32_t ry = y_lo; ry <= y_hi; ++ry) {
-            const int64_t  dy   = static_cast<int64_t>(ry - icy);
-            const uint32_t half = static_cast<uint32_t>(
-                std::sqrt(static_cast<double>(r2 - dy * dy)));
-            const uint32_t x_lo = static_cast<uint32_t>(
-                std::max(0, icx - static_cast<int32_t>(half)));
-            const uint32_t x_hi = static_cast<uint32_t>(
-                std::min(static_cast<int32_t>(W) - 1,
-                         icx + static_cast<int32_t>(half)));
-            for (uint32_t rx = x_lo; rx <= x_hi; ++rx) {
-                const uint64_t snap =
-                    cells_[flat(rx, static_cast<uint32_t>(ry))].load(
-                        std::memory_order_relaxed) & range_mask;
-                if (snap) fn(rx, static_cast<uint32_t>(ry), snap);
-            }
+        const uint64_t mask = detail::layer_range_mask(from, to);
+        const uint64_t far  = std::min<uint64_t>(r, kFarthest);
+        for (uint32_t y = far > cy ? 0U : cy - static_cast<uint32_t>(far); y < H && y <= cy + far; ++y) {
+            const auto [x_lo, x_hi] = detail::circle_row(cx, far, y > cy ? y - cy : cy - y, W);
+            for (uint32_t x = x_lo; x <= x_hi; ++x)
+                if (const uint64_t snap = cells_[flat(x, y)].load(std::memory_order_relaxed) & mask) fn(x, y, snap);
         }
     }
 
@@ -864,12 +864,12 @@ public:
         // DDA: step sign and absolute deltas.
         const int32_t sx = (dx > 0) ? 1 : (dx < 0 ? -1 : 0);
         const int32_t sy = (dy > 0) ? 1 : (dy < 0 ? -1 : 0);
-        // Absolute component magnitudes (Chebyshev-step DDA).
-        const int32_t adx = (dx < 0 ? -dx : dx);
-        const int32_t ady = (dy < 0 ? -dy : dy);
+        // 64 bits: a direction may be as long as int32_t allows.
+        const int64_t adx = std::abs(static_cast<int64_t>(dx));
+        const int64_t ady = std::abs(static_cast<int64_t>(dy));
 
         int32_t cx = x0, cy = y0;
-        int32_t err = adx - ady; // Bresenham error accumulator
+        int64_t err = adx - ady; // Bresenham error accumulator
 
         for (uint32_t step = 0u; step < max_steps; ++step) {
             // Bounds check — stop if ray leaves the grid.
@@ -888,7 +888,7 @@ public:
                               snap, step};
 
             // Advance DDA.
-            const int32_t e2 = 2 * err;
+            const int64_t e2 = 2 * err;
             if (e2 > -ady) { err -= ady; cx += sx; }
             if (e2 <  adx) { err += adx; cy += sy; }
         }
@@ -1008,15 +1008,9 @@ public:
      */
     [[nodiscard]] bool any_in_box(uint32_t x1, uint32_t y1,
                                   uint32_t x2, uint32_t y2) const noexcept {
-        assert(x1 <= x2 && x2 < W && y1 <= y2 && y2 < H);
-        for (uint32_t ry = y1; ry <= y2; ++ry) {
-            for (uint32_t rx = x1; rx <= x2; ++rx) {
-                auto [word_idx, bit_idx] = locate(rx, ry);
-                if ((words_[word_idx].load(std::memory_order_relaxed) >> bit_idx) & 1u)
-                    return true;
-            }
-        }
-        return false;
+        return !words_in_box(x1, y1, x2, y2, [this](size_t i, uint64_t mask) {
+            return (words_[i].load(std::memory_order_relaxed) & mask) == 0;
+        });
     }
 
     /**
@@ -1057,10 +1051,10 @@ public:
      */
     void clear_box(uint32_t x1, uint32_t y1,
                    uint32_t x2, uint32_t y2) noexcept {
-        assert(x1 <= x2 && x2 < W && y1 <= y2 && y2 < H);
-        for (uint32_t ry = y1; ry <= y2; ++ry)
-            for (uint32_t rx = x1; rx <= x2; ++rx)
-                clear(rx, ry);
+        words_in_box(x1, y1, x2, y2, [this](size_t i, uint64_t mask) {
+            words_[i].fetch_and(~mask, std::memory_order_release);
+            return true;
+        });
     }
 
     // ── Aggregates ────────────────────────────────────────────────────────────
@@ -1083,11 +1077,11 @@ public:
      */
     [[nodiscard]] uint32_t count_in_box(uint32_t x1, uint32_t y1,
                                         uint32_t x2, uint32_t y2) const noexcept {
-        assert(x1 <= x2 && x2 < W && y1 <= y2 && y2 < H);
         uint32_t n = 0u;
-        for (uint32_t ry = y1; ry <= y2; ++ry)
-            for (uint32_t rx = x1; rx <= x2; ++rx)
-                if (test(rx, ry)) ++n;
+        words_in_box(x1, y1, x2, y2, [&](size_t i, uint64_t mask) {
+            n += static_cast<uint32_t>(std::popcount(words_[i].load(std::memory_order_relaxed) & mask));
+            return true;
+        });
         return n;
     }
 
@@ -1103,23 +1097,7 @@ public:
      */
     template <typename Fn>
     void for_each_set(Fn&& fn) const noexcept(noexcept(fn(0u, 0u))) {
-        for (uint32_t sby = 0u; sby < kSBH; ++sby) {
-            for (uint32_t sbx = 0u; sbx < kSBW; ++sbx) {
-                uint64_t word =
-                    words_[static_cast<size_t>(sby) * kSBW + sbx]
-                        .load(std::memory_order_relaxed);
-                if (!word) continue;
-                while (word) {
-                    const uint32_t bit  = static_cast<uint32_t>(std::countr_zero(word));
-                    uint32_t lx{}, ly{};
-                    detail::morton2d_decode(bit, lx, ly);
-                    const uint32_t gx = sbx * kSBSize + lx;
-                    const uint32_t gy = sby * kSBSize + ly;
-                    if (gx < W && gy < H) fn(gx, gy);
-                    word &= word - 1u; // clear lowest set bit
-                }
-            }
-        }
+        for_each_set_in_box(0u, 0u, W - 1u, H - 1u, fn);
     }
 
     /**
@@ -1131,10 +1109,14 @@ public:
     void for_each_set_in_box(uint32_t x1, uint32_t y1,
                               uint32_t x2, uint32_t y2,
                               Fn&& fn) const noexcept(noexcept(fn(0u, 0u))) {
-        assert(x1 <= x2 && x2 < W && y1 <= y2 && y2 < H);
-        for (uint32_t ry = y1; ry <= y2; ++ry)
-            for (uint32_t rx = x1; rx <= x2; ++rx)
-                if (test(rx, ry)) fn(rx, ry);
+        words_in_box(x1, y1, x2, y2, [&](size_t i, uint64_t mask) {
+            for (uint64_t word = words_[i].load(std::memory_order_relaxed) & mask; word != 0; word &= word - 1u) {
+                uint32_t lx{}, ly{};
+                detail::morton2d_decode(static_cast<uint32_t>(std::countr_zero(word)), lx, ly);
+                fn(static_cast<uint32_t>(i % kSBW) * kSBSize + lx, static_cast<uint32_t>(i / kSBW) * kSBSize + ly);
+            }
+            return true;
+        });
     }
 
     // ── Grid-level bitwise operations ─────────────────────────────────────────
@@ -1228,6 +1210,36 @@ public:
 
 private:
     struct Location { size_t word_idx; uint32_t bit_idx; };
+
+    /// The bits of a word with first <= x <= last (Axis 0), or the same for y (Axis 1).
+    template <uint32_t Axis>
+    [[nodiscard]] static constexpr uint64_t lines(uint32_t first, uint32_t last) noexcept {
+        constexpr std::array<uint64_t, 8> kLine = [] {
+            std::array<uint64_t, 8> t{};
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint32_t v = i >> Axis; // the coordinate is in bits 0, 2 and 4 of this
+                t[(v & 1u) | ((v >> 1u) & 2u) | ((v >> 2u) & 4u)] |= uint64_t{1} << i;
+            }
+            return t;
+        }();
+        uint64_t m = 0;
+        for (uint32_t k = first; k <= last; ++k) m |= kLine[k];
+        return m;
+    }
+
+    /// Call `f(word, bits in the box)` until it returns false. True if it never did.
+    template <typename F>
+    static bool words_in_box(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, F&& f) {
+        assert(x1 <= x2 && x2 < W && y1 <= y2 && y2 < H);
+        for (uint32_t by = y1 / kSBSize; by <= y2 / kSBSize; ++by) {
+            const uint64_t rows = lines<1>(by == y1 / kSBSize ? y1 % kSBSize : 0u, by == y2 / kSBSize ? y2 % kSBSize : 7u);
+            for (uint32_t bx = x1 / kSBSize; bx <= x2 / kSBSize; ++bx) {
+                const uint64_t cols = lines<0>(bx == x1 / kSBSize ? x1 % kSBSize : 0u, bx == x2 / kSBSize ? x2 % kSBSize : 7u);
+                if (!f(static_cast<size_t>(by) * kSBW + bx, rows & cols)) return false;
+            }
+        }
+        return true;
+    }
 
     /**
      * @brief Compute the Super-Block word index and bit position for (x, y).

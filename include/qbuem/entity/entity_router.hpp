@@ -27,9 +27,7 @@
  * (`qbuem::write(e)` / `qbuem::read<T>(json)`); this layer is for tagged,
  * polymorphic entity *streams*.
  *
- * **Opt-in:** the whole header is active only when qbuem-json is available
- * (`__has_include`), so it never forces a third-party include into a
- * zero-dependency core build.
+ * The header is empty if qbuem-json cannot be included.
  *
  * @code
  * struct Weapon  { std::string name; int damage; float range; };
@@ -50,8 +48,12 @@
 
 #include <qbuem_json/qbuem_json.hpp>
 
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <typeindex>
@@ -60,96 +62,93 @@
 namespace qbuem::entity {
 
 /**
- * @brief Opaque 64-bit entity identity. A convenience for entities that key on a
- *        numeric id; SaaS entities may prefer a `std::string id` field instead.
+ * @brief A number that identifies an entity. Entities may as well use a `std::string id` field.
  */
 enum class EntityId : std::uint64_t {};
 
 /**
- * @brief Type-tagged entity serializer + dispatcher (the extensibility layer).
+ * @brief Writes entities together with the name of their type and gives them to the handler of it.
  *
- * Register each entity type once with `on<T>(name, handler)`. `encode<T>()`
- * produces a self-describing envelope; `dispatch()` routes by tag to the handler.
- * Not thread-safe to mutate (register) concurrently with `dispatch`; register all
- * types at startup, then dispatch from worker threads (read-only) freely.
+ * Register all types first. After that any number of threads may encode and dispatch.
  */
 class EntityRouter {
 public:
   /**
-   * @brief Register an entity type + its handler. `T` must have
-   *        `QBUEM_JSON_FIELDS(T, ...)`. Re-registering a name replaces it.
+   * @brief Register @p T under a name, with the handler for what arrives under it.
+   *
+   * A name belongs to one type and a type is written under one name: the last registration of
+   * either counts. What arrives under an earlier name of the type still finds its handler.
+   * @tparam T A type with `QBUEM_JSON_FIELDS(T, ...)`.
+   * @throws std::length_error if the name is longer than 65535 bytes.
    */
   template <typename T>
-  void on(std::string type_name, std::function<void(const T&)> handler) {
+  void on(std::string type_name, std::function<void(const T &)> handler) {
+    if (type_name.size() > UINT16_MAX) throw std::length_error("EntityRouter: the name is too long");
+    // Otherwise encode() would write another type under this name.
+    std::erase_if(names_, [&](const auto &known) { return known.second == type_name; });
     names_.insert_or_assign(std::type_index(typeid(T)), type_name);
-    decoders_.insert_or_assign(
-        std::move(type_name),
-        [h = std::move(handler)](std::string_view payload) {
-          h(qbuem::cbor::decode<T>(payload));
-        });
+    handlers_.insert_or_assign(std::move(type_name), [h = std::move(handler)](std::string_view payload) {
+      T entity{};
+      try {
+        qbuem::cbor::decode_into(payload, entity);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &) {
+        return false;
+      }
+      h(entity);
+      return true;
+    });
   }
 
-  /**
-   * @brief Encode an entity into a self-describing envelope
-   *        (`[u16 name_len][name][CBOR payload]`). Returns empty if `T` was never
-   *        registered.
-   */
+  /** @brief @p e as `[u16 name_len][name][CBOR]`. Empty if its type is not registered. */
   template <typename T>
-  [[nodiscard]] std::string encode(const T& e) const {
-    const auto it = names_.find(std::type_index(typeid(T)));
-    if (it == names_.end()) return {};
-    const std::string& name = it->second;
+  [[nodiscard]] std::string encode(const T &e) const {
+    const std::string_view name = type_name<T>();
     std::string out;
-    const auto nlen = static_cast<std::uint16_t>(name.size());
-    out.push_back(static_cast<char>((nlen >> 8) & 0xFF));
-    out.push_back(static_cast<char>(nlen & 0xFF));
+    if (name.empty() && !names_.contains(std::type_index(typeid(T)))) return out;
+    out.reserve(64 + name.size());
+    out.push_back(static_cast<char>(name.size() >> 8));
+    out.push_back(static_cast<char>(name.size() & 0xFF));
     out.append(name);
-    qbuem::cbor::encode_to(out, e); // appends the CBOR payload in place
+    qbuem::cbor::encode_to(out, e);
     return out;
   }
 
   /**
-   * @brief Decode an envelope and route it to the registered handler.
-   * @returns true if a handler ran; false if the envelope is malformed, the type
-   *          is unknown, or the CBOR payload failed to decode.
+   * @brief Decode what `encode()` made and call the handler of its type.
    *
-   * Never throws: this is the trust boundary for untrusted bytes (socket / SHM /
-   * file), so it contains the parse exceptions qbuem-json may raise.
+   * The bytes may come from anywhere. What the handler throws gets through to the caller.
+   * @returns true if the handler was called, false if the bytes are damaged or the type is unknown.
    */
-  bool dispatch(std::string_view envelope) const noexcept {
+  bool dispatch(std::string_view envelope) const {
     if (envelope.size() < 2) return false;
-    const std::size_t nlen =
-        (static_cast<unsigned char>(envelope[0]) << 8) |
-         static_cast<unsigned char>(envelope[1]);
-    if (envelope.size() < 2 + nlen) return false;
-    const std::string_view name    = envelope.substr(2, nlen);
-    const std::string_view payload = envelope.substr(2 + nlen);
-    const auto it = decoders_.find(std::string(name));
-    if (it == decoders_.end()) return false;
-    try {
-      it->second(payload);
-    } catch (...) {
-      return false; // malformed CBOR / type mismatch — contained at the boundary
-    }
-    return true;
+    const std::size_t length = static_cast<std::size_t>(static_cast<unsigned char>(envelope[0])) << 8 |
+                               static_cast<unsigned char>(envelope[1]);
+    envelope.remove_prefix(2);
+    if (envelope.size() < length) return false;
+    const auto it = handlers_.find(envelope.substr(0, length));
+    return it != handlers_.end() && it->second(envelope.substr(length));
   }
 
-  /** @brief The registered name for `T`, or empty if unregistered. */
+  /** @brief The name under which @p T is written, empty if it has none. */
   template <typename T>
   [[nodiscard]] std::string_view type_name() const {
     const auto it = names_.find(std::type_index(typeid(T)));
-    return it == names_.end() ? std::string_view{}
-                              : std::string_view{it->second};
+    return it == names_.end() ? std::string_view{} : std::string_view{it->second};
   }
 
-  /** @brief Number of registered entity types. */
-  [[nodiscard]] std::size_t registered_count() const noexcept {
-    return decoders_.size();
-  }
+  /** @brief Number of names that have a handler. */
+  [[nodiscard]] std::size_t registered_count() const noexcept { return handlers_.size(); }
 
 private:
-  std::unordered_map<std::type_index, std::string>                     names_;
-  std::unordered_map<std::string, std::function<void(std::string_view)>> decoders_;
+  struct Hash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+
+  std::unordered_map<std::type_index, std::string> names_;
+  std::unordered_map<std::string, std::function<bool(std::string_view)>, Hash, std::equal_to<>> handlers_;
 };
 
 } // namespace qbuem::entity

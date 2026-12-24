@@ -2,133 +2,158 @@
 
 /**
  * @file qbuem/crypto/jwt.hpp
- * @brief Zero-dependency JWT HS256 sign + verify (HMAC-SHA-256).
- * @defgroup qbuem_jwt JWT (HS256)
+ * @brief Signs and checks JSON Web Tokens with HS256 (RFC 7515, RFC 7519).
  * @ingroup qbuem_crypto
  *
- * The library ships HMAC-SHA-256 + a SIMD JWT *parser* but previously had no
- * *signer/verifier*, so users hand-rolled signing-input reconstruction +
- * base64url + a constant-time compare — a misuse magnet (alg=none acceptance,
- * non-constant-time compares, signing-input mismatch). This provides a correct,
- * dependency-free HS256 implementation:
- *
- * - `encode_jwt_hs256(payload_json, key)` → `header.payload.signature`.
- * - `verify_jwt_hs256(token, key)` → verified payload JSON (or an error). The
- *   `alg` header is strictly checked == "HS256" (so `none` and asymmetric algs
- *   are rejected), and the signature is compared in constant time.
- *
- * The payload is opaque JSON: the caller builds/parses it (e.g. with qbuem-json
- * at the application layer) — keeping this header zero-dependency.
+ * This checks who wrote a token, not whether it is still valid: `exp`, `aud` and the
+ * rest are in the payload. `Hs256JwtVerifier` in qbuem/middleware/jwt_verifier.hpp
+ * checks those as well.
  *
  * @code
- * auto key = qbuem::crypto::random_bytes<32>().value();
- * auto tok = qbuem::crypto::encode_jwt_hs256(R"({"sub":"u1","exp":9999999999})", key);
- * auto pl  = qbuem::crypto::verify_jwt_hs256(tok, key);   // Result<std::string>
+ * std::string token = encode_jwt_hs256(R"({"sub":"u1","exp":1999999999})", key);
+ * Result<std::string> payload = verify_jwt_hs256(token, key);
  * @endcode
- * @{
+ *
+ * The key should have at least 32 random bytes (RFC 7518 §3.2): whoever has a token can
+ * try out short ones.
  */
-
-#include <qbuem/crypto/base64.hpp>
-#include <qbuem/crypto/hmac.hpp>
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 
+#include <qbuem/core/json_object.hpp>
+#include <qbuem/crypto/base64.hpp>
+#include <qbuem/crypto/hmac.hpp>
+
 namespace qbuem::crypto {
 
-namespace detail::jwt {
-inline std::span<const uint8_t> as_bytes(std::string_view s) noexcept {
-  return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+/** @brief The parts of a token, still in Base64url. They point into it. */
+struct JwtParts {
+  std::string_view header;
+  std::string_view payload;
+  std::string_view signature;
+  std::string_view signing_input; ///< `header.payload`, what the signature is for
+};
+
+/** @brief Splits a token at its dots. Nothing if there are not exactly two. */
+[[nodiscard]] inline std::optional<JwtParts> split_jwt(std::string_view token) noexcept {
+  const size_t a = token.find('.');
+  if (a == std::string_view::npos)
+    return std::nullopt;
+  const size_t b = token.find('.', a + 1);
+  if (b == std::string_view::npos || token.find('.', b + 1) != std::string_view::npos)
+    return std::nullopt;
+  return JwtParts{token.substr(0, a), token.substr(a + 1, b - a - 1), token.substr(b + 1),
+                  token.substr(0, b)};
 }
-} // namespace detail::jwt
+
+namespace detail {
+/// What the text decodes to as a string_view for @p use, or nullopt. Memory is taken only for long ones.
+template <typename Use>
+auto with_base64url(std::string_view text, Use use) -> decltype(use(std::string_view{})) {
+  std::array<uint8_t, 1024> small; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  if (text.size() <= base64_encoded_size_nopad(small.size())) {
+    const auto n = base64url_decode(text, small);
+    if (!n) return std::nullopt;
+    return use(std::string_view(reinterpret_cast<const char *>(small.data()), *n));
+  }
+  const auto large = base64url_decode(text);
+  if (!large) return std::nullopt;
+  return use(std::string_view(*large));
+}
+} // namespace detail
+
+/** @brief What the header of a token says. */
+struct JwtHeader {
+  std::string alg;
+  std::string kid; ///< Empty if there is none.
+};
 
 /**
- * @brief Sign a JWT with HS256 (HMAC-SHA-256).
- *
- * @param payload_json The JWT payload as a JSON object string (claims).
- * @param key          HMAC secret key.
- * @returns `base64url(header).base64url(payload).base64url(HMAC)`.
+ * @brief Reads the header of a token.
+ * @returns Nothing if it is not a JSON object with the name of an algorithm, has one of the
+ *          names twice, or has `crit`, which names things that one must understand (none here).
  */
-[[nodiscard]] inline std::string
-encode_jwt_hs256(std::string_view payload_json, std::span<const uint8_t> key) {
-  static constexpr std::string_view kHeader = R"({"alg":"HS256","typ":"JWT"})";
-  std::string signing_input = base64url_encode(detail::jwt::as_bytes(kHeader));
-  signing_input += '.';
-  signing_input += base64url_encode(detail::jwt::as_bytes(payload_json));
+[[nodiscard]] inline std::optional<JwtHeader> read_jwt_header(std::string_view encoded) {
+  return detail::with_base64url(encoded, [](std::string_view json) -> std::optional<JwtHeader> {
+    std::optional<std::string> alg;
+    std::optional<std::string> kid;
+    const bool ok = qbuem::detail::json_members(json, [&](std::string_view n, std::string_view raw) {
+      auto *want = n == "alg" ? &alg : n == "kid" ? &kid : nullptr;
+      if (want == nullptr)
+        return n != "crit";
+      if (want->has_value())
+        return false;
+      *want = qbuem::detail::json_string(raw);
+      return want->has_value();
+    });
+    if (!ok || !alg)
+      return std::nullopt;
+    return JwtHeader{std::move(*alg), kid ? std::move(*kid) : std::string{}};
+  });
+}
 
-  const Sha256Digest mac =
-      hmac_sha256(key, detail::jwt::as_bytes(signing_input));
-  std::string out = std::move(signing_input);
+/** @brief A signed token with @p payload_json, a JSON object. */
+[[nodiscard]] inline std::string encode_jwt_hs256(std::string_view payload_json,
+                                                  std::span<const uint8_t> key) {
+  // {"alg":"HS256","typ":"JWT"}
+  static constexpr std::string_view kHeader = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.";
+  std::string out;
+  out.reserve(kHeader.size() + base64_encoded_size_nopad(payload_json.size()) + 1 +
+              base64_encoded_size_nopad(Sha256Digest{}.size()));
+  out += kHeader;
+  detail::b64::append(out, detail::bytes(payload_json), detail::b64::kUrl, false);
+  const Sha256Digest mac = hmac_sha256(key, detail::bytes(out));
   out += '.';
-  out += base64url_encode(std::span<const uint8_t>(mac.data(), mac.size()));
+  detail::b64::append(out, mac, detail::b64::kUrl, false);
   return out;
 }
+[[nodiscard]] inline std::string encode_jwt_hs256(std::string_view payload_json,
+                                                  std::string_view key) {
+  return encode_jwt_hs256(payload_json, detail::bytes(key));
+}
 
-/** @overload Accepts a string_view key. */
-[[nodiscard]] inline std::string
-encode_jwt_hs256(std::string_view payload_json, std::string_view key) {
-  return encode_jwt_hs256(payload_json, detail::jwt::as_bytes(key));
+/** @brief Whether the token was signed with this key and HS256. Its payload may still be anything. */
+[[nodiscard]] inline bool is_signed_hs256(const JwtParts &parts, HmacSha256 mac) {
+  std::array<uint8_t, 32> signature; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  if (parts.signature.size() != base64_encoded_size_nopad(signature.size()) || !base64url_decode(parts.signature, signature))
+    return false;
+  const Sha256Digest right = mac.compute(parts.signing_input);
+  if (!detail::same_bytes(right.data(), signature.data(), right.size()))
+    return false;
+  // Whoever has the key also wrote the header, but a key can be used for more than one thing.
+  if (parts.header == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" || // {"alg":"HS256","typ":"JWT"}, as nearly all have it
+      parts.header == "eyJhbGciOiJIUzI1NiJ9")                    // {"alg":"HS256"}
+    return true;
+  const auto header = read_jwt_header(parts.header);
+  return header && header->alg == "HS256";
 }
 
 /**
- * @brief Verify an HS256 JWT and return its payload JSON.
- *
- * Strictly requires the header `alg` to be `"HS256"` (rejects `none` and any
- * asymmetric algorithm — the classic JWT downgrade attack). The signature is
- * verified in constant time. This checks the SIGNATURE only; expiry/audience
- * validation is the caller's responsibility on the returned payload.
- *
- * @param token Compact JWT (`header.payload.signature`).
- * @param key   HMAC secret key (must match the signing key).
- * @returns The decoded payload JSON on success; `errc::bad_message` if the
- *          structure, `alg`, or signature is invalid.
+ * @brief The payload of a token, if it was signed with this key and HS256.
+ * @param mac A context made from the key; keep it if there are many tokens.
+ * @returns `errc::bad_message` if anything is wrong with it.
  */
-[[nodiscard]] inline Result<std::string>
-verify_jwt_hs256(std::string_view token, std::span<const uint8_t> key) {
-  const auto bad = [] {
-    return std::unexpected(std::make_error_code(std::errc::bad_message));
-  };
-
-  // Split into exactly 3 dot-separated segments.
-  const size_t d1 = token.find('.');
-  if (d1 == std::string_view::npos) return bad();
-  const size_t d2 = token.find('.', d1 + 1);
-  if (d2 == std::string_view::npos) return bad();
-  if (token.find('.', d2 + 1) != std::string_view::npos) return bad();
-
-  const std::string_view header_b64  = token.substr(0, d1);
-  const std::string_view payload_b64 = token.substr(d1 + 1, d2 - d1 - 1);
-  const std::string_view sig_b64     = token.substr(d2 + 1);
-  const std::string_view signing_input = token.substr(0, d2);
-
-  // Header must declare alg == HS256 (reject "none"/RS256/ES256/...).
-  auto header = base64url_decode(header_b64);
-  if (!header) return bad();
-  if (header->find("\"HS256\"") == std::string::npos) return bad();
-  if (header->find("\"alg\"") == std::string::npos) return bad();
-
-  // Recompute the MAC and compare to the provided signature in constant time.
-  auto sig = base64url_decode(sig_b64);
-  if (!sig || sig->size() != 32) return bad();
-  const Sha256Digest mac =
-      hmac_sha256(key, detail::jwt::as_bytes(signing_input));
-  volatile uint8_t diff = 0;
-  for (size_t i = 0; i < 32; ++i)
-    diff |= mac[i] ^ static_cast<uint8_t>((*sig)[i]);
-  if (diff != 0) return bad();
-
-  return base64url_decode(payload_b64);
+[[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token, const HmacSha256 &mac) {
+  const auto parts = split_jwt(token);
+  if (!parts || !is_signed_hs256(*parts, mac))
+    return detail::fail(std::errc::bad_message);
+  auto payload = base64url_decode(parts->payload);
+  if (!payload)
+    return detail::fail(std::errc::bad_message);
+  return payload;
 }
-
-/** @overload Accepts a string_view key. */
-[[nodiscard]] inline Result<std::string>
-verify_jwt_hs256(std::string_view token, std::string_view key) {
-  return verify_jwt_hs256(token, detail::jwt::as_bytes(key));
+[[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token,
+                                                          std::span<const uint8_t> key) {
+  return verify_jwt_hs256(token, HmacSha256(key));
+}
+[[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token,
+                                                          std::string_view key) {
+  return verify_jwt_hs256(token, HmacSha256(key));
 }
 
 } // namespace qbuem::crypto
-
-/** @} */

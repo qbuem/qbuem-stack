@@ -1,67 +1,75 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/thread.hpp>
 
-#ifdef __APPLE__
-#include <qbuem/core/kqueue_reactor.hpp>
-#elif defined(QBUEM_HAS_IOURING)
+#include <qbuem/core/platform_reactor.hpp>
+#ifdef QBUEM_HAS_IOURING
 #include <qbuem/core/io_uring_reactor.hpp>
-#else
-#include <qbuem/core/epoll_reactor.hpp>
 #endif
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <system_error>
 
 namespace qbuem {
 
-namespace {
-// Wrap a spawned task so the in-flight counter drops when it completes. NO
-// captures: the task is owned by the coroutine frame as a parameter, so this is
-// not the use-after-scope-prone capturing-IIFE pattern (and passes
-// tool/check_coro_spawn.sh, which only flags `[capture]` spawn lambdas).
-Task<void> tracked_spawn(Task<void> task, std::atomic<size_t> *counter) {
-  co_await std::move(task);
-  counter->fetch_sub(1, std::memory_order_acq_rel);
-}
-} // namespace
-
-Dispatcher::Dispatcher(size_t thread_count) {
-  for (size_t i = 0; i < thread_count; ++i) {
-#ifdef __APPLE__
-    reactors_.push_back(std::make_unique<KqueueReactor>());
-#elif defined(QBUEM_HAS_IOURING)
-    reactors_.push_back(std::make_unique<IOUringReactor>());
-#else
-    reactors_.push_back(std::make_unique<EpollReactor>());
+std::unique_ptr<Reactor> make_reactor([[maybe_unused]] ReactorKind kind) {
+#ifdef QBUEM_HAS_IOURING
+  if (kind == ReactorKind::IoUring) {
+    try {
+      return std::make_unique<IOUringReactor>();
+    } catch (const std::system_error &) { // NOLINT(bugprone-empty-catch): use the default
+    }
+  }
 #endif
+  return std::make_unique<PlatformReactor>();
+}
+
+Dispatcher::Dispatcher(size_t thread_count, ReactorKind kind) {
+  thread_count = std::max<size_t>(thread_count, 1); // hardware_concurrency() may be 0
+  reactors_.reserve(thread_count);
+  for (size_t i = 0; i < thread_count; ++i) reactors_.push_back(make_reactor(kind));
+}
+
+Dispatcher::~Dispatcher() {
+  // What is left on one reactor may post to another, so all of them have to be there still.
+  for (int round = 0; round < 64; ++round) {
+    size_t n = 0;
+    for (auto &r : reactors_) n += r->run_leftovers();
+    if (n == 0) break;
   }
 }
 
 void Dispatcher::run() {
-  running_ = true;
   std::vector<qbuem::Thread> threads;
-  for (size_t i = 0; i < reactors_.size(); ++i) {
-    threads.emplace_back([this, i]() {
-      qbuem::Thread::set_current_name("qbuem-reactor");   // visible in top -H / debuggers
-      auto &reactor = reactors_[i];
-      Reactor::set_current(reactor.get());
-      while (running_) {
-        // poll() blocks up to 100 ms internally (epoll_wait / io_uring_wait).
-        // No additional sleep needed — it would only add latency.
-        reactor->poll(100);
+  threads.reserve(reactors_.size());
+  for (auto &r : reactors_) {
+    threads.emplace_back([this, reactor = r.get()] {
+      qbuem::Thread::set_current_name("qbuem-reactor"); // visible in top -H and debuggers
+      qbuem::Thread::set_current_timer_slack(std::chrono::nanoseconds(1));
+      Reactor::set_current(reactor);
+      while (!stopped_.load(std::memory_order_acquire)) {
+        if (const auto n = reactor->poll(-1); !n) {
+          // Nothing a retry could mend. Say so and end, instead of spinning in silence.
+          std::fprintf(stderr, "qbuem: the %s reactor failed: %s\n", reactor->name().data(),
+                       n.error().message().c_str());
+          stop();
+        }
       }
+      Reactor::set_current(nullptr);
     });
   }
-  // qbuem::Thread auto-joins on destruction when threads goes out of scope.
+  threads.clear(); // joins
+  stopped_.store(false, std::memory_order_release); // may run again
 }
 
 void Dispatcher::stop() {
-  running_ = false;
-  for (auto &r : reactors_)
-    r->stop();
+  stopped_.store(true, std::memory_order_release);
+  for (auto &r : reactors_) r->stop();
 }
 
 Result<void> Dispatcher::register_listener(int fd,
-                                           std::function<void(int)> callback) {
+                                           EventCallback callback) {
   if (reactors_.empty()) {
     return std::unexpected(std::make_error_code(std::errc::no_such_device));
   }
@@ -69,7 +77,7 @@ Result<void> Dispatcher::register_listener(int fd,
 }
 
 Result<void> Dispatcher::register_listener_at(int fd, size_t reactor_idx,
-                                               std::function<void(int)> callback) {
+                                               EventCallback callback) {
   if (reactor_idx >= reactors_.size()) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
@@ -81,7 +89,7 @@ Reactor *Dispatcher::get_worker_reactor(int fd) {
   return reactors_[fd % reactors_.size()].get();
 }
 
-void Dispatcher::post(std::function<void()> fn) {
+void Dispatcher::post(PostCallback fn) {
   if (reactors_.empty())
     return;
   size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
@@ -89,31 +97,28 @@ void Dispatcher::post(std::function<void()> fn) {
   reactors_[idx]->post(std::move(fn));
 }
 
-void Dispatcher::post_to(size_t reactor_idx, std::function<void()> fn) {
+void Dispatcher::post_to(size_t reactor_idx, PostCallback fn) {
   if (reactor_idx < reactors_.size())
     reactors_[reactor_idx]->post(std::move(fn));
 }
 
-void Dispatcher::spawn(Task<void> task) {
-  if (reactors_.empty())
-    return;
-  in_flight_.fetch_add(1, std::memory_order_relaxed);
-  Task<void> wrapped = tracked_spawn(std::move(task), &in_flight_);
-  auto h = wrapped.handle;
-  wrapped.detach();
-  size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
-               reactors_.size();
-  reactors_[idx]->post([h]() mutable { h.resume(); });
+void Dispatcher::spawn_on(size_t reactor_idx, Task<void> task) {
+  spawn_at(reactor_idx, std::move(task));
+}
+void Dispatcher::spawn_on(size_t reactor_idx, Task<Result<void>> task) {
+  spawn_at(reactor_idx, std::move(task));
 }
 
-void Dispatcher::spawn_on(size_t reactor_idx, Task<void> task) {
-  if (reactor_idx >= reactors_.size())
-    return;
+template <typename T>
+void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
+  if (reactor_idx >= reactors_.size() || !task.handle) return;
+  std::coroutine_handle<> h = task.release_counted(in_flight_);
+  if (!h) { // it is under way: only a coroutine can wait for its end
+    Task<void> rest = [](Task<T> t) -> Task<void> { (void)co_await std::move(t); }(std::move(task));
+    h = rest.release_counted(in_flight_);
+  }
   in_flight_.fetch_add(1, std::memory_order_relaxed);
-  Task<void> wrapped = tracked_spawn(std::move(task), &in_flight_);
-  auto h = wrapped.handle;
-  wrapped.detach();
-  reactors_[reactor_idx]->post([h]() mutable { h.resume(); });
+  reactors_[reactor_idx]->post([h] { h.resume(); });
 }
 
 size_t Dispatcher::drain(std::chrono::milliseconds timeout) {

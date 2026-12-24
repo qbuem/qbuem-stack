@@ -1,385 +1,191 @@
 name: CI
 
-# Runs on every push and pull request (non-tag commits).
 on:
   push:
     branches: ['**']
     tags-ignore: ['v*']
   pull_request:
+  workflow_call: # by release.yml
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# ── Verification matrix (the three supported {arch} × {OS} targets) ────────────
-#   linux-x86_64  : ubuntu-24.04        (GCC 13, io_uring, x86 AES-NI/AVX paths)
-#   linux-aarch64 : ubuntu-24.04-arm    (GCC 13, io_uring, NEON paths)
-#   macos-arm64   : macos-15            (Apple clang, kqueue, ARM AES/PMULL)
-# macOS x86_64 (Intel) is intentionally out of scope — supported targets are
-# Linux x86_64, Linux arm64 (Jetson-class boards), and macOS arm64 only.
-#
-# GCC 13 has complete C++23 (<expected>, ranges, etc.); <print> is provided by
-# qbuem/compat/print.hpp where the stdlib lacks it. On macOS, setup-xcode pins
-# the latest stable Xcode so libc++ has <expected> (Apple clang 15+ / LLVM 16+).
-# ──────────────────────────────────────────────────────────────────────────────
+permissions:
+  contents: read
 
 jobs:
-  # ── 0. Zero-dependency guard ─────────────────────────────────────────────────
-  # Enforces the Zero Dependency pillar (D1-D3): the core (include/ + src/) may
-  # include ONLY the C++23 standard library and OS/arch headers. No third-party.
-  zero-dep:
-    name: Zero-Dependency Check
+  # ── Rules that need no build ───────────────────────────────────────────────
+  rules:
+    name: Rules
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: No third-party #include in include/ or src/
+      - name: include/ and src/ use the standard library and the system only
         run: |
-          # Match real preprocessor includes only. Doxygen example lines such as
-          # ' *   #include <zlib.h>' begin with '*', not '#', so they are ignored.
-          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|abseil|absl/|protobuf|grpc/|catch2|gtest|benchmark/|eigen|tbb/)' include/ src/; then
-            echo "::error::Third-party #include found in core — violates Zero Dependency (D1-D3)."
-            echo "Only the C++23 standard library and OS/arch headers are permitted in include/ and src/."
+          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|absl/|google/|grpc|gtest|benchmark/|eigen|tbb/)' include/ src/; then
+            echo "::error::Third-party header in include/ or src/."
             exit 1
           fi
-          echo "OK: core (include/ + src/) has no third-party includes — stdlib + OS/arch only."
-      - name: No capturing immediately-invoked coroutine-lambda spawns
+      - name: No capturing coroutine lambda is started and dropped
         run: bash tool/check_coro_spawn.sh
+      - name: No co_await behind && in the condition of a loop, which GCC gets wrong
+        run: python3 tool/check_coro_loops.py
 
-  # ── 1. Static analysis (clang-tidy) ─────────────────────────────────────────
-  analyze:
-    name: Static Analysis (clang-tidy)
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Clang 18 + clang-tidy-18 + liburing
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y clang-18 clang-tidy-18 clang-tools-18 liburing-dev
-
-      # Generate compile_commands.json with g++ so the standard library
-      # include paths are resolved by GCC 13 (which has full C++23 support).
-      - name: Configure (generate compile_commands.json)
-        run: |
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=g++ \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DQBUEM_BUILD_TESTS=OFF \
-            -DQBUEM_BUILD_EXAMPLES=OFF
-
-      # Build library targets so FetchContent headers are materialised before
-      # clang-tidy tries to resolve all includes.
-      - name: Materialise FetchContent headers
-        run: cmake --build build --target qbuem_core --target qbuem_http --target qbuem -j"$(nproc)" || true
-
-      - name: Run clang-tidy
-        run: |
-          run-clang-tidy-18 \
-            -p build \
-            -j"$(nproc)" \
-            $(find src -name '*.cpp' | sort)
-
-  # ── 2. Build & test (all 4 platforms) ────────────────────────────────────────
+  # ── Build and test, warnings are errors ────────────────────────────────────
   test:
-    name: Test / ${{ matrix.platform }}
+    name: Test / ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-            cxx: g++
-          - os: ubuntu-24.04-arm
-            platform: linux-aarch64
-            cxx: g++
-          - os: macos-15
-            platform: macos-arm64
-            cxx: clang++
-
+          - { name: linux-x86_64 GCC 13,   os: ubuntu-24.04,     cxx: g++-13 }
+          - { name: linux-x86_64 Clang 18, os: ubuntu-24.04,     cxx: clang++-18, flags: "-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" }
+          - { name: linux-aarch64 GCC 14,  os: ubuntu-24.04-arm, cxx: g++-14 }
+          - { name: macos-arm64,           os: macos-15,         cxx: clang++ }
+    env:
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
     steps:
       - uses: actions/checkout@v4
-
-      # Pin the newest stable Xcode so Apple clang's libc++ has C++23 <expected>.
-      - name: Select latest Xcode (macOS)
+      - name: Select latest Xcode
         if: runner.os == 'macOS'
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
-
-      - name: Install liburing (Linux)
+      - name: Install packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev
-
-      # Every header must compile when included on its own (independent module
-      # composability). Run on macOS where the full header set is applicable.
-      - name: Header self-containment (macOS)
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev ninja-build
+      - name: Install packages
         if: runner.os == 'macOS'
-        run: CXX=c++ bash tool/check_self_contained.sh
-
-      # Build the library, tests AND examples so a break in any of them surfaces.
+        run: brew install -q ninja openssl@3
+      - name: Every header compiles on its own
+        run: tool/check_headers.sh $CXXFLAGS
       - name: Configure
-        run: |
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DQBUEM_BUILD_TESTS=ON \
-            -DQBUEM_BUILD_EXAMPLES=ON
-
-      # -j2, not full parallelism: the Release -O3 build spans the whole test +
-      # example + bench set, and several translation units (the per-module
-      # coverage suites, grpc/http2 examples) each need ~3-4 GB at -O3. Four
-      # concurrent cc1plus processes peak the 16 GB hosted runners and get
-      # OOM-killed; two keeps peak memory well under the limit.
-      - name: Build
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON -DQBUEM_TLS=ON
+      # The largest translation units take 3 GB: more than two of them at once and the runner is out of memory.
+      - name: Build libraries, tests, examples and benchmarks
         run: cmake --build build --parallel 2
-
       - name: Test
-        working-directory: build
-        run: ctest --output-on-failure -C Release
-
-  # ── 3. Verify install layout + find_package (all 4 platforms) ────────────────
-  install-check:
-    name: Install Layout / ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
-    needs: [test]
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-            cxx: g++
-            libext: so
-          - os: ubuntu-24.04-arm
-            platform: linux-aarch64
-            cxx: g++
-            libext: so
-          - os: macos-15
-            platform: macos-arm64
-            cxx: clang++
-            libext: dylib
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Select latest Xcode (macOS)
-        if: runner.os == 'macOS'
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Install liburing (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev
-
-      # ── Static pass (.a) ───────────────────────────────────────────────────
-      - name: Configure + build + install (static)
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j2
+      # More of them at once than there are processors: threads then stop in places where they seldom do.
+      # How exact timers are cannot be measured that way.
+      - name: Test again, five times and overloaded
+        env:
+          GTEST_FILTER: "-*TimersAreExact*"
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j12 --repeat until-fail:5
+      - name: The programs in examples/ do what they should, and the servers answer
+        run: python3 tool/run_examples.py build/examples --jobs 2
+      - name: The examples in the documentation compile
+        run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
+      - name: Install it and use it, static and shared
         run: |
-          cmake -B build_static \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DQBUEM_BUILD_TESTS=OFF \
-            -DQBUEM_BUILD_EXAMPLES=OFF
-          cmake --build build_static --parallel
-          cmake --install build_static --prefix dist
+          tool/test_package.sh -G Ninja
+          tool/test_package.sh -G Ninja -DBUILD_SHARED_LIBS=ON
 
-      # ── Shared pass (.so / .dylib) ─────────────────────────────────────────
-      - name: Configure + build + install (shared)
-        run: |
-          cmake -B build_shared \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
-            -DBUILD_SHARED_LIBS=ON \
-            -DQBUEM_BUILD_TESTS=OFF \
-            -DQBUEM_BUILD_EXAMPLES=OFF
-          cmake --build build_shared --parallel
-          cmake --install build_shared --prefix dist_shared
-          find dist_shared/lib -name "*.${{ matrix.libext }}*" -exec cp -P {} dist/lib/ \;
-
-      - name: Verify include + lib layout
-        run: |
-          echo "=== Install tree ==="
-          find dist -type f | sort
-          test -d dist/include/qbuem \
-            || { echo "FAIL: include/qbuem missing"; exit 1; }
-          test -f dist/include/qbuem/qbuem_stack.hpp \
-            || { echo "FAIL: umbrella header missing"; exit 1; }
-          ls dist/lib/*.a > /dev/null 2>&1 \
-            || { echo "FAIL: no static (.a) libs"; exit 1; }
-          ls dist/lib/*.${{ matrix.libext }}* > /dev/null 2>&1 \
-            || { echo "FAIL: no shared (.${{ matrix.libext }}) libs"; exit 1; }
-          test -f dist/lib/cmake/qbuem-stack/qbuem-stack-config.cmake \
-            || { echo "FAIL: CMake package config missing"; exit 1; }
-          echo "Install layout OK"
-
-      - name: Smoke-test find_package
-        run: |
-          mkdir smoke && cd smoke
-          cat > main.cpp <<'EOF'
-          #include <qbuem/common.hpp>
-          int main() { qbuem::Result<int> r = 42; return r.value() == 42 ? 0 : 1; }
-          EOF
-          cat > CMakeLists.txt <<'EOF'
-          cmake_minimum_required(VERSION 3.20)
-          project(smoke CXX)
-          set(CMAKE_CXX_STANDARD 23)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-          list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../dist")
-          find_package(qbuem-stack REQUIRED)
-          add_executable(smoke_test main.cpp)
-          target_link_libraries(smoke_test PRIVATE qbuem-stack::qbuem)
-          EOF
-          cmake -B b -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
-          cmake --build b --parallel
-          ./b/smoke_test && echo "find_package + link + run OK"
-
-  # ── 5. Fuzz smoke: build + briefly run every parser fuzz harness (clang+libFuzzer)
-  fuzz:
-    name: Fuzz Smoke (parsers, ASan+UBSan)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install clang + liburing
-        run: sudo apt-get update -q && sudo apt-get install -y clang liburing-dev
-      - name: Build + run fuzz harnesses (15s/target)
-        run: CXX=clang++ TIME=15 bash fuzz/run_fuzz.sh
-
-  # ── 6. ASan + UBSan: build the test suite with sanitizers and run it serially
-  #    (serial avoids CPU/RAM contention timeouts; catches UB the Release build misses)
+  # ── Tests with sanitizers ──────────────────────────────────────────────────
   sanitizers:
-    name: ASan + UBSan (tests)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install clang + liburing
-        run: sudo apt-get update -q && sudo apt-get install -y clang liburing-dev
-      - name: Configure (ASan + UBSan)
-        run: |
-          cmake -B build_san \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 -D__cpp_concepts=202002L -Wno-builtin-macro-redefined" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DQBUEM_BUILD_EXAMPLES=OFF \
-            -DQBUEM_BUILD_BENCH=OFF
-      - name: Build
-        run: cmake --build build_san --parallel
-      - name: Test (serial, sanitized)
-        working-directory: build_san
-        run: ASAN_OPTIONS=detect_leaks=0 ctest -j1 --timeout 180 --output-on-failure
-
-  # ── 7. ThreadSanitizer: build the test suite with TSan and run it serially
-  #    (catches data races — lifetime/teardown races, lock-free ordering — that
-  #     ASan/UBSan cannot see). liburing is intentionally NOT installed so the
-  #     EpollReactor is used: TSan does not model io_uring's kernel-side
-  #     completion, which would otherwise produce false races.
-  thread-sanitizer:
-    name: ThreadSanitizer (tests)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install clang
-        run: sudo apt-get update -q && sudo apt-get install -y clang
-      - name: Configure (TSan, epoll reactor)
-        run: |
-          cmake -B build_tsan \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1 -D__cpp_concepts=202002L -Wno-builtin-macro-redefined" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
-            -DQBUEM_BUILD_EXAMPLES=OFF \
-            -DQBUEM_BUILD_BENCH=OFF
-      - name: Build
-        run: cmake --build build_tsan --parallel 2
-      - name: Test (serial, TSan; fail on any data race)
-        working-directory: build_tsan
-        run: TSAN_OPTIONS="halt_on_error=1 history_size=4" ctest -j1 --timeout 180 --output-on-failure
-
-  # ── 8. Benchmarks: build all benchmarks Release, RUN them, and PUBLISH the
-  #    measured numbers. Two purposes:
-  #      (1) build+run HEALTH gate — a crash, hang, or build break fails the job;
-  #      (2) the actual numbers are surfaced in the run's Job Summary, printed in
-  #          the log, and uploaded as an artifact — per arch (x86_64 + aarch64),
-  #          giving committed server baselines alongside bench/RESULTS.md.
-  #    Hardware-dependent ✓/✗ "goal" thresholds are NOT asserted (the bench
-  #    binaries print them but always exit 0).
-  benchmarks:
-    name: Benchmarks / ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x86_64
-          - os: ubuntu-24.04-arm
-            platform: linux-aarch64
+          - { name: "ASan + UBSan, leaks", preset: asan }
+          - { name: TSan, preset: tsan }
+    env:
+      CXX: g++-14
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4
-      - name: Install liburing
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev
-      - name: Configure (Release, benchmarks only)
-        run: |
-          cmake -B build_bench \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DQBUEM_BUILD_TESTS=OFF \
-            -DQBUEM_BUILD_EXAMPLES=OFF \
-            -DQBUEM_BUILD_BENCH=ON
-      - name: Build benchmarks
-        run: cmake --build build_bench --parallel 2
-      - name: Run benchmarks + publish numbers
-        run: |
-          mkdir -p bench-out
-          {
-            echo "## Benchmark results — ${{ matrix.platform }}"
-            echo ""
-            echo "Runner \`${{ matrix.os }}\` · $(nproc) cores · Release \`-O3\`"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          # Gate semantics: a CRASH or build-break fails the job; a benchmark that
-          # merely runs long on a shared/throttled CI VM (e.g. the crypto
-          # throughput loop on the scalar path) is a WARNING, not a failure — its
-          # partial numbers are still published. `timeout` returns 124 on timeout.
-          # NOTE: GitHub Actions runs this step under `bash -eo pipefail`, so the
-          # timeout MUST be written `... || rc=$?` — a bare `cmd; rc=$?` would let
-          # `set -e` abort the whole step the instant timeout returns 124, before
-          # the warn-vs-fail check below ever runs (that bug failed the job on a
-          # slow runner even though a timeout is only meant to warn).
-          fail=0
-          for b in build_bench/bench/bench_*; do
-            [ -x "$b" ] || continue
-            name=$(basename "$b")
-            echo "────── running $name ──────"
-            rc=0; timeout 360 "$b" > "bench-out/$name.txt" 2>&1 || rc=$?
-            cat "bench-out/$name.txt"
-            if [ "$rc" -eq 124 ]; then
-              echo "::warning::$name exceeded 360s on this runner (throughput bench; partial numbers published)"
-            elif [ "$rc" -ne 0 ]; then
-              echo "FAIL: $name crashed / exited $rc"
-              fail=1
-            fi
-            {
-              echo "<details><summary><code>$name</code></summary>"
-              echo ""
-              echo '```'
-              perl -pe 's/\e\[[0-9;]*m//g' "bench-out/$name.txt"
-              echo '```'
-              echo "</details>"
-              echo ""
-            } >> "$GITHUB_STEP_SUMMARY"
-          done
-          exit $fail
-      - name: Upload benchmark output
-        if: always()
-        uses: actions/upload-artifact@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - name: TSan needs its shadow memory at a fixed place
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake --build build --parallel 3
+      - run: ctest --test-dir build --output-on-failure --timeout 600 -j2
+      - run: python3 tool/run_examples.py build/examples --jobs 2
+
+  # ── Other people's clients against our server ──────────────────────────────
+  conformance:
+    name: HTTP conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build nghttp2-client
+      - run: |
+          curl -sSfL -o h2spec.tar.gz https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  h2spec.tar.gz" | sha256sum -c
+          sudo tar -xzf h2spec.tar.gz -C /usr/local/bin h2spec
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=asan -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+          cmake --build build --target qbuem_conformance_server
+      - name: epoll
+        run: tests/conformance/run.sh build/tests/conformance/qbuem_conformance_server
+      - name: io_uring
+        run: tests/conformance/run.sh build/tests/conformance/qbuem_conformance_server uring
+
+  # ── Fuzzing, a short time each ─────────────────────────────────────────────
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev libssl-dev
+      - run: CXX=clang++-18 TIME=30 JOBS=4 bash fuzz/run_fuzz.sh
+      - uses: actions/upload-artifact@v4 # what a target has stumbled over
+        if: failure()
         with:
-          name: benchmarks-${{ matrix.platform }}
-          path: bench-out/
+          name: fuzz-found
+          path: fuzz/found/
+
+  analyze:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev
+      - run: cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+      - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
+
+  # ── Benchmarks: they must run. Numbers of shared machines are printed, not judged. ──
+  benchmarks:
+    name: Benchmarks / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF
+      - run: cmake --build build --parallel 2
+      - name: Run
+        run: |
+          mkdir -p out; failed=0
+          for b in build/bench/bench_*; do
+            [ -x "$b" ] && [ -f "$b" ] || continue
+            name=$(basename "$b"); rc=0
+            timeout 360 "$b" > "out/$name.txt" 2>&1 || rc=$?
+            cat "out/$name.txt"
+            [ "$rc" -eq 124 ] && echo "::warning::$name took more than 360 s"
+            [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && { echo "::error::$name ended with $rc"; failed=1; }
+            { echo "<details><summary>$name</summary>"; echo; echo '```'; sed 's/\x1b\[[0-9;]*m//g' "out/$name.txt"; echo '```'; echo "</details>"; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmarks-${{ matrix.os }}
+          path: out/

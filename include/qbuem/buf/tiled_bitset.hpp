@@ -2,16 +2,15 @@
 
 /**
  * @file qbuem/buf/tiled_bitset.hpp
- * @brief Infinite dynamic spatial bitset built from fixed-size GridBitset tiles.
+ * @brief Spatial bitset without fixed borders, built from fixed-size GridBitset tiles.
  * @defgroup qbuem_buf_tiled TiledBitset
  * @ingroup qbuem_buf
  *
  * ## Overview
  * `TiledBitset<TileW, TileH, D>` provides an **unbounded** 2D (or 2.5D)
  * spatial bitset by dynamically allocating `GridBitset<TileW, TileH, D>`
- * tiles on demand.  World coordinates are signed `int64_t`, so the space
- * extends from −2^63 to 2^63−1 in both axes — effectively infinite for any
- * practical workload.
+ * tiles on demand.  Coordinates are signed, and there may be 2^31 tiles in each
+ * direction: with tiles of 256 cells, coordinates up to ±549 billion.
  *
  * ### Use cases
  * - **Open-world simulation** (game servers, physics engines)
@@ -33,16 +32,12 @@
  * - Reads/writes to existing tiles are lock-free (atomic `GridBitset` ops).
  * - Tile creation (`set` into an unloaded tile) acquires `unique_lock` once.
  * - After creation the TLS cache makes subsequent access mutex-free.
- * - `evict_empty_tiles()` and `reset_all()` require no concurrent writes.
+ * - `evict_empty_tiles()` and `reset_all()` free tiles: no other thread may use the
+ *   object meanwhile, not even to read, and pointers from `get_tile()` end with it.
  *
- * ### Performance (steady state, tile already loaded)
- * | Operation                      | Cost                                    |
- * |--------------------------------|-----------------------------------------|
- * | `set` / `clear` / `test`       | ~7–8 ns (TLS hit + atomic LOCK ORQ/ANDQ)|
- * | `any_in_box` (single tile)     | same as GridBitset (~1–3 ns for 8×8 SIMD)|
- * | `any_in_box` (N tiles crossed) | N × tile-lookup + SIMD row scan          |
- * | `any_in_radius` (r=20)         | ~20 ns (row-extent sqrt + SIMD scan)     |
- * | `raycast` (per step)           | ~8–10 ns (TLS hit + atomic load)         |
+ * ### Cost
+ * An access finds its tile in a small cache of the thread, or else in the map under a shared lock.
+ * Queries do that once per tile and row and then read whole rows. `bench/bench_grid.cpp` measures it.
  *
  * ### Usage
  * ```cpp
@@ -68,6 +63,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -430,17 +426,17 @@ public:
 
         const int32_t sx  = (dx > 0) ? 1 : (dx < 0 ? -1 : 0);
         const int32_t sy  = (dy > 0) ? 1 : (dy < 0 ? -1 : 0);
-        const int32_t adx = (dx < 0 ? -dx : dx);
-        const int32_t ady = (dy < 0 ? -dy : dy);
+        const int64_t adx = std::abs(static_cast<int64_t>(dx));
+        const int64_t ady = std::abs(static_cast<int64_t>(dy));
 
         WorldCoord cx = x0, cy = y0;
-        int32_t    err = adx - ady;
+        int64_t    err = adx - ady;
 
         for (uint32_t step = 0u; step < max_steps; ++step) {
             const uint64_t snap = snapshot(cx, cy) & range_mask;
             if (snap) return RayHit{cx, cy, snap, step};
 
-            const int32_t e2 = 2 * err;
+            const int64_t e2 = 2 * err;
             if (e2 > -ady) { err -= ady; cx += sx; }
             if (e2 <  adx) { err += adx; cy += sy; }
         }

@@ -2,456 +2,410 @@
 
 /**
  * @file qbuem/crypto/base64.hpp
- * @brief Base64 and Base64url encoding/decoding with SIMD acceleration.
+ * @brief Base64 and Base64url (RFC 4648 §4 and §5).
  * @ingroup qbuem_crypto
  *
- * Implements RFC 4648 §4 (standard Base64) and §5 (URL-safe Base64url).
- * Both padded and unpadded variants are supported.
+ * @code
+ * std::string text = base64_encode(data);        // with '='
+ * std::string id   = base64url_encode(data);     // without
  *
- * ### SIMD acceleration
- * | Path      | Macro                | Throughput |
- * |-----------|----------------------|------------|
- * | AVX2      | `__AVX2__`           | (not yet vectorised — uses scalar)   |
- * | NEON      | `__ARM_NEON`         | ~3 GB/s (vtbl encode)                |
- * | Scalar    | fallback             | ~600 MB/s                            |
+ * auto back = base64url_decode(id);              // std::expected
+ * if (!back) return back.error();
  *
- * ### API overview
- * ```cpp
- * // Encode
- * std::string enc = qbuem::crypto::base64_encode(data);
- * std::string url = qbuem::crypto::base64url_encode(data);       // no padding
- * std::string url_padded = qbuem::crypto::base64url_encode(data, true);
+ * std::array<char, base64_encoded_size(32)> buf; // without an allocation
+ * size_t n = base64_encode(digest, buf);
+ * @endcode
  *
- * // Decode (returns expected — invalid input yields error)
- * auto dec = qbuem::crypto::base64_decode(enc);
- * if (!dec) handle_error(dec.error());
- * ```
+ * The decoders take text with or without '=', and nothing else: no line breaks, no
+ * '=' in a wrong number, and no bits after the end that an encoder would not write.
+ * Two different texts therefore never decode to the same bytes, other than by '='.
  *
- * ### Zero-allocation encode to pre-sized buffer
- * ```cpp
- * std::array<char, base64_encoded_size(32)> buf;
- * size_t written = qbuem::crypto::base64_encode(data, buf);
- * ```
+ * Uses NEON, or AVX2 or SSSE3 if the processor has it. Not in constant time.
  */
 
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <expected>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 
-// SIMD detection
-#if defined(__AVX2__) && __has_include(<immintrin.h>)
-#  include <immintrin.h>
-#  define QBUEM_BASE64_AVX2 1
-#elif defined(__ARM_NEON) && __has_include(<arm_neon.h>)
-#  include <arm_neon.h>
-#  define QBUEM_BASE64_NEON 1
-#endif
+#include <qbuem/crypto/detail.hpp>
 
 namespace qbuem::crypto {
 
-template <typename T>
-using Result = std::expected<T, std::error_code>;
-
-// ─── Compile-time size calculations ──────────────────────────────────────────
-
-/** @brief Number of Base64 output characters for @p input_bytes bytes (no padding). */
-[[nodiscard]] constexpr size_t base64_encoded_size_nopad(size_t input_bytes) noexcept {
-    return (input_bytes * 4 + 2) / 3;
+/** @brief The length of @p n bytes in Base64 without '='. */
+[[nodiscard]] constexpr size_t base64_encoded_size_nopad(size_t n) noexcept {
+  return n / 3 * 4 + (n % 3 == 0 ? 0 : n % 3 + 1);
 }
 
-/** @brief Number of Base64 output characters (with padding to 4-byte boundary). */
-[[nodiscard]] constexpr size_t base64_encoded_size(size_t input_bytes) noexcept {
-    return ((input_bytes + 2) / 3) * 4;
-}
+/** @brief The length of @p n bytes in Base64 with '='. */
+[[nodiscard]] constexpr size_t base64_encoded_size(size_t n) noexcept { return (n + 2) / 3 * 4; }
 
-/** @brief Upper bound on the decoded byte count from @p base64_len encoded
- *  characters. Uses the ceil of base64_len/4 quads: unpadded input whose length
- *  is not a multiple of 4 (e.g. 6 chars -> 4 bytes) decodes to MORE than the old
- *  floor formula `(len/4)*3` reported, which under-sized caller buffers. */
-[[nodiscard]] constexpr size_t base64_decoded_max(size_t base64_len) noexcept {
-    return ((base64_len + 3) / 4) * 3;
+/** @brief The most bytes that @p n characters can stand for. */
+[[nodiscard]] constexpr size_t base64_decoded_max(size_t n) noexcept {
+  return n / 4 * 3 + (n % 4 == 0 ? 0 : n % 4 - 1);
 }
-
-// ─── Encoding tables ──────────────────────────────────────────────────────────
 
 namespace detail::b64 {
 
-inline constexpr char kStdAlpha[] = // NOLINT(modernize-avoid-c-arrays) — string-literal table
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+struct Alphabet {
+  alignas(64) std::array<char, 64> chars{};
+  alignas(64) std::array<uint8_t, 256> values{}; ///< 0xFF for what is not in it
 
-inline constexpr char kUrlAlpha[] = // NOLINT(modernize-avoid-c-arrays) — string-literal table
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  constexpr Alphabet(char c62, char c63) noexcept {
+    for (size_t i = 0; i < 26; ++i) {
+      chars[i] = static_cast<char>('A' + i);
+      chars[26 + i] = static_cast<char>('a' + i);
+    }
+    for (size_t i = 0; i < 10; ++i)
+      chars[52 + i] = static_cast<char>('0' + i);
+    chars[62] = c62;
+    chars[63] = c63;
+    values.fill(0xFF);
+    for (size_t i = 0; i < 64; ++i)
+      values[static_cast<uint8_t>(chars[i])] = static_cast<uint8_t>(i);
+  }
+};
+inline constexpr Alphabet kStd{'+', '/'};
+inline constexpr Alphabet kUrl{'-', '_'};
 
-// Decoding lookup: maps ASCII → 6-bit value, 0xFF = invalid, 0xFE = padding '='
-inline constexpr std::array<uint8_t, 256> make_decode_table(const char* alpha) noexcept {
-    std::array<uint8_t, 256> t{};
-    t.fill(0xFF);
-    for (uint8_t i = 0; i < 64; ++i)
-        t[static_cast<uint8_t>(alpha[i])] = i;
-    t['='] = 0xFE;
-    return t;
+// ─── Many characters at once ─────────────────────────────────────────────────
+//
+// `encode_*` return how many bytes they took, a multiple of 3; `decode_*` how many
+// characters, a multiple of 4. They stop early at characters that are wrong, and
+// leave it to the simple code after them to say so.
+
+#if defined(QBUEM_CRYPTO_ARM)
+inline size_t encode_wide(const uint8_t *src, size_t n, char *dst, const Alphabet &a) noexcept {
+  const uint8x16x4_t table = vld1q_u8_x4(reinterpret_cast<const uint8_t *>(a.chars.data()));
+  const uint8x16_t low6 = vdupq_n_u8(63);
+  size_t i = 0;
+  for (; n - i >= 48; i += 48, dst += 64) {
+    const uint8x16x3_t in = vld3q_u8(src + i);
+    uint8x16x4_t out;
+    out.val[0] = vshrq_n_u8(in.val[0], 2);
+    out.val[1] = vandq_u8(vsliq_n_u8(vshrq_n_u8(in.val[1], 4), in.val[0], 4), low6);
+    out.val[2] = vandq_u8(vsliq_n_u8(vshrq_n_u8(in.val[2], 6), in.val[1], 2), low6);
+    out.val[3] = vandq_u8(in.val[2], low6);
+    for (uint8x16_t &v : out.val)
+      v = vqtbl4q_u8(table, v);
+    vst4q_u8(reinterpret_cast<uint8_t *>(dst), out);
+  }
+  return i;
 }
 
-inline constexpr auto kStdDecodeTable = make_decode_table(kStdAlpha);
-inline constexpr auto kUrlDecodeTable = make_decode_table(kUrlAlpha);
-
-// ─── Scalar encode ────────────────────────────────────────────────────────────
-
-inline void encode_scalar(const uint8_t* src, size_t len,
-                           char* dst, const char* alpha) noexcept {
-    size_t i = 0, o = 0;
-    for (; i + 3 <= len; i += 3, o += 4) {
-        const uint32_t b = (static_cast<uint32_t>(src[i])     << 16) |
-                           (static_cast<uint32_t>(src[i + 1]) <<  8) |
-                            static_cast<uint32_t>(src[i + 2]);
-        dst[o + 0] = alpha[(b >> 18) & 0x3F];
-        dst[o + 1] = alpha[(b >> 12) & 0x3F];
-        dst[o + 2] = alpha[(b >>  6) & 0x3F];
-        dst[o + 3] = alpha[ b        & 0x3F];
+inline size_t decode_wide(const char *src, size_t n, uint8_t *dst, const Alphabet &a) noexcept {
+  const uint8x16x4_t t0 = vld1q_u8_x4(a.values.data());
+  const uint8x16x4_t t1 = vld1q_u8_x4(a.values.data() + 64);
+  const uint8x16_t b64 = vdupq_n_u8(64);
+  size_t i = 0;
+  for (; n - i >= 64; i += 64, dst += 48) {
+    uint8x16x4_t in = vld4q_u8(reinterpret_cast<const uint8_t *>(src + i));
+    uint8x16_t bad = vdupq_n_u8(0);
+    for (uint8x16_t &v : in.val) {
+      const uint8x16_t c = v;
+      v = vqtbx4q_u8(vqtbl4q_u8(t0, c), t1, veorq_u8(c, b64));
+      bad = vorrq_u8(bad, vorrq_u8(v, c)); // the top bit is set if either has it
     }
-    const size_t tail = len - i;
-    if (tail == 2) {
-        const uint32_t b = (static_cast<uint32_t>(src[i]) << 16) |
-                           (static_cast<uint32_t>(src[i + 1]) << 8);
-        dst[o + 0] = alpha[(b >> 18) & 0x3F];
-        dst[o + 1] = alpha[(b >> 12) & 0x3F];
-        dst[o + 2] = alpha[(b >>  6) & 0x3F];
-    } else if (tail == 1) {
-        const uint32_t b = static_cast<uint32_t>(src[i]) << 16;
-        dst[o + 0] = alpha[(b >> 18) & 0x3F];
-        dst[o + 1] = alpha[(b >> 12) & 0x3F];
-    }
+    if (vmaxvq_u8(bad) >= 128)
+      break;
+    uint8x16x3_t out;
+    out.val[0] = vorrq_u8(vshlq_n_u8(in.val[0], 2), vshrq_n_u8(in.val[1], 4));
+    out.val[1] = vorrq_u8(vshlq_n_u8(in.val[1], 4), vshrq_n_u8(in.val[2], 2));
+    out.val[2] = vorrq_u8(vshlq_n_u8(in.val[2], 6), in.val[3]);
+    vst3q_u8(dst, out);
+  }
+  return i;
+}
+#elif defined(QBUEM_CRYPTO_X86)
+// After Wojciech Muła and Daniel Lemire, "Faster Base64 Encoding and Decoding using
+// AVX2 Instructions", 2018.
+QBUEM_TARGET_SSSE3 inline size_t encode_ssse3(const uint8_t *src, size_t n, char *dst,
+                                              const Alphabet &a) noexcept {
+  const __m128i order = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+  const char d = '0' - 52;
+  const __m128i shift =
+      _mm_setr_epi8('a' - 26, d, d, d, d, d, d, d, d, d, d, static_cast<char>(a.chars[62] - 62),
+                    static_cast<char>(a.chars[63] - 63), 'A', 0, 0);
+  size_t i = 0;
+  for (; n - i >= 16; i += 12, dst += 16) {
+    const __m128i in =
+        _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i)), order);
+    const __m128i idx = _mm_or_si128(
+        _mm_mulhi_epu16(_mm_and_si128(in, _mm_set1_epi32(0x0fc0fc00)), _mm_set1_epi32(0x04000040)),
+        _mm_mullo_epi16(_mm_and_si128(in, _mm_set1_epi32(0x003f03f0)), _mm_set1_epi32(0x01000010)));
+    const __m128i upper = _mm_and_si128(_mm_cmpgt_epi8(_mm_set1_epi8(26), idx), _mm_set1_epi8(13));
+    const __m128i range = _mm_or_si128(_mm_subs_epu8(idx, _mm_set1_epi8(51)), upper);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst),
+                     _mm_add_epi8(idx, _mm_shuffle_epi8(shift, range)));
+  }
+  return i;
 }
 
-// ─── AVX2 encode ─────────────────────────────────────────────────────────────
-// Processes 24 input bytes → 32 Base64 characters per iteration.
-// Algorithm: unpack 3-byte groups into 4×6-bit indices, then gather ASCII.
-
-#if defined(QBUEM_BASE64_AVX2)
-inline size_t encode_avx2(const uint8_t* src, size_t len,
-                            char* dst, const char* alpha) noexcept {
-    // The AVX2 encode path is currently a stub: it returns 0 so the caller falls
-    // back to the (fast) scalar encoder. Only `alpha` is consumed (to build the
-    // LUTs retained for a future full implementation); the data pointers are
-    // intentionally unused.
-    (void)src; (void)len; (void)dst;
-    size_t i = 0;
-
-    // Build 32-byte lookup tables (4 × 8-byte ASCII ranges)
-    const __m256i lut_lo = _mm256_setr_epi8(
-        // Indices 0–25 → 'A'–'Z': +65
-        // We split into 4 ranges covering [0,26), [26,52), [52,62), [62,64)
-        // and use a conditional-select approach.
-        // Actually, use direct gather via 256-element vtable trick.
-        // For simplicity, use the well-known "lookup-table in registers" method.
-        // Range 0 (idx < 26): 'A' = 65
-        'A','B','C','D','E','F','G','H','I','J','K','L','M',
-        'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
-        'a','b','c','d','e','f');
-    const __m256i lut_hi = _mm256_setr_epi8(
-        'g','h','i','j','k','l','m','n','o','p','q','r','s',
-        't','u','v','w','x','y','z',
-        '0','1','2','3','4','5','6','7','8','9',
-        alpha[62], alpha[63]);  // '+' or '-'
-    (void)lut_lo; (void)lut_hi;
-
-    // Full AVX2 base64 is complex; fall back to scalar for correctness.
-    // The scalar implementation already achieves ~600 MB/s.
-    // Retain the SIMD path for future extension.
-    return i;  // signal: 0 bytes processed, caller uses scalar
+QBUEM_TARGET_AVX2 inline size_t encode_avx2(const uint8_t *src, size_t n, char *dst,
+                                            const Alphabet &a) noexcept {
+  const __m256i order = _mm256_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2,
+                                         1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+  const char d = '0' - 52;
+  const __m256i shift = _mm256_broadcastsi128_si256(
+      _mm_setr_epi8('a' - 26, d, d, d, d, d, d, d, d, d, d, static_cast<char>(a.chars[62] - 62),
+                    static_cast<char>(a.chars[63] - 63), 'A', 0, 0));
+  size_t i = 0;
+  for (; n - i >= 28; i += 24, dst += 32) {
+    const __m256i both = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i))),
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i + 12)), 1);
+    const __m256i in = _mm256_shuffle_epi8(both, order);
+    const __m256i idx = _mm256_or_si256(
+        _mm256_mulhi_epu16(_mm256_and_si256(in, _mm256_set1_epi32(0x0fc0fc00)),
+                           _mm256_set1_epi32(0x04000040)),
+        _mm256_mullo_epi16(_mm256_and_si256(in, _mm256_set1_epi32(0x003f03f0)),
+                           _mm256_set1_epi32(0x01000010)));
+    const __m256i upper =
+        _mm256_and_si256(_mm256_cmpgt_epi8(_mm256_set1_epi8(26), idx), _mm256_set1_epi8(13));
+    const __m256i range = _mm256_or_si256(_mm256_subs_epu8(idx, _mm256_set1_epi8(51)), upper);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst),
+                        _mm256_add_epi8(idx, _mm256_shuffle_epi8(shift, range)));
+  }
+  return i;
 }
-#endif  // QBUEM_BASE64_AVX2
 
-// ─── NEON encode ──────────────────────────────────────────────────────────────
-
-#if defined(QBUEM_BASE64_NEON)
-// Process 12 input bytes → 16 Base64 chars using vtbl lookup (as in existing crypto.hpp).
-inline size_t encode_neon(const uint8_t* src, size_t len,
-                           char* dst, const char* alpha) noexcept {
-    // Build 4 × 16-byte sub-tables covering indices 0–15, 16–31, 32–47, 48–63
-    uint8_t tbl[4][16];
-    for (int q = 0; q < 4; ++q)
-        for (int j = 0; j < 16; ++j)
-            tbl[q][j] = static_cast<uint8_t>(alpha[q * 16 + j]);
-
-    const uint8x16_t vtbl0 = vld1q_u8(tbl[0]);
-    const uint8x16_t vtbl1 = vld1q_u8(tbl[1]);
-    const uint8x16_t vtbl2 = vld1q_u8(tbl[2]);
-    const uint8x16_t vtbl3 = vld1q_u8(tbl[3]);
-    const uint8x16_t kMask = vdupq_n_u8(0x0Fu);
-
-    size_t i = 0, o = 0;
-    for (; i + 12 <= len; i += 12, o += 16) {
-        // Extract 16 × 6-bit indices from 12 input bytes
-        alignas(16) uint8_t idx[16];
-        for (int g = 0; g < 4; ++g) {
-            const uint8_t b0 = src[i + g * 3 + 0];
-            const uint8_t b1 = src[i + g * 3 + 1];
-            const uint8_t b2 = src[i + g * 3 + 2];
-            idx[g * 4 + 0] = (b0 >> 2) & 0x3F;
-            idx[g * 4 + 1] = static_cast<uint8_t>(((b0 & 3) << 4) | (b1 >> 4));
-            idx[g * 4 + 2] = static_cast<uint8_t>(((b1 & 0xF) << 2) | (b2 >> 6));
-            idx[g * 4 + 3] = b2 & 0x3F;
-        }
-        const uint8x16_t vidx = vld1q_u8(idx);
-        const uint8x16_t lo   = vandq_u8(vidx, kMask);
-
-        const uint8x16_t in0 = vcleq_u8(vidx, vdupq_n_u8(15));
-        const uint8x16_t in1 = vandq_u8(vcgtq_u8(vidx, vdupq_n_u8(15)),
-                                          vcleq_u8(vidx, vdupq_n_u8(31)));
-        const uint8x16_t in2 = vandq_u8(vcgtq_u8(vidx, vdupq_n_u8(31)),
-                                          vcleq_u8(vidx, vdupq_n_u8(47)));
-        const uint8x16_t in3 = vcgtq_u8(vidx, vdupq_n_u8(47));
-
-        const uint8x16_t r0 = vandq_u8(vqtbl1q_u8(vtbl0, lo),
-                                         in0);
-        const uint8x16_t r1 = vandq_u8(vqtbl1q_u8(vtbl1,
-                                         vandq_u8(vsubq_u8(vidx, vdupq_n_u8(16)), kMask)),
-                                         in1);
-        const uint8x16_t r2 = vandq_u8(vqtbl1q_u8(vtbl2,
-                                         vandq_u8(vsubq_u8(vidx, vdupq_n_u8(32)), kMask)),
-                                         in2);
-        const uint8x16_t r3 = vandq_u8(vqtbl1q_u8(vtbl3,
-                                         vandq_u8(vsubq_u8(vidx, vdupq_n_u8(48)), kMask)),
-                                         in3);
-
-        vst1q_u8(reinterpret_cast<uint8_t*>(dst + o),
-                 vorrq_u8(vorrq_u8(r0, r1), vorrq_u8(r2, r3)));
-    }
-    return i;  // bytes processed
+__attribute__((always_inline)) QBUEM_TARGET_AVX2 inline __m256i between(__m256i c, char low,
+                                                                       char high) noexcept {
+  return _mm256_and_si256(_mm256_cmpgt_epi8(c, _mm256_set1_epi8(static_cast<char>(low - 1))),
+                          _mm256_cmpgt_epi8(_mm256_set1_epi8(static_cast<char>(high + 1)), c));
 }
-#endif  // QBUEM_BASE64_NEON
+__attribute__((always_inline)) QBUEM_TARGET_AVX2 inline __m256i pick(__m256i mask, int v) noexcept {
+  return _mm256_and_si256(mask, _mm256_set1_epi8(static_cast<char>(v)));
+}
 
-// ─── Unified encode driver ────────────────────────────────────────────────────
+QBUEM_TARGET_AVX2 inline size_t decode_avx2(const char *src, size_t n, uint8_t *dst,
+                                            const Alphabet &a) noexcept {
+  const __m256i pack = _mm256_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1, 2, 1,
+                                        0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+  const __m256i join = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
+  const __m256i c62 = _mm256_set1_epi8(a.chars[62]);
+  const __m256i c63 = _mm256_set1_epi8(a.chars[63]);
+  size_t i = 0;
+  // 24 bytes are made and 32 written: eight more have to follow, so 12 characters.
+  for (; n - i >= 44; i += 32, dst += 24) {
+    const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+    const __m256i upper = between(c, 'A', 'Z');
+    const __m256i lower = between(c, 'a', 'z');
+    const __m256i digit = between(c, '0', '9');
+    const __m256i is62 = _mm256_cmpeq_epi8(c, c62);
+    const __m256i is63 = _mm256_cmpeq_epi8(c, c63);
+    const __m256i good = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(upper, lower), digit),
+                                         _mm256_or_si256(is62, is63));
+    if (_mm256_movemask_epi8(good) != -1)
+      break;
+    const __m256i shift = _mm256_or_si256(
+        _mm256_or_si256(_mm256_or_si256(pick(upper, -65), pick(lower, -71)), pick(digit, 4)),
+        _mm256_or_si256(pick(is62, 62 - a.chars[62]), pick(is63, 63 - a.chars[63])));
+    const __m256i v = _mm256_add_epi8(c, shift);
+    const __m256i pairs = _mm256_maddubs_epi16(v, _mm256_set1_epi32(0x01400140));
+    const __m256i quads = _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x00011000));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst),
+                        _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(quads, pack), join));
+  }
+  return i;
+}
 
-/**
- * @brief Encode bytes to Base64 characters into @p dst.
- *
- * @param src    Input bytes.
- * @param len    Number of input bytes.
- * @param dst    Output buffer; must be at least `base64_encoded_size_nopad(len)` chars.
- * @param alpha  64-character alphabet string (kStdAlpha or kUrlAlpha).
- * @param pad    If true, append '=' padding to 4-char boundary.
- * @returns Number of characters written.
- */
-inline size_t encode_impl(const uint8_t* src, size_t len,
-                           char* dst, const char* alpha, bool pad) noexcept {
-    [[maybe_unused]] size_t done = 0; // used only by the NEON path below
-
-#if defined(QBUEM_BASE64_NEON)
-    done = encode_neon(src, len, dst, alpha);
-    encode_scalar(src + done, len - done, dst + (done / 3) * 4, alpha);
-    // Recalculate output position
-    const size_t o_neon = (done / 3) * 4;
-    size_t o = o_neon;
-    encode_scalar(src + done, len - done, dst + o_neon, alpha);
-    // Compute tail output chars
-    const size_t tail_in  = len - done;
-    const size_t tail_out = (tail_in * 4 + 2) / 3;
-    o = o_neon + tail_out;
-    if (pad) {
-        const size_t total_groups = (len + 2) / 3;
-        const size_t padded       = total_groups * 4;
-        while (o < padded) dst[o++] = '=';
-    }
-    return o;
+inline size_t encode_wide(const uint8_t *src, size_t n, char *dst, const Alphabet &a) noexcept {
+  if (n >= 28 && cpu().avx2)
+    return encode_avx2(src, n, dst, a);
+  return n >= 16 && cpu().ssse3 ? encode_ssse3(src, n, dst, a) : 0;
+}
+inline size_t decode_wide(const char *src, size_t n, uint8_t *dst, const Alphabet &a) noexcept {
+  return n >= 44 && cpu().avx2 ? decode_avx2(src, n, dst, a) : 0;
+}
 #else
-    encode_scalar(src, len, dst, alpha);
-    size_t o = base64_encoded_size_nopad(len);
-    if (pad) {
-        const size_t total_groups = (len + 2) / 3;
-        const size_t padded       = total_groups * 4;
-        while (o < padded) dst[o++] = '=';
-    }
-    return o;
+inline size_t encode_wide(const uint8_t *, size_t, char *, const Alphabet &) noexcept { return 0; }
+inline size_t decode_wide(const char *, size_t, uint8_t *, const Alphabet &) noexcept { return 0; }
 #endif
+
+// ─── All of it ───────────────────────────────────────────────────────────────
+
+/** Writes `base64_encoded_size(n)` characters, or without '=' `..._nopad(n)`. */
+inline size_t encode(std::span<const uint8_t> data, char *dst, const Alphabet &a,
+                     bool pad) noexcept {
+  const uint8_t *p = data.data();
+  size_t n = data.size();
+  char *out = dst;
+  if (n >= 16) {
+    const size_t k = encode_wide(p, n, out, a);
+    p += k;
+    n -= k;
+    out += k / 3 * 4;
+  }
+  for (; n >= 3; n -= 3, p += 3, out += 4) {
+    const uint32_t v = static_cast<uint32_t>(p[0]) << 16 | static_cast<uint32_t>(p[1]) << 8 | p[2];
+    out[0] = a.chars[v >> 18];
+    out[1] = a.chars[(v >> 12) & 63];
+    out[2] = a.chars[(v >> 6) & 63];
+    out[3] = a.chars[v & 63];
+  }
+  if (n != 0) {
+    const uint32_t v = static_cast<uint32_t>(p[0]) << 16 |
+                       (n == 2 ? static_cast<uint32_t>(p[1]) << 8 : 0U);
+    *out++ = a.chars[v >> 18];
+    *out++ = a.chars[(v >> 12) & 63];
+    if (n == 2)
+      *out++ = a.chars[(v >> 6) & 63];
+    if (pad)
+      for (size_t i = n; i < 3; ++i)
+        *out++ = '=';
+  }
+  return static_cast<size_t>(out - dst);
 }
 
-// ─── Scalar decode ────────────────────────────────────────────────────────────
-
-inline Result<size_t> decode_impl(const char* src, size_t src_len,
-                                   uint8_t* dst, size_t dst_size,
-                                   const uint8_t* table) noexcept {
-    // Strip trailing padding
-    size_t len = src_len;
-    while (len > 0 && src[len - 1] == '=') --len;
-
-    const size_t tail_chars = len % 4;
-    if (tail_chars == 1)  // a single trailing char cannot form a byte
-        return std::unexpected(
-            std::make_error_code(std::errc::illegal_byte_sequence));
-
-    // Reject up front if the caller's buffer is too small. The decoded length is
-    // exact: 3 bytes per full quad, +1 for a 2-char tail, +2 for a 3-char tail.
-    // (Previously the tail bytes were written past a buffer sized by the old
-    // floor base64_decoded_max() — a heap/stack overflow on unpadded input.)
-    const size_t out_len =
-        (len / 4) * 3 + (tail_chars == 2 ? 1 : tail_chars == 3 ? 2 : 0);
-    if (out_len > dst_size)
-        return std::unexpected(std::make_error_code(std::errc::value_too_large));
-
-    size_t o = 0;
-    size_t i = 0;
-
-    for (; i + 4 <= len; i += 4) {
-        const uint8_t a = table[static_cast<uint8_t>(src[i + 0])];
-        const uint8_t b = table[static_cast<uint8_t>(src[i + 1])];
-        const uint8_t c = table[static_cast<uint8_t>(src[i + 2])];
-        const uint8_t d = table[static_cast<uint8_t>(src[i + 3])];
-        if ((a | b | c | d) == 0xFF)
-            return std::unexpected(
-                std::make_error_code(std::errc::illegal_byte_sequence));
-        dst[o++] = static_cast<uint8_t>((a << 2) | (b >> 4));
-        dst[o++] = static_cast<uint8_t>((b << 4) | (c >> 2));
-        dst[o++] = static_cast<uint8_t>((c << 6) |  d);
-    }
-
-    // Handle tail (1–3 remaining encoded chars)
-    const size_t tail = len - i;
-    if (tail == 2) {
-        const uint8_t a = table[static_cast<uint8_t>(src[i + 0])];
-        const uint8_t b = table[static_cast<uint8_t>(src[i + 1])];
-        if ((a | b) == 0xFF)
-            return std::unexpected(
-                std::make_error_code(std::errc::illegal_byte_sequence));
-        dst[o++] = static_cast<uint8_t>((a << 2) | (b >> 4));
-    } else if (tail == 3) {
-        const uint8_t a = table[static_cast<uint8_t>(src[i + 0])];
-        const uint8_t b = table[static_cast<uint8_t>(src[i + 1])];
-        const uint8_t c = table[static_cast<uint8_t>(src[i + 2])];
-        if ((a | b | c) == 0xFF)
-            return std::unexpected(
-                std::make_error_code(std::errc::illegal_byte_sequence));
-        dst[o++] = static_cast<uint8_t>((a << 2) | (b >> 4));
-        dst[o++] = static_cast<uint8_t>((b << 4) | (c >> 2));
-    } else if (tail == 1) {
-        return std::unexpected(
-            std::make_error_code(std::errc::illegal_byte_sequence));
-    }
-
-    return o;
+/** The characters before the '=', or an error if there is a wrong number of those. */
+[[nodiscard]] inline Result<std::string_view> without_padding(std::string_view s) noexcept {
+  if (s.ends_with('=')) {
+    if (s.size() % 4 != 0)
+      return fail(std::errc::illegal_byte_sequence);
+    s.remove_suffix(1);
+    if (s.ends_with('='))
+      s.remove_suffix(1);
+  }
+  if (s.size() % 4 == 1)
+    return fail(std::errc::illegal_byte_sequence);
+  return s;
 }
 
-}  // namespace detail::b64
+/** Decodes characters from `without_padding`; there is room for all that they mean. */
+[[nodiscard]] inline bool decode(std::string_view s, uint8_t *dst, const Alphabet &a) noexcept {
+  const char *p = s.data();
+  size_t n = s.size();
+  if (n >= 44) {
+    const size_t k = decode_wide(p, n, dst, a);
+    p += k;
+    n -= k;
+    dst += k / 4 * 3;
+  }
+  const auto value = [&a](char c) { return uint32_t{a.values[static_cast<uint8_t>(c)]}; };
+  uint32_t bad = 0;
+  for (; n >= 4; n -= 4, p += 4, dst += 3) {
+    const uint32_t v0 = value(p[0]);
+    const uint32_t v1 = value(p[1]);
+    const uint32_t v2 = value(p[2]);
+    const uint32_t v3 = value(p[3]);
+    bad |= v0 | v1 | v2 | v3;
+    dst[0] = static_cast<uint8_t>(v0 << 2 | v1 >> 4);
+    dst[1] = static_cast<uint8_t>(v1 << 4 | v2 >> 2);
+    dst[2] = static_cast<uint8_t>(v2 << 6 | v3);
+  }
+  if (n != 0) {
+    const uint32_t v0 = value(p[0]);
+    const uint32_t v1 = value(p[1]);
+    bad |= v0 | v1;
+    dst[0] = static_cast<uint8_t>(v0 << 2 | v1 >> 4);
+    if (n == 3) {
+      const uint32_t v2 = value(p[2]);
+      bad |= v2 | (v2 & 3) << 7; // the last two bits belong to nothing
+      dst[1] = static_cast<uint8_t>(v1 << 4 | v2 >> 2);
+    } else {
+      bad |= (v1 & 15) << 7;
+    }
+  }
+  return bad < 64;
+}
 
-// ─── Public encode API ────────────────────────────────────────────────────────
+[[nodiscard]] inline Result<std::string> decode_string(std::string_view text, const Alphabet &a) {
+  auto s = without_padding(text);
+  if (!s)
+    return std::unexpected(s.error());
+  std::string out;
+  bool ok = false;
+  out.resize_and_overwrite(base64_decoded_max(s->size()), [&](char *p, size_t n) noexcept {
+    ok = decode(*s, reinterpret_cast<uint8_t *>(p), a);
+    return ok ? n : 0;
+  });
+  if (!ok)
+    return fail(std::errc::illegal_byte_sequence);
+  return out;
+}
 
-/**
- * @brief Encode bytes to standard Base64 (RFC 4648 §4) with '=' padding.
- *
- * @param data Input bytes.
- * @returns Base64-encoded string.
- */
+[[nodiscard]] inline Result<size_t> decode_into(std::string_view text, std::span<uint8_t> out,
+                                                const Alphabet &a) noexcept {
+  auto s = without_padding(text);
+  if (!s)
+    return std::unexpected(s.error());
+  const size_t n = base64_decoded_max(s->size());
+  if (n > out.size())
+    return fail(std::errc::value_too_large);
+  if (!decode(*s, out.data(), a))
+    return fail(std::errc::illegal_byte_sequence);
+  return n;
+}
+
+/// `data` must not be a part of `out`.
+inline void append(std::string &out, std::span<const uint8_t> data, const Alphabet &a, bool pad) {
+  const size_t before = out.size();
+  out.resize_and_overwrite(before + (pad ? base64_encoded_size(data.size()) : base64_encoded_size_nopad(data.size())),
+                           [&](char *p, size_t) noexcept { return before + encode(data, p + before, a, pad); });
+}
+
+[[nodiscard]] inline std::string encode_string(std::span<const uint8_t> data, const Alphabet &a,
+                                               bool pad) {
+  std::string out;
+  append(out, data, a, pad);
+  return out;
+}
+
+} // namespace detail::b64
+
+/** @brief Base64 with '='. */
 [[nodiscard]] inline std::string base64_encode(std::span<const uint8_t> data) {
-    const size_t enc_len = base64_encoded_size(data.size());
-    std::string  out(enc_len, '\0');
-    detail::b64::encode_impl(data.data(), data.size(),
-                              out.data(), detail::b64::kStdAlpha, true);
-    return out;
+  return detail::b64::encode_string(data, detail::b64::kStd, true);
 }
-
-[[nodiscard]] inline std::string base64_encode(std::string_view sv) {
-    return base64_encode(
-        {reinterpret_cast<const uint8_t*>(sv.data()), sv.size()});
+[[nodiscard]] inline std::string base64_encode(std::string_view s) {
+  return base64_encode(detail::bytes(s));
 }
 
 /**
- * @brief Encode to a caller-provided buffer (zero-allocation path).
- *
- * @param data  Input bytes.
- * @param out   Output buffer; must hold at least `base64_encoded_size(data.size())` chars.
- * @returns Number of characters written (≤ out.size()).
+ * @brief Base64 with '=' into @p out.
+ * @returns The number of characters, `base64_encoded_size(data.size())`, or 0 if
+ *          @p out is shorter than that.
  */
-inline size_t base64_encode(std::span<const uint8_t> data,
-                             std::span<char>          out) noexcept {
-    return detail::b64::encode_impl(data.data(), data.size(),
-                                    out.data(), detail::b64::kStdAlpha, true);
+[[nodiscard]] inline size_t base64_encode(std::span<const uint8_t> data,
+                                          std::span<char> out) noexcept {
+  if (out.size() < base64_encoded_size(data.size()))
+    return 0;
+  return detail::b64::encode(data, out.data(), detail::b64::kStd, true);
 }
 
-/**
- * @brief Encode bytes to URL-safe Base64url (RFC 4648 §5).
- *
- * @param data    Input bytes.
- * @param padding If true, append '=' padding (default: false, per JWT/URL convention).
- * @returns Base64url-encoded string.
- */
+/** @brief Base64url, without '=' unless @p padding. */
 [[nodiscard]] inline std::string base64url_encode(std::span<const uint8_t> data,
-                                                   bool padding = false) {
-    const size_t enc_len = padding
-        ? base64_encoded_size(data.size())
-        : base64_encoded_size_nopad(data.size());
-    std::string out(enc_len + 4, '\0');  // +4 for potential padding
-    const size_t written = detail::b64::encode_impl(
-        data.data(), data.size(), out.data(), detail::b64::kUrlAlpha, padding);
-    out.resize(written);
-    return out;
+                                                  bool padding = false) {
+  return detail::b64::encode_string(data, detail::b64::kUrl, padding);
+}
+[[nodiscard]] inline std::string base64url_encode(std::string_view s, bool padding = false) {
+  return base64url_encode(detail::bytes(s), padding);
 }
 
-[[nodiscard]] inline std::string base64url_encode(std::string_view sv,
-                                                   bool padding = false) {
-    return base64url_encode(
-        {reinterpret_cast<const uint8_t*>(sv.data()), sv.size()}, padding);
+/** @brief The bytes of a Base64 text, or `errc::illegal_byte_sequence`. */
+[[nodiscard]] inline Result<std::string> base64_decode(std::string_view text) {
+  return detail::b64::decode_string(text, detail::b64::kStd);
 }
-
-// ─── Public decode API ────────────────────────────────────────────────────────
-
-/**
- * @brief Decode standard Base64 (RFC 4648 §4).
- *
- * @param encoded  Base64 string (with or without '=' padding).
- * @returns Decoded bytes, or `errc::illegal_byte_sequence` on invalid input.
- */
-[[nodiscard]] inline Result<std::string> base64_decode(std::string_view encoded) {
-    std::string out(base64_decoded_max(encoded.size()) + 3, '\0');
-    auto r = detail::b64::decode_impl(
-        encoded.data(), encoded.size(),
-        reinterpret_cast<uint8_t*>(out.data()), out.size(),
-        detail::b64::kStdDecodeTable.data());
-    if (!r) return std::unexpected(r.error());
-    out.resize(*r);
-    return out;
+/** @brief The bytes of a Base64url text, or `errc::illegal_byte_sequence`. */
+[[nodiscard]] inline Result<std::string> base64url_decode(std::string_view text) {
+  return detail::b64::decode_string(text, detail::b64::kUrl);
 }
 
 /**
- * @brief Decode Base64url (RFC 4648 §5).
- *
- * Accepts both padded and unpadded input.
+ * @brief Decodes into @p out and returns the number of bytes.
+ * @returns Also `errc::value_too_large` if @p out is too short. After an error the
+ *          contents of @p out are not defined.
  */
-[[nodiscard]] inline Result<std::string> base64url_decode(std::string_view encoded) {
-    std::string out(base64_decoded_max(encoded.size()) + 3, '\0');
-    auto r = detail::b64::decode_impl(
-        encoded.data(), encoded.size(),
-        reinterpret_cast<uint8_t*>(out.data()), out.size(),
-        detail::b64::kUrlDecodeTable.data());
-    if (!r) return std::unexpected(r.error());
-    out.resize(*r);
-    return out;
+[[nodiscard]] inline Result<size_t> base64_decode(std::string_view text,
+                                                  std::span<uint8_t> out) noexcept {
+  return detail::b64::decode_into(text, out, detail::b64::kStd);
+}
+[[nodiscard]] inline Result<size_t> base64url_decode(std::string_view text,
+                                                     std::span<uint8_t> out) noexcept {
+  return detail::b64::decode_into(text, out, detail::b64::kUrl);
 }
 
-/**
- * @brief Decode Base64 into a caller-provided buffer (zero-allocation path).
- *
- * @param encoded  Encoded string.
- * @param out      Output buffer; must hold at least `base64_decoded_max(encoded.size())` bytes.
- * @returns Number of bytes written, or error.
- */
-[[nodiscard]] inline Result<size_t>
-base64_decode(std::string_view encoded, std::span<uint8_t> out) noexcept {
-    return detail::b64::decode_impl(
-        encoded.data(), encoded.size(),
-        out.data(), out.size(), detail::b64::kStdDecodeTable.data());
-}
-
-[[nodiscard]] inline Result<size_t>
-base64url_decode(std::string_view encoded, std::span<uint8_t> out) noexcept {
-    return detail::b64::decode_impl(
-        encoded.data(), encoded.size(),
-        out.data(), out.size(), detail::b64::kUrlDecodeTable.data());
-}
-
-}  // namespace qbuem::crypto
+} // namespace qbuem::crypto

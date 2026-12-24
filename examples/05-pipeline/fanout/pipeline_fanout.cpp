@@ -1,6 +1,6 @@
 /**
  * @file examples/pipeline_fanout.cpp
- * @brief Pipeline Guide §5-1: Fan-out (Broadcast) & Fan-in (Merge) pattern example.
+ * @brief Fan-out (Broadcast) & Fan-in (Merge) pattern example.
  *
  * Scenario:
  *   Incoming RawLog messages are fanned out to two branches.
@@ -8,7 +8,7 @@
  *   - "audit" branch: records a separate audit entry.
  *   Both results are fanned in at the PipelineGraph output channel.
  *
- * Guide excerpt (§5-1):
+ * Fan-out:
  *   Fan-out (Broadcast): Splitting one flow into multiple downstream paths.
  *   Fan-in  (Merge):     Collecting output from multiple sources into one sink.
  */
@@ -64,6 +64,7 @@ int main() {
     //  [ingest] ──► [normalize]  ──► sink
     //           └─► [audit]      ──► sink
     //
+    Dispatcher dispatcher(2); // before the graph, which must go first
     PipelineGraph<LogEntry> graph;
     graph
         .node("ingest",    ingest,    1, 64)
@@ -77,10 +78,9 @@ int main() {
         .sink("normalize")
         .sink("audit");
 
-    Dispatcher dispatcher(2);
     auto output = graph.output();
 
-    graph.start(dispatcher);
+    if (!graph.start(dispatcher)) return 1;
     std::jthread run_th([&] { dispatcher.run(); });
 
     // Push messages

@@ -1,70 +1,24 @@
 # qbuem-stack
 
-> Zero Latency · Zero Allocation · Zero Dependency — High-performance C++23 infrastructure library for WAS, IPC, and data pipelines. v3.4.0.
+> C++23 coroutine library for Linux and macOS: HTTP/1.1, HTTP/2, WebSocket and gRPC server, HTTP client, pipelines,
+> channels, shared memory, sockets, files, cryptography. No dependencies. TLS only for clients (`qbuem-stack::tls`, needs OpenSSL), no HTTP/3, no Windows.
 
-`qbuem-stack` is a header-centric C++23 library targeting ultra-low latency server workloads.
+Include `<qbuem/qbuem_stack.hpp>` and link `qbuem-stack::qbuem`. Everything is in the namespace `qbuem`;
+middlewares in `qbuem::middleware`, cryptography in `qbuem::crypto`, tracing in `qbuem::tracing`. Errors are values:
+`Result<T>` is `std::expected<T, std::error_code>`. A `Task<T>` runs when it is awaited or given to
+`Dispatcher::spawn()`. Never block in a handler: use `OffloadPool`.
 
-## ⚡ Extreme Performance Standards (Baseline)
-- **IPC Latency**: < 200ns (SHM)
-- **THROUGHPUT**: > 40M RPS (HTTP/io_uring/AF_XDP)
-- **P99.9 Network**: < 10μs
-- **Zero-Allocation**: 0 Bytes during Hot-Path
+## Documentation
 
-## Core Documentation
-
-- [README](README.md): Project overview, quick start, 40M RPS benchmark targets
-- [Roadmap](docs/roadmap.md): v2.3.0–v3.4.0 milestone history and v3.5.0 next targets
-- [Feature Status & Advancement](docs/feature-status-advancement.md): Detailed audit and competitive analysis
-- [C++23 Upgrade Strategy](docs/cpp23-upgrade-strategy.md): Migration to pure C++23 types (`std::expected`, `std::jthread`, `std::print`)
-- [High-Performance Primitives](docs/high-performance-primitives.md): Lock-Free Map, GenerationPool, MicroTicker
-- [Network Optimization (Linux)](docs/network-optimization-guide.md): io_uring fixed buffers, multishot, AF_XDP
-- [kqueue Optimization (macOS)](docs/kqueue-optimization-guide.md): udata O(1) dispatch, changelist batching
-- [ARM NEON Optimization Strategy](docs/neon-optimization-strategy.md): NEON parity roadmap — WebSocket masking, GF(2⁸) erasure, base64url, CRC32
-- [Pipeline Master Guide](docs/pipeline-master-guide.md): Complete reference for Static/Dynamic Pipelines and IPC adapters
-- [SHM Messaging](docs/shm-messaging.md): Sub-microsecond IPC — SHMChannel, SHMBus
-- [Cryptographic Primitives](docs/crypto-primitives.md): Zero-dependency crypto — SHA-256/512, HMAC, PBKDF2, HKDF, Base64, ChaCha20-Poly1305, AES-GCM
-- [Secure Configuration Architecture](docs/secure-config-architecture.md): `Secret<T>`, layered config loading, anti-logging policy
-- [Usability Refinement](docs/usability-enhancement.md): Fluent Pipelines, C++23 Concepts, Automated DI
-- [Library Strategy](docs/library-strategy.md): 9-level modular CMake build
-
-## Reference Guides (Next-Gen)
-
-- [Fetch Advancement](docs/fetch-advancement.md): Zero-copy streaming, HTTP/2 & HTTP/3 QUIC
-- [UDP Architecture](docs/udp-architecture.md): RUDP, MMSG batching, Native Multicast
-- [Ecosystem Expansion](docs/ecosystem-expansion.md): Advanced WAS, ReliableCast, Template engines
-- [Strategic Evaluation](docs/strategic-evaluation.md): Why qbuem-stack unifies WAS + IPC + ML
-- [DB Abstraction](docs/db-abstraction.md): Zero-allocation database driver interface
-- [Security & TLS](docs/security-tls.md): kTLS offload, SIMD JWT, JwtAuthAction
-
-## Examples Index
-- [Examples Overview](examples/README.md): 58 categorized examples with learning paths
-
-## Scatter-Gather I/O — `IOVec<N>` and `scattered_span`
-
-- `<qbuem/io/iovec.hpp>` — `qbuem::IOVec<N>`: stack-allocated iovec array (up to N segments, zero heap allocation). Methods: `push(data, len)`, `push(BufferView)`, `push(MutableBufferView)`, `as_span()`, `as_const_span()`, `as_scattered()`, `total_bytes()`, `clear()`, `empty()`, `full()`.
-- `<qbuem/io/scattered_span.hpp>` — `qbuem::scattered_span`: non-owning view over a `std::span<const iovec>`. Zero allocation, zero copy, STL random-access range (yields `std::span<const std::byte>` segments), POSIX syscall-ready. Constructors accept `IOVec<N>`, `std::span<const iovec>`, `std::span<iovec>`. Implicit conversion to `std::span<const iovec>`. `make_scattered_span(IOVec<N>&, Views...)` factory.
-- `<qbuem/net/uds_advanced.hpp>` — `qbuem::uds::send_fds(sockfd, fds, scattered_span)`: multi-segment `sendmsg` payload — passes all iovec segments directly to `sendmsg`, no gather copy.
-- `<qbuem/server/http1_handler.hpp>` — `Http1Handler` uses `IOVec<2>` + `scattered_span` to send HTTP header + body in one `writev` syscall (no heap allocation for body copy).
-- `<qbuem/buf/io_slice.hpp>` — compatibility umbrella; includes all four IO headers above.
-
-**Integration table**:
-```
-TcpStream::writev(span<const iovec>) ← pass scatter.as_iovec() or implicit conversion
-uds::send_fds(fd, fds, scattered_span) ← multi-segment sendmsg
-Http1Handler response ← IOVec<2>{header, body} → writev_all (one syscall)
-::writev(fd, ...) raw ← scatter.iov_data(), scatter.iov_count()
-::sendmsg ← msg.msg_iov = scatter.iov_data(); msg.msg_iovlen = scatter.iov_count()
-```
-
-## HTTP Client & Middleware
-
-- `<qbuem/http/backoff.hpp>` — `qbuem::backoff` namespace: `BackoffFn`, `fixed()`, `linear()`, `exponential()`, `jitter()` (AWS Full Jitter), `decorrelated()`, `RetryConfig`, `async_sleep()` (non-blocking, `Reactor::register_timer()`; works on Linux and macOS)
-- `<qbuem/http/fetch_pipeline.hpp>` — `qbuem::http` namespace: `FetchCall` (single-call wrapper), `retry()`, `retry_fixed()`, `retry_jitter()`, `FetchCircuitBreaker` (Closed/Open/HalfOpen, shared_ptr state), `circuit_breaker()`, `rate_limit_guard_wrap()`
-- `<qbuem/middleware/content_type.hpp>` — `qbuem::middleware` namespace: `require_json()`, `require_content_type(type, methods)` — sync `Middleware` returning `bool`; returns 415 and halts chain on rejection
-
-## API Reference
-- [Public Headers](include/qbuem/): All public C++23 headers — umbrella at `qbuem_stack.hpp`
-
-## Build & Test
-- [Root CMakeLists.txt](CMakeLists.txt): Top-level build — C++23, optional qbuem-json
-- [CONTRIBUTING](CONTRIBUTING.md): Contribution guidelines and code style
+- [Getting started](docs/guide/01-getting-started.md)
+- [Tasks and threads](docs/guide/02-core-and-async.md)
+- [Pipelines](docs/guide/03-pipeline.md)
+- [HTTP, WebSocket, gRPC](docs/guide/04-http-and-server.md)
+- [Cryptography and access](docs/guide/05-crypto-and-security.md)
+- [Network, files, shared memory](docs/guide/06-net-io-shm.md)
+- [Memory, containers, codecs](docs/guide/07-buffers-codecs-middleware.md)
+- [Settings, databases, tracing](docs/guide/08-db-tracing-config.md)
+- [Performance](docs/performance.md)
+- [Before production](docs/production-checklist.md)
+- [Examples](examples/README.md)
+- [Changes](CHANGELOG.md)

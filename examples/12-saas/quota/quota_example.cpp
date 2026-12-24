@@ -4,11 +4,11 @@
  *
  * The `quota()` middleware enforces a fixed-window request budget per tenant
  * (distinct from `rate_limit`, which is a token-bucket rate). It keys on the
- * authenticated tenant (`X-Auth-Sub` set by bearer_auth, then `X-Tenant-Id`),
+ * attribute `X-Auth-Sub` that bearer_auth sets, or else on the address of the client,
  * supports per-tenant plan-tier overrides, and emits `X-Quota-*` headers.
  *
  * In a real service:
- *   app.use(qbuem::middleware::bearer_auth(verifier));   // sets X-Auth-Sub
+ *   app.use(qbuem::middleware::bearer_auth(verifier));   // says who it is
  *   app.use(qbuem::middleware::quota({.limit = 1000, .window = std::chrono::hours{24}}));
  *
  * This demo drives the middleware directly (no server) so it is self-contained.
@@ -27,7 +27,7 @@ using namespace qbuem;
 using namespace std::chrono_literals;
 
 namespace {
-// Build a parsed GET request carrying a tenant id (zero-copy: keep buf alive).
+// Build a parsed GET request of a tenant (zero-copy: keep buf alive).
 struct Req {
   std::unique_ptr<std::string> buf;
   Request req;
@@ -35,8 +35,9 @@ struct Req {
 Req make_req(const std::string& tenant) {
   Req r;
   r.buf = std::make_unique<std::string>(
-      "GET /api HTTP/1.1\r\nHost: x\r\nX-Tenant-Id: " + tenant + "\r\n\r\n");
+      "GET /api HTTP/1.1\r\nHost: x\r\n\r\n");
   HttpParser{}.parse(*r.buf, r.req);
+  r.req.set_attribute("X-Auth-Sub", tenant); // as bearer_auth() does
   return r;
 }
 } // namespace
@@ -49,7 +50,7 @@ int main() {
       .limit  = 3,
       .window = 1h,
       .per_key_override =
-          [](const std::string& tenant) -> std::optional<long> {
+          [](const std::string& tenant) -> std::optional<int64_t> {
         if (tenant == "vip") return 100;
         return std::nullopt;
       },
@@ -74,8 +75,7 @@ int main() {
   }
   std::println("  10 requests → {} allowed (independent, higher budget)", allowed);
 
-  std::println("\nNote: counters are per reactor thread (lock-free); effective");
-  std::println("budget = limit x N threads. For an exact global quota, plug a");
-  std::println("shared store behind the BYO-DB port.");
+  std::println("\nNote: the limit holds for the whole process, whatever its number of threads,");
+  std::println("but not for several servers together, and it starts anew when the process does.");
   return 0;
 }

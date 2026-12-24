@@ -10,6 +10,323 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [3.0.0] — Correct first, then fast
+
+Nearly every module was checked against what its documentation promised, and much of it was wrong: data races, lost
+wake-ups, wrong results, and features that were not connected to anything. They were repaired or written anew, which
+was not possible without changing interfaces. Numbers: [docs/performance.md](docs/performance.md).
+
+### Latency between threads, processes and stages
+
+- `set_busy_poll(limit)` of `App`, `Dispatcher` and `Reactor`: look for work for so long before the thread sleeps. Off
+  by default, because it occupies a CPU. `SHMChannel`, there and back after 2 ms without a message, Linux epoll:
+  p50 28 → 0.5 µs, p99 213 → 5 µs.
+- `post()` to another thread makes a system call only if that thread is asleep.
+- `Reactor::forget(fd)`, for an fd that goes to another thread, `leave_reactor()` of `TcpStream` and `ITransport`, and `IConnection::rest()`, which `ConnectionPool` calls
+  for that purpose when a connection comes back.
+- A receiver of an `SHMChannel` is woken through the FIFO only if its reactor sleeps. While that is awake it looks at the
+  ring itself.
+- The function of a stage may be a plain one, `Out(In)` or `Result<Out>(In)`: nothing is allocated for it.
+- `chain(f, g, h)` makes one stage of several functions, without channels in between. Four steps on one thread: 32 ns per
+  item instead of 163 as four stages of coroutines (macOS).
+- Stages with one worker, sources and sinks take up to 16 items at once if they are waiting, and hand them on at once. Four
+  stages (Linux, per item in a stream): on one thread 100 → 74 ns, on four threads that poll 97–209 → 48–51 ns. From one
+  `SHMChannel` through a stage into another: on one thread 119 → 81 ns, on three that poll 81 → 57 ns, medians. An item that
+  is alone takes as long as before, and no result waits for an item that waits itself.
+- `BufferPool` and `GenerationPool` keep the free places apart for each thread: with 4 threads 850 → 15 and 780 → 17 ns for taking
+  and giving back, and with one as before.
+- Four threads that use the same object at the same time wait less for each other, ns for each: `StageMetrics` 297 → 4,
+  `CanaryRouter::push()` 425 → 45, `ServiceRegistry::get_or_create()` 697 → 38, `HugeBufferPool` 283 → 17,
+  `ErrorBudgetTracker` 327 → 220. One thread is as fast as before or faster. `StageMetrics::queue_depth_` is now the function
+  `queue_depth()`, and the counters of `StageMetrics` and `CanaryMetrics` can only be read.
+- What several threads write is 128 bytes apart on all platforms, and not only on macOS.
+- `PipelineBuilder::add(f)` finds out the type of the results by itself.
+- `Reactor` has new pure virtual functions: `set_busy_poll()`, `add_poller()` and `remove_poller()`. Own reactors should
+  derive from `ReactorBase`.
+- `IPipelineInput::push()` returns a `StageStep<void>`. Own implementations can return a `Task<Result<void>>` of a lambda
+  in it.
+- What seldom has to wait does without a coroutine, and so without an allocation, unless it does wait: `push()` of
+  pipelines, `MessageBus::publish()`, `IdempotencyFilter::process()`, `CheckpointedPipeline::push_counted()`. They return
+  a `StageStep`, which can be awaited, and becomes a `Task` where one is needed. They begin with the call, not with the
+  `co_await`.
+- `stream_map()`, the steps of a `SagaOrchestrator` and the handlers of a `MessageBus` can be plain functions as well.
+- `ScatterGatherAction` starts another worker only when a part waits: 122 ns instead of 398 for an item with four parts
+  that only compute.
+- RUDP puts the confirmation into the answer instead of sending it alone: one datagram each way instead of two. There
+  and back 5.7 → 3.9 µs (Linux, loopback), 10 → 6 allocations.
+- `OffloadPool::set_busy_poll()`: there and back 0.7 µs instead of 3 if the dispatcher does the same (macOS).
+- Header fields of responses, `request_id()`, erasure coding and `TickScheduler` cost less.
+- `bench/bench_latency`, `bench_stages`, `bench_parts`, `bench_network` and `bench_request` measure all of this.
+- `Step<T>`: a value that is there already, or a `Task` (`StageStep<T>` is a `Step<Result<T>>`). `Response::flush()`,
+  `Request::read()`, `SseStream::send_async()` and the streams of gRPC return it. Own `ResponseStream` and
+  `RequestStream` classes have to as well.
+- Coroutine handlers that do not wait need no other coroutine around them. Allocations for a request, with the client's
+  where it is one of ours: HTTP/2 with a plain function 1 → 0, with a coroutine 5 → 1; gRPC, unary 18 → 9;
+  `FetchClient` 11 → 5; ten events of an `SseStream`, read with `FetchClient`, 66 → 13. Numbers from macOS.
+- Asynchronous middlewares cost one allocation each, that of their own coroutine: an HTTP/2 request through two of them
+  has 2 instead of 10, and takes 3.4 µs instead of 3.6 (Linux, client and server on one CPU).
+- Handlers can return `Step<void>` too.
+- Parts of a response with HTTP/2 wait for their turn only if they are larger than a frame or the client takes no more.
+  gRPC, ten messages from the server: 37 → 4 allocations.
+- `with_timeout()` and `with_stop()` begin the task before they set a timer, and need no memory of their own: around a
+  task that does not wait 50 → 15 ns (macOS), `with_stop()` 2 → 0 allocations, one in the other 3 → 0.
+- The same for whatever wraps something: a coroutine, and with it an allocation, only if something has to wait. Medians of
+  five runs, Linux arm64 in a container, one thread:
+
+  | | before | now |
+  |---|---|---|
+  | `RetryAction`, the first try succeeds | 47.5 ns | 8.7 ns |
+  | `CircuitBreakerAction` | 28.3 ns | 6.8 ns |
+  | `DlqAction`, the first try succeeds | 45.7 ns | 8.5 ns |
+  | `SHMBus`, publish and receive | 76.9 ns | 14.3 ns |
+  | `BufferedReader::read_line()`, 32 bytes | 30.9 ns | 10.6 ns |
+  | `PipelineGraph::push()`, three nodes | 113 ns | 92 ns |
+  | `DynamicRouter::route()`, two routes | 34.6 ns | 30.7 ns |
+  | `ConnectionPool`, acquire and give back | 156 ns | 123 ns, 2 → 0 allocations |
+
+  Also `chain()` of coroutines, `TcpStream::write_all()`
+  and `read_exact()`, `DnsResolver` for numeric addresses, `accept()` and `zero_copy`.
+- **Changed interfaces**: `ITransport`, `ISubscription::recv()`, `IConnectionHandler`, `ICheckpointStore`,
+  `IIdempotencyStore`, `ISessionStore` and the interfaces of `db/driver.hpp` return a `Step`, e.g. for each row of a result. In classes of yours, write `Step` where `Task` was in the return type: a coroutine can return one, and
+  a plain function can too, which then allocates nothing. `RetryAction`, `CircuitBreakerAction` and `DlqAction` take the
+  `ActionEnv` by reference, so it has to stay until they are done.
+- **Timers are exact to 1 µs instead of 1 ms.** They were rounded up to the next millisecond, so `sleep(1)` took 2 ms,
+  also with `set_busy_poll()`. `co_await sleep(250us)`, `register_timer(250us, f)`, `with_timeout(t, 250us)` and
+  `TickLoop::next_sleep()` take any duration. How late `sleep(1)` is, p50, on macOS: 1000 → 27 to 39 µs, and 1.5 µs with
+  `set_busy_poll()`; on Linux with `set_busy_poll()` 1000 → 1.3 µs. Without it that
+  depends on the system: in our virtual machine `clock_nanosleep()` itself is 1 to 2 ms late.
+- macOS puts off the timeouts of `kevent()` by a quarter of their length and `sleep_for()` by up to a half. The reactor and
+  `MicroTicker` use timers that it may not put off (`ExactSleep` for threads of your own): 5 ms were late by 1.3 ms, now by
+  0.05. On Linux the threads of a `Dispatcher` have a timer slack of 1 ns.
+- `make_trace_middleware()` allocates nothing if the request is not recorded (3 before), and once instead of 6 times if it is (Linux).
+  `SpanData::attributes` keeps all names and values in one piece of memory; `key` and `value` of an attribute are views.
+  `compress()` and other asynchronous middlewares can be plain functions: `AsyncMiddleware` returns a `Step<bool>`.
+- `AcceptLoop`: a frame costs no allocation if its handler does not wait.
+- `SagaOrchestrator::run(input, env)` with an `ActionEnv` of yours allocates nothing (2 before) if no step waits, and makes
+  a saga usable as a stage. `run(input)` allocates once. `TaskGroup` needs no coroutine of its own for a task that ends
+  at once, and `InMemoryCheckpointStore` none at all.
+- TLS: a `TlsContext` continues sessions of earlier connections to the same host and port (`Options::resume`), reads whole
+  records at once, and keeps its buffers (`Options::release_buffers` for the old way). Connect, handshake, 64 bytes there
+  and back, close, client and server on one CPU of Linux: 627 → 410 µs, 1613 → 684 allocations, nearly all of them of
+  OpenSSL. `TlsTransport::is_resumed()`.
+- Connecting: `TcpStream::connect()` and `connect_tcp()` return a `Step` and do not wait for the reactor if the connection is
+  there at once, as on the same machine. "localhost" and names below it are answered without asking the system (RFC 6761).
+  `DnsResolver::keep_for(time)` remembers other names; it is off at first. If no address of a host answers, the error is
+  that of the first one, not the last. Medians of three runs, Linux, client and server on one CPU: a new connection with
+  `FetchClient` 19.1 → 16.8 µs, 21 → 18 allocations; looking up "localhost" 12.4 → 0.17 µs.
+- `OtlpHttpExporter` keeps the memory of its queue. Handing over a span, macOS, medians of three runs: p99 1.7 → 0.17 µs,
+  p99.9 18 → 4.6 µs.
+- `RudpSocket` allocates nothing for a message there and one back (6 before), if you use `recv(message)`, which receives
+  into a message of yours and uses its memory again. Its calls return an awaiter that converts to a `Task`.
+- `TaskGroup`: 8 tasks with values and `join_all()` 104 → 83 ns per task, 2.1 → 1.5 allocations. The first token is made when
+  you ask for it. `backoff::async_sleep()` returns an awaiter and allocates nothing.
+- Handlers that read the body themselves, `App::stream()` and gRPC, start when everything that has arrived was read, not
+  right after the header: with HTTP/2 the body is often there by then, and nobody waits for it. `AsyncHandler` returns a
+  `Step<void>`; coroutines that return `Task<void>` work as before. gRPC methods may return a `Step` or just the result.
+  A unary call, Linux, client and server on one CPU, medians of three runs: 4.4 → 4.0 µs, 9 → 4 allocations, 2 with a
+  method that is no coroutine.
+- Tokens are decoded on the stack: `verify_jwt_hs256()` 365 → 185 ns, 2 → 1 allocations; `bearer_auth()` with HS256
+  880 → 700 ns, 3 → 1; RS256 3 → 1 (Linux).
+- Paths with a part ".." are refused in all spellings. "/files/..%2fsecret" was let through: a handler that decoded a
+  parameter and used it as the name of a file could be led out of its directory.
+- `serve_static()` decodes names, so files with spaces or letters beyond ASCII are found.
+- `IIdempotencyStore::try_set_if_absent()` is gone: `set_if_absent()` can answer at once itself.
+- Fixed: with io_uring, a socket whose callback had been registered again from within a callback could stay open after
+  `close()`: the other side never learned of the end. The kernel refuses to end a poll while something happens to its file,
+  and that answer was ignored.
+- URLs, JSON strings, logs, HS256 tokens and OTLP batches are written in runs and without strings in between. macOS:
+  `url_encode` 266 → 75 ns, `encode_jwt_hs256` 295 → 217 ns and 5 → 1 allocations, an OTLP batch of 512 spans 179 → 89 µs
+  and 513 → 1 allocations.
+- Fixed: what a function throws did not get into the dead letter queue; `RetryAction` did not try again after it.
+- Fixed: a `ConnectionPool` that was destroyed while a connection was being made used memory that was gone.
+- `AsyncFile::read_at()` does not need another thread for what the system has in memory, on any file system: 4 KB in
+  0.54 µs instead of 19 in a container (overlayfs), 1.1 instead of 4 to 5 on macOS. Reads of more than 256 KB always go
+  to a thread.
+- `TcpListener::local_address()`: which port the system has chosen.
+- Fixed: a task that ended in a new thread, with the address of an ended one, did not synchronise with that. Found by
+  TSan; no wrong result is known.
+- Fixed: a reactor could be destroyed while the thread whose `post()` had led to its end was still in `post()`.
+- Fixed: the server crashed if an HTTP/2 client took a request back while its handler called `flush()` in another
+  thread. `ParsedUrl` accepted an IPv6 address with a zero byte and anything after it.
+
+- `Dispatcher::spawn()` puts no coroutine around what it is given. One, begun by the thread it runs on: 52 → 31 ns and 2 → 1
+  allocations (macOS), 78 → 55 ns (Linux); of a `Task<Result<void>>` 74 → 32 and 104 → 55 ns, 3 → 1 allocations.
+- Fixed: `Dispatcher::in_flight()` and `drain()` counted a task for ever if it had thrown.
+- `IOUringReactor`: `poll()` returns after the callback of a transfer, `recv_buffered()` for one; without a limit it went on
+  waiting. A buffer given back twice is not handed out twice, and one that is lent stays so if another thread takes over
+  the loop. Receiving 64 bytes that are there with `recv_buffered()`: 0.57 µs, with `AsyncRead` 0.77.
+- `StackController::run()` returns the error if one of its servers cannot listen, and ends the others; it went on without
+  that one. It can be run again.
+- `SocketAddr` knows the scope of link-local addresses, `from_ipv6("fe80::1%en0")`, which cannot be reached without.
+- Rates of errors, of `PipelineMetrics` and `BackpressureMonitor`, are errors / (errors + processed), so never above 1.
+- Fixed: `drain()` of a pipeline with a source could lose the item that had just been taken from the source.
+- `with_source(source, cap, on_error)` reports what `next()` of the source throws.
+
+### Middleware for a part of the paths
+
+- `app.use("/account", mw)` and `use_async()` likewise: for the path and all below it, however it is written
+  (`/%61ccount`, `//account`).
+
+### Upgrading from 2.x
+
+**HTTP and server**
+- `Http1Handler`, `Http2Handler` and `GrpcHandler` are gone. `App` serves HTTP/2 on the same port and routes;
+  gRPC services are made with `grpc::Service`.
+- `App::get()` and the others take any function that returns `void`, `Task<void>` or `Step<void>`; `Handler(...)` and
+  `AsyncHandler(...)` around it still work.
+- `NextFn` returns a `Step<void>` and can be moved, but not copied. The rest of the chain begins with the call of
+  `next()`; `co_await` it as before.
+- `RadixTree::search()` is gone; the router uses `find()`.
+- Middlewares also run before WebSockets are opened and for paths without a route (404, 405).
+- `compress()` is an asynchronous middleware: `app.use_async(compress(...))`.
+- Claims of a token are attributes of the request, `req.attribute("X-Auth-Sub")`, and no longer headers.
+- `rate_limit()` and `quota()` count the address of the connection. Behind proxies set `trusted_proxies`.
+- `fetch_client.hpp` is part of `http/fetch.hpp`. `FetchClient::request(url)...send()` returns a `Result`.
+- Templates report errors when they are compiled, and escape quotes too.
+
+- `fetch()` can do https with `qbuem-stack::tls`, a new, optional target that needs OpenSSL 3.
+
+**Databases**
+- `Value("text")` is a text. It was `true`. `get<T>()` of another type is 0 or empty; it was undefined.
+- `IResultSet::error()` tells why there are no more rows, `IConnection::error_message()` what the server said.
+- A connection of a pool goes back when it is destroyed, with or without `PooledConnection`.
+- `BoundParams::bind()` returns false if there is no room, instead of leaving the value out.
+
+**Tasks and threads**
+- A `Task` starts when it is awaited or spawned. `detach()` does not start it.
+- epoll is the default on Linux; io_uring is chosen with `ReactorKind::IoUring`. Both are in one build.
+- Waiting can be given up: `with_timeout()`, `with_stop()`.
+
+**Pipelines**
+- Stages, graphs, retry, circuit breaker, dead letters and windows are written anew on one kind of stage. All take the
+  same functions: `f(item)`, `f(item, stop_token)` or `f(item, ActionEnv)`.
+- Sinks may have `finish()`, called after the last item.
+- `JwtAuthAction` and `SIMDJwtParser` are gone: `require_token<T>()`.
+
+**Network, files, shared memory**
+- `UdpMmsgSocket` and `MulticastSocket` are part of `UdpSocket`, `uds_advanced.hpp` of `UnixSocket`.
+- `RudpSocket` speaks another protocol: both ends have to be upgraded.
+- `DirectFile` is `AsyncFile::open_direct()`.
+- Shared memory has another layout: all processes have to be upgraded together. `futex_sync.hpp` is gone.
+
+**Cryptography**
+- `hkdf_*` and `seal()` return a `Result` that must be looked at.
+- `Sha256Wrapper`, `Sha512Wrapper`, `hw_random_*` and `kMaxPbkdf2Iterations` are gone.
+- Base64 decoding refuses what is not canonical.
+
+**Data structures**
+- `LockFreeHashMap` is `ConcurrentHashMap`; `KqueueBufferPool` is gone.
+- `ErasureCoder` uses another matrix: **parity made by 2.x cannot be read**.
+- `ConfigManager::get<T>()` returns a `Result`. Values that are not numbers are errors, not 0.
+- Codecs start again by themselves after a message; `LengthPrefixedCodec` takes the largest message.
+
+**Build**
+- Tests, examples, benchmarks and install rules are only switched on if the library is built by itself.
+- The components `epoll`, `iouring` and `kqueue` are part of `reactor`.
+
+### Security
+- **Request smuggling:** a lowercase `content-length` was ignored, so a body was executed as the next request.
+  Repeated lengths, a space before `:`, bare LF and unknown transfer codings are refused.
+- **Remote crash:** an exception in an asynchronous handler ended the process.
+- **Use after free** in the server when a client left while its handler ran, and when requests followed each other
+  without waiting for the answers.
+- SHA-256 with the instructions of x86 gave **wrong digests**.
+- JSON of tokens was searched for text. It is parsed now: a claim inside another one could be taken for the real one.
+- WebSocket, HTTP/2 and gRPC limit what a client can make the server keep.
+
+### Added
+- HTTP/2 without TLS, HPACK with dynamic table and Huffman codes; gRPC with all four kinds of methods.
+- `App::stream()`: request bodies of any size, read as they arrive. Responses in parts wait for slow clients.
+- `UnixSocket`, `UdpSocket` with many datagrams per call, `AcceptLoop` with timeouts and limits.
+- AES-GCM on ARM. SHA-2 and AES instructions are found at run time.
+- `LengthPrefixedViewCodec`, `CachingTokenVerifier`, `require_token()`, `PrometheusTextExporter`.
+- `seal_easy()` for text.
+
+### Fixed
+- Installed shared libraries find each other. The version is in one place. Without a build type the library is
+  optimized.
+- `ErasureCoder` could not restore some of the losses it promised to: 146 of 10,626 patterns with 20 + 4 pieces.
+- macOS: the server stopped accepting connections under load.
+- `App::listen_unix()` took the socket file away from a server that was still running.
+- Lost wake-ups in channels, pools and shared memory.
+- Many smaller ones; see the history of each file.
+
+### Performance
+Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, one server thread):
+- HTTP/1.1 with 64 connections 134,000 → 384,000 requests/s, one connection p50 7.8 → 3.2 µs, 17 → 0 allocations
+- Shared memory, waking a receiver: 3022 → 40 µs
+- AES-128-GCM on Apple silicon: 14 MB/s → 7.3 GB/s
+- One item through a pipeline of 4 stages: p50 5.7 → 1.0 µs, 30 → 5 allocations
+- Requests with 13 headers are parsed in 324 instead of 819 ns, a route with a parameter is found in 32 instead of 150
+- `FetchClient`: 4 allocations for a request, https 9; `splice()` keeps its pipe: 1.7 → 1.0 µs for 1 KB
+- `ConcurrentHashMap`: numbers as keys with plain values are read without a lock. 30 → 10 ns, with a million entries
+  183 → 38, and four threads that read no longer hold each other up: 50–72 → 10. `visit()` looks at a value without a copy.
+- `ErasureCoder`: a quarter faster.
+- `SHMServer` and `SHMClient`: ask another process over shared memory and get its answer, text, bytes or values.
+- A thread without a reactor that waits for shared memory notices `stop()` after 0.1 s instead of 1.
+- `OffloadPool::run()` and `AsyncFile` gave memory back on the wrong thread now and then, so that new memory was taken.
+- `co_await yield()`: a long computation lets the others of its thread have a turn.
+- `Logger`: messages like `std::format`, 8 ns for the thread that logs. `RotatingFile`.
+- Restarting a server with io_uring lost the connections of the first milliseconds: the system went on accepting them for the
+  one that had ended.
+- Threads with `set_busy_poll()` that have to share a CPU sleep instead, for a tenth of a second at a time. Their timers
+  were late by milliseconds.
+- epoll: timers are late by 4 µs instead of 54 where the system can do that, and a server sleeps with one timer in the
+  kernel for all: 0.1 µs less for each request. `epoll_pwait2()` is not needed any more.
+- WebSocket: 16 KB there and back 5.7 → 4.9 µs, 64 bytes 2.96 → 2.73 µs.
+- `SHMPublisher` and `SHMSubscriber`: one process tells many, 49 ns from one to the other. `SHMBroadcastSource` and
+  `SHMBroadcastSink` for pipelines.
+- `SHMSender` and `SHMReceiver`: messages of any length between two processes, written and read in place, 49 to 55 ns
+  from one to the other. `SHMBytesSource` and `SHMBytesSink` for pipelines.
+- `SHMChannel` goes on when a process was killed while it sent or read a message. It stopped for ever before. It also has
+  `send_batch()` and `try_recv_batch()`, and `create()` fails if there is not enough shared memory, instead of a signal
+  later. The layout has changed: all processes need this version.
+- From stage to stage: a coroutine that is woken by its own thread no longer goes through `post()`, one that waits alone
+  is in no list, and a reactor with `set_busy_poll()` looks at a channel itself. One item through 4 stages: one thread
+  334 → 167 ns, `chain()` 167 → 83 ns, four threads that poll 2.2 → 0.55 µs, p99 8 → 0.6–2.5 µs. In exchange a stream
+  through threads that poll it takes 48–51 ns per item, and before 57–110.
+- New in `Reactor`, with defaults for own reactors: `run_soon()`, `run_soon_from_any()`, `cancel_soon()`, `prefers_to_look()`.
+- Coroutines use the memory of those that have ended, in each thread: `TaskGroup` 59 → 33 ns per task, `SagaOrchestrator`
+  66 → 38 ns; HTTP/2 and gRPC with coroutines, `TcpStream`, `UnixSocket` and stages that are coroutines allocate nothing
+  for them. Not in builds with a sanitizer. `QBUEM_NO_RECYCLER` turns it off.
+- `AsyncChannel` on ARM: filled with 1000 values and emptied 13 → 7.4 ns per value, streams through pipelines 6 to 13 %
+  faster (Apple M). On x86-64 nothing changes.
+- `SpscChannel`: 14 → 4.2 ns in one thread, 17–24 → 6.3 ns per value between two. New: `SpscQueue`, for threads that never
+  sleep, and `send_batch()` and `try_recv_batch()` that cost little more than for one value, also in `AsyncChannel`.
+- io_uring: no read that must fail before each wait, and WebSocket connections stop reading when the socket is empty, as
+  with epoll. `Reactor::last_look()` is new, with a default for own reactors.
+- `with_timeout()` and `with_stop()` take what `recv()` and `send()` of channels return. `SagaStep::undo` gets the result
+  of its step. `ITransport::try_read()` reads without waiting; own transports have a default that says it is not supported.
+- `App::stopping()`: a `std::stop_token` for handlers that wait for long, such as streams of events. They held up the end of
+  the server for 5 seconds before, and were then abandoned.
+- `TickHistogram` and `StageMetrics` have 8 buckets for each doubling: a percentile is at most an eighth too high. With 8
+  buckets in all, 200 µs were reported as 500. Their constants `kBounds`, `kBuckets` and `kBucketBounds` are gone.
+- Fixed: on Linux about one connection in a million was refused, although the server listened. `TCP_DEFER_ACCEPT` is the
+  reason, a server of plain sockets does the same with it. `App` no longer sets it; new connections take as long as before.
+- Fixed: a handler of a `MessageBus` could be called once more after `Subscription::cancel()`.
+- The programs in `examples/` are run by CI, with requests and with sanitizers. Before, they were only compiled: some
+  crashed at the end, leaked, or printed something other than what they claimed, and the events of `game_server` and
+  `trading_platform` never reached a browser.
+- `ConcurrentHashMap::put()` and `try_put()` copy a key only when it is new. To change the value of a text key 59 → 29 ns.
+- `App` takes 0.1 µs less for a request over one connection (3.13 → 3.02 µs there and back, Linux, loopback). Fields that are
+  not there are not searched for, the parser does not build itself anew for each request, and `recv()`, `send()` and
+  `epoll_wait()` are no cancellation points, for which glibc takes 14 ns each in a program with threads.
+- `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
+  `HTTP/` and two digits is answered with 400, no longer with 505.
+- `SmartCache::get()` with a time limit 61 → 44 ns. `TimerWheel::next_expiry_ms()` keeps its answer.
+- `tests/allocation_test.cpp` fixes how often each feature allocates.
+- Compressing a response and serving a file no longer allocate (2 and 1 before); `ScatterGatherAction` allocates 2 times per item, not 3
+- Bitmaps look at eight cells at a time: a box of 16×16 is counted in 23 instead of 57 ns
+- Slower than before: `try_send()` with `try_recv()` on one thread (3.7 → 6.6 ns), channels between two threads
+  that never pause (11–13 → 23–27 ns), `SmartCache` with one thread (17–22 → 24 ns), numbers from `ConfigManager`
+  (5.6 → 9.3 ns). The old versions were quicker because they lacked a check or had a race.
+
+### Documentation
+- Written anew and much shorter. The examples are compiled by CI; before, 233 of 306 did not compile. Pages that
+  described features which do not exist, and numbers that could not be reproduced, are gone.
+
+---
+
 ## [2.1.0] — Extensible Entity framework (additive)
 
 Backwards-compatible (additive). A thin, reusable **entity** layer that both

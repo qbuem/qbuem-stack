@@ -23,7 +23,7 @@ if [ -n "$hits" ]; then
   echo "$hits"
   echo
   echo "Fix: use a free-function coroutine that takes its state BY VALUE, or a"
-  echo "captureless []() lambda. See docs/audit/2026-06-15_io-pipeline-connectivity.md."
+  echo "captureless []() lambda."
   exit 1
 fi
 echo "OK: no capturing immediately-invoked coroutine-lambda spawns."

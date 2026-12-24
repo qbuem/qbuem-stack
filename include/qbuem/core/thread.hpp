@@ -20,6 +20,7 @@
  *
  * POSIX only (Linux / macOS), matching the rest of qbuem-stack.
  */
+#include <chrono>
 #include <stop_token>   // std::stop_token / std::stop_source — present on Apple libc++ (only jthread is not)
 #include <thread>
 #include <type_traits>
@@ -98,6 +99,18 @@ public:
         ::prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(name), 0UL, 0UL, 0UL);
 #else
         (void)name;
+#endif
+    }
+
+    /**
+     * @brief How much later than asked the system may wake the CALLING thread from a sleep.
+     *
+     * Linux: 50 µs unless told otherwise, so that several threads can be woken at once. The
+     * threads of a `Dispatcher` ask for 1 ns. No effect elsewhere.
+     */
+    static void set_current_timer_slack([[maybe_unused]] std::chrono::nanoseconds slack) noexcept {
+#if defined(__linux__)
+        ::prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(slack.count() > 0 ? slack.count() : 1), 0UL, 0UL, 0UL);
 #endif
     }
 

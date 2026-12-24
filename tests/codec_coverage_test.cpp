@@ -30,6 +30,7 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <memory_resource>
 #include <string>
@@ -300,8 +301,8 @@ TEST(LengthPrefixCoverage, BufferAdvancesPastFrameLeavingTrailingBytes) {
 TEST(LengthPrefixCoverage, EncodeWithArenaHeaderBigEndian) {
     LengthPrefixedCodec codec;
     LengthPrefixedFrame frame;
-    frame.length = 0x01020304u;
-    frame.payload.resize(4);
+    frame.length = 1; // wrong: the payload counts
+    frame.payload.resize(0x010203);
 
     std::array<std::byte, 256> backing{};
     std::pmr::monotonic_buffer_resource arena{backing.data(), backing.size()};
@@ -310,10 +311,72 @@ TEST(LengthPrefixCoverage, EncodeWithArenaHeaderBigEndian) {
     size_t n = codec.encode(frame, vecs, 2, &arena);
     ASSERT_EQ(n, 2u);
     const auto *hdr = static_cast<const uint8_t *>(vecs[0].iov_base);
-    EXPECT_EQ(hdr[0], 0x01);
-    EXPECT_EQ(hdr[1], 0x02);
-    EXPECT_EQ(hdr[2], 0x03);
-    EXPECT_EQ(hdr[3], 0x04);
+    EXPECT_EQ(hdr[0], 0x00);
+    EXPECT_EQ(hdr[1], 0x01);
+    EXPECT_EQ(hdr[2], 0x02);
+    EXPECT_EQ(hdr[3], 0x03);
+}
+
+TEST(LengthPrefixCoverage, FramesFollowEachOtherWithoutReset) {
+    std::vector<uint8_t> wire = make_wire(2, "Hi");
+    const std::vector<uint8_t> second = make_wire(5, "there");
+    wire.insert(wire.end(), second.begin(), second.end());
+
+    LengthPrefixedCodec codec;
+    LengthPrefixedFrame frame;
+    BufferView buf{wire};
+    ASSERT_EQ(codec.decode(buf, frame), DecodeStatus::Complete);
+    EXPECT_EQ(frame.payload.size(), 2u);
+    ASSERT_EQ(codec.decode(buf, frame), DecodeStatus::Complete);
+    EXPECT_EQ(frame.payload.size(), 5u);
+    EXPECT_EQ(codec.decode(buf, frame), DecodeStatus::Incomplete);
+
+    LengthPrefixedViewCodec views;
+    LengthPrefixedView view;
+    BufferView all{wire};
+    ASSERT_EQ(views.decode(all, view), DecodeStatus::Complete);
+    ASSERT_EQ(views.decode(all, view), DecodeStatus::Complete);
+    EXPECT_EQ(static_cast<const void *>(view.payload.data()), wire.data() + 10); // not a copy
+    EXPECT_EQ(views.decode(all, view), DecodeStatus::Incomplete);
+}
+
+TEST(LengthPrefixCoverage, LimitsAreYours) {
+    LengthPrefixedCodec codec(4);
+    LengthPrefixedViewCodec views(4);
+    LengthPrefixedFrame frame;
+    LengthPrefixedView view;
+    for (const uint32_t n : {4U, 5U}) {
+        const std::vector<uint8_t> wire = make_wire(n, "12345");
+        BufferView a{wire};
+        BufferView b{wire};
+        const DecodeStatus expected = n == 4 ? DecodeStatus::Complete : DecodeStatus::Error;
+        EXPECT_EQ(codec.decode(a, frame), expected);
+        EXPECT_EQ(views.decode(b, view), expected);
+        codec.reset();
+    }
+}
+
+TEST(LineCodecCoverage, ALongLineByteByByteIsSearchedOnce) {
+    // Searched from the front every time, this takes 32 GB of reading.
+    const std::string line(1 << 18, 'x');
+    const std::string text = line + "\r\n";
+    LineCodec codec;
+    Line out;
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t n = 0; n < text.size(); ++n) {
+        BufferView buf{reinterpret_cast<const uint8_t *>(text.data()), n};
+        ASSERT_EQ(codec.decode(buf, out), DecodeStatus::Incomplete);
+    }
+    BufferView buf{reinterpret_cast<const uint8_t *>(text.data()), text.size()};
+    ASSERT_EQ(codec.decode(buf, out), DecodeStatus::Complete);
+    EXPECT_EQ(out.data, line);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(20));
+}
+
+TEST(LineCodecCoverage, ALineEndInsideALineIsNotWritten) {
+    LineCodec codec;
+    iovec vecs[2];
+    EXPECT_EQ(codec.encode(Line{"a\r\nQUIT"}, vecs, 2, nullptr), 0u);
 }
 
 TEST(LengthPrefixCoverage, ResetAfterOversizeErrorRecovers) {
@@ -325,8 +388,10 @@ TEST(LengthPrefixCoverage, ResetAfterOversizeErrorRecovers) {
     BufferView b1{bad.data(), bad.size()};
     EXPECT_EQ(codec.decode(b1, frame), DecodeStatus::Error);
 
-    // Note: the Error path returns before resetting state_ to Header, so a
-    // reset() is required before the decoder can be reused. Verify recovery.
+    // It stays an error until reset(): what follows cannot be understood.
+    std::vector<uint8_t> more = make_wire(2, "ok");
+    BufferView b3{more.data(), more.size()};
+    EXPECT_EQ(codec.decode(b3, frame), DecodeStatus::Error);
     codec.reset();
     std::vector<uint8_t> good = make_wire(2, "ok");
     BufferView b2{good.data(), good.size()};
@@ -427,16 +492,19 @@ TEST(Http1CodecCoverage, PayloadTooLargeRejectedWith413) {
     EXPECT_EQ(codec.error_status(), 413);
 }
 
-TEST(Http1CodecCoverage, HeadersIncompleteWithoutTerminator) {
+TEST(Http1CodecCoverage, IncompleteRequestKeepsItsBytes) {
     Http1Codec codec;
     qbuem::Request req;
-    // No blank-line terminator yet → Incomplete; codec consumes all bytes.
     std::string raw = "GET / HTTP/1.1\r\nHost: h\r\n";
     BufferView buf = view_of(raw);
-
     EXPECT_EQ(codec.decode(buf, req), DecodeStatus::Incomplete);
     EXPECT_FALSE(codec.headers_complete());
-    EXPECT_EQ(buf.size(), 0u); // codec drains the buffer on Incomplete
+    EXPECT_EQ(buf.size(), raw.size()); // they are needed again: `req` refers to them
+
+    raw += "\r\n";
+    buf = view_of(raw);
+    EXPECT_EQ(codec.decode(buf, req), DecodeStatus::Complete);
+    EXPECT_EQ(req.header("Host"), "h");
 }
 
 TEST(Http1CodecCoverage, EncodeAlwaysReturnsZero) {

@@ -7,7 +7,10 @@
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/server/websocket_handler.hpp>
 
+#include <array>
 #include <cstring>
+#include <net/if.h>
+#include <string>
 
 using namespace qbuem;
 
@@ -90,6 +93,40 @@ TEST(SocketAddrTest, FromIpv6ToSockaddr) {
 }
 
 // ─── SocketAddr — Unix ───────────────────────────────────────────────────────
+
+TEST(SocketAddrTest, InterfacesOfLinkLocalAddresses) {
+  std::array<char, INET6_ADDRSTRLEN + 20> text{};
+  const auto a = qbuem::SocketAddr::from_ipv6("fe80::1%7", 80);
+  ASSERT_TRUE(a);
+  EXPECT_GT(a->to_chars(text.data(), text.size()), 0);
+  EXPECT_STREQ(text.data(), "[fe80::1%7]:80");
+  sockaddr_storage s{};
+  socklen_t n = 0;
+  ASSERT_TRUE(a->to_sockaddr(s, n));
+  EXPECT_EQ(reinterpret_cast<const sockaddr_in6 &>(s).sin6_scope_id, 7U);
+  EXPECT_EQ(qbuem::SocketAddr::from_sockaddr(s).scope_id_, 7U) << "answers go back the same way";
+  EXPECT_EQ(qbuem::SocketAddr::from_sockaddr_in6(reinterpret_cast<const sockaddr_in6 &>(s), 1).scope_id_, 7U);
+
+  std::array<char, IF_NAMESIZE> name{};
+  ASSERT_NE(::if_indextoname(1, name.data()), nullptr);
+  EXPECT_EQ(qbuem::SocketAddr::from_ipv6((std::string("fe80::1%") + name.data()).c_str(), 80)->scope_id_, 1U);
+  EXPECT_EQ(qbuem::SocketAddr::from_ipv6("::1", 80)->scope_id_, 0U);
+  for (const char *bad : {"fe80::1%", "fe80::1%no-such-if", "fe80::1%0"})
+    EXPECT_EQ(qbuem::SocketAddr::from_ipv6(bad, 80).error(), std::errc::no_such_device) << bad;
+  EXPECT_FALSE(qbuem::SocketAddr::from_ipv6(std::string(100, '1').c_str(), 80));
+}
+
+TEST(SocketAddrTest, TextNeedsRoom) {
+  std::array<char, 64> text{};
+  for (const auto &a : {*qbuem::SocketAddr::from_ipv4("1.2.3.4", 80), *qbuem::SocketAddr::from_ipv6("::1", 80),
+                        *qbuem::SocketAddr::from_unix("/tmp/x")}) {
+    const int n = a.to_chars(text.data(), text.size());
+    ASSERT_GT(n, 0);
+    EXPECT_EQ(a.to_chars(text.data(), static_cast<size_t>(n) + 1), n);
+    EXPECT_EQ(a.to_chars(text.data(), static_cast<size_t>(n)), -1) << text.data();
+    EXPECT_EQ(a.to_chars(text.data(), 0), -1);
+  }
+}
 
 TEST(SocketAddrTest, FromUnixValidPath) {
     auto addr = SocketAddr::from_unix("/tmp/test.sock");

@@ -140,8 +140,7 @@ TEST(TraceContextTest, FromTraceparentInvalidTooShort) {
 }
 
 TEST(TraceContextTest, FromTraceparentInvalidVersion) {
-    // Version must be "00"
-    std::string bad = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    std::string bad = "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     auto result = TraceContext::from_traceparent(bad);
     EXPECT_FALSE(result.has_value());
 }

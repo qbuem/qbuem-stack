@@ -2,6 +2,7 @@
  * @file examples/message_bus_example.cpp
  * @brief MessageBus example — Pub/Sub, ServerStream, ClientStream
  */
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/message_bus.hpp>
@@ -47,7 +48,7 @@ Task<Result<void>> pubsub_example(Dispatcher& dispatcher) {
         co_return {};
     });
 
-    // Subscription 2: same topic — round-robin distribution
+    // Subscription 2: same topic — every subscriber gets every message
     auto sub2 = bus.subscribe("orders", [&](MessageBus::Msg msg, Context) -> Task<Result<void>> {
         auto& ev = std::any_cast<const OrderEvent&>(msg);
         received.fetch_add(1, std::memory_order_relaxed);
@@ -62,11 +63,11 @@ Task<Result<void>> pubsub_example(Dispatcher& dispatcher) {
 
     // Wait for receipt
     auto deadline = std::chrono::steady_clock::now() + 3s;
-    while (received.load() < 4 && std::chrono::steady_clock::now() < deadline) {
-        co_await std::suspend_never{};
+    while (received.load() < 8 && std::chrono::steady_clock::now() < deadline) {
+        co_await sleep(1); // the handlers may need this thread
     }
 
-    println("[bus] Received {} events", received.load());
+    println("[bus] Received {} events (4 orders, 2 subscribers)", received.load());
 
     // Unsubscribe (automatic when sub1, sub2 are destroyed)
     co_return {};
@@ -101,7 +102,7 @@ Task<Result<void>> try_publish_example(Dispatcher& dispatcher) {
 
     auto deadline = std::chrono::steady_clock::now() + 2s;
     while (inv_count.load() < 2 && std::chrono::steady_clock::now() < deadline)
-        co_await std::suspend_never{};
+        co_await sleep(1); // the handlers may need this thread
 
     println("[bus] Inventory events received: {}", inv_count.load());
     co_return {};

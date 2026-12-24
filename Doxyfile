@@ -6,7 +6,7 @@
 # Project
 #---------------------------------------------------------------------------
 PROJECT_NAME           = "qbuem-stack"
-PROJECT_NUMBER         = "2.1.0"
+PROJECT_NUMBER         =
 PROJECT_BRIEF          = "Zero Latency · Zero Allocation · Zero Dependency C++20 WAS/IPC/Pipeline Library"
 PROJECT_LOGO           =
 OUTPUT_DIRECTORY       = docs/api

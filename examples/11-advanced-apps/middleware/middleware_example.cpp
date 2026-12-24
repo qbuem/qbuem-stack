@@ -90,7 +90,7 @@ void setup_app(App& app) {
 
     // GET /protected — authentication required
     app.get("/protected", [](const Request& req, Response& res) {
-        auto sub = req.header("X-Auth-Sub");
+        auto sub = req.attribute("X-Auth-Sub");
         res.status(200)
            .header("Content-Type", "application/json")
            .body(qbuem::write(ProtectedResponse{std::string(sub)}));

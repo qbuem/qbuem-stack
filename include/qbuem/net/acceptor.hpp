@@ -1,0 +1,135 @@
+#pragma once
+
+/**
+ * @file qbuem/net/acceptor.hpp
+ * @brief Accepting connections until told to stop.
+ * @ingroup qbuem_io
+ */
+
+#include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/reactor.hpp>
+#include <qbuem/core/task.hpp>
+#include <qbuem/net/socket_addr.hpp>
+#include <qbuem/net/socket_compat.hpp>
+#include <qbuem/net/tcp_listener.hpp>
+
+#include <atomic>
+#include <cerrno>
+#include <coroutine>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <utility>
+
+namespace qbuem {
+
+/**
+ * @brief Listens on an address and hands over each connection.
+ *
+ * Running out of file descriptors does not end it: it tries again after 100 ms.
+ */
+class Acceptor {
+public:
+  Acceptor() = default;
+  Acceptor(const Acceptor &) = delete;
+  Acceptor &operator=(const Acceptor &) = delete;
+
+  /// If the event loop ended before `run()` did, `run()` ends now.
+  ~Acceptor() {
+    if (auto h = std::exchange(*waiting_, nullptr)) h.resume();
+  }
+
+  /**
+   * @brief Accept until `stop()`.
+   *
+   * @param addr      Port 0 lets the system choose, see `port()`.
+   * @param on_accept Gets each connection, a non-blocking socket, and has to close it.
+   */
+  Task<Result<void>> run(SocketAddr addr, std::function<void(int fd, SocketAddr remote)> on_accept) {
+    Reactor *reactor = Reactor::current();
+    if (reactor == nullptr) co_return std::unexpected(std::make_error_code(std::errc::operation_not_permitted));
+    auto listener = TcpListener::bind(addr);
+    if (!listener) co_return std::unexpected(listener.error());
+
+    sockaddr_storage bound{};
+    socklen_t size = sizeof(bound);
+    if (::getsockname(listener->fd(), reinterpret_cast<sockaddr *>(&bound), &size) == 0)
+      port_.store(SocketAddr::from_sockaddr(bound).port(), std::memory_order_release);
+
+    on_accept_ = std::move(on_accept);
+    fd_ = listener->fd();
+    struct End { // also if this coroutine is destroyed while it waits
+      Acceptor *me;
+      Reactor *reactor;
+      ~End() {
+        me->reactor_.store(nullptr, std::memory_order_release);
+        me->stop_requested_.store(false, std::memory_order_release);
+        if (me->fd_ >= 0) (void)reactor->unregister_event(std::exchange(me->fd_, -1), EventType::Read);
+      }
+    } end{this, reactor};
+    if (auto r = reactor->register_event(fd_, EventType::Read, [this](int) { accept_all(); }); !r) {
+      fd_ = -1;
+      co_return std::unexpected(r.error());
+    }
+    reactor_.store(reactor, std::memory_order_release);
+    if (!stop_requested_.load(std::memory_order_acquire)) co_await Stopped{waiting_.get()};
+    co_return Result<void>{};
+  }
+
+  /// End `run()`. From any thread. If `run()` has not begun yet it will return at once.
+  void stop() {
+    stop_requested_.store(true, std::memory_order_release);
+    // What is posted may run after this object has gone, so it does not refer to it.
+    if (Reactor *r = reactor_.exchange(nullptr, std::memory_order_acq_rel))
+      r->post([waiting = waiting_] {
+        if (auto h = std::exchange(*waiting, nullptr)) h.resume();
+      });
+  }
+
+  /// The port in use, 0 before `run()`.
+  [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
+
+private:
+  struct Stopped {
+    std::coroutine_handle<> *waiting;
+    [[nodiscard]] bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) const noexcept { *waiting = h; }
+    void await_resume() const noexcept {}
+    ~Stopped() { *waiting = nullptr; }
+  };
+
+  void accept_all() {
+    while (fd_ >= 0) {
+      sockaddr_storage peer{};
+      socklen_t size = sizeof(peer);
+      const int client = net::accept_nonblock_cloexec(fd_, reinterpret_cast<sockaddr *>(&peer), &size);
+      if (client >= 0) {
+        net::no_sigpipe(client);
+        on_accept_(client, SocketAddr::from_sockaddr(peer));
+        continue;
+      }
+      if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;
+      // Out of descriptors. Those that wait are not reported again. More that come do not need a timer each.
+      if (!detail::would_block(errno) && !looks_again_)
+        looks_again_ = Reactor::current()->register_timer(100, [this, alive = std::weak_ptr(waiting_)](int) {
+          if (alive.expired()) return;
+          looks_again_ = false;
+          accept_all();
+        }).has_value();
+      return;
+    }
+  }
+
+  std::function<void(int, SocketAddr)> on_accept_;
+  int fd_ = -1;
+  bool looks_again_ = false; ///< A timer will.
+  std::shared_ptr<std::coroutine_handle<>> waiting_ = std::make_shared<std::coroutine_handle<>>();
+  std::atomic<Reactor *> reactor_{nullptr};
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<uint16_t> port_{0};
+};
+
+} // namespace qbuem

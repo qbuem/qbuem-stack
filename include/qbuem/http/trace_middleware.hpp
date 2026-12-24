@@ -2,29 +2,21 @@
 
 /**
  * @file qbuem/http/trace_middleware.hpp
- * @brief HTTP traceparent header automatic parsing and traceresponse injection middleware
+ * @brief A span for every request, as part of the trace of the caller.
  * @defgroup qbuem_trace_middleware HTTP Trace Middleware
  * @ingroup qbuem_http
  *
- * According to the W3C Trace Context Level 1 standard (https://www.w3.org/TR/trace-context/):
- * - Parse the inbound `traceparent` header and create a `TraceContext`
- * - Create a child span and store it in `Context` as a `TraceContextSlot`
- * - Add the `traceresponse` header to the outbound response
+ * @code
+ * PipelineTracer::global().set_exporter(exporter);
+ * app.use_async(http::make_trace_middleware());
+ * app.get("/orders", [](const Request &req, Response &res) -> Task<void> {
+ *   auto span = PipelineTracer::global().start_span("load", "orders", "db", http::trace_context(req));
+ *   …
+ * });
+ * @endcode
  *
- * ## Example: registering with a Router
- * ```cpp
- * qbuem::http::Router router;
- * router.use_async(qbuem::http::make_trace_middleware());
- * ```
- *
- * ## Accessing TraceContext in a Pipeline
- * ```cpp
- * // Inside Action::push()
- * if (auto slot = env.ctx.get<qbuem::TraceContextSlot>()) {
- *     auto child = slot->value.child_span();
- *     // child.to_traceparent() — propagate to the next service
- * }
- * ```
+ * The span is named after the method, since paths can be many: the path is the attribute
+ * `url.path`. A status from 500 on or an exception marks it as failed.
  * @{
  */
 
@@ -35,142 +27,106 @@
 #include <qbuem/tracing/sampler.hpp>
 #include <qbuem/tracing/trace_context.hpp>
 
-#include <functional>
+#include <array>
+#include <charconv>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace qbuem::http {
 
-// ---------------------------------------------------------------------------
-// TraceMiddlewareConfig
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Configuration for trace_middleware.
- */
 struct TraceMiddlewareConfig {
-  /// Sampler — uses AlwaysSampler when nullptr.
+  /// Asked before the sampler of the tracer. nullptr: only that one is asked.
   std::shared_ptr<tracing::Sampler> sampler;
-
-  /// Whether to add the traceresponse header (default: true).
-  bool add_traceresponse{true};
-
-  /// Whether to also parse legacy headers such as `X-B3-TraceId` as a fallback.
-  bool parse_b3_fallback{false};
+  /// Tell the caller the name of the span, in the header `traceresponse`.
+  bool add_traceresponse = true;
+  /// Without `traceparent`, look for the headers of Zipkin: `X-B3-TraceId`, `-SpanId`, `-Sampled`.
+  bool parse_b3_fallback = false;
+  /// Gets the spans. nullptr: `PipelineTracer::global()`. It must outlive the server.
+  tracing::Tracer *tracer = nullptr;
+  /// Belong to the trace that the request names. Turn it off where strangers send requests: they
+  /// could choose what is recorded and mix their spans with others.
+  bool trust_caller = true;
 };
 
-// ---------------------------------------------------------------------------
-// make_trace_middleware
-// ---------------------------------------------------------------------------
+/** @brief The span of the request, to start children with. Not valid without the middleware. */
+[[nodiscard]] inline tracing::TraceContext trace_context(const Request &req) {
+  return tracing::TraceContext::from_traceparent(req.attribute("traceparent")).value_or(tracing::TraceContext{});
+}
 
-/**
- * @brief Factory for the W3C traceparent parsing + traceresponse injection async middleware.
- *
- * Register the returned middleware via `Router::use_async()`.
- *
- * @param cfg Configuration (defaults to AlwaysSampler + traceresponse enabled).
- * @returns AsyncMiddleware function object.
- */
-[[nodiscard]] inline AsyncMiddleware make_trace_middleware(
-    TraceMiddlewareConfig cfg = {}) {
+namespace detail {
+/** The context that a request comes with, not valid if there is none. */
+[[nodiscard]] inline tracing::TraceContext incoming_context(const Request &req, bool b3) {
+  if (auto parent = tracing::TraceContext::from_traceparent(req.header("traceparent"))) return *parent;
+  if (!b3) return {};
+  tracing::TraceContext ctx;
+  const std::string_view trace = req.header("X-B3-TraceId");
+  const std::string long_trace = trace.size() == 16 ? std::string(16, '0') + std::string(trace) : std::string(trace);
+  if (!ctx.trace_id.from_hex(long_trace) || !ctx.parent_span_id.from_hex(req.header("X-B3-SpanId")) ||
+      !ctx.trace_id.is_valid() || !ctx.parent_span_id.is_valid())
+    return {};
+  ctx.flags = req.header("X-B3-Sampled") == "1" || req.header("X-B3-Flags") == "1" ? 1 : 0;
+  return ctx;
+}
 
-  // Set default sampler
-  if (!cfg.sampler) {
-    cfg.sampler = std::make_shared<tracing::AlwaysSampler>();
+inline tracing::Span begin_span(const TraceMiddlewareConfig &cfg, const Request &req, Response &res) {
+  const std::string_view method = method_to_string(req.method());
+  tracing::TraceContext parent;
+  if (cfg.trust_caller) parent = incoming_context(req, cfg.parse_b3_fallback);
+  const bool child = parent.trace_id.is_valid();
+  if (!child) parent.trace_id = tracing::TraceId::generate();
+  if (cfg.sampler != nullptr) {
+    const bool record = cfg.sampler->should_sample({"http", "request", method, child ? &parent : nullptr, parent.trace_id}) ==
+                        tracing::SamplingDecision::RECORD_AND_SAMPLE;
+    parent.flags = record ? 1 : 0;
   }
 
-  return [cfg = std::move(cfg)](const Request &req, Response &res,
-                                NextFn next) -> Task<bool> {
-    tracing::TraceContext trace_ctx;
-    bool has_parent = false;
+  tracing::Tracer &tracer = cfg.tracer != nullptr ? *cfg.tracer : tracing::PipelineTracer::global();
+  tracing::Span span = tracer.start_span(method, "http", "request", parent);
+  span.set_kind(tracing::SpanKind::Server);
+  span.set_attribute("http.request.method", method);
+  span.set_attribute("url.path", req.path());
+  std::array<char, tracing::TraceContext::kTraceparentSize> buffer; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const std::string_view mine = span.context().to_traceparent(buffer);
+  req.set_attribute("traceparent", mine);
+  if (cfg.add_traceresponse) res.header("traceresponse", mine);
+  return span;
+}
+inline void end_span(tracing::Span &span, const Response &res) {
+  if (!span.recording()) return;
+  std::array<char, 12> text; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  const auto end = std::to_chars(text.data(), text.data() + text.size(), res.status_code()).ptr;
+  span.set_attribute("http.response.status_code", {text.data(), end});
+  if (res.status_code() >= 500) span.set_status(tracing::SpanStatus::Error);
+}
+inline Task<bool> end_later(tracing::Span begun, Step<void> rest, const Response &res) {
+  tracing::Span span = std::move(begun); // ends with co_return, a parameter only with the coroutine
+  try {
+    co_await rest;
+  } catch (...) {
+    span.set_status(tracing::SpanStatus::Error, "exception");
+    throw;
+  }
+  end_span(span, res);
+  co_return true;
+}
+} // namespace detail
 
-    // ── 1. Parse traceparent ─────────────────────────────────────────────────
-    std::string_view traceparent = req.header("traceparent");
-    if (!traceparent.empty()) {
-      auto result = tracing::TraceContext::from_traceparent(traceparent);
-      if (result) {
-        // Create a child span from the parent span
-        trace_ctx = result->child_span();
-        has_parent = true;
-      }
+/** @brief The middleware, for `use_async()`. Put it first, so that the span covers the others. */
+[[nodiscard]] inline AsyncMiddleware make_trace_middleware(TraceMiddlewareConfig config = {}) {
+  return [cfg = std::move(config)](const Request &req, Response &res, NextFn next) -> Step<bool> {
+    tracing::Span span = detail::begin_span(cfg, req, res);
+    try {
+      auto rest = next();
+      if (!rest.start()) return detail::end_later(std::move(span), std::move(rest), res);
+      rest.await_resume();
+    } catch (...) {
+      span.set_status(tracing::SpanStatus::Error, "exception");
+      throw;
     }
-
-    // ── 2. B3 header fallback (optional) ────────────────────────────────────
-    if (!has_parent && cfg.parse_b3_fallback) {
-      std::string_view b3_traceid = req.header("X-B3-TraceId");
-      std::string_view b3_spanid  = req.header("X-B3-SpanId");
-      std::string_view b3_sampled = req.header("X-B3-Sampled");
-
-      if (!b3_traceid.empty() && b3_traceid.size() == 32) {
-        // B3 TraceId (32 hex chars = 16 bytes)
-        auto &tid = trace_ctx.trace_id.bytes;
-        for (int i = 0; i < 16; ++i) {
-          auto h = [](char c) -> uint8_t {
-            if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-            if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
-            if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
-            return 0;
-          };
-          tid[i] = static_cast<uint8_t>(
-              (h(b3_traceid[i * 2]) << 4) | h(b3_traceid[i * 2 + 1]));
-        }
-
-        if (!b3_spanid.empty() && b3_spanid.size() == 16) {
-          auto &sid = trace_ctx.parent_span_id.bytes;
-          for (int i = 0; i < 8; ++i) {
-            auto h = [](char c) -> uint8_t {
-              if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
-              if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
-              if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
-              return 0;
-            };
-            sid[i] = static_cast<uint8_t>(
-                (h(b3_spanid[i * 2]) << 4) | h(b3_spanid[i * 2 + 1]));
-          }
-        }
-
-        trace_ctx.flags = (b3_sampled == "1") ? 0x01 : 0x00;
-        // Generate a new span_id (as a child span)
-        trace_ctx = trace_ctx.child_span();
-        has_parent = true;
-      }
-    }
-
-    // ── 3. Create root span (when no traceparent is present) ───────────────────────────
-    if (!has_parent) {
-      trace_ctx = tracing::TraceContext::generate();
-    }
-
-    // ── 4. Sampling decision ─────────────────────────────────────────────────────
-    tracing::SamplingContext sample_ctx{
-        .pipeline_name = "http",
-        .action_name   = "request",
-        .span_name     = req.path(),
-        .parent        = has_parent ? nullptr : nullptr,  // parent is already reflected
-    };
-    auto decision = cfg.sampler->should_sample(sample_ctx);
-    if (decision == tracing::SamplingDecision::DROP) {
-      trace_ctx.flags &= ~0x01u;  // clear sampled bit
-    } else {
-      trace_ctx.flags |= 0x01u;   // set sampled bit
-    }
-
-    // ── 5. Record span start in PipelineTracer ─────────────────────────────────
-    // start_span() returns an RAII Span that ends automatically when it goes out
-    // of scope (after next() + the traceresponse header below).
-    auto span = tracing::PipelineTracer::global().start_span(
-        "http", "request", req.path());
-
-    // ── 6. Execute next handler (NextFn returns Task<void>) ────────────────
-    co_await next();
-
-    // ── 8. Add traceresponse header ─────────────────────────────────────────
-    if (cfg.add_traceresponse) {
-      // W3C traceresponse: same traceparent format
-      res.header("traceresponse", trace_ctx.to_traceparent());
-    }
-
-    co_return true;  // chain executed
+    detail::end_span(span, res);
+    return true;
   };
 }
 

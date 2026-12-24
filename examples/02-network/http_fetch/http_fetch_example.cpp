@@ -1,262 +1,100 @@
 /**
  * @file http_fetch_example.cpp
- * @brief qbuem monadic HTTP fetch — curl-free HTTP/1.1 client examples.
+ * @brief The HTTP client, against a server that runs in the same program.
  *
- * Demonstrates the following patterns:
- *
- *   1. Basic GET request
- *   2. POST request with JSON body
- *   3. Monadic chaining — Result::map() / and_then() / value_or()
- *   4. Error handling — transform_error() / value_or()
- *   5. Request timeout
- *   6. Automatic redirect following
- *   7. URL parser direct usage
- *   8. FetchClient — connection pooling + Keep-Alive
- *
- * To run, point the URLs at a reachable HTTP server.
- * Replace "httpbin.org" with "127.0.0.1:8080" if no network access is available.
+ * Shows: a request and what can come of it, kept connections, redirects, giving up after a time,
+ * many requests at once.
  */
 
+#include <qbuem/compat/print.hpp>
 #include <qbuem/http/fetch.hpp>
-#include <qbuem/http/fetch_client.hpp>
-#include <qbuem/core/dispatcher.hpp>
-#include <qbuem/core/task.hpp>
+#include <qbuem/qbuem_stack.hpp>
 
 #include <chrono>
-#include <qbuem/compat/print.hpp>  // C++23 std::println — shim for GCC < 14
-#include <stop_token>
-#include <string_view>
+#include <string>
+#include <thread>
+#include <vector>
 
 using namespace qbuem;
 using namespace std::chrono_literals;
 using std::println;
 
-// ─── Example 1: Basic GET ─────────────────────────────────────────────────────
+namespace {
 
-Task<void> example_basic_get(std::stop_token st) {
-    println("[1] Basic GET request");
+void routes(App &app) {
+  app.get("/hello", [](const Request &, Response &res) { res.body("hello"); });
+  app.post("/orders", [](const Request &req, Response &res) { res.status(201).body("got " + std::string(req.body())); });
+  app.get("/old", [](const Request &, Response &res) { res.status(302).header("Location", "/hello"); });
+  app.get("/slow", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+            co_await sleep(200);
+            res.body("at last");
+          }));
+}
 
-    auto resp = co_await fetch("http://httpbin.org/get").send(st);
+Task<void> requests(std::string base, Dispatcher &dispatcher) {
+  FetchClient client;
 
-    if (!resp) {
-        println("  error: {}", resp.error().message());
-        co_return;
+  println("── one request");
+  auto r = co_await client.request(base + "/orders")
+               .post()
+               .header("Content-Type", "application/json")
+               .body(R"({"id":7})")
+               .send();
+  if (r) println("{}: {}", r->status(), r->body());
+
+  println("── what can go wrong");
+  r = co_await client.request(base + "/nothing").send();
+  if (r) println("a status is not an error: {}, ok() is {}", r->status(), r->ok());
+  r = co_await fetch("http://127.0.0.1:1/").send();
+  println("no server: {}", r.error().message());
+  r = co_await fetch("http://no-such-host.invalid/").send();
+  println("no such name: {}", r.error().message());
+  r = co_await client.request(base + "/slow").timeout(20ms).send();
+  println("too slow: {}", r.error().message());
+
+  println("── a redirect");
+  r = co_await client.request(base + "/old").send();
+  if (r) println("followed: {}", r->body());
+  r = co_await client.request(base + "/old").max_redirects(0).send();
+  if (r) println("not followed: {} to {}", r->status(), r->header("location"));
+
+  println("── 1000 requests one after the other");
+  for (const bool keep : {false, true}) {
+    const auto start = std::chrono::steady_clock::now();
+    int good = 0;
+    for (int i = 0; i < 1000; ++i) {
+      auto one = co_await (keep ? client.request(base + "/hello") : fetch(base + "/hello")).send();
+      good += one && one->ok() ? 1 : 0;
     }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+    println("{}: {} fine, {} us each", keep ? "FetchClient, connection kept" : "fetch(), new connections", good, us.count() / 1000);
+  }
 
-    println("  status:       {}", resp->status());
-    println("  ok():         {}", resp->ok());
-    println("  content-type: {}", resp->header("content-type"));
-    println("  body length:  {} bytes", resp->body().size());
-    println("  body (first 200 chars):\n{}", resp->body().substr(0, 200));
+  println("── 20 at the same time, each takes 200 ms");
+  const auto start = std::chrono::steady_clock::now();
+  std::vector<Task<Result<FetchResponse>>> all;
+  for (int i = 0; i < 20; ++i) {
+    all.push_back(client.request(base + "/slow").send());
+    all.back().resume(); // begin; the results are collected below
+  }
+  int good = 0;
+  for (auto &t : all) good += (co_await t).has_value() ? 1 : 0;
+  println("{} fine after {} ms", good,
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+
+  dispatcher.stop();
 }
 
-// ─── Example 2: POST with JSON body ──────────────────────────────────────────
-
-Task<void> example_post(std::stop_token st) {
-    println("\n[2] POST request with JSON body");
-
-    constexpr std::string_view payload = R"({"library":"qbuem","version":"2.2.0"})";
-
-    auto resp = co_await fetch("http://httpbin.org/post")
-        .post()
-        .header("Content-Type", "application/json")
-        .header("X-Request-ID", "fetch-example-002")
-        .body(payload)
-        .send(st);
-
-    if (!resp) {
-        println("  error: {}", resp.error().message());
-        co_return;
-    }
-
-    println("  status: {}", resp->status());
-    println("  body (first 300 chars):\n{}", resp->body().substr(0, 300));
-}
-
-// ─── Example 3: Monadic chaining ─────────────────────────────────────────────
-
-Task<void> example_monadic_chain(std::stop_token st) {
-    println("\n[3] Monadic chaining — map() / and_then() / value_or()");
-
-    auto resp = co_await fetch("http://httpbin.org/status/200").send(st);
-
-    // map(): transform success value (Result<FetchResponse> → Result<int>)
-    auto status = resp.transform([](const FetchResponse &r) { return r.status(); });
-    println("  map() status: {}", status.value_or(-1));
-
-    // and_then(): conditional transform (Result<FetchResponse> → Result<std::string>)
-    auto body_or_err = resp.and_then([](const FetchResponse &r) -> Result<std::string> {
-        if (!r.ok())
-            return unexpected(std::make_error_code(std::errc::protocol_error));
-        return std::string(r.body());
-    });
-
-    if (body_or_err)
-        println("  and_then() body length: {}", body_or_err->size());
-    else
-        println("  and_then() error: {}", body_or_err.error().message());
-
-    // Full chain: map → and_then → value_or
-    std::string summary = resp
-        .transform([](const FetchResponse &r) {
-            return std::string("status=") + std::to_string(r.status());
-        })
-        .and_then([](const std::string &s) -> Result<std::string> {
-            return "summary: " + s;
-        })
-        .value_or("(error)");
-
-    println("  chain result: {}", summary);
-}
-
-// ─── Example 4: Error handling ────────────────────────────────────────────────
-
-Task<void> example_error_handling(std::stop_token st) {
-    println("\n[4] Error handling — transform_error() / value_or()");
-
-    // Non-existent host → connection error
-    auto bad = co_await fetch("http://this-host-does-not-exist.qbuem/path")
-        .send(st);
-
-    // transform_error(): normalise / remap error codes
-    auto normalized = bad.transform_error([](std::error_code ec) {
-        println("  original error: {} ({})", ec.message(), ec.value());
-        return std::make_error_code(std::errc::host_unreachable);
-    });
-    println("  normalised error: {}", normalized.error().message());
-
-    // value_or(): safe fallback on error
-    int fallback_status = bad
-        .transform([](const FetchResponse &r) { return r.status(); })
-        .value_or(0);
-    println("  value_or(0): {}", fallback_status);
-}
-
-// ─── Example 5: Timeout ───────────────────────────────────────────────────────
-
-Task<void> example_timeout(std::stop_token st) {
-    println("\n[5] Request timeout");
-
-    // 1ms timeout — will almost certainly expire before the request completes
-    auto resp = co_await fetch("http://httpbin.org/delay/2")
-        .timeout(1ms)
-        .send(st);
-
-    if (!resp)
-        println("  timed out (expected): {}", resp.error().message());
-    else
-        println("  completed with status: {} (timeout may not have fired)", resp->status());
-}
-
-// ─── Example 6: Redirect following ───────────────────────────────────────────
-
-Task<void> example_redirect(std::stop_token st) {
-    println("\n[6] Automatic redirect following");
-
-    // /redirect/3 issues 3 × 302 redirects before responding 200
-    auto resp = co_await fetch("http://httpbin.org/redirect/3")
-        .max_redirects(5)
-        .send(st);
-
-    if (!resp) {
-        println("  error: {}", resp.error().message());
-        co_return;
-    }
-    println("  final status after 3 redirects: {}", resp->status());
-    println("  final body length: {} bytes", resp->body().size());
-}
-
-// ─── Example 7: URL parser direct usage ──────────────────────────────────────
-
-void example_url_parser() {
-    println("\n[7] URL parser direct usage");
-
-    struct TestCase { std::string_view url; };
-    TestCase cases[] = {
-        {"http://example.com/path?q=hello"},
-        {"http://api.example.com:8080/v1/users"},
-        {"https://secure.example.com/login"},
-        {"http://[::1]:9090/grpc"},
-        {"ftp://invalid-scheme"},
-        {"not-a-url"},
-    };
-
-    for (auto &tc : cases) {
-        auto r = ParsedUrl::parse(tc.url);
-        if (r)
-            println("  {} → scheme={} host={} port={} path={}",
-                         tc.url, r->scheme, r->host, r->port, r->path);
-        else
-            println("  {} → parse failed: {}", tc.url, r.error().message());
-    }
-}
-
-// ─── Example 8: FetchClient — connection pool + Keep-Alive ───────────────────
-
-Task<void> example_fetch_client(std::stop_token st) {
-    println("\n[8] FetchClient — connection pooling + Keep-Alive");
-
-    FetchClient client;
-    client.set_max_idle_per_host(4);
-    client.set_timeout(10s);
-    client.set_max_redirects(3);
-
-    // First request: DNS + TCP handshake (cold)
-    auto r1 = co_await client.request("http://httpbin.org/get").send(st);
-    if (!r1) {
-        println("  request 1 error: {}", r1.error().message());
-        co_return;
-    }
-    println("  request 1 status: {} (cold — new connection)", r1->status());
-    println("  idle connections after req 1: {}", client.idle_count());
-
-    // Second request to same host: may reuse the pooled connection
-    auto r2 = co_await client.request("http://httpbin.org/uuid").get().send(st);
-    if (!r2) {
-        println("  request 2 error: {}", r2.error().message());
-        co_return;
-    }
-    println("  request 2 status: {} (may reuse connection)", r2->status());
-    println("  idle connections after req 2: {}", client.idle_count());
-
-    // Monadic chaining on client responses works exactly like fetch()
-    auto uuid = r2
-        .transform([](const FetchResponse &r) { return std::string(r.body()); })
-        .value_or("(error)");
-    println("  body (first 60 chars): {}", uuid.substr(0, 60));
-
-    // POST via client
-    auto r3 = co_await client.request("http://httpbin.org/post")
-        .post()
-        .header("Content-Type", "application/json")
-        .body(R"({"source":"fetch_client_example"})")
-        .send(st);
-    println("  POST status: {}", r3.transform([](auto &r){ return r.status(); }).value_or(-1));
-}
-
-// ─── main ─────────────────────────────────────────────────────────────────────
-
-Task<void> run_all(Dispatcher& dispatcher) {
-    std::stop_source ss;
-    auto st = ss.get_token();
-
-    example_url_parser();
-
-    co_await example_basic_get(st);
-    co_await example_post(st);
-    co_await example_monadic_chain(st);
-    co_await example_error_handling(st);
-    co_await example_timeout(st);
-    co_await example_redirect(st);
-    co_await example_fetch_client(st);
-
-    println("\nAll examples completed.");
-    dispatcher.stop();
-}
+} // namespace
 
 int main() {
-    Dispatcher dispatcher{1};
-    dispatcher.spawn(run_all(dispatcher));
-    dispatcher.run();
-    return 0;
+  App app(1);
+  routes(app);
+  std::jthread server([&] { (void)app.listen(0); });
+  while (app.port() == 0) std::this_thread::sleep_for(1ms);
+
+  Dispatcher dispatcher(1);
+  dispatcher.spawn(requests("http://127.0.0.1:" + std::to_string(app.port()), dispatcher));
+  dispatcher.run();
+  app.stop();
 }

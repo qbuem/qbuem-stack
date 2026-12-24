@@ -39,7 +39,7 @@
  * sched.add_system({.every = 2, .order = 10, .name = "aoi"},
  *                  [&](const qbuem::TickContext&) { broadcast_aoi(); });
  * // reactor coroutine:
- * for (;;) { sched.advance(); co_await qbuem::sleep(sched.next_sleep_ms()); }
+ * for (;;) { sched.advance(); co_await qbuem::sleep(sched.next_sleep()); }
  * @endcode
  *
  * @{
@@ -168,8 +168,8 @@ public:
   void pause() noexcept { paused_ = true; }
   void resume() noexcept { paused_ = false; }
   [[nodiscard]] bool paused() const noexcept { return paused_; }
-  /** @brief Sim ticks per base tick: 1.0 normal, 0.5 slow-mo, 2.0 fast (<0 ⇒ 0). */
-  void set_time_scale(double s) noexcept { time_scale_ = s < 0.0 ? 0.0 : s; }
+  /** @brief Sim ticks per base tick: 1.0 normal, 0.5 slow-mo, 2.0 fast. Not more than 0: nothing runs. */
+  void set_time_scale(double s) noexcept { time_scale_ = s > 0.0 ? s : 0.0; }
   [[nodiscard]] double time_scale() const noexcept { return time_scale_; }
   /** @brief Queue `n` sim ticks to run even while paused (single-stepping). */
   void step(uint32_t n = 1) noexcept { step_credits_ += n; }
@@ -194,6 +194,8 @@ public:
   }
   void stop() noexcept { loop_.stop(); }
   [[nodiscard]] bool running() const noexcept { return loop_.running(); }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return loop_.next_sleep(); }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep(Clock::time_point now) const noexcept { return loop_.next_sleep(now); }
   [[nodiscard]] int next_sleep_ms() const noexcept { return loop_.next_sleep_ms(); }
   [[nodiscard]] int next_sleep_ms(Clock::time_point now) const noexcept {
     return loop_.next_sleep_ms(now);
@@ -226,10 +228,10 @@ public:
     if (id >= systems_.size()) return s;
     const System& sy = *systems_[id];
     s.ticks = sy.runs.load(std::memory_order_relaxed);
-    s.work_p50_ns = sy.work.percentile(0.50);
-    s.work_p99_ns = sy.work.percentile(0.99);
-    s.work_p999_ns = sy.work.percentile(0.999);
     s.max_work_ns = sy.max_work_ns.load(std::memory_order_relaxed);
+    s.work_p50_ns = std::min(sy.work.percentile(0.50), s.max_work_ns);
+    s.work_p99_ns = std::min(sy.work.percentile(0.99), s.max_work_ns);
+    s.work_p999_ns = std::min(sy.work.percentile(0.999), s.max_work_ns);
     return s;
   }
   /** @brief Times a system overran its budget (if a handler/threshold is set). */
@@ -284,15 +286,17 @@ private:
     ctx.tick = sim_tick_;
     ctx.rng = deterministic_ ? &rng_ : nullptr;
 
+    auto t0 = Clock::now(); // the end of one system is the start of the next
     for (uint32_t idx : order_) {
       System& s = *systems_[idx];
       if ((sim_tick_ % s.cfg.every) != (s.cfg.phase % s.cfg.every)) continue;
       ctx.system_runs = s.runs.load(std::memory_order_relaxed);
       ctx.dt = base_interval_s_ * static_cast<double>(s.cfg.every);
 
-      const auto t0 = Clock::now();
       s.fn(ctx);
-      const uint64_t work = static_cast<uint64_t>((Clock::now() - t0).count());
+      const auto t1 = Clock::now();
+      const uint64_t work = static_cast<uint64_t>((t1 - t0).count());
+      t0 = t1;
 
       s.work.record(work);
       if (work > s.max_work_ns.load(std::memory_order_relaxed))
@@ -300,7 +304,10 @@ private:
       s.runs.fetch_add(1, std::memory_order_relaxed);
       if (overrun_threshold_ns_ != 0 && work > overrun_threshold_ns_) {
         s.overruns.fetch_add(1, std::memory_order_relaxed);
-        if (on_overrun_) on_overrun_(idx, work);
+        if (on_overrun_) {
+          on_overrun_(idx, work);
+          t0 = Clock::now(); // the next one is not to blame for that
+        }
       }
     }
     ++sim_tick_;

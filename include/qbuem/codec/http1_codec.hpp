@@ -5,7 +5,8 @@
  * @brief HTTP/1.1 request codec — IFrameCodec<http::Request> wrapper
  * @ingroup qbuem_codec
  *
- * An adapter that wraps `HttpParser` in the `IFrameCodec<Request>` interface.
+ * For an `AcceptLoop` that speaks HTTP/1.1 without `App`. The request refers to the bytes given
+ * to `decode()`.
  *
  * ### Behavior Overview
  * - `decode()`: Uses `HttpParser` to incrementally parse HTTP/1.1 requests.
@@ -47,7 +48,6 @@ namespace qbuem::codec {
  *
  * ### encode() Notes
  * `encode(Request)` has no meaning in an HTTP server codec.
- * It always returns 0, which corresponds to `DecodeStatus::Error`.
  * Use `http::Response` for HTTP response serialization.
  */
 class Http1Codec : public IFrameCodec<Request> {
@@ -79,11 +79,8 @@ public:
       return DecodeStatus::Error;
     }
 
-    if (!parser_.is_complete()) {
-      // All bytes consumed but not yet complete
-      buf = buf.subspan(buf.size());
-      return DecodeStatus::Incomplete;
-    }
+    // Nothing is consumed before the request is complete: `out` refers to the bytes.
+    if (!parser_.is_complete()) return DecodeStatus::Incomplete;
 
     buf = buf.subspan(*consumed);
     return DecodeStatus::Complete;

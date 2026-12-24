@@ -9,6 +9,8 @@
  * callbacks fire and that normal HTTP still works on the same port.
  */
 
+#include "blocking_io.hpp"
+
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/server/websocket_handler.hpp> // codec for the test client
 
@@ -29,7 +31,6 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr uint16_t kPort = 48231;
 
 // Connect a blocking TCP socket to the loopback port (with a recv timeout).
 int connect_loopback(uint16_t port) {
@@ -51,7 +52,7 @@ int connect_loopback(uint16_t port) {
 bool write_all_fd(int fd, std::string_view s) {
   size_t off = 0;
   while (off < s.size()) {
-    ssize_t n = ::write(fd, s.data() + off, s.size() - off);
+    ssize_t n = blocking_write(fd, s.data() + off, s.size() - off);
     if (n <= 0) return false;
     off += static_cast<size_t>(n);
   }
@@ -63,7 +64,7 @@ std::string read_some(int fd, size_t max = 4096) {
   std::string out;
   char buf[1024];
   for (int i = 0; i < 8; ++i) {
-    ssize_t n = ::read(fd, buf, sizeof(buf));
+    ssize_t n = blocking_read(fd, buf, sizeof(buf));
     if (n <= 0) break;
     out.append(buf, static_cast<size_t>(n));
     if (out.size() >= max || out.find("\r\n\r\n") != std::string::npos) break;
@@ -94,7 +95,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     .on_close   = [&](auto, uint16_t) { closed.store(true); },
   });
 
-  std::jthread server([&] { (void)app.listen(kPort); });
+  std::jthread server([&] { EXPECT_TRUE(app.listen(0)); });
 
   // Hang-proofing: app.listen() blocks until app.stop() and does NOT observe the
   // jthread stop_token. If any assertion below returns early (or throws), ~jthread
@@ -107,11 +108,13 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     ~StopOnExit() { stop(); }
   } stop_guard{app};
 
-  std::this_thread::sleep_for(150ms); // let listen() bind
+  for (int i = 0; i < 5000 && app.port() == 0; ++i) std::this_thread::sleep_for(1ms);
+  const uint16_t port = app.port();
+  ASSERT_NE(port, 0);
 
   // ── 1. Plain HTTP on the same port still works ────────────────────────────
   {
-    int fd = connect_loopback(kPort);
+    int fd = connect_loopback(port);
     ASSERT_GE(fd, 0) << "HTTP connect failed";
     ASSERT_TRUE(write_all_fd(fd,
         "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
@@ -124,7 +127,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
   // ── 2. WebSocket upgrade + welcome + echo + close on the same port ────────
   std::string client_log = "init";
   {
-    int fd = connect_loopback(kPort);
+    int fd = connect_loopback(port);
     ASSERT_GE(fd, 0) << "WS connect failed";
     ASSERT_TRUE(write_all_fd(fd,
         "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
@@ -136,7 +139,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
     {
       char c;
       while (hs.find("\r\n\r\n") == std::string::npos && hs.size() < 1024) {
-        ssize_t n = ::read(fd, &c, 1);
+        ssize_t n = blocking_read(fd, &c, 1);
         if (n <= 0) break;
         hs.push_back(c);
       }
@@ -158,7 +161,7 @@ TEST(AppWs, ServesWebSocketAndHttpOnSamePort) {
           return true;
         }
         uint8_t tmp[1024];
-        ssize_t n = ::read(fd, tmp, sizeof(tmp));
+        ssize_t n = blocking_read(fd, tmp, sizeof(tmp));
         if (n <= 0) return false;
         rbuf.insert(rbuf.end(), tmp, tmp + n);
       }

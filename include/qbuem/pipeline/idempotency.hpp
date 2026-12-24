@@ -30,15 +30,20 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace qbuem {
 
@@ -63,7 +68,7 @@ public:
      * @param ttl Key validity period. The same key may be processed again after expiry.
      * @returns `true` = new key (first processing), `false` = duplicate key.
      */
-    virtual Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) = 0;
+    virtual Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) = 0;
 
     /**
      * @brief Checks whether a key exists.
@@ -73,110 +78,71 @@ public:
      * @param key Idempotency key to look up.
      * @returns `true` = key exists and is valid, `false` = absent or expired.
      */
-    virtual Task<bool> get(std::string_view key) = 0;
+    virtual Step<bool> get(std::string_view key) = 0;
 };
 
 /**
- * @brief In-memory implementation of `IIdempotencyStore`.
+ * @brief Remembers keys in this process.
  *
- * Uses `std::unordered_map` to store keys and their expiry timestamps.
- * Expired entries are removed immediately on `get()` (lazy expiry).
- *
- * ### Thread safety
- * Uses `std::mutex` internally.
- * Safe to call from multiple workers concurrently.
- *
- * ### Note
- * All stored keys are lost on process restart.
- * Use an external-store-backed implementation if persistence is required.
+ * With `max_entries` keys the oldest is forgotten for every new one, even if its time is not
+ * over: choose it larger than the number of keys that come within the time to live.
  */
 class InMemoryIdempotencyStore : public IIdempotencyStore {
 public:
-    /**
-     * @brief Construct with a hard capacity bound.
-     *
-     * @param max_entries Maximum live keys. A peer (or at-least-once broker)
-     *        sending many DISTINCT keys would otherwise grow the map without
-     *        bound → OOM. When full, expired entries are swept first and, if
-     *        still full, the oldest entry is evicted to make room (the new key
-     *        is still inserted — failing open so a flood degrades dedup quality
-     *        rather than dropping legitimate work).
-     */
-    explicit InMemoryIdempotencyStore(size_t max_entries = 1u << 20 /* ~1M */)
-        : max_entries_(max_entries == 0 ? 1 : max_entries) {}
+    explicit InMemoryIdempotencyStore(size_t max_entries = size_t{1} << 20)
+        : max_entries_(std::max<size_t>(max_entries, 1)) {}
 
-    /**
-     * @brief Inserts a key only if absent and returns the result.
-     *
-     * Overwrites expired entries (allows reprocessing after expiry).
-     *
-     * @param key Idempotency key to insert.
-     * @param ttl Key validity period.
-     * @returns `true` = newly inserted (first processing), `false` = duplicate (already processed).
-     */
-    Task<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
-        std::lock_guard lock(mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        const auto key_str = std::string(key);
-
-        auto it = map_.find(key_str);
-        if (it != map_.end()) {
-            // A non-expired key exists — treat as duplicate.
-            if (it->second > now) {
-                co_return false;
-            }
-            // Overwrite the expired entry.
-        } else if (map_.size() >= max_entries_) {
-            // Capacity guard (distinct-key OOM defense): sweep expired, then if
-            // still full evict an arbitrary entry to bound memory.
-            for (auto i = map_.begin(); i != map_.end();) {
-                if (i->second <= now) i = map_.erase(i); else ++i;
-            }
-            if (map_.size() >= max_entries_ && !map_.empty()) {
-                map_.erase(map_.begin());
-            }
+    Step<bool> set_if_absent(std::string_view key, std::chrono::seconds ttl) override {
+        const std::lock_guard lock(mutex_);
+        const auto now = Clock::now();
+        // Two at most, so that no call has to clear up after many others.
+        for (int i = 0; i < 2 && !order_.empty() && order_.front()->second.until <= now; ++i) forget_oldest();
+        if (const auto it = map_.find(key); it != map_.end()) {
+            if (it->second.until > now) return false;
+            order_.erase(it->second.place);
+            map_.erase(it);
         }
-
-        map_[key_str] = now + ttl;
-        co_return true;
+        if (map_.size() >= max_entries_) forget_oldest();
+        const auto it = map_.try_emplace(std::string(key)).first;
+        it->second.until = now + ttl;
+        it->second.place = order_.insert(order_.end(), &*it);
+        return true;
     }
 
-    /**
-     * @brief Checks whether a key exists.
-     *
-     * Removes expired keys from the map before returning `false` (lazy expiry).
-     *
-     * @param key Idempotency key to look up.
-     * @returns `true` = key exists and is valid, `false` = absent or expired.
-     */
-    Task<bool> get(std::string_view key) override {
-        std::lock_guard lock(mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        const auto key_str = std::string(key);
+    Step<bool> get(std::string_view key) override {
+        const std::lock_guard lock(mutex_);
+        const auto it = map_.find(key);
+        return it != map_.end() && it->second.until > Clock::now();
+    }
 
-        auto it = map_.find(key_str);
-        if (it == map_.end()) {
-            co_return false;
-        }
-
-        if (it->second <= now) {
-            // Remove the expired entry immediately (lazy expiry).
-            map_.erase(it);
-            co_return false;
-        }
-
-        co_return true;
+    [[nodiscard]] size_t size() const {
+        const std::lock_guard lock(mutex_);
+        return map_.size();
     }
 
 private:
-    /** @brief Idempotency key → expiry timestamp map. */
-    std::unordered_map<std::string, std::chrono::steady_clock::time_point> map_;
+    using Clock = std::chrono::steady_clock;
+    struct Entry;
+    using Item = std::pair<const std::string, Entry>;
+    struct Entry {
+        Clock::time_point until;
+        std::list<Item*>::iterator place;
+    };
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
 
-    /** @brief Hard cap on live entries (distinct-key OOM defense). */
-    size_t max_entries_ = 1u << 20;
+    void forget_oldest() {
+        const auto it = map_.find(order_.front()->first);
+        order_.pop_front();
+        map_.erase(it);
+    }
 
-    /** @brief Mutex protecting map access. */
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, Entry, Hash, std::equal_to<>> map_;
+    std::list<Item*> order_; ///< In the order in which they were added.
+    size_t max_entries_;
 };
 
 /**
@@ -213,29 +179,29 @@ public:
      * - If the key already exists (duplicate), returns `std::nullopt`.
      *
      * @param item Item to process.
-     * @param env  Execution environment (`IdempotencyKey` is read from `env.ctx`).
+     * @param env  Execution environment (`IdempotencyKey` is read from `env.ctx`). Must stay until this has ended.
      * @returns `Result<optional<T>>` containing the item if not a duplicate,
      *          or `Result<optional<T>>` containing `nullopt` if it is a duplicate.
      */
-    Task<Result<std::optional<T>>> process(T item, ActionEnv env) {
+    StageStep<std::optional<T>> process(T item, const ActionEnv &env) {
         const auto* key_slot = env.ctx.get_ptr<IdempotencyKey>();
 
         // If no IdempotencyKey slot is present, skip the idempotency check.
         if (!key_slot || key_slot->value.empty()) {
-            co_return std::optional<T>{std::move(item)};
+            return Result<std::optional<T>>(std::move(item));
         }
-
-        const bool is_new = co_await store_->set_if_absent(key_slot->value, ttl_);
-
-        if (!is_new) {
-            // Duplicate key — skip item processing.
-            co_return std::optional<T>{std::nullopt};
-        }
-
-        co_return std::optional<T>{std::move(item)};
+        Step<bool> is_new = store_->set_if_absent(key_slot->value, ttl_);
+        if (!is_new.await_ready()) return wait(store_, std::move(is_new), std::move(item));
+        return Result<std::optional<T>>(is_new.await_resume() ? std::optional<T>(std::move(item)) : std::nullopt);
     }
 
 private:
+    /// The store has to live until it has answered.
+    static Task<Result<std::optional<T>>> wait(std::shared_ptr<IIdempotencyStore> /*store*/, Step<bool> is_new, T item) {
+        const bool first = co_await is_new;
+        co_return first ? std::optional<T>(std::move(item)) : std::nullopt;
+    }
+
     /** @brief Idempotency key store. */
     std::shared_ptr<IIdempotencyStore> store_;
 

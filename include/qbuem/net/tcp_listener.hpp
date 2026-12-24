@@ -5,13 +5,8 @@
  * @brief Asynchronous TCP listening socket type.
  * @ingroup qbuem_net
  *
- * `TcpListener` manages a SO_REUSEPORT listen socket via RAII and provides
- * a coroutine-based asynchronous accept interface.
- *
- * ### Design Principles
- * - Move-only: non-copyable, fd is automatically closed in the destructor
- * - SO_REUSEPORT enabled by default (multiple workers share the same port)
- * - TCP_FASTOPEN and TCP_DEFER_ACCEPT (Linux only) applied automatically when available
+ * Move-only; the destructor closes the socket. Several listeners can have the same port, one for each
+ * thread: Linux then spreads the connections (SO_REUSEPORT).
  * @{
  */
 
@@ -65,9 +60,7 @@ public:
 
   /** @brief Destructor: automatically closes the listen socket. */
   ~TcpListener() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
+    if (fd_ >= 0) net::close_listener(fd_);
   }
 
   /** @brief Copy constructor deleted (Move-only). */
@@ -84,7 +77,7 @@ public:
   /** @brief Move assignment operator. */
   TcpListener &operator=(TcpListener &&other) noexcept {
     if (this != &other) {
-      if (fd_ >= 0) ::close(fd_);
+      if (fd_ >= 0) net::close_listener(fd_);
       fd_ = other.fd_;
       other.fd_ = -1;
     }
@@ -96,16 +89,15 @@ public:
   /**
    * @brief Bind to the specified address and create a listening socket.
    *
-   * The following options are applied automatically:
-   * - SO_REUSEPORT: allows multiple workers to share the same port
-   * - TCP_FASTOPEN: enables TFO when available (queue size 128)
-   * - TCP_DEFER_ACCEPT: on Linux, defers accept until data arrives
+   * With SO_REUSEPORT and SO_REUSEADDR. As many connections as the system allows wait to be accepted.
    *
    * @param addr Local address to bind to.
    * @returns TcpListener on success, or an error code on failure.
    */
   [[nodiscard]] static Result<TcpListener> bind(SocketAddr addr) noexcept {
-    int domain = (addr.family() == SocketAddr::Family::IPv6) ? AF_INET6 : AF_INET;
+    const int domain = addr.family() == SocketAddr::Family::IPv6   ? AF_INET6
+                       : addr.family() == SocketAddr::Family::Unix ? AF_UNIX
+                                                                   : AF_INET;
     int fd = net::make_socket(domain, SOCK_STREAM, 0);
     if (fd < 0)
       return unexpected(std::error_code(errno, std::system_category()));
@@ -121,22 +113,6 @@ public:
       int opt = 1;
       ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     }
-
-#ifdef TCP_FASTOPEN
-    // TCP_FASTOPEN: send data on the first SYN when available
-    {
-      int qlen = 128;
-      ::setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &qlen, sizeof(qlen));
-    }
-#endif
-
-#ifdef TCP_DEFER_ACCEPT
-    // TCP_DEFER_ACCEPT: on Linux, return from accept only when data has arrived
-    {
-      int timeout = 1;
-      ::setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &timeout, sizeof(timeout));
-    }
-#endif
 
     sockaddr_storage ss{};
     socklen_t len{};
@@ -166,67 +142,34 @@ public:
   /**
    * @brief Asynchronously accept a client connection.
    *
-   * Waits for a Reactor event until the listen socket becomes readable, then
-   * accepts a client socket via `accept4(2)`.
-   * The returned TcpStream socket is configured with SOCK_NONBLOCK | SOCK_CLOEXEC.
+   * The new socket is non-blocking and is not inherited by other programs.
    *
-   * @returns Client TcpStream on success, or an error code on failure.
+   * @returns To be awaited: `Result<TcpStream>`. Turns into a `Task` where one is needed.
    */
-  Task<Result<TcpStream>> accept() {
-    struct AcceptAwaiter {
-      int listen_fd_;
-      int client_fd_ = -1;
-      int err_        = 0;
-
-      bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (!reactor) { handle.resume(); return; }
-        reactor->register_event(
-            listen_fd_, EventType::Read, [handle, this](int lfd) {
-              sockaddr_storage addr{};
-              socklen_t len = sizeof(addr);
-#ifdef __linux__
-              client_fd_ = ::accept4(lfd,
-                                     reinterpret_cast<sockaddr *>(&addr),
-                                     &len,
-                                     SOCK_NONBLOCK | SOCK_CLOEXEC);
-#else
-              client_fd_ = ::accept(lfd,
-                                    reinterpret_cast<sockaddr *>(&addr),
-                                    &len);
-              if (client_fd_ >= 0) {
-                ::fcntl(client_fd_, F_SETFL,
-                        ::fcntl(client_fd_, F_GETFL, 0) | O_NONBLOCK);
-                ::fcntl(client_fd_, F_SETFD, FD_CLOEXEC);
-              }
-#endif
-              err_ = (client_fd_ < 0) ? errno : 0;
-              Reactor::current()->unregister_event(lfd, EventType::Read);
-              handle.resume();
-            });
-      }
-
-      void await_resume() const noexcept {}
-    };
-
-    AcceptAwaiter aw{fd_};
-    co_await aw;
-
-    if (aw.client_fd_ < 0) {
-      co_return unexpected(std::error_code(aw.err_, std::system_category()));
-    }
-    co_return TcpStream(aw.client_fd_);
+  auto accept() noexcept {
+    return detail::MappedIo(async_accept(fd_), [](const auto &io) -> Result<TcpStream> {
+      const IoResult r = io.await_resume();
+      if (r.error != 0) return std::unexpected(detail::error_of_io(r.error));
+      return TcpStream(static_cast<int>(r.value));
+    });
   }
 
   // ─── Accessors ──────────────────────────────────────────────────────────────
+
+  /** @brief Where it listens. After `bind()` to port 0 this tells which one the system has chosen. */
+  [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
+    sockaddr_storage a{};
+    socklen_t size = sizeof(a);
+    if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&a), &size) != 0)
+      return std::unexpected(std::error_code(errno, std::system_category()));
+    return SocketAddr::from_sockaddr(a);
+  }
 
   /**
    * @brief Returns the underlying file descriptor.
    * @returns The listen socket fd. -1 if invalid.
    */
-  int fd() const noexcept { return fd_; }
+  [[nodiscard]] int fd() const noexcept { return fd_; }
 
 private:
   /** @brief The managed listen socket file descriptor. */

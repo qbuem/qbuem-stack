@@ -53,3 +53,4 @@ fuzz/*-corpus/
 *.user
 .cache/
 .agent/
+fuzz/found/

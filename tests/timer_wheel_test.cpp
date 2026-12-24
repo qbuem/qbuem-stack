@@ -3,6 +3,10 @@
  * @brief Unit tests for TimerWheel (schedule, cancel, tick, next_expiry_ms).
  */
 
+#include <functional>
+#include <map>
+#include <random>
+#include <vector>
 #include <gtest/gtest.h>
 #include <qbuem/core/timer_wheel.hpp>
 
@@ -170,4 +174,71 @@ TEST(TimerWheelTest, StressScheduleAndFireAllTimers) {
         wheel.tick(1);
 
     EXPECT_EQ(fired.load(), 100u);
+}
+
+// ─── Against a simple model ───────────────────────────────────────────────────
+
+TEST(TimerWheelTest, DoesWhatASortedListWouldDo) {
+  for (unsigned seed = 1; seed <= 60; ++seed) {
+    std::mt19937_64 g(seed);
+    TimerWheel wheel;
+    uint64_t now = 0;
+    uint64_t next_name = 0;
+    uint64_t until = 0; // where the clock is after this step
+    std::map<uint64_t, std::pair<uint64_t, TimerWheel::TimerId>> model; // name -> due, id
+    std::vector<uint64_t> fired;
+    const auto delay = [&]() -> uint64_t {
+      switch (g() % 6) {
+      case 0: return g() % 4;
+      case 1: return g() % 300;
+      case 2: return g() % 70'000;
+      case 3: return 256 * (g() % 300);
+      case 4: return g() % (uint64_t{1} << 25);
+      default: return g() % (uint64_t{1} << 34); // farther than the wheel reaches
+      }
+    };
+    std::function<void()> add = [&] {
+      const uint64_t name = next_name++;
+      const uint64_t d = delay();
+      const auto id = wheel.schedule(d, [&, name] {
+        fired.push_back(name);
+        if (g() % 8 == 0) add();
+      });
+      ASSERT_NE(id, TimerWheel::kInvalid);
+      model[name] = {d == 0 ? until : wheel.now_ms() + d, id}; // 0: in the next call
+    };
+    for (int step = 0; step < 400; ++step) {
+      for (size_t n = g() % 3; n > 0; --n) add();
+      if (g() % 3 == 0 && !model.empty()) {
+        auto it = std::next(model.begin(), static_cast<std::ptrdiff_t>(g() % model.size()));
+        ASSERT_TRUE(wheel.cancel(it->second.second));
+        ASSERT_FALSE(wheel.cancel(it->second.second));
+        model.erase(it);
+      }
+      uint64_t first = UINT64_MAX;
+      for (const auto &[name, t] : model) first = std::min(first, t.first);
+      const uint64_t wake = wheel.next_wakeup_ms();
+      ASSERT_EQ(wheel.next_expiry_ms(), first == UINT64_MAX ? UINT64_MAX : first - now);
+      if (first == UINT64_MAX) { ASSERT_EQ(wake, UINT64_MAX); }
+      else { ASSERT_LE(wake, first - now) << "it must not be overslept"; }
+
+      const uint64_t by = g() % 4 == 0 || wake == UINT64_MAX ? delay() : wake; // as a reactor does, mostly
+      fired.clear();
+      until = now + by;
+      wheel.tick(by);
+      now = until;
+      ASSERT_EQ(wheel.now_ms(), now);
+      uint64_t last = 0;
+      for (const uint64_t name : fired) {
+        const auto it = model.find(name);
+        ASSERT_NE(it, model.end()) << "it was cancelled, or has fired before";
+        ASSERT_LE(it->second.first, now);
+        ASSERT_GE(it->second.first, last) << "in order";
+        last = it->second.first;
+        model.erase(it);
+      }
+      for (const auto &[name, t] : model) ASSERT_GE(t.first, now) << "it is late, and it is not one of 0 from a callback";
+      ASSERT_EQ(wheel.count(), model.size());
+    }
+  }
 }

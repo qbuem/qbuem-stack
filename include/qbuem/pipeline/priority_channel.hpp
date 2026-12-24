@@ -2,201 +2,107 @@
 
 /**
  * @file qbuem/pipeline/priority_channel.hpp
- * @brief Priority channel — PriorityChannel, Priority
- * @defgroup qbuem_priority_channel PriorityChannel
- * @ingroup qbuem_pipeline
+ * @brief A channel with three levels: a receiver always gets an item of the highest one in use.
+ * @ingroup qbuem_async_channel
  *
- * An MPMC async channel with 3 priority levels (High, Normal, Low).
- * Each priority level uses a separate AsyncChannel<T>,
- * and items are dequeued in High -> Normal -> Low order.
- *
- * ## Usage example
- * @code
- * PriorityChannel<int> chan(128);
- * chan.try_send(42, Priority::High);
- * auto item = chan.try_recv(); // High priority first
- * @endcode
- * @{
+ * Under steady load of a higher level the lower ones wait for as long as it lasts.
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 
+#include <algorithm>
 #include <array>
-#include <atomic>
-#include <memory>
 #include <optional>
+#include <utility>
 
 namespace qbuem {
 
-/**
- * @brief Priority enumeration for channel items.
- *
- * - High   (0): Highest priority — always processed first.
- * - Normal (1): Normal priority.
- * - Low    (2): Lowest priority.
- */
 enum class Priority { High = 0, Normal = 1, Low = 2 };
 
-/**
- * @brief MPMC channel with 3 priority levels.
- *
- * Uses a separate `AsyncChannel<T>` for each priority level.
- * `try_recv()` / `recv()` check in High -> Normal -> Low order.
- *
- * @tparam T Type of values to transmit (must be movable).
- */
 template <typename T>
 class PriorityChannel {
+  /// One level as a sender sees it.
+  struct Level {
+    using value_type = T;
+    explicit Level(size_t capacity) : ring(capacity) {}
+
+    bool push(T &item) {
+      if (!ring.push(item)) return false;
+      all_receivers->wake_one();
+      return true;
+    }
+    [[nodiscard]] bool is_closed() const noexcept { return ring.is_closed(); }
+    [[nodiscard]] bool may_send() const noexcept { return ring.has_room() || ring.is_closed(); }
+    [[nodiscard]] bool next_is_free() const noexcept { return ring.next_is_free(); }
+    detail::WaitList &senders() noexcept { return waiting; }
+
+    detail::MpmcRing<T> ring;
+    detail::WaitList waiting;
+    detail::WaitList *all_receivers = nullptr;
+  };
+
 public:
-    /**
-     * @brief Construct a channel with the specified capacity per priority level.
-     *
-     * @param cap_per_level Capacity of each level's channel (default 128).
-     */
-    explicit PriorityChannel(size_t cap_per_level = 128) {
-        for (auto& ch : channels_)
-            ch = std::make_unique<AsyncChannel<T>>(cap_per_level);
+  using value_type = T;
+
+  /// @param cap_per_level Rounded up to a power of two.
+  explicit PriorityChannel(size_t cap_per_level = 128)
+      : levels_{Level(cap_per_level), Level(cap_per_level), Level(cap_per_level)} {
+    for (Level &l : levels_) l.all_receivers = &receivers_;
+  }
+
+  /// False if the level is full or the channel closed.
+  bool try_send(T item, Priority prio = Priority::Normal) { return level(prio).push(item); }
+
+  std::optional<T> try_recv() {
+    for (Level &l : levels_) {
+      if (auto item = l.ring.pop()) {
+        l.waiting.wake_one();
+        return item;
+      }
     }
+    return std::nullopt;
+  }
 
-    // -------------------------------------------------------------------------
-    // Non-blocking send / recv
-    // -------------------------------------------------------------------------
+  /// `co_await` gives `Result<void>`: an error if the channel is closed.
+  [[nodiscard]] detail::SendAwaiter<Level> send(T item, Priority prio = Priority::Normal) {
+    return {level(prio), std::move(item)};
+  }
 
-    /**
-     * @brief Send an item with the specified priority (non-blocking).
-     *
-     * @param item Item to send.
-     * @param prio Priority (default Normal).
-     * @returns true on success; false if the channel is full or closed.
-     */
-    bool try_send(T item, Priority prio = Priority::Normal) {
-        if (closed_.load(std::memory_order_relaxed))
-            return false;
-        return channels_[static_cast<size_t>(prio)]->try_send(std::move(item));
-    }
+  /// `co_await` gives `std::optional<T>`: nothing if the channel is closed and empty.
+  [[nodiscard]] detail::ReceiveAwaiter<PriorityChannel> recv() noexcept {
+    return detail::ReceiveAwaiter<PriorityChannel>(*this);
+  }
 
-    /**
-     * @brief Try to dequeue an item in High -> Normal -> Low order (non-blocking).
-     *
-     * @returns `std::optional<T>` if an item is available, `std::nullopt` otherwise.
-     */
-    std::optional<T> try_recv() {
-        for (auto& ch : channels_) {
-            auto item = ch->try_recv();
-            if (item)
-                return item;
-        }
-        return std::nullopt;
-    }
+  void close() {
+    for (Level &l : levels_) (void)l.ring.close();
+    receivers_.wake_all();
+    for (Level &l : levels_) l.waiting.wake_all();
+  }
 
-    // -------------------------------------------------------------------------
-    // Async send / recv (coroutine)
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Send an item with the specified priority. Waits if the channel is full.
-     *
-     * @param item Item to send.
-     * @param prio Priority (default Normal).
-     * @returns `Result<void>{}` or an error (`errc::broken_pipe`).
-     */
-    Task<Result<void>> send(T item, Priority prio = Priority::Normal) {
-        if (closed_.load(std::memory_order_relaxed))
-            co_return unexpected(std::make_error_code(std::errc::broken_pipe));
-        co_return co_await channels_[static_cast<size_t>(prio)]->send(std::move(item));
-    }
-
-    /**
-     * @brief Receive an item in High → Normal → Low order.
-     *
-     * Waits on the High level channel if all levels are empty.
-     * Returns `std::nullopt` (EOS) once the channel is closed and all levels are drained.
-     *
-     * @returns An item or `std::nullopt` (EOS).
-     */
-    Task<std::optional<T>> recv() {
-        for (;;) {
-            // Non-blocking attempt in High → Normal → Low order
-            auto item = try_recv();
-            if (item)
-                co_return item;
-
-            // All closed and empty — EOS
-            if (closed_.load(std::memory_order_acquire)) {
-                // Check once more to handle items that arrived just before close
-                item = try_recv();
-                if (item)
-                    co_return item;
-                co_return std::nullopt;
-            }
-
-            // Wait on the High level channel (wakes immediately when High item arrives)
-            auto high_item = co_await channels_[0]->recv();
-            if (high_item)
-                co_return high_item;
-
-            // High channel returned EOS — drain remaining levels
-            for (size_t i = 1; i < channels_.size(); ++i) {
-                auto remaining = channels_[i]->try_recv();
-                if (remaining)
-                    co_return remaining;
-            }
-
-            co_return std::nullopt;
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Lifecycle
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Close all level channels (propagate EOS).
-     */
-    void close() {
-        closed_.store(true, std::memory_order_release);
-        for (auto& ch : channels_)
-            ch->close();
-    }
-
-    /**
-     * @brief Check whether the channel is closed.
-     */
-    [[nodiscard]] bool is_closed() const noexcept {
-        return closed_.load(std::memory_order_relaxed);
-    }
-
-    // -------------------------------------------------------------------------
-    // Statistics
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Return the approximate total item count across all levels.
-     */
-    [[nodiscard]] size_t size_approx() const noexcept {
-        size_t total = 0;
-        for (const auto& ch : channels_)
-            total += ch->size_approx();
-        return total;
-    }
-
-    /**
-     * @brief Return the approximate item count for a specific priority level.
-     *
-     * @param p Priority level.
-     */
-    [[nodiscard]] size_t size_approx(Priority p) const noexcept {
-        return channels_[static_cast<size_t>(p)]->size_approx();
-    }
+  [[nodiscard]] bool is_closed() const noexcept { return levels_.back().ring.is_closed(); }
+  [[nodiscard]] size_t size_approx() const noexcept {
+    size_t n = 0;
+    for (const Level &l : levels_) n += l.ring.size();
+    return n;
+  }
+  [[nodiscard]] size_t size_approx(Priority p) const noexcept { return levels_[static_cast<size_t>(p)].ring.size(); }
 
 private:
-    /// AsyncChannel for each priority level (0=High, 1=Normal, 2=Low)
-    std::array<std::unique_ptr<AsyncChannel<T>>, 3> channels_;
-    std::atomic<bool> closed_{false};
+  friend class detail::ReceiveAwaiter<PriorityChannel>;
+
+  Level &level(Priority p) noexcept { return levels_[static_cast<size_t>(p)]; }
+  [[nodiscard]] bool is_drained() const noexcept {
+    return std::ranges::all_of(levels_, [](const Level &l) { return l.ring.is_drained(); });
+  }
+  [[nodiscard]] bool next_is_there() const noexcept { return may_receive(); }
+  [[nodiscard]] bool may_receive() const noexcept {
+    return is_closed() || std::ranges::any_of(levels_, [](const Level &l) { return l.ring.has_items(); });
+  }
+  detail::WaitList &receivers() noexcept { return receivers_; }
+
+  std::array<Level, 3> levels_;
+  detail::WaitList receivers_;
 };
 
 } // namespace qbuem
-
-/** @} */

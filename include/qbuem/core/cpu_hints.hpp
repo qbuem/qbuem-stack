@@ -28,7 +28,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <new>  // std::hardware_destructive_interference_size (must be at file scope)
 
 namespace qbuem {
 
@@ -37,17 +36,16 @@ namespace qbuem {
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Typical x86-64 / ARM64 cache line size (64 bytes).
+ * @brief How far apart data must be so that two threads do not slow each other down.
  *
- * Uses `std::hardware_destructive_interference_size` if available,
- * otherwise defaults to 64.
+ * Lines have 128 bytes on Apple's processors, also for a Linux that runs on them, and x86 processors
+ * fetch lines of 64 bytes in pairs. Not `std::hardware_destructive_interference_size`: that depends
+ * on compiler flags, and so could differ between a library and the program that uses it.
  */
-#ifdef __cpp_lib_hardware_interference_size
-inline constexpr size_t kCacheLineSize =
-    std::hardware_destructive_interference_size;
-#else
-inline constexpr size_t kCacheLineSize = 64;
-#endif
+inline constexpr size_t kCacheLineSize = 128;
+
+/** @brief For the elements of an array: one of up to this size never lies in two lines. */
+inline constexpr size_t kCacheLineAlign = 64;
 
 // ---------------------------------------------------------------------------
 // Prefetch hints
@@ -109,30 +107,6 @@ inline void prefetch_ahead(const T* arr, size_t cur, size_t count) noexcept {
     prefetch_read<1>(&arr[next]);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Compiler hint macros
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Informs the compiler that the condition is likely true.
- */
-#define QBUEM_LIKELY(x)   __builtin_expect(!!(x), 1)
-
-/**
- * @brief Informs the compiler that the condition is likely false.
- */
-#define QBUEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
-
-/**
- * @brief Informs the compiler that this function is rarely called (cold path).
- */
-#define QBUEM_COLD __attribute__((cold))
-
-/**
- * @brief Informs the compiler that this function is frequently called (hot path).
- */
-#define QBUEM_HOT  __attribute__((hot))
 
 // ---------------------------------------------------------------------------
 // Cache-line alignment helper

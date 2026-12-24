@@ -2,566 +2,351 @@
 
 /**
  * @file qbuem/pipeline/dynamic_pipeline.hpp
- * @brief Runtime hot-swap dynamic pipeline — DynamicPipeline<T>
+ * @brief A pipeline whose stages can be added, removed, replaced and switched off while it runs.
  * @defgroup qbuem_dynamic_pipeline DynamicPipeline
  * @ingroup qbuem_pipeline
  *
- * DynamicPipeline is a pipeline whose stages can be added, removed, or replaced at runtime.
- * Unlike StaticPipeline (compile-time type chain), it uses type erasure via std::any
- * to provide runtime flexibility. All stages process the same message type T.
+ * All stages take and give the same type and are known by a name. No item gets lost when the
+ * stages change: a removed stage finishes what it has received. Newer items may overtake those.
  *
- * ## Usage example
- * ```cpp
- * DynamicPipeline<int> dp;
- * dp.add_stage("double", [](int x, ActionEnv) -> Task<Result<int>> { co_return x*2; });
- * dp.add_stage("addone", [](int x, ActionEnv) -> Task<Result<int>> { co_return x+1; });
- * dp.start(dispatcher);
- * co_await dp.push(42);
- * ```
+ * @code
+ * DynamicPipeline<Order> p;
+ * p.add_stage("validate", validate);
+ * p.add_stage("price", price);
+ * p.start(dispatcher);
+ * p.hot_swap("price", better_price);
+ * p.remove_stage("validate");
+ * @endcode
  * @{
  */
 
 #include <qbuem/pipeline/action.hpp>
-#include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
-#include <qbuem/pipeline/service_registry.hpp>
+#include <qbuem/pipeline/stage.hpp>
 
-#include <any>
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
-#include <shared_mutex>
+#include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
 
-/**
- * @brief Interface for a hot-swappable dynamic action.
- *
- * Type-erased interface for stages that support runtime replacement.
- */
-class IDynamicAction {
-public:
-    virtual ~IDynamicAction() = default;
-
-    /// @brief Return the stage name.
-    virtual std::string_view name() const noexcept = 0;
-
-    /// @brief Return whether the stage is currently running.
-    virtual bool is_running() const noexcept = 0;
+struct DynamicPipelineConfig {
+  size_t default_channel_cap = 256;    ///< Per stage, unless add_stage() says otherwise; and the output.
+  size_t default_workers = 2;          ///< Per stage. More than one gives up the order of the items.
+  ServiceRegistry *registry = nullptr; ///< Null: global_registry().
+  ItemErrorFn on_error;                ///< A stage failed; the item is lost.
 };
 
-/**
- * @brief Type-erased dynamic pipeline stage.
- *
- * Wraps an Action<T,T> or compatible action via std::any.
- */
-class DynamicPipelineStage {
-public:
-    std::string name;
-    std::any    action;       ///< Holds an Action<T,T> (via shared_ptr)
-    bool        enabled = true;
-};
-
-/**
- * @brief Runtime hot-swap pipeline.
- *
- * Stages can be added, removed, or replaced at runtime.
- * Uses runtime type erasure unlike StaticPipeline (compile-time).
- * All stages must process the same message type T.
- *
- * @tparam T Message type flowing through the pipeline.
- */
 template <typename T>
 class DynamicPipeline {
+  using Channel = AsyncChannel<ContextualItem<T>>;
+
 public:
-    /**
-     * @brief DynamicPipeline configuration.
-     */
-    struct Config {
-        size_t           default_channel_cap  = 256;   ///< Default channel capacity
-        size_t           default_workers      = 2;     ///< Default number of workers
-        bool             checkpoint_enabled   = false; ///< Enable checkpointing
-        ServiceRegistry* registry             = nullptr; ///< Service registry
-    };
+  using Config = DynamicPipelineConfig;
+  using StageFn = qbuem::StageFn<T, T>;
 
-    /// @brief Stage function type — the concrete type passed to add_stage().
-    using StageFn = std::function<Task<Result<T>>(T, ActionEnv)>;
-
-    /**
-     * @brief Construct a DynamicPipeline.
-     * @param cfg Pipeline configuration.
-     */
-    explicit DynamicPipeline(Config cfg = {})
-        : cfg_(std::move(cfg)) {}
-
-    DynamicPipeline(const DynamicPipeline&) = delete;
-    DynamicPipeline& operator=(const DynamicPipeline&) = delete;
-    DynamicPipeline(DynamicPipeline&&) = default;
-    DynamicPipeline& operator=(DynamicPipeline&&) = default;
-
-    /**
-     * @brief Close all channels so in-flight workers drain instead of leaking.
-     *
-     * Workers are coroutines on a Dispatcher; this object cannot block-join them
-     * here. Closing the channels makes each worker's recv() return EOS so it runs
-     * to completion on its own — touching only the Stage it keeps alive, never
-     * this pipeline (see stage_worker). For a deterministic shutdown that waits
-     * for every item to finish, `co_await drain()` before destruction.
-     */
-    ~DynamicPipeline() {
-        if (started_) stop();
+  explicit DynamicPipeline(Config cfg = {}) : shared_(std::make_shared<Shared>(std::move(cfg))) {}
+  DynamicPipeline(const DynamicPipeline &) = delete;
+  DynamicPipeline &operator=(const DynamicPipeline &) = delete;
+  DynamicPipeline(DynamicPipeline &&) noexcept = default;
+  DynamicPipeline &operator=(DynamicPipeline &&o) noexcept {
+    if (this != &o) {
+      stop();
+      shared_ = std::move(o.shared_);
     }
+    return *this;
+  }
+  /// Stops it. Call drain() before if what it has received shall be finished.
+  ~DynamicPipeline() { stop(); }
 
-    // -------------------------------------------------------------------------
-    // Stage management
-    // -------------------------------------------------------------------------
+  /// Add a stage at the end, also while it is running. 0 means the default of the configuration.
+  template <typename FnT>
+    requires ActionFn<FnT, T, T>
+  void add_stage(std::string name, FnT fn, size_t workers = 0, size_t chan_cap = 0) {
+    const Config &cfg = shared_->cfg;
+    auto stage = std::make_shared<Stage>();
+    stage->name = std::move(name);
+    stage->workers = std::max<size_t>(workers != 0 ? workers : cfg.default_workers, 1);
+    stage->in = std::make_shared<Channel>(chan_cap != 0 ? chan_cap : cfg.default_channel_cap);
+    auto full = std::make_shared<const StageFn>(std::move(fn));
+    auto to_stage = std::make_shared<Sender>(stage->in);
 
-    /**
-     * @brief Append a new stage to the end of the chain.
-     *
-     * @tparam FnT Function type satisfying ActionFn<FnT, T, T>.
-     * @param name      Stage name (must be unique).
-     * @param fn        Processing function: T -> Task<Result<T>>.
-     * @param workers   Number of workers (0 uses default_workers).
-     * @param chan_cap  Channel capacity (0 uses default_channel_cap).
-     */
-    template <typename FnT>
-        requires ActionFn<FnT, T, T>
-    void add_stage(std::string name, FnT fn,
-                   size_t workers = 0, size_t chan_cap = 0) {
+    const std::lock_guard lock(shared_->mu);
+    if (!shared_->to_output) return; // drain() or stop() has been called
+    stage->change([&](Plan &p) { p = {std::move(full), shared_->to_output}; });
+    if (shared_->stages.empty()) shared_->first = std::move(to_stage);
+    else shared_->stages.back()->change([&](Plan &p) { p.next = std::move(to_stage); });
+    shared_->stages.push_back(stage);
+    if (shared_->dispatcher != nullptr) launch(shared_, stage);
+  }
 
-        auto full_fn = to_full_action_fn<FnT, T, T>(std::move(fn));
+  /// False if there is none with that name.
+  bool remove_stage(std::string_view name) {
+    std::shared_ptr<Sender> to_stage; // let go of after the lock
+    const std::lock_guard lock(shared_->mu);
+    auto &stages = shared_->stages;
+    const auto it = find(name);
+    if (it == stages.end()) return false;
+    // The stage before sends to the one after. When nobody is left who could send to the removed
+    // one its input is closed; its workers finish what is there and end.
+    const auto next = (*it)->plan().next;
+    if (it != stages.begin()) (*std::prev(it))->change([&](Plan &p) { to_stage = std::exchange(p.next, next); });
+    else to_stage = std::exchange(shared_->first, stages.size() > 1 ? next : nullptr);
+    // So do the stages removed earlier that have not finished: otherwise they would have to wait
+    // for each other, one after the other, and with many changes there would be more and more.
+    std::erase_if(shared_->removed, [&](const std::weak_ptr<Stage> &w) {
+      const auto old = w.lock();
+      if (!old) return true;
+      if (old->plan().next == to_stage) old->change([&](Plan &p) { p.next = next; });
+      return false;
+    });
+    shared_->removed.push_back(*it);
+    stages.erase(it);
+    return true;
+  }
 
-        size_t w = (workers  == 0) ? cfg_.default_workers      : workers;
-        size_t c = (chan_cap == 0) ? cfg_.default_channel_cap  : chan_cap;
+  /// Give a stage another function. Items that are being processed finish with the old one.
+  template <typename FnT>
+    requires ActionFn<FnT, T, T>
+  bool hot_swap(std::string_view name, FnT new_fn) {
+    auto fn = std::make_shared<const StageFn>(std::move(new_fn));
+    return change(name, [&](Plan &p) { p.fn = std::move(fn); });
+  }
 
-        auto stage = std::make_shared<Stage>();
-        stage->name     = std::move(name);
-        stage->workers  = w;
-        stage->chan_cap = c;
-        stage->enabled.store(true, std::memory_order_relaxed);
-        stage->stop_src = std::make_unique<std::stop_source>();
-        // Snapshot the registry into the Stage so the worker never reaches back
-        // into this pipeline (cfg_) — decouples worker lifetime from the parent.
-        stage->registry = cfg_.registry ? cfg_.registry : &global_registry();
-        stage->in_channel  = std::make_shared<AsyncChannel<ContextualItem<T>>>(c);
-        stage->out_channel = std::make_shared<AsyncChannel<ContextualItem<T>>>(c);
-        // Install the processing function in the live-swappable holder; the worker
-        // reads it from there each iteration (so hot_swap() is honored live).
-        std::atomic_store(&stage->active_fn,
-                          std::make_shared<StageFn>(std::move(full_fn)));
+  /// A stage that is not enabled passes on its items unchanged.
+  bool set_enabled(std::string_view name, bool enabled) {
+    return change(name, [&](Plan &p) { p.enabled = enabled; });
+  }
 
-        std::unique_lock lock(stages_mtx_);
-        stages_.push_back(std::move(stage));
-        rewire_channels_locked();
+  /// Waits while the first stage's input is full. An error if there is no stage or it has ended.
+  StageStep<void> push(T item, Context ctx = {}) {
+    auto first = shared_->entrance();
+    if (!first) return Result<void>(unexpected(std::make_error_code(std::errc::broken_pipe)));
+    ContextualItem<T> it{std::move(item), std::move(ctx)};
+    if (first->channel->send_batch({&it, 1}) == 1) return Result<void>{};
+    return push(std::move(first), std::move(it));
+  }
+  /// False if the first stage's input is full or closed, or there is no stage.
+  bool try_push(T item, Context ctx = {}) {
+    const auto first = shared_->entrance();
+    return first && first->channel->try_send(ContextualItem<T>{std::move(item), std::move(ctx)});
+  }
+
+  void start(Dispatcher &dispatcher) {
+    const std::lock_guard lock(shared_->mu);
+    if (shared_->dispatcher != nullptr) return;
+    shared_->dispatcher = &dispatcher;
+    for (auto &s : shared_->stages) launch(shared_, s);
+  }
+
+  /**
+   * @brief No more input. Waits until everything received has gone through all stages.
+   *
+   * Somebody has to empty output() meanwhile, if there is more than fits.
+   */
+  Task<void> drain() { return drain(shared_); }
+
+  /// No more input, and what has not been started is thrown away. Does not wait.
+  void stop() noexcept {
+    if (!shared_) return;
+    shared_->stop.request_stop();
+    std::shared_ptr<Sender> first; // let go of after the lock
+    std::shared_ptr<Sender> to_output;
+    std::vector<std::shared_ptr<Stage>> stages;
+    {
+      const std::lock_guard lock(shared_->mu);
+      first.swap(shared_->first);
+      to_output.swap(shared_->to_output);
+      stages = shared_->stages;
     }
+    for (const auto &s : stages) s->in->close();
+    shared_->output->close();
+  }
 
-    /**
-     * @brief Remove a stage by name (bypass in chain).
-     *
-     * @param name Stage name to remove.
-     * @returns true on success; false if the stage was not found.
-     */
-    bool remove_stage(std::string_view name) {
-        std::unique_lock lock(stages_mtx_);
-        auto it = std::find_if(stages_.begin(), stages_.end(),
-            [&](const auto& s) { return s->name == name; });
-        if (it == stages_.end())
-            return false;
+  /// The results: the same channel whatever happens to the stages. Null before the first is added.
+  [[nodiscard]] std::shared_ptr<Channel> output() const {
+    const std::lock_guard lock(shared_->mu);
+    return shared_->stages.empty() && shared_->to_output ? nullptr : shared_->output;
+  }
 
-        auto         removed = *it;
-        const size_t idx     = static_cast<size_t>(it - stages_.begin());
-        const size_t n       = stages_.size();
-
-        // A removed stage's worker is (typically) blocked in recv() on a channel
-        // it SHARES with its predecessor (removed.in == predecessor.out). Simply
-        // erasing the stage leaves that worker running — it keeps consuming and
-        // would steal items from the new output / successor. Detach it cleanly:
-        //
-        //   bridge = the channel the predecessor's output should feed after the
-        //            bypass. If a successor exists, that is the successor's input
-        //            (so the successor is not stranded on a now-dead channel); if
-        //            we are removing the tail, it is a fresh output channel.
-        //   1. Re-point the removed stage's OWN output to a throwaway channel so
-        //      the EOS-close it performs on exit cannot close a live channel.
-        //   2. Point the predecessor's output at `bridge`.
-        //   3. Close the removed stage's input to wake its worker -> EOS -> exit.
-        std::shared_ptr<AsyncChannel<ContextualItem<T>>> bridge =
-            (idx + 1 < n)
-              ? std::atomic_load(&stages_[idx + 1]->in_channel)
-              : std::make_shared<AsyncChannel<ContextualItem<T>>>(removed->chan_cap);
-
-        std::atomic_store(&removed->out_channel,
-            std::make_shared<AsyncChannel<ContextualItem<T>>>(1));
-        if (idx > 0)
-            std::atomic_store(&stages_[idx - 1]->out_channel, bridge);
-        if (auto in = std::atomic_load(&removed->in_channel))
-            in->close();
-        if (removed->stop_src)
-            removed->stop_src->request_stop();
-
-        stages_.erase(stages_.begin() + static_cast<std::ptrdiff_t>(idx));
-        rewire_channels_locked();
-        return true;
-    }
-
-    /**
-     * @brief Atomically replace a stage (hot-swap).
-     *
-     * The new action begins processing; the old action is drained.
-     * Output channels are bridged.
-     *
-     * @tparam FnT Function type satisfying ActionFn<FnT, T, T>.
-     * @param name       Stage name to replace.
-     * @param new_fn     New processing function.
-     * @param timeout_ms Drain wait time in ms. Currently ignored.
-     * @returns true on success; false if the stage was not found.
-     */
-    template <typename FnT>
-        requires ActionFn<FnT, T, T>
-    bool hot_swap(std::string_view name, FnT new_fn, int /*timeout_ms*/ = 5000) {
-
-        auto full_fn = to_full_action_fn<FnT, T, T>(std::move(new_fn));
-
-        std::shared_lock lock(stages_mtx_);   // only reads the vector; the swap is atomic
-        auto it = std::find_if(stages_.begin(), stages_.end(),
-            [&](const auto& s) { return s->name == name; });
-        if (it == stages_.end())
-            return false;
-
-        // Atomically install the new function. Running worker(s) re-load it on the
-        // next item — the swap is live, with no respawn, drain, or dispatcher.
-        std::atomic_store(&(*it)->active_fn,
-                          std::make_shared<StageFn>(std::move(full_fn)));
-        return true;
-    }
-
-    /**
-     * @brief Enable or disable a stage (disabled = pass-through).
-     *
-     * @param name    Target stage name.
-     * @param enabled true to activate; false for pass-through.
-     * @returns true on success; false if the stage was not found.
-     */
-    bool set_enabled(std::string_view name, bool enabled) {
-        std::shared_lock lock(stages_mtx_);
-        auto it = std::find_if(stages_.begin(), stages_.end(),
-            [&](const auto& s) { return s->name == name; });
-        if (it == stages_.end())
-            return false;
-        (*it)->enabled.store(enabled, std::memory_order_release);
-        return true;
-    }
-
-    // -------------------------------------------------------------------------
-    // Item submission
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Send an item to the first stage (with backpressure).
-     *
-     * @param item Item to process.
-     * @param ctx  Item context.
-     * @returns Result<void>{} or an error.
-     */
-    Task<Result<void>> push(T item, Context ctx = {}) {
-        std::shared_ptr<AsyncChannel<ContextualItem<T>>> first_in;
-        {
-            std::shared_lock lock(stages_mtx_);
-            if (stages_.empty())
-                co_return unexpected(std::make_error_code(std::errc::no_such_process));
-            first_in = stages_.front()->in_channel;
-        }
-        co_return co_await first_in->send(
-            ContextualItem<T>{std::move(item), std::move(ctx)});
-    }
-
-    /**
-     * @brief Non-blocking push.
-     *
-     * @returns true on success; false if the channel is full or no stages exist.
-     */
-    bool try_push(T item, Context ctx = {}) {
-        std::shared_lock lock(stages_mtx_);
-        if (stages_.empty())
-            return false;
-        return stages_.front()->in_channel->try_send(
-            ContextualItem<T>{std::move(item), std::move(ctx)});
-    }
-
-    // -------------------------------------------------------------------------
-    // Lifecycle
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Start all stages — spawn worker coroutines for each stage.
-     *
-     * @param dispatcher Dispatcher to run coroutines on.
-     */
-    void start(Dispatcher& dispatcher) {
-        std::shared_lock lock(stages_mtx_);
-        started_ = true;
-        for (auto& stage : stages_) {
-            for (size_t i = 0; i < stage->workers; ++i) {
-                stage->worker_count.fetch_add(1, std::memory_order_relaxed);
-                // Spawn the static worker directly with the Stage shared_ptr. It is
-                // copied into the coroutine frame (keeping the Stage alive for the
-                // worker's whole life) — no capturing lambda, so there is no
-                // coroutine-lambda capture that could dangle if the Stage is freed.
-                dispatcher.spawn(stage_worker(stage, i));
-            }
-        }
-    }
-
-    /**
-     * @brief Close input and wait for all stages to finish processing.
-     */
-    Task<void> drain() {
-        std::vector<std::shared_ptr<Stage>> snapshot;
-        {
-            std::shared_lock lock(stages_mtx_);
-            snapshot = stages_;
-        }
-        if (!snapshot.empty()) {
-            snapshot.front()->in_channel->close();
-            for (auto& stage : snapshot) {
-                while (stage->worker_count.load(std::memory_order_acquire) > 0) {
-                    co_await yield_once();
-                }
-            }
-        }
-        co_return;
-    }
-
-    /**
-     * @brief Stop the pipeline immediately.
-     */
-    void stop() {
-        std::shared_lock lock(stages_mtx_);
-        for (auto& stage : stages_) {
-            if (stage->stop_src)
-                stage->stop_src->request_stop();
-            stage->in_channel->close();
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Output channel
-    // -------------------------------------------------------------------------
-
-    /**
-     * @brief Return the output channel of the last stage.
-     *
-     * @returns Output channel pointer; nullptr if there are no stages.
-     */
-    [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<T>>> output() const {
-        std::shared_lock lock(stages_mtx_);
-        if (stages_.empty())
-            return nullptr;
-        return stages_.back()->out_channel;
-    }
-
-    // -------------------------------------------------------------------------
-    // Queries
-    // -------------------------------------------------------------------------
-
-    /// @brief Return the list of stage names.
-    [[nodiscard]] std::vector<std::string> stage_names() const {
-        std::shared_lock lock(stages_mtx_);
-        std::vector<std::string> names;
-        names.reserve(stages_.size());
-        for (const auto& s : stages_)
-            names.push_back(s->name);
-        return names;
-    }
-
-    /// @brief Return the number of stages.
-    [[nodiscard]] size_t stage_count() const {
-        std::shared_lock lock(stages_mtx_);
-        return stages_.size();
-    }
+  [[nodiscard]] std::vector<std::string> stage_names() const {
+    const std::lock_guard lock(shared_->mu);
+    std::vector<std::string> names;
+    names.reserve(shared_->stages.size());
+    for (const auto &s : shared_->stages) names.push_back(s->name);
+    return names;
+  }
+  [[nodiscard]] size_t stage_count() const {
+    const std::lock_guard lock(shared_->mu);
+    return shared_->stages.size();
+  }
 
 private:
-    // -------------------------------------------------------------------------
-    // Internal stage structure
-    // -------------------------------------------------------------------------
-    struct Stage {
-        std::string name;
-        std::shared_ptr<AsyncChannel<ContextualItem<T>>> in_channel;
-        std::shared_ptr<AsyncChannel<ContextualItem<T>>> out_channel;
-        // Live-swappable processing function. The worker re-loads it every
-        // iteration via atomic_load, so hot_swap() takes effect on the next item
-        // with no respawn and no race (the old function is simply never read
-        // again). Accessed only through std::atomic_load/atomic_store.
-        std::shared_ptr<StageFn>                         active_fn;
-        std::atomic<size_t>                              worker_count{0};
-        std::atomic<bool>                                enabled{true};
-        std::unique_ptr<std::stop_source>                stop_src;
-        // Resolved once at add_stage(); the worker reads it from here instead of
-        // the parent pipeline's cfg_, so the worker has NO dependency on the
-        // DynamicPipeline outliving it (it keeps its own Stage alive). See the
-        // lifetime note on stage_worker().
-        ServiceRegistry*                                 registry = nullptr;
-        size_t workers;
-        size_t chan_cap;
-    };
+  /// The right to send to a channel. It is closed when the last one who has it lets go.
+  class Sender {
+  public:
+    explicit Sender(std::shared_ptr<Channel> c) : channel(std::move(c)) {}
+    Sender(const Sender &) = delete;
+    Sender &operator=(const Sender &) = delete;
+    ~Sender() { channel->close(); }
+    const std::shared_ptr<Channel> channel;
+  };
 
-    // -------------------------------------------------------------------------
-    // Channel rewiring (must be called while holding stages_mtx_ exclusively)
-    // -------------------------------------------------------------------------
+  /// What a stage does with an item. Can change any time.
+  struct Plan {
+    std::shared_ptr<const StageFn> fn;
+    std::shared_ptr<Sender> next;
+    bool enabled = true;
+  };
 
-    /**
-     * @brief Rewire channels across the stage chain.
-     *
-     * Ensures stage[i].out_channel == stage[i+1].in_channel.
-     * Must be called while holding stages_mtx_ exclusively.
-     */
-    void rewire_channels_locked() {
-        for (size_t i = 0; i + 1 < stages_.size(); ++i) {
-            // Share the out_channel of stage[i] as in_channel of stage[i+1].
-            // atomic_store: stage[i+1]'s worker may read in_channel concurrently
-            // (see stage_worker, which atomic_loads it each iteration).
-            std::atomic_store(&stages_[i+1]->in_channel,
-                              std::atomic_load(&stages_[i]->out_channel));
-        }
+  struct Stage {
+    std::string name;
+    size_t workers = 1;
+    std::shared_ptr<Channel> in;
+    std::atomic<size_t> running{0};
+    std::atomic<uint64_t> version{0}; ///< Changes with the plan.
+
+    [[nodiscard]] Plan plan() const {
+      const std::lock_guard lock(mu_);
+      return plan_;
+    }
+    template <typename F>
+    void change(F &&f) {
+      Plan old; // let go of after the lock
+      const std::lock_guard lock(mu_);
+      old = plan_;
+      f(plan_);
+      version.fetch_add(1, std::memory_order_release);
     }
 
-    // -------------------------------------------------------------------------
-    // Worker loop
-    // -------------------------------------------------------------------------
+  private:
+    mutable std::mutex mu_;
+    Plan plan_;
+  };
 
-    /**
-     * @brief Single stage worker coroutine.
-     *
-     * Reads items from the input channel, applies fn, and forwards to the output channel.
-     * If the stage is disabled, items are forwarded unchanged (pass-through).
-     *
-     * @note **Lifetime:** this is `static` and depends only on the `stage` it is
-     *       handed (kept alive by the shared_ptr captured in the coroutine frame).
-     *       It must never touch the parent DynamicPipeline — that is what lets a
-     *       worker safely run after the pipeline is moved or destroyed. Everything
-     *       it needs (channels, fn, stop_source, registry) lives in the Stage.
-     */
-    static Task<void> stage_worker(
-        std::shared_ptr<Stage> stage,
-        size_t worker_idx)
+  struct Shared {
+    explicit Shared(Config c)
+        : cfg(std::move(c)), output(std::make_shared<Channel>(cfg.default_channel_cap)),
+          to_output(std::make_shared<Sender>(output)) {}
+    std::shared_ptr<Sender> entrance() const {
+      const std::lock_guard lock(mu);
+      return first;
+    }
+
+    const Config cfg;
+    std::stop_source stop;
+    detail::WorkerCount workers; ///< Of all stages, removed ones included.
+    const std::shared_ptr<Channel> output;
+
+    mutable std::mutex mu;
+    std::vector<std::shared_ptr<Stage>> stages;
+    std::vector<std::weak_ptr<Stage>> removed; ///< Those that may still be finishing something.
+    std::shared_ptr<Sender> first;
+    std::shared_ptr<Sender> to_output;
+    Dispatcher *dispatcher = nullptr;
+  };
+
+  auto find(std::string_view name) const {
+    return std::ranges::find_if(shared_->stages, [&](const auto &s) { return s->name == name; });
+  }
+
+  template <typename F>
+  bool change(std::string_view name, F &&f) {
+    const std::lock_guard lock(shared_->mu);
+    const auto it = find(name);
+    if (it == shared_->stages.end()) return false;
+    (*it)->change(std::forward<F>(f));
+    return true;
+  }
+
+  static Task<Result<void>> push(std::shared_ptr<Sender> to, ContextualItem<T> item) {
+    co_return co_await to->channel->send(std::move(item));
+  }
+
+  /// With the lock held.
+  static void launch(const std::shared_ptr<Shared> &sh, const std::shared_ptr<Stage> &stage) {
+    stage->running.store(stage->workers, std::memory_order_relaxed);
+    sh->workers.enter(stage->workers);
+    for (size_t i = 0; i < stage->workers; ++i) sh->dispatcher->spawn(worker(sh, stage, i));
+  }
+
+  static Task<void> worker(std::shared_ptr<Shared> sh, std::shared_ptr<Stage> stage, size_t number) {
+    const Config &cfg = sh->cfg;
+    const detail::OwnStop stop(sh->stop.get_token());
+    ServiceRegistry *registry = cfg.registry != nullptr ? cfg.registry : &global_registry();
+    ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = registry};
+    Plan plan;
+    uint64_t version = 0;
+    for (;;) {
+      auto item = stage->in->try_recv();
+      if (!item) {
+        plan = {}; // whoever removes the next stage waits for this one to let go
+        item = co_await stage->in->recv();
+        if (!item) break;
+      }
+      if (sh->stop.stop_requested()) break;
+      if (!plan.fn || stage->version.load(std::memory_order_acquire) != version) {
+        version = stage->version.load(std::memory_order_acquire);
+        plan = stage->plan();
+      }
+      if (!plan.enabled) {
+        (void)co_await plan.next->channel->send(std::move(*item));
+        continue;
+      }
+      env.ctx = std::move(item->ctx);
+      std::optional<Result<T>> result;
+      try {
+        result.emplace(co_await (*plan.fn)(std::move(item->value), env));
+      } catch (...) {
+        result.emplace(unexpected(detail::error_of(std::current_exception())));
+      }
+      if (*result) (void)co_await plan.next->channel->send(ContextualItem<T>{std::move(**result), std::move(env.ctx)});
+      else if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+    }
+    plan = {};
+    if (stage->running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage->change([](Plan &p) { p.next.reset(); });
+    sh->workers.leave();
+  }
+
+  static Task<void> drain(std::shared_ptr<Shared> sh) {
+    bool started = false;
     {
-        auto stop_token = stage->stop_src
-            ? stage->stop_src->get_token()
-            : std::stop_token{};
-
-        for (;;) {
-            // Channels can be re-pointed live by add_stage / remove_stage, so load
-            // them atomically each iteration (the writers use std::atomic_store).
-            auto in = std::atomic_load(&stage->in_channel);
-            auto citem = co_await in->recv();
-            if (!citem) break; // EOS
-
-            auto out = std::atomic_load(&stage->out_channel);
-            if (!stage->enabled.load(std::memory_order_acquire)) {
-                // Pass-through: disabled stage forwards item unchanged
-                if (out)
-                    co_await out->send(std::move(*citem));
-                continue;
-            }
-
-            ActionEnv env{
-                .ctx        = citem->ctx,
-                .stop       = stop_token,
-                .worker_idx = worker_idx,
-                .registry   = stage->registry,
-            };
-
-            // Re-load the (possibly hot-swapped) function each iteration.
-            auto fn = std::atomic_load(&stage->active_fn);
-            auto result = co_await (*fn)(std::move(citem->value), env);
-
-            if (result.has_value() && out) {
-                co_await out->send(
-                    ContextualItem<T>{std::move(*result), env.ctx});
-            }
-        }
-
-        size_t remaining = stage->worker_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (remaining == 0) {
-            if (auto out = std::atomic_load(&stage->out_channel))
-                out->close();
-        }
-        co_return;
+      std::shared_ptr<Sender> first; // let go of after the lock
+      std::shared_ptr<Sender> to_output;
+      const std::lock_guard lock(sh->mu);
+      first.swap(sh->first);
+      to_output.swap(sh->to_output);
+      started = sh->dispatcher != nullptr;
     }
+    if (!started) sh->output->close();
+    co_await sh->workers.idle();
+  }
 
-    // -------------------------------------------------------------------------
-    // Coroutine yield helper
-    // -------------------------------------------------------------------------
-    struct YieldAwaiter {
-        bool await_ready() noexcept { return false; }
-        void await_suspend(std::coroutine_handle<> h) noexcept {
-            if (auto* r = Reactor::current())
-                r->post([h]() mutable { h.resume(); });
-            else
-                h.resume();
-        }
-        void await_resume() noexcept {}
-    };
-
-    static Task<void> yield_once() {
-        co_await YieldAwaiter{};
-        co_return;
-    }
-
-    // -------------------------------------------------------------------------
-    // Data members
-    // -------------------------------------------------------------------------
-    Config                                   cfg_;
-    std::vector<std::shared_ptr<Stage>>      stages_;
-    mutable std::shared_mutex                stages_mtx_;
-    bool                                     started_ = false;
+  std::shared_ptr<Shared> shared_;
 };
 
-/**
- * @brief Adapts a static Action<In, Out> into a DynamicPipeline stage function.
- *
- * Because DynamicPipeline<T> requires homogeneous T→T stages, this function
- * is constrained to the case where In == Out (same_as).
- *
- * The returned function implements the passthrough pattern:
- *  1. Pushes the incoming value into the action's input channel (with
- *     backpressure via Action::push).
- *  2. co_returns the value unchanged so the DynamicPipeline worker can
- *     forward it to the next stage.
- *
- * The Action's own worker pool processes items asynchronously; the pipeline
- * stage merely fans items in and passes them through.
- *
- * @tparam In  Input type (must equal Out).
- * @tparam Out Output type (must equal In).
- * @param action A shared_ptr to the Action<In, Out> to wrap.
- * @returns A std::function<Task<Result<In>>(In, ActionEnv)> usable with
- *          DynamicPipeline<In>::add_stage / hot_swap.
- */
+/// A stage function that gives a copy of every item to `action` and passes the item on.
 template <typename In, typename Out>
   requires std::same_as<In, Out>
-auto make_dynamic_action(std::shared_ptr<Action<In, Out>> action)
-    -> std::function<Task<Result<In>>(In, ActionEnv)>
-{
-    return [action = std::move(action)](In value, ActionEnv env)
-        -> Task<Result<In>>
-    {
-        // Forward the item into the action's input channel (with backpressure).
-        auto push_result = co_await action->push(value, env.ctx);
-        if (!push_result.has_value())
-            co_return unexpected(push_result.error());
-
-        // Passthrough: return the original value so the DynamicPipeline
-        // worker can send it to the next stage.
-        co_return value;
-    };
+auto make_dynamic_action(std::shared_ptr<Action<In, Out>> action) -> StageFn<In, In> {
+  return [action = std::move(action)](In value, const ActionEnv &env) -> StageStep<In> {
+    if (action->try_push(value, env.ctx)) return Result<In>(std::move(value));
+    return [](std::shared_ptr<Action<In, Out>> to, In v, Context ctx) -> Task<Result<In>> {
+      if (auto r = co_await to->push(v, std::move(ctx)); !r) co_return unexpected(r.error());
+      co_return v;
+    }(action, std::move(value), env.ctx);
+  };
 }
 
 } // namespace qbuem

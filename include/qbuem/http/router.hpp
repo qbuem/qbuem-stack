@@ -2,22 +2,50 @@
 #define QBUEM_HTTP_ROUTER_HPP
 
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/unique_function.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
 
 #include <algorithm>
+#include <array>
+#include <concepts>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
-#include <variant> // Added for std::variant and std::monostate
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace qbuem {
 
 using Handler = std::function<void(const Request &, Response &)>;
-using AsyncHandler = std::function<Task<void>(const Request &, Response &)>;
-using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler>;
+using AsyncHandler = std::function<Step<void>(const Request &, Response &)>;
+/** @brief A handler that starts before the body of the request is there, see `Request::read()`. */
+struct StreamHandler {
+  AsyncHandler run;
+};
+using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler, StreamHandler>;
+
+/**
+ * @brief Any function as a handler: one that returns `void`, or a coroutine that returns `Task<void>`.
+ *
+ * One that returns `Step<void>` can be either, call by call: only coroutines take memory.
+ *
+ * `std::function<void(...)>` takes both, so the choice cannot be left to the variant.
+ */
+template <typename Fn>
+requires std::invocable<Fn &, const Request &, Response &>
+[[nodiscard]] HandlerVariant make_handler(Fn &&fn) {
+  using Returned = std::invoke_result_t<Fn &, const Request &, Response &>;
+  static_assert(std::is_void_v<Returned> || std::is_same_v<Returned, Task<void>> || std::is_same_v<Returned, Step<void>>,
+                "a handler returns void, Task<void> or Step<void>: anything else would be lost");
+  if constexpr (std::is_void_v<Returned>) return Handler(std::forward<Fn>(fn));
+  else return AsyncHandler(std::forward<Fn>(fn));
+}
 
 /** @brief Synchronous middleware — returning false stops the chain. */
 using Middleware = std::function<bool(const Request &, Response &)>;
@@ -39,8 +67,8 @@ using Middleware = std::function<bool(const Request &, Response &)>;
  * });
  * @endcode
  */
-using NextFn = std::function<Task<void>()>;
-using AsyncMiddleware = std::function<Task<bool>(const Request &, Response &, NextFn)>;
+using NextFn = UniqueFunction<Step<void>(), 32>;
+using AsyncMiddleware = std::function<Step<bool>(const Request &, Response &, NextFn)>;
 
 /** @brief Variant that stores either a synchronous or asynchronous middleware. */
 using AnyMiddleware = std::variant<Middleware, AsyncMiddleware>;
@@ -63,71 +91,48 @@ using ErrorHandler =
     std::function<void(std::exception_ptr, const Request &, Response &)>;
 
 /**
- * @brief Radix Tree for high-performance route matching.
+ * @brief Path parameters of a match, as views into the path and into the routes.
+ *
+ * Valid as long as both of them are.
+ */
+struct RouteParams {
+  /// Routes with more parameters are refused by `Router::add_route()`.
+  static constexpr size_t kMax = 16;
+
+  std::array<std::pair<std::string_view, std::string_view>, kMax> items;
+  size_t count = 0;
+
+  [[nodiscard]] auto begin() const noexcept { return items.begin(); }
+  [[nodiscard]] auto end() const noexcept { return items.begin() + static_cast<std::ptrdiff_t>(count); }
+};
+
+/**
+ * @brief Path-compressed radix tree of routes.
+ *
+ * A `:name` stands for one or more characters up to the next `/`. Literal text wins over a
+ * parameter at the same place. A lookup does not allocate, and visits every node at most once.
  */
 class RadixTree {
 public:
-  RadixTree();
-  ~RadixTree();
+  /// @throws std::invalid_argument if the path has more than `RouteParams::kMax` parameters.
   void insert(std::string_view path, HandlerVariant handler);
-  HandlerVariant
-  search(std::string_view path,
-         std::unordered_map<std::string, std::string> &params) const;
+
+  /// The handler of the path, or nullptr. `params` is only meaningful with a handler.
+  [[nodiscard]] const HandlerVariant *find(std::string_view path, RouteParams &params) const noexcept;
 
 private:
   struct Node {
-    // Compact sorted children: key=first-char, value=child node.
-    // Children are kept sorted by key so binary search can be used when
-    // branching factor exceeds kBinarySearchThreshold (default: 4).
-    std::vector<std::pair<char, std::unique_ptr<Node>>> children;
-    std::unique_ptr<Node> param_child; // ':' wildcard child
-    std::string           param_name;  // param name if param_child is set
-    HandlerVariant        handler;
-
-    static constexpr size_t kBinarySearchThreshold = 4;
-
-    [[nodiscard]] const Node *find_child(char c) const noexcept {
-      if (children.size() > kBinarySearchThreshold) {
-        // Binary search on sorted children.
-        auto it = std::lower_bound(children.begin(), children.end(), c,
-            [](const auto &p, char ch) { return p.first < ch; });
-        if (it != children.end() && it->first == c) return it->second.get();
-        return nullptr;
-      }
-      for (auto &[k, v] : children)
-        if (k == c) return v.get();
-      return nullptr;
-    }
-    Node *find_child(char c) noexcept {
-      if (children.size() > kBinarySearchThreshold) {
-        auto it = std::lower_bound(children.begin(), children.end(), c,
-            [](const auto &p, char ch) { return p.first < ch; });
-        if (it != children.end() && it->first == c) return it->second.get();
-        return nullptr;
-      }
-      for (auto &[k, v] : children)
-        if (k == c) return v.get();
-      return nullptr;
-    }
-
-    // Insert a child in sorted order (maintains sorted invariant for binary search).
-    // Safety: std::vector::emplace() returns a valid iterator to the inserted
-    // element even when the vector reallocates.  ins->second.get() is a pointer
-    // into the unique_ptr-owned Node (heap-allocated), NOT into the vector
-    // storage, so it remains valid regardless of subsequent vector reallocations.
-    Node *add_child(char c) {
-      auto it = std::lower_bound(children.begin(), children.end(), c,
-          [](const auto &p, char ch) { return p.first < ch; });
-      auto ins = children.emplace(it, c, std::make_unique<Node>());
-      return ins->second.get();
-    }
+    std::string text;                             // literal text from the parent to here
+    std::string first;                            // first character of each child's text
+    std::vector<std::unique_ptr<Node>> children;  // in the order of `first`
+    std::unique_ptr<Node> param;                  // what follows a parameter at this place
+    std::vector<std::string> names;               // of the parameters of the route ending here
+    HandlerVariant handler;
   };
 
-  HandlerVariant
-  search_recursive(const Node *node, std::string_view path, size_t pos,
-                   std::unordered_map<std::string, std::string> &params) const;
+  static const Node *find(const Node &node, std::string_view path, size_t at, RouteParams &params) noexcept;
 
-  std::unique_ptr<Node> root_;
+  Node root_;
 };
 
 /**
@@ -137,28 +142,27 @@ class Router {
 public:
   void add_route(Method method, std::string_view path, HandlerVariant handler);
 
-  /** @brief Callable overload — deduces Handler vs AsyncHandler from the callable's return type.
+  /**
+   * @brief Find the handler of a request without copying anything.
    *
-   *  Resolves the libc++ variant conversion ambiguity when passing a capturing
-   *  lambda that returns Task<void>: the two std::function alternatives
-   *  (Handler and AsyncHandler) cannot be disambiguated by implicit conversion,
-   *  so this template selects the correct one explicitly.
-   *
-   *  The requires constraint excludes HandlerVariant itself to prevent infinite
-   *  recursion: without it, calling add_route(..., Handler{fn}) would match this
-   *  template (exact match) instead of the non-template overload (requires
-   *  implicit conversion), causing unbounded recursion.
+   * @param params Receives the path parameters; the rest of the path after a prefix route is "**".
+   * @returns nullptr if there is none. Valid until a route is added.
    */
-  template<typename Fn>
-  requires (!std::is_same_v<std::decay_t<Fn>, HandlerVariant>)
-  void add_route(Method method, std::string_view path, Fn&& fn) {
-    HandlerVariant hv;
-    if constexpr (std::is_invocable_r_v<Task<void>, Fn, const Request&, Response&>) {
-      hv = AsyncHandler{std::forward<Fn>(fn)};
-    } else {
-      hv = Handler{std::forward<Fn>(fn)};
-    }
-    add_route(method, path, std::move(hv));
+  [[nodiscard]] const HandlerVariant *find(Method method, std::string_view path,
+                                           RouteParams &params) const noexcept;
+
+  /** @brief Methods that have a handler for the path, as the value of `Allow`. Empty for none. */
+  [[nodiscard]] std::string allowed_methods(std::string_view path) const;
+
+  void add_route(Method method, std::string_view path, StreamHandler handler) {
+    add_route(method, path, HandlerVariant(std::move(handler)));
+  }
+
+  /** @brief The same with a function, see `make_handler()`. */
+  template <typename Fn>
+  requires std::invocable<Fn &, const Request &, Response &>
+  void add_route(Method method, std::string_view path, Fn &&fn) {
+    add_route(method, path, make_handler(std::forward<Fn>(fn)));
   }
 
   /** @brief Add a synchronous middleware to the chain. */
@@ -194,6 +198,9 @@ public:
   /** @brief Returns true if at least one async middleware is registered. */
   [[nodiscard]] bool has_async_middlewares() const { return has_async_mw_; }
 
+  /** @brief Returns true if there is a handler that reads the body itself. */
+  [[nodiscard]] bool has_stream_handlers() const { return has_stream_handlers_; }
+
 private:
   struct PrefixRoute {
     Method        method;
@@ -205,8 +212,9 @@ private:
   static constexpr size_t kMethodCount = 8;
   std::array<RadixTree, kMethodCount> routes_;
   std::vector<AnyMiddleware>            middlewares_;
-  std::vector<PrefixRoute>             prefix_routes_;
+  std::vector<PrefixRoute>             prefix_routes_; // longest prefix first
   bool                                  has_async_mw_ = false;
+  bool                                  has_stream_handlers_ = false;
 };
 
 } // namespace qbuem

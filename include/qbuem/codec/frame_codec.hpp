@@ -16,10 +16,7 @@
  * - `<qbuem/codec/line_codec.hpp>` : Line delimiter framing (RESP, SMTP, etc.)
  * - `<qbuem/codec/http1_codec.hpp>` : HTTP/1.1 request codec
  *
- * ### Design Principles
- * - Zero virtual overhead: CRTP pattern can also be considered for static dispatch on the hot path
- * - Incremental parsing: decode() returns `Incomplete` on partial data
- * - Arena-based encoding: pass `pmr::memory_resource` to encode() for heap-free encoding
+ * Codecs are called through virtual functions, once per frame.
  *
  * @{
  */
@@ -95,7 +92,8 @@ public:
    * @brief Decode a frame from the buffer.
    *
    * On success (`Complete`), advances `buf`'s `data`/`size` by the number of consumed bytes.
-   * State is maintained internally, so re-calling after `Incomplete` with more data is valid.
+   * After `Incomplete`, call again when there is more data: with the bytes that `buf` still has,
+   * which a codec may leave there, and the new ones after them.
    *
    * @param[in,out] buf Raw byte view to decode. Advances by consumed bytes on `Complete`.
    * @param[out]    out Decoded frame output. Valid only on `Complete`.
@@ -113,7 +111,7 @@ public:
    * @param vecs     Output iovec array.
    * @param max_vecs Maximum number of entries in the iovec array.
    * @param arena    Memory resource for temporary allocations (e.g. header serialization).
-   *                 If nullptr, uses an internal static buffer.
+   *                 If nullptr, a buffer in the codec, which the next encode() overwrites.
    * @returns Number of iovec entries used. 0 indicates encoding failure.
    */
   virtual size_t encode(const Frame &frame, iovec *vecs, size_t max_vecs,

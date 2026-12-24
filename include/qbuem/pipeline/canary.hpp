@@ -32,14 +32,15 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/striped.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random_pool.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -52,21 +53,32 @@ namespace qbuem {
 /**
  * @brief Pipeline metrics used in canary deployments.
  */
-struct CanaryMetrics {
-  std::atomic<uint64_t> total{0};
-  std::atomic<uint64_t> errors{0};
-  std::atomic<uint64_t> latency_sum_us{0};   // cumulative latency (µs)
-  std::atomic<uint64_t> latency_count{0};
+class CanaryMetrics {
+  enum : size_t { kTotal, kErrors, kLatency, kSuccesses, kCounters };
+  detail::StripedCounters<kCounters> counts_; // each thread has its own
+
+public:
+  using Counter = detail::StripedCounterView<kCounters>;
+  Counter total{counts_, kTotal};
+  Counter errors{counts_, kErrors};
+  Counter latency_sum_us{counts_, kLatency}; // cumulative latency (µs)
+  Counter latency_count{counts_, kSuccesses};
+
+  CanaryMetrics() = default;
+  CanaryMetrics(const CanaryMetrics &) = delete;
+  CanaryMetrics &operator=(const CanaryMetrics &) = delete;
 
   void record_success(uint64_t latency_us) {
-    ++total;
-    ++latency_count;
-    latency_sum_us.fetch_add(latency_us, std::memory_order_relaxed);
+    const auto counts = counts_.own();
+    counts.add(kTotal);
+    counts.add(kSuccesses);
+    counts.add(kLatency, latency_us);
   }
 
   void record_error() {
-    ++total;
-    ++errors;
+    const auto counts = counts_.own();
+    counts.add(kTotal);
+    counts.add(kErrors);
   }
 
   [[nodiscard]] double error_rate() const noexcept {
@@ -80,10 +92,7 @@ struct CanaryMetrics {
   }
 
   void reset() {
-    total.store(0);
-    errors.store(0);
-    latency_sum_us.store(0);
-    latency_count.store(0);
+    counts_.reset();
   }
 };
 
@@ -118,6 +127,10 @@ public:
 
     /// Roll back if the canary average latency exceeds stable by this multiplier
     double max_latency_ratio{1.5};
+
+    /// Nothing is decided before the canary (for the latency: both) has so many results in this
+    /// step. A step in which they do not come together counts as passed.
+    uint64_t min_samples{100};
 
     /// Callback invoked on rollback
     std::function<void(std::string_view reason)> on_rollback;
@@ -161,7 +174,7 @@ public:
    */
   bool push(T item) {
     uint32_t pct = canary_pct_.load(std::memory_order_relaxed);
-    bool send_to_canary = (pct > 0) && (rng_() % 100 < pct);
+    bool send_to_canary = (pct > 0) && (pct >= 100 || crypto::pooled_random_u64() % 100 < pct);
 
     if (send_to_canary && canary_push_) {
       auto t0 = std::chrono::steady_clock::now();
@@ -267,15 +280,16 @@ private:
   [[nodiscard]] std::optional<std::string> check_rollback_condition() const {
     double s_err = stable_metrics_.error_rate();
     double c_err = canary_metrics_.error_rate();
-    if (c_err - s_err > cfg_.max_error_delta) {
+    if (canary_metrics_.total.load() >= cfg_.min_samples && c_err - s_err > cfg_.max_error_delta) {
       return "error_delta exceeded: canary=" + std::to_string(c_err) +
              " stable=" + std::to_string(s_err);
     }
 
     uint64_t s_lat = stable_metrics_.avg_latency_us();
     uint64_t c_lat = canary_metrics_.avg_latency_us();
-    if (s_lat > 0 &&
-        static_cast<double>(c_lat) / s_lat > cfg_.max_latency_ratio) {
+    if (s_lat > 0 && stable_metrics_.latency_count.load() >= cfg_.min_samples &&
+        canary_metrics_.latency_count.load() >= cfg_.min_samples &&
+        static_cast<double>(c_lat) / static_cast<double>(s_lat) > cfg_.max_latency_ratio) {
       return "latency_ratio exceeded: canary=" + std::to_string(c_lat) +
              "us stable=" + std::to_string(s_lat) + "us";
     }
@@ -293,13 +307,7 @@ private:
   std::atomic<uint32_t> canary_pct_{0};
   std::atomic<bool>   rollout_active_{false};
   RolloutConfig       cfg_;
-
-  // Thread-local RNG (simple implementation; speed over precision)
-  static thread_local std::mt19937 rng_;
 };
-
-template <typename T>
-thread_local std::mt19937 CanaryRouter<T>::rng_{std::random_device{}()};
 
 /** @} */
 

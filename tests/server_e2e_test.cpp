@@ -7,12 +7,7 @@
  *      decode_frame across every payload-length encoding, masked + unmasked,
  *      every control opcode, and the truncated-buffer contract.
  *
- *   B) Http1Handler response path over a socketpair(2).  A real GET request is
- *      driven through on_connect() + on_frame() on a single-thread Dispatcher;
- *      the bytes the handler writes to the fd are read back and asserted to
- *      contain the 200 status line and the routed body.
- *
- *   C) fetch() client end-to-end over the loopback interface.  A free-function
+ *   B) fetch() client end-to-end over the loopback interface.  A free-function
  *      server coroutine accepts one TCP connection, reads the request, and
  *      writes a fixed HTTP/1.1 response; the fetch() client coroutine parses it
  *      and the status + body are asserted.
@@ -22,13 +17,6 @@
  * thread-local Reactor, avoiding cross-reactor resume.  All async work is driven
  * by FREE-FUNCTION coroutines (never immediately-invoked coroutine-lambdas) and
  * bounded by a wall-clock deadline via run_until().
- *
- * Test-side namespace adapter:
- *   server/http1_handler.hpp refers to qbuem::http::{Request,Response,Router},
- *   but the http value types live directly in namespace qbuem.  The library
- *   never includes http1_handler.hpp through a header that supplies the alias,
- *   so we provide the alias here (test-side only — no source file is modified)
- *   BEFORE including the handler header.
  */
 
 #include <qbuem/core/dispatcher.hpp>
@@ -41,18 +29,7 @@
 #include <qbuem/net/tcp_stream.hpp>
 #include <qbuem/server/websocket_handler.hpp>
 
-// Provide the qbuem::http alias the handler header expects (the http value
-// types are declared directly in namespace qbuem).  Must precede the include.
-namespace qbuem {
-namespace http {
-using qbuem::Request;
-using qbuem::Response;
-using qbuem::Router;
-} // namespace http
-} // namespace qbuem
-
 #include <qbuem/http/fetch.hpp>
-#include <qbuem/server/http1_handler.hpp>
 
 #include <array>
 #include <atomic>
@@ -221,69 +198,6 @@ TEST(WebSocketCodec, DecodeTruncatedBufferReportsIncomplete) {
     EXPECT_EQ(consumed, full.size());
     EXPECT_EQ(r->payload, in.payload);
   }
-}
-
-// ─── B) Http1Handler response path over a socketpair ────────────────────────
-
-// Drives a single request through the handler.  The handler writes the response
-// to sp[0]; the test reads it from sp[1] after `done` is set.
-struct H1Result {
-  std::atomic<bool> done{false};
-};
-
-// Free-function coroutine: connect the handler to one end of the socketpair and
-// feed it a single GET /hi request, letting it write the response to that fd.
-Task<void> drive_http1(std::shared_ptr<http::Router> router, int handler_fd,
-                       H1Result &out) {
-  Http1Handler handler(router);
-
-  auto addr = SocketAddr::from_ipv4("127.0.0.1", 0);
-  co_await handler.on_connect(handler_fd, addr ? *addr : SocketAddr{});
-
-  Request req;
-  req.set_method(Method::Get);
-  req.set_path("/hi");
-  // on_frame() inspects Connection/Upgrade headers; with none set it routes and
-  // writes "Connection: keep-alive" — harmless for this one-shot read.
-  co_await handler.on_frame(std::move(req));
-
-  out.done.store(true, std::memory_order_release);
-  co_return;
-}
-
-TEST(Http1Handler, RoutedResponseWrittenToSocket) {
-  int sp[2] = {-1, -1};
-  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp), 0)
-      << "socketpair failed: " << std::strerror(errno);
-
-  auto router = std::make_shared<http::Router>();
-  router->add_route(Method::Get, "/hi",
-                    [](const Request &, Response &res) {
-                      res.status(200).body("pong");
-                    });
-
-  Dispatcher disp(1);
-  H1Result out;
-  disp.spawn(drive_http1(router, sp[0], out));
-
-  const bool completed = run_until(disp, out.done, 3000ms);
-  ASSERT_TRUE(completed) << "Http1Handler drive timed out";
-
-  // Read whatever the handler wrote.  The peer end (sp[0]) is still open
-  // (the TcpStream-less handler does not close it), so read() may block; use a
-  // bounded read after `done` — the bytes are already buffered by the kernel.
-  std::array<char, 1024> buf{};
-  ssize_t n = ::read(sp[1], buf.data(), buf.size());
-  ASSERT_GT(n, 0) << "no response bytes read from handler";
-
-  std::string response(buf.data(), static_cast<size_t>(n));
-  EXPECT_NE(response.find("200"), std::string::npos)
-      << "response missing 200 status: " << response;
-  EXPECT_NE(response.find("pong"), std::string::npos)
-      << "response missing routed body: " << response;
-
-  ::close(sp[0]);
-  ::close(sp[1]);
 }
 
 // ─── C) fetch() client end-to-end over loopback ─────────────────────────────

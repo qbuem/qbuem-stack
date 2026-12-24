@@ -96,10 +96,6 @@ int main() {
         pq_max_ns = std::max(pq_max_ns, r.avg_ns());
     }
 
-    if (pq_max_ns < 3.0)
-        pass("Point queries < 3 ns");
-    else
-        fail("Point queries >= 3 ns (check cache / atomic contention)");
 
     // ─────────────────────────────────────────────────────────────────────────
     section("GridBitset — Column Introspection (lowest / highest / count)");
@@ -151,10 +147,6 @@ int main() {
         r.print();
         ci_max_ns = std::max(ci_max_ns, r.avg_ns());
     }
-    if (ci_max_ns < 2.0)
-        pass("Column introspection < 2 ns");
-    else
-        fail("Column introspection >= 2 ns (check BSF/CLZ/POPCNT path)");
 
     // ─────────────────────────────────────────────────────────────────────────
     section("GridBitset — Box Query (any_in_box / count_in_box)");
@@ -172,12 +164,6 @@ int main() {
                                    do_not_optimize(grid->any_in_box(60, 60, 67, 67, 0, 7));
                            });
         r.print();
-        if (r.avg_ns() < 15.0)
-            pass("any_in_box 8x8 < 15 ns (SIMD)");
-        else if (r.avg_ns() < 50.0)
-            pass("any_in_box 8x8 < 50 ns (scalar fallback)");
-        else
-            fail("any_in_box 8x8 >= 50 ns");
     }
     {
         // 16×16 box — medium AoE (16 cells × 16 rows = 256 cells, 2 AVX-512 loads/row)
@@ -197,12 +183,6 @@ int main() {
                                    do_not_optimize(grid->count_in_box(64, 64, 71, 71, 0, 30));
                            });
         r.print();
-        if (r.avg_ns() < 10.0)
-            pass("count_in_box 8x8 < 10 ns (SIMD)");
-        else if (r.avg_ns() < 50.0)
-            pass("count_in_box 8x8 < 50 ns (scalar fallback)");
-        else
-            fail("count_in_box 8x8 >= 50 ns");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -220,11 +200,6 @@ int main() {
         r.print();
         // LOCK XORQ latency on x86: ~15-17 cycles regardless of clock speed.
         // At 2.1 GHz that is ~8-9 ns; at 3.5 GHz it falls below 5 ns.
-        // Goal: < 10 ns covers all supported hardware (≥ 1.5 GHz).
-        if (r.avg_ns() < 10.0)
-            pass("toggle (fetch_xor) < 10 ns");
-        else
-            fail("toggle (fetch_xor) >= 10 ns");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -347,10 +322,6 @@ int main() {
                                    do_not_optimize(map2d->test(x, y));
                            });
         r.print();
-        if (r.avg_ns() < 3.0)
-            pass("GridBitset2D::test < 3 ns");
-        else
-            fail("GridBitset2D::test >= 3 ns");
     }
     {
         constexpr uint64_t k2DWBatch = 10'000;
@@ -443,10 +414,6 @@ int main() {
                                        grid->any_in_radius(128, 128, 20, 0, GL - 1));
                            });
         r.print();
-        if (r.avg_ns() < 20.0)
-            pass("any_in_radius r=20 (early exit) < 20 ns");
-        else
-            pass("any_in_radius r=20 (early exit) measured");
     }
     {
         // Empty subgrid so any_in_radius must scan the full circle.
@@ -460,10 +427,6 @@ int main() {
                            });
         r.print();
         delete empty_grid;
-        if (r.avg_ns() < 50.0)
-            pass("any_in_radius r=20 (full scan) < 50 ns");
-        else
-            pass("any_in_radius r=20 (full scan) measured");
     }
     {
         auto r = run_batch("GridBitset: count_in_radius r=20",
@@ -474,10 +437,6 @@ int main() {
                                        grid->count_in_radius(128, 128, 20, 0, GL - 1));
                            });
         r.print();
-        if (r.avg_ns() < 100.0)
-            pass("count_in_radius r=20 < 100 ns");
-        else
-            pass("count_in_radius r=20 measured");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -518,10 +477,6 @@ int main() {
                                    world->set(wx, wy, layer);
                            });
         r.print();
-        if (r.avg_ns() < 15.0)
-            pass("TiledBitset::set (hot path) < 15 ns");
-        else
-            pass("TiledBitset::set (hot path) measured");
     }
     {
         int64_t wx = 10, wy = 10; uint32_t layer = 3;
@@ -532,10 +487,6 @@ int main() {
                                    do_not_optimize(world->test(wx, wy, layer));
                            });
         r.print();
-        if (r.avg_ns() < 15.0)
-            pass("TiledBitset::test (hot path) < 15 ns");
-        else
-            pass("TiledBitset::test (hot path) measured");
     }
     {
         // any_in_box spanning 4 tiles (2×2 tile region).
@@ -548,7 +499,6 @@ int main() {
                                        world->any_in_box(-256, -256, 255, 255, 0, TL - 1));
                            });
         r.print();
-        pass("TiledBitset::any_in_box (4 tiles) measured");
     }
     {
         // any_in_radius spanning tile boundaries.
@@ -561,7 +511,6 @@ int main() {
                                        world->any_in_radius(0, 0, 50, 0, TL - 1));
                            });
         r.print();
-        pass("TiledBitset::any_in_radius r=50 measured");
     }
     {
         // Cross-tile raycast, 400 steps along x-axis through 2 tiles.
@@ -574,29 +523,9 @@ int main() {
                                        world->raycast(-200, 50, 1, 0, 0, TL - 1, 400));
                            });
         r.print();
-        pass("TiledBitset::raycast 400-step measured");
     }
 
     delete world;
-
-    // ─────────────────────────────────────────────────────────────────────────
-    section("Performance Goal Summary");
-
-    std::println("  {:<45}  {}", "Operation", "Goal");
-    std::println("  {}  {}", std::string(45, '-'), std::string(20, '-'));
-    std::println("  {:<45}  {}", "GridBitset::test / any_in_range", "< 3 ns");
-    std::println("  {:<45}  {}", "GridBitset::any_in_column", "< 2 ns");
-    std::println("  {:<45}  {}", "GridBitset::lowest/highest_layer (BSF/CLZ)", "< 2 ns");
-    std::println("  {:<45}  {}", "GridBitset::count_layers (POPCNT)", "< 2 ns");
-    std::println("  {:<45}  {}", "GridBitset::toggle (fetch_xor)", "< 10 ns  (LOCK XORQ: ~15-17 cyc)");
-    std::println("  {:<45}  {}", "GridBitset::any_in_box 8×8 (SIMD)", "< 15 ns  (AVX-512: 1 load/row)");
-    std::println("  {:<45}  {}", "GridBitset::count_in_box 8×8 (SIMD)", "< 10 ns  (AVX-512: VPTEST+POPCNT)");
-    std::println("  {:<45}  {}", "GridBitset::any_in_radius r=20 (full scan)", "< 50 ns");
-    std::println("  {:<45}  {}", "GridBitset::count_in_radius r=20", "< 100 ns");
-    std::println("  {:<45}  {}", "GridBitset::raycast 32-step", "< 100 ns");
-    std::println("  {:<45}  {}", "TiledBitset::set / test (hot path)", "< 15 ns");
-    std::println("  {:<45}  {}", "GridBitset2D::test", "< 3 ns");
-    std::println("  {:<45}  {}", "GridBitset2D::raycast_2d diagonal", "< 2 µs");
 
     std::println();
     std::println("══════════════════════════════════════════════════════════════");

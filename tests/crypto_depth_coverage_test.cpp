@@ -114,10 +114,10 @@ TEST(HkdfSha256Depth, Rfc5869A2FullExpand82) {
 
     // OKM length = 82 bytes (spans > 2 HMAC blocks — exercises the T(i) loop)
     std::array<uint8_t, 82> okm{};
-    hkdf_sha256(std::span<const uint8_t>(ikm),
+    ASSERT_TRUE(hkdf_sha256(std::span<const uint8_t>(ikm),
                 std::span<const uint8_t>(salt),
                 std::span<const uint8_t>(info),
-                okm);
+                okm));
 
     EXPECT_EQ(to_hex(okm.data(), okm.size()),
               "b11e398dc80327a1c8e7f78c596a4934"
@@ -147,10 +147,10 @@ TEST(HkdfSha256Depth, Rfc5869A3FullExpand_EmptySaltInfo) {
     ikm.fill(0x0b);
 
     std::array<uint8_t, 42> okm{};
-    hkdf_sha256(std::span<const uint8_t>(ikm),
+    ASSERT_TRUE(hkdf_sha256(std::span<const uint8_t>(ikm),
                 std::span<const uint8_t>{},   // empty salt
                 std::span<const uint8_t>{},   // empty info
-                okm);
+                okm));
 
     EXPECT_EQ(to_hex(okm.data(), okm.size()),
               "8da4e775a563c18f715f802a063c5a31"
@@ -168,10 +168,10 @@ TEST(HkdfSha256Depth, TemplateArrayOverloadMatchesSpan) {
                                    std::span<const uint8_t>{});
 
     std::array<uint8_t, 42> okm_span{};
-    hkdf_sha256(std::span<const uint8_t>(ikm),
+    ASSERT_TRUE(hkdf_sha256(std::span<const uint8_t>(ikm),
                 std::span<const uint8_t>{},
                 std::span<const uint8_t>{},
-                okm_span);
+                okm_span));
 
     EXPECT_EQ(okm_arr, okm_span);
 }
@@ -542,20 +542,6 @@ TEST(Poly1305Depth, VerifyRejectsModifiedMessage) {
     EXPECT_FALSE(poly1305_verify(key, sv_bytes(altered), tag));
 }
 
-TEST(Poly1305Depth, SpanKeyConstructorEquivalentToArrayKey) {
-    auto kb = from_hex(
-        "85d6be7857556d337f4452fe42d506a8"
-        "0103808afb0db2fd4abff6af4149f51b");
-    Poly1305Key arr_key{};
-    std::copy(kb.begin(), kb.end(), arr_key.begin());
-    const auto m = sv_bytes("Cryptographic Forum Research Group");
-
-    // span-key constructor must produce the same tag as the array-key one-shot.
-    Poly1305 mac_span{as_bytes(kb)};
-    mac_span.update(m);
-    EXPECT_EQ(mac_span.finalize(), poly1305(arr_key, m));
-}
-
 TEST(Poly1305Depth, DifferentKeysGiveDifferentTags) {
     const auto m = sv_bytes("same message different key");
     Poly1305Key k1{}; k1.fill(0x11);
@@ -809,26 +795,4 @@ TEST(RandomDepth, ZeroLengthFillSucceeds) {
     std::array<uint8_t, 0> empty{};
     auto r = random_fill(std::span<uint8_t>(empty.data(), 0));
     EXPECT_TRUE(r.has_value());  // filling 0 bytes is a clean no-op success
-}
-
-TEST(RandomDepth, HwRandomAndSeedFillSucceedOrFallBack) {
-    // has_rdrand()/has_rdseed() return false off x86; the fill helpers must
-    // still succeed via the kernel CSPRNG fallback path on every platform.
-    std::array<uint8_t, 48> a{}, b{};
-    auto ra = hw_random_fill(std::span<uint8_t>(a));
-    auto rb = hw_seed_fill(std::span<uint8_t>(b));
-    EXPECT_TRUE(ra.has_value());
-    EXPECT_TRUE(rb.has_value());
-
-    bool any = false;
-    for (auto x : a) any |= (x != 0);
-    EXPECT_TRUE(any);
-}
-
-TEST(RandomDepth, CapabilityProbesReturnBool) {
-    // Just exercise the CPUID probes — they must be callable and not crash.
-    const bool rd = has_rdrand();
-    const bool sd = has_rdseed();
-    EXPECT_TRUE(rd == true || rd == false);
-    EXPECT_TRUE(sd == true || sd == false);
 }

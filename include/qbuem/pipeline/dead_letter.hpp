@@ -19,8 +19,11 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -60,7 +63,6 @@ public:
      */
     struct Config {
         size_t max_size   = 10000; ///< Maximum number of entries (oldest entry dropped when exceeded)
-        bool   persist_log = false; ///< If true, each entry is written to AsyncLogger
     };
 
     /**
@@ -82,6 +84,7 @@ public:
         // Drop the oldest entry (front) when max_size is exceeded
         if (cfg_.max_size > 0 && queue_.size() >= cfg_.max_size) {
             queue_.pop_front();
+            ++dropped_;
         }
         queue_.push_back(std::move(letter));
     }
@@ -119,21 +122,17 @@ public:
         return result;
     }
 
-    /**
-     * @brief Inspects dead letters without consuming them.
-     *
-     * @param max_n Maximum number of entries to inspect (default 100).
-     * @returns Vector of const pointers to dead letters.
-     */
-    std::vector<const DeadLetter<T>*> peek(size_t max_n = 100) const {
+    /// Copies of the oldest letters, which stay in the queue.
+    std::vector<DeadLetter<T>> peek(size_t max_n = 100) const {
         std::lock_guard lock(mtx_);
-        std::vector<const DeadLetter<T>*> result;
-        size_t n = std::min(max_n, queue_.size());
-        result.reserve(n);
-        auto it = queue_.begin();
-        for (size_t i = 0; i < n; ++i, ++it)
-            result.push_back(&(*it));
-        return result;
+        const auto n = static_cast<std::ptrdiff_t>(std::min(max_n, queue_.size()));
+        return {queue_.begin(), queue_.begin() + n};
+    }
+
+    /// How many letters were thrown away because the queue was full.
+    size_t dropped() const noexcept {
+        std::lock_guard lock(mtx_);
+        return dropped_;
     }
 
     /**
@@ -182,6 +181,11 @@ public:
             std::lock_guard lock(mtx_);
             for (auto it = failed.rbegin(); it != failed.rend(); ++it)
                 queue_.push_front(std::move(*it));
+            // New ones may have come in the meantime.
+            while (cfg_.max_size > 0 && queue_.size() > cfg_.max_size) {
+                queue_.pop_front();
+                ++dropped_;
+            }
         }
 
         co_return success_count;
@@ -215,6 +219,7 @@ private:
     Config                    cfg_;
     mutable std::mutex        mtx_;
     std::deque<DeadLetter<T>> queue_;
+    size_t                    dropped_ = 0;
 };
 
 /**
@@ -230,7 +235,7 @@ template <typename In, typename Out>
 class DlqAction {
 public:
     /** @brief Inner action function type. */
-    using InnerFn = std::function<Task<Result<Out>>(In, ActionEnv)>;
+    using InnerFn = StageFn<In, Out>;
 
     /**
      * @brief Creates a DlqAction.
@@ -238,7 +243,9 @@ public:
      * @param dlq          Dead letter queue (shared pointer).
      * @param max_attempts Maximum number of attempts before sending to DLQ (default 3).
      */
-    DlqAction(InnerFn fn,
+    template <typename FnT>
+      requires ActionFn<FnT, In, Out>
+    DlqAction(FnT fn,
               std::shared_ptr<DeadLetterQueue<In>> dlq,
               size_t max_attempts = 3)
         : fn_(std::move(fn))
@@ -246,40 +253,41 @@ public:
         , max_attempts_(max_attempts) {}
 
     /**
-     * @brief Executes the action under DLQ protection.
+     * @brief Call the function, at most `max_attempts` times. What has failed that often goes to the queue.
      *
-     * If still failing after max_attempts, sends the item to the DLQ.
+     * An exception counts as an error. No coroutine if the function does not wait.
      *
-     * @param item Item to process.
-     * @param env  Execution environment.
-     * @returns Task<Result<Out>>
+     * @param env Has to stay until the step is over.
+     * @returns The result, the last error, or `errc::operation_canceled` when `env.stop` is requested.
      */
-    Task<Result<Out>> operator()(In item, ActionEnv env) {
-        Result<Out> last_result = unexpected(std::make_error_code(std::errc::operation_not_permitted));
-
-        for (size_t attempt = 0; attempt < max_attempts_; ++attempt) {
-            if (env.stop.stop_requested()) {
-                co_return unexpected(std::make_error_code(std::errc::operation_canceled));
-            }
-
-            auto result = co_await fn_(item, env);
-
-            if (result.has_value()) {
-                co_return result;
-            }
-
-            last_result = std::move(result);
+    StageStep<Out> operator()(In item, const ActionEnv &env) {
+        Result<Out> last = unexpected(std::make_error_code(std::errc::operation_not_permitted));
+        for (size_t tries = 0; tries < max_attempts_; ++tries) {
+            if (env.stop.stop_requested()) return unexpected(std::make_error_code(std::errc::operation_canceled));
+            auto step = detail::try_stage(fn_, In(item), env); // a copy: it may be needed again
+            if (!step.start()) return rest(std::move(item), env, std::move(step), tries + 1);
+            last = detail::result_of(step);
+            if (last) return last;
         }
-
-        // Maximum attempt count exceeded — send to DLQ
-        if (dlq_) {
-            dlq_->push(std::move(item), env.ctx, last_result.error(), max_attempts_);
-        }
-
-        co_return last_result;
+        return give_up(std::move(item), env, std::move(last));
     }
 
 private:
+    /// From the end of the try number `tries` on.
+    Task<Result<Out>> rest(In item, const ActionEnv &env, StageStep<Out> step, size_t tries) {
+        for (;; ++tries) {
+            auto result = co_await detail::settled(std::move(step));
+            if (result) co_return result;
+            if (tries >= max_attempts_) co_return give_up(std::move(item), env, std::move(result));
+            if (env.stop.stop_requested()) co_return unexpected(std::make_error_code(std::errc::operation_canceled));
+            step = detail::try_stage(fn_, In(item), env);
+        }
+    }
+    Result<Out> give_up(In item, const ActionEnv &env, Result<Out> last) {
+        if (dlq_) dlq_->push(std::move(item), env.ctx, last.error(), max_attempts_);
+        return last;
+    }
+
     InnerFn                              fn_;
     std::shared_ptr<DeadLetterQueue<In>> dlq_;
     size_t                               max_attempts_;

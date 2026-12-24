@@ -7,10 +7,6 @@
  * - HttpParser: POST request with 10 headers parse throughput
  * - HttpParser: chunked transfer encoding parsing
  * - HttpParser: streaming parse (split receive simulation)
- *
- * ### Performance Goals (v1.0)
- * - Parser throughput (GET)  : > 300 MB/s
- * - Parser throughput (POST) : > 200 MB/s
  */
 
 #include "bench_common.hpp"
@@ -97,13 +93,6 @@ static void bench_parser_simple_get() {
     res.print_throughput(kSimpleGet.size());
 
     const double mb_s = res.mb_per_sec(kSimpleGet.size());
-    if (mb_s >= 300.0) {
-        bench::pass("Throughput goal met: >= 300 MB/s");
-    } else if (mb_s >= 100.0) {
-        bench::pass("Throughput basic goal met: >= 100 MB/s");
-    } else {
-        bench::fail("Throughput goal missed: < 100 MB/s");
-    }
 }
 
 static void bench_parser_post_with_headers() {

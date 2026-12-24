@@ -2,30 +2,25 @@
 
 /**
  * @file qbuem/pipeline/static_pipeline.hpp
- * @brief Static pipeline — StaticPipeline<In, Out>
+ * @brief Actions connected one after the other, with types checked by the compiler.
  * @defgroup qbuem_static_pipeline StaticPipeline
  * @ingroup qbuem_pipeline
  *
- * StaticPipeline is a pipeline whose type chain is determined at compile time.
- *
- * ## Build pattern
- * ```cpp
+ * @code
  * auto pipeline = PipelineBuilder<RawEvent>{}
- *     .add<ParsedEvent>(parse_action)
- *     .add<EnrichedEvent>(enrich_action)
- *     .add<StoredEvent>(store_action)
+ *     .add<ParsedEvent>(parse)
+ *     .add<StoredEvent>(store, {.min_workers = 4})
  *     .build();
- *
  * pipeline.start(dispatcher);
- * co_await pipeline.push(raw_event);
- * ```
+ * co_await pipeline.push(raw);
+ * co_await pipeline.drain();
+ * @endcode
  *
- * ## Pipeline state machine
- * Created → Built → Starting → Running → Draining → Stopped
+ * The workers of a stage take their items directly from the channel into which the stage before
+ * writes. The results of the last stage are in output(): somebody has to take them out, or the
+ * pipeline comes to a halt when it is full. Alternatively give it a sink.
  *
- * ## Type safety
- * For each `add<Out>(action)`, `In` = the `Out` of the previous stage.
- * A mismatch results in a compile error.
+ * The dispatcher has to outlive the pipeline.
  * @{
  */
 
@@ -33,441 +28,427 @@
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
+#include <qbuem/pipeline/stage.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
-#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
 
-// Forward declaration
-template <typename OrigIn, typename CurIn>
-class PipelineBuilder;
-
-/**
- * @brief Type-erased pipeline input interface (for fan-out).
- *
- * @tparam T Input type.
- */
+/// Something that takes items of a type, whatever happens to them.
 template <typename T>
 class IPipelineInput {
 public:
   virtual ~IPipelineInput() = default;
-  virtual Task<Result<void>> push(T item, Context ctx = {}) = 0;
+  virtual StageStep<void> push(T item, Context ctx = {}) = 0;
   virtual bool try_push(T item, Context ctx = {}) = 0;
 };
 
-/**
- * @brief Static pipeline — compile-time type chain.
- *
- * @tparam In  Pipeline input type.
- * @tparam Out Pipeline output type (output of the last Action).
- */
+namespace detail {
+
+/// A stage of any type.
+class AnyStage {
+public:
+  AnyStage() = default;
+  AnyStage(const AnyStage &) = delete;
+  AnyStage &operator=(const AnyStage &) = delete;
+  virtual ~AnyStage() = default;
+  virtual Result<void> start(Dispatcher &d) = 0;
+  virtual Task<void> drain() = 0;
+  virtual void stop() = 0;
+};
+
+/// The channel between two stages. The one that reads from it decides how large it is.
+template <typename T>
+struct Link {
+  std::shared_ptr<ItemChannel<T>> channel;
+  size_t capacity = 256;
+  const std::shared_ptr<ItemChannel<T>> &get() {
+    if (!channel) channel = std::make_shared<ItemChannel<T>>(capacity);
+    return channel;
+  }
+};
+
+template <typename In, typename Out>
+class ActionStage final : public AnyStage {
+public:
+  ActionStage(Action<In, Out> a, std::shared_ptr<Link<Out>> out) : action_(std::move(a)), out_(std::move(out)) {}
+  Result<void> start(Dispatcher &d) override {
+    action_.start(d, out_->get());
+    return {};
+  }
+  Task<void> drain() override { return action_.drain(); }
+  void stop() override { action_.stop(); }
+
+private:
+  Action<In, Out> action_;
+  std::shared_ptr<Link<Out>> out_;
+};
+
+template <typename T, typename Source>
+class SourceStage final : public AnyStage {
+  struct State {
+    Source source;
+    std::shared_ptr<ItemChannel<T>> out;
+    ItemErrorFn on_error;
+    WorkerCount running;
+    std::atomic<bool> ending{false};
+  };
+
+public:
+  SourceStage(Source s, std::shared_ptr<ItemChannel<T>> out, ItemErrorFn on_error)
+      : state_(std::make_shared<State>(std::move(s), std::move(out), std::move(on_error))) {}
+  Result<void> start(Dispatcher &d) override {
+    if (auto r = state_->source.init(); !r) return unexpected(r.error());
+    state_->running.enter();
+    d.spawn(run(state_));
+    return {};
+  }
+  /// What has been taken from the source is still handed on.
+  Task<void> drain() override {
+    end();
+    return wait(state_);
+  }
+  void stop() override {
+    end();
+    state_->out->close();
+  }
+
+private:
+  void end() {
+    state_->ending.store(true, std::memory_order_relaxed);
+    if constexpr (requires(Source &s) { s.close(); }) state_->source.close();
+  }
+
+  static Task<void> run(std::shared_ptr<State> st) {
+    // Items that are there already are handed on together, like in a stage.
+    constexpr size_t kMost = kGroup<ContextualItem<T>>;
+    Group<ContextualItem<T>, kMost> items;
+    GroupPace pace(kMost);
+    size_t wanted = 1;
+    const auto take = [&items](auto &item) {
+      if (!item) return false;
+      if constexpr (std::is_convertible_v<decltype(*std::move(item)), T>) {
+        items.push(ContextualItem<T>{*std::move(item), {}});
+      } else {
+        if (*item == nullptr) return false;
+        items.push(ContextualItem<T>{**item, {}});
+      }
+      return true;
+    };
+    try {
+      for (bool more = true; more && !st->ending.load(std::memory_order_relaxed);) {
+        if (items.empty()) {
+          wanted = pace.others() + 1;
+          pace.begin(wanted - 1);
+        }
+        auto &&next = st->source.next();
+        bool had_to_wait = false;
+        if constexpr (requires { next.await_ready(); next.await_resume(); }) {
+          if (next.await_ready()) {
+            auto item = next.await_resume();
+            more = take(item);
+          } else {
+            had_to_wait = true;
+          }
+        } else {
+          had_to_wait = true;
+        }
+        if (had_to_wait) {
+          if (!items.empty() && !co_await hand_on(*st->out, items)) break;
+          auto item = co_await std::forward<decltype(next)>(next);
+          more = take(item);
+        }
+        if (!items.empty() && (had_to_wait || !more || items.size() >= wanted)) {
+          if (!had_to_wait && more) pace.end();
+          if (!co_await hand_on(*st->out, items)) break;
+        }
+      }
+    } catch (...) { // the end of the source, but not like any other
+      if (st->on_error) st->on_error(error_of(std::current_exception()), {});
+    }
+    if (!items.empty()) (void)co_await hand_on(*st->out, items);
+    st->out->close();
+    st->running.leave();
+  }
+  static Task<void> wait(std::shared_ptr<State> st) { co_await st->running.idle(); }
+
+  std::shared_ptr<State> state_;
+};
+
+template <typename T, typename Sink>
+class SinkStage final : public AnyStage {
+  struct State {
+    Sink sink;
+    std::shared_ptr<Link<T>> in;
+    ItemErrorFn on_error;
+    WorkerCount running;
+  };
+
+public:
+  SinkStage(Sink s, std::shared_ptr<Link<T>> in, ItemErrorFn on_error)
+      : state_(std::make_shared<State>(std::move(s), std::move(in), std::move(on_error))) {}
+  Result<void> start(Dispatcher &d) override {
+    if (auto r = state_->sink.init(); !r) return unexpected(r.error());
+    state_->running.enter();
+    d.spawn(run(state_));
+    return {};
+  }
+  Task<void> drain() override { return wait(state_); }
+  void stop() override { state_->in->get()->close(); }
+
+private:
+  static Task<void> run(std::shared_ptr<State> st) {
+    const auto in = st->in->get();
+    Group<ContextualItem<T>, kGroup<ContextualItem<T>>> waiting;
+    for (;;) {
+      std::optional<ContextualItem<T>> item;
+      if (waiting.empty()) {
+        auto receiving = in->recv();
+        item = co_await receiving;
+        if (!item) break;
+        if (!receiving.has_waited())
+          (void)in->try_recv_each(kGroup<ContextualItem<T>> - 1,
+                                  [&](ContextualItem<T> &&i) { waiting.push(std::move(i)); });
+      } else {
+        item.emplace(waiting.pop());
+      }
+      std::error_code error;
+      try {
+        if constexpr (std::is_void_v<decltype(st->sink.sink(item->value).await_resume())>) {
+          co_await st->sink.sink(item->value);
+        } else {
+          if (auto r = co_await st->sink.sink(item->value); !r) error = r.error();
+        }
+      } catch (...) {
+        error = error_of(std::current_exception());
+      }
+      if (error && st->on_error) st->on_error(error, item->ctx);
+    }
+    if constexpr (requires(Sink &s) { s.finish(); }) {
+      std::error_code error;
+      try {
+        if (auto r = co_await st->sink.finish(); !r) error = r.error();
+      } catch (...) {
+        error = error_of(std::current_exception());
+      }
+      if (error && st->on_error) st->on_error(error, {});
+    }
+    st->running.leave();
+  }
+  static Task<void> wait(std::shared_ptr<State> st) {
+    st->in->get()->close(); // done already unless there is no stage before
+    co_await st->running.idle();
+  }
+
+  std::shared_ptr<State> state_;
+};
+
+} // namespace detail
+
+/// Made by PipelineBuilder.
 template <typename In, typename Out>
 class StaticPipeline : public IPipelineInput<In> {
 public:
-  enum class State {
-    Created,
-    Starting,
-    Running,
-    Draining,
-    Stopped,
-  };
+  enum class State { Created, Starting, Running, Draining, Stopped };
 
-  // Internal — constructed by PipelineBuilder
-  struct Internal {
-    std::shared_ptr<AsyncChannel<ContextualItem<In>>> head_channel;
-    std::shared_ptr<AsyncChannel<ContextualItem<Out>>> tail_channel;
-    // Lifecycle callbacks from all actions
-    std::vector<std::function<void(Dispatcher &)>> starters;
-    std::vector<std::function<Task<void>()>>       drainers;
-    std::vector<std::function<void()>>             stoppers;
-  };
-
-  explicit StaticPipeline(Internal internal)
-      : internal_(std::move(internal)) {}
-
-  // std::atomic<State> deletes the implicit move constructor; define it explicitly.
-  StaticPipeline(StaticPipeline&& other) noexcept
-      : internal_(std::move(other.internal_))
-      , state_(other.state_.load(std::memory_order_relaxed)) {}
-
-  StaticPipeline& operator=(StaticPipeline&& other) noexcept {
-    if (this != &other) {
-      internal_ = std::move(other.internal_);
-      state_.store(other.state_.load(std::memory_order_relaxed),
-                   std::memory_order_relaxed);
+  StaticPipeline(std::shared_ptr<AsyncChannel<ContextualItem<In>>> head,
+                 std::shared_ptr<AsyncChannel<ContextualItem<Out>>> tail,
+                 std::vector<std::shared_ptr<detail::AnyStage>> stages)
+      : shared_(std::make_shared<Shared>(std::move(head), std::move(tail), std::move(stages))) {}
+  StaticPipeline(const StaticPipeline &) = delete;
+  StaticPipeline &operator=(const StaticPipeline &) = delete;
+  StaticPipeline(StaticPipeline &&) noexcept = default;
+  StaticPipeline &operator=(StaticPipeline &&o) noexcept {
+    if (this != &o) {
+      if (shared_) stop();
+      shared_ = std::move(o.shared_);
     }
     return *this;
   }
+  /// Stops it. Call drain() before if what it has received shall be finished.
+  ~StaticPipeline() override {
+    if (shared_) stop();
+  }
 
-  // -------------------------------------------------------------------------
-  // Lifecycle
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Start the pipeline.
-   *
-   * @param dispatcher Dispatcher that will run the workers.
-   */
-  void start(Dispatcher &dispatcher) {
+  /// To be called once. An error of a source's or sink's `init()` stops the pipeline.
+  Result<void> start(Dispatcher &dispatcher) {
     State expected = State::Created;
-    if (!state_.compare_exchange_strong(expected, State::Starting))
-      return;
-    for (auto &s : internal_.starters)
-      s(dispatcher);
-    state_.store(State::Running);
+    if (!shared_->state.compare_exchange_strong(expected, State::Starting))
+      return unexpected(std::make_error_code(std::errc::operation_not_permitted));
+    // From the end, so that the first item finds everything in place.
+    for (auto it = shared_->stages.rbegin(); it != shared_->stages.rend(); ++it) {
+      if (auto r = (*it)->start(dispatcher); !r) {
+        stop();
+        return r;
+      }
+    }
+    expected = State::Starting;
+    shared_->state.compare_exchange_strong(expected, State::Running);
+    return {};
   }
 
   /**
-   * @brief Close the input and wait for all workers to finish processing.
-   */
-  Task<void> drain() {
-    State expected = State::Running;
-    if (!state_.compare_exchange_strong(expected, State::Draining))
-      co_return;
-    for (auto &d : internal_.drainers)
-      co_await d();
-    state_.store(State::Stopped);
-    co_return;
-  }
-
-  /**
-   * @brief Stop the pipeline immediately (without draining).
+   * @brief No more input. Waits until everything received has gone through all stages.
    *
-   * In addition to calling the stoppers, directly closes the head/tail channels
-   * so that all pump coroutines (source_pump, pump_channels, sink_pump) receive
-   * their termination signal within the same reactor poll cycle.
+   * Without a sink somebody has to empty output() meanwhile, if there is more than fits.
    */
+  Task<void> drain() { return drain(shared_); }
+
+  /// No more input, and what has not been started is thrown away. Does not wait.
   void stop() {
-    state_.store(State::Stopped);
-    for (auto &s : internal_.stoppers)
-      s();
-    // Close head and tail channels so all pump coroutines (pump_channels,
-    // sink_pump) are woken in the same reactor poll cycle as the action
-    // stoppers, preventing coroutine-frame leaks when the dispatcher stops.
-    // When In == Out and with_source is used, head and tail may refer to the
-    // same channel; closing it twice is harmless (close() is idempotent).
-    if (internal_.head_channel)
-      internal_.head_channel->close();
-    if (internal_.tail_channel)
-      internal_.tail_channel->close();
+    shared_->state.store(State::Stopped);
+    for (auto &s : shared_->stages) s->stop();
+    shared_->head->close();
+    shared_->tail->close();
   }
 
-  // -------------------------------------------------------------------------
-  // Input
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Push an item into the pipeline (with backpressure).
-   */
-  Task<Result<void>> push(In item, Context ctx = {}) override {
-    co_return co_await internal_.head_channel->send(
-        ContextualItem<In>{std::move(item), std::move(ctx)});
+  /// Waits while the input is full. An error after drain() or stop().
+  StageStep<void> push(In item, Context ctx = {}) override {
+    ContextualItem<In> it{std::move(item), std::move(ctx)};
+    if (shared_->head->send_batch({&it, 1}) == 1) return Result<void>{};
+    return Task<Result<void>>(shared_->head->send(std::move(it)));
   }
-
-  /**
-   * @brief Non-blocking push.
-   */
+  /// False if the input is full or closed.
   bool try_push(In item, Context ctx = {}) override {
-    return internal_.head_channel->try_send(
-        ContextualItem<In>{std::move(item), std::move(ctx)});
+    return shared_->head->try_send(ContextualItem<In>{std::move(item), std::move(ctx)});
   }
 
-  // -------------------------------------------------------------------------
-  // Output channel
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Return the output channel (for connecting a downstream consumer).
-   */
-  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const {
-    return internal_.tail_channel;
-  }
-
-  /**
-   * @brief Return the current pipeline state.
-   */
-  [[nodiscard]] State state() const noexcept { return state_.load(); }
+  /// The channel into which push() writes.
+  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<In>>> input() const { return shared_->head; }
+  /// The results. It is closed after the last one.
+  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const { return shared_->tail; }
+  [[nodiscard]] State state() const noexcept { return shared_->state.load(); }
 
 private:
-  Internal internal_;
-  std::atomic<State> state_{State::Created};
+  struct Shared {
+    std::shared_ptr<AsyncChannel<ContextualItem<In>>> head;
+    std::shared_ptr<AsyncChannel<ContextualItem<Out>>> tail;
+    std::vector<std::shared_ptr<detail::AnyStage>> stages;
+    std::atomic<State> state{State::Created};
+  };
+
+  static Task<void> drain(std::shared_ptr<Shared> s) {
+    State expected = State::Running;
+    if (!s->state.compare_exchange_strong(expected, State::Draining)) co_return;
+    // The first stage ends when its input is closed and empty, and then closes that of the second.
+    for (auto &stage : s->stages) co_await stage->drain();
+    expected = State::Draining;
+    s->state.compare_exchange_strong(expected, State::Stopped);
+  }
+
+  std::shared_ptr<Shared> shared_;
 };
 
-// ---------------------------------------------------------------------------
-// PipelineBuilder — compile-time type chain construction
-// ---------------------------------------------------------------------------
-
 /**
- * @brief Static pipeline builder.
- *
- * Each `add<Out>(action)` call returns a new `PipelineBuilder<OrigIn, Out>` type.
- * Type mismatches result in compile errors.
- *
- * @tparam OrigIn Original input type of the pipeline.
- * @tparam CurOut Output type of the current stage (= input of the next stage).
+ * @tparam OrigIn What the pipeline takes.
+ * @tparam CurOut What the last stage so far gives.
  */
 template <typename OrigIn, typename CurOut = OrigIn>
 class PipelineBuilder {
 public:
-  using Config = typename Action<CurOut, CurOut>::Config; // placeholder
+  using Config = ActionConfig;
 
   PipelineBuilder() = default;
 
-  // Internal constructor used by add()
-  explicit PipelineBuilder(
-      std::shared_ptr<AsyncChannel<ContextualItem<OrigIn>>> head,
-      std::shared_ptr<AsyncChannel<ContextualItem<CurOut>>> tail,
-      std::vector<std::function<void(Dispatcher &)>> starters,
-      std::vector<std::function<Task<void>()>>       drainers,
-      std::vector<std::function<void()>>             stoppers)
-      : head_(std::move(head)),
-        tail_(std::move(tail)),
-        starters_(std::move(starters)),
-        drainers_(std::move(drainers)),
-        stoppers_(std::move(stoppers)) {}
-
-  // -------------------------------------------------------------------------
-  // Source / Sink wiring
-  // -------------------------------------------------------------------------
-
   /**
-   * @brief Attach an external source (SHMSource, MessageBusSource, etc.) to the pipeline head.
+   * @brief Begin with a source instead of push().
    *
-   * Call with_source() before any add() calls. Once a source is attached,
-   * the pipeline's push() still works but shares the channel with the source pump.
-   * If you only want to use the source, do not call push().
-   *
-   * @tparam SourceT  Type that has `init() -> Result<void>` and
-   *                  `next() -> Task<std::optional<const CurOut*>>`.
-   * @param  src      Source instance (moved in).
-   * @param  cap      Capacity of the source → pipeline internal channel (default 256).
-   * @returns Current builder (chainable).
+   * It has `Result<void> init()`, `next()`, which gives `std::optional<T>` or
+   * `std::optional<const T *>`, as a `Step`, a `Task` or anything else to `co_await`, and nothing at
+   * the end; and optionally `void close()`, after which next() must come back. What a pointer
+   * points to is copied before next() is called again. If next() throws, that is the end as well, and
+   * @p on_error is told.
    */
-  template <typename SourceT>
-  PipelineBuilder<OrigIn, CurOut> with_source(SourceT src, size_t cap = 256) {
-    auto src_ptr = std::make_shared<SourceT>(std::move(src));
-
-    // Source-dedicated channel: source pump → this channel → first add() action
-    auto src_ch =
-        std::make_shared<AsyncChannel<ContextualItem<CurOut>>>(cap);
-
-    head_ = src_ch;  // pipeline.push() entry point (shared with source)
-    tail_ = src_ch;  // first add() wires this channel as its input
-
-    starters_.push_back([src_ptr, src_ch](Dispatcher& d) mutable {
-      auto init_res = src_ptr->init();
-      if (!init_res) return;  // silent failure if init fails
-
-      // Use a free-function-style coroutine (source_pump) instead of a lambda
-      // coroutine to avoid GCC HALO stack-use-after-return:
-      // lambda captures may be placed on the outer lambda's stack frame
-      // (which is freed when the outer lambda returns), whereas function
-      // parameters are always heap-allocated in the coroutine frame.
-      d.spawn(PipelineBuilder::source_pump<CurOut, SourceT>(src_ptr, src_ch));
-    });
-
-    // Stopper: close the source (if it supports close()) so source_pump's
-    // next() returns nullopt and the coroutine frame is freed when the
-    // dispatcher stops.  The if constexpr guard lets source types that
-    // don't have close() (e.g. SHMSource) work without compilation errors.
-    if constexpr (requires { src_ptr->close(); }) {
-      stoppers_.push_back([src_ptr]() { src_ptr->close(); });
-    }
-
-    return PipelineBuilder<OrigIn, CurOut>(head_, tail_,
-                                           std::move(starters_),
-                                           std::move(drainers_),
-                                           std::move(stoppers_));
+  template <typename Source>
+    requires std::same_as<OrigIn, CurOut>
+  PipelineBuilder with_source(Source source, size_t cap = 256, ItemErrorFn on_error = {}) && {
+    tail_ = std::make_shared<detail::Link<CurOut>>();
+    tail_->capacity = cap;
+    head_ = tail_;
+    stages_.push_back(std::make_shared<detail::SourceStage<CurOut, Source>>(std::move(source), tail_->get(), std::move(on_error)));
+    return std::move(*this);
+  }
+  template <typename Source>
+    requires std::same_as<OrigIn, CurOut>
+  PipelineBuilder with_source(Source source, size_t cap = 256, ItemErrorFn on_error = {}) & {
+    return std::move(*this).with_source(std::move(source), cap, std::move(on_error));
   }
 
   /**
-   * @brief Attach an external sink (SHMSink, MessageBusSink, etc.) to the pipeline tail.
+   * @brief End with a sink instead of output().
    *
-   * Call with_sink() after the add() chain and before build().
-   * Once a sink is attached, the pipeline's output() channel is still accessible.
-   *
-   * @tparam SinkT  Type that has `init() -> Result<void>` and
-   *                `sink(const CurOut&) -> Task<Result<void>>`.
-   * @param  snk    Sink instance (moved in).
-   * @returns Current builder (chainable).
+   * It has `Result<void> init()` and `Step<Result<void>> sink(const T &)`, and may have
+   * `Task<Result<void>> finish()` for after the last item. A `Task` will do in place of a `Step`.
    */
-  template <typename SinkT>
-  PipelineBuilder<OrigIn, CurOut> with_sink(SinkT snk) {
-    auto snk_ptr  = std::make_shared<SinkT>(std::move(snk));
-    auto drain_ch = tail_;  // current tail (last action's output channel)
-
-    starters_.push_back([snk_ptr, drain_ch](Dispatcher& d) mutable {
-      auto init_res = snk_ptr->init();
-      if (!init_res) return;
-
-      // Use a free-function-style coroutine to avoid GCC stack-use-after-return
-      // in lambda coroutines: function parameters are heap-allocated in the
-      // coroutine frame, whereas lambda captures may be stack-allocated (HALO).
-      d.spawn(PipelineBuilder::sink_pump<CurOut, SinkT>(drain_ch, snk_ptr));
-    });
-
-    return PipelineBuilder<OrigIn, CurOut>(head_, tail_,
-                                           std::move(starters_),
-                                           std::move(drainers_),
-                                           std::move(stoppers_));
+  template <typename Sink>
+  PipelineBuilder with_sink(Sink sink, ItemErrorFn on_error = {}) && {
+    begin();
+    stages_.push_back(
+        std::make_shared<detail::SinkStage<CurOut, Sink>>(std::move(sink), tail_, std::move(on_error)));
+    return std::move(*this);
+  }
+  template <typename Sink>
+  PipelineBuilder with_sink(Sink sink, ItemErrorFn on_error = {}) & {
+    return std::move(*this).with_sink(std::move(sink), std::move(on_error));
   }
 
-  /**
-   * @brief Add a new processing stage.
-   *
-   * @tparam NextOut Output type of this stage.
-   * @tparam FnT     Type satisfying the `ActionFn<FnT, CurOut, NextOut>` concept.
-   * @param  fn      Processing function.
-   * @param  cfg     Action configuration.
-   * @returns `PipelineBuilder<OrigIn, NextOut>` — builder for the next stage.
-   */
+  /// Another stage. See Action for `fn` and `cfg`, and chain() for several functions in one stage.
+  template <typename FnT>
+    requires ActionFn<FnT, CurOut, stage_out_t<FnT, CurOut>>
+  auto add(FnT fn, ActionConfig cfg = {}) {
+    return add<stage_out_t<FnT, CurOut>, FnT>(std::move(fn), std::move(cfg));
+  }
+  /// The same, with the type of the results.
   template <typename NextOut, typename FnT>
     requires ActionFn<FnT, CurOut, NextOut>
-  PipelineBuilder<OrigIn, NextOut> add(FnT fn,
-                                       typename Action<CurOut, NextOut>::Config cfg = {}) {
-    // Create Action and connect tail → action input
-    auto action_ptr =
-        std::make_shared<Action<CurOut, NextOut>>(std::move(fn), cfg);
-
-    // Wire: current tail channel → action's input channel
-    if (tail_) {
-      // Connect: pump from tail_ into action's in_channel
-      // The pump coroutine is created lazily at start() time to avoid
-      // storing a raw coroutine handle across the builder lifetime.
-      auto src = tail_;
-      auto dst = action_ptr->input();
-      starters_.push_back([src, dst](Dispatcher &d) mutable {
-        d.spawn(pump_channels<CurOut>(src, dst));
-      });
-    } else {
-      // First action: head_ = action's in_channel.
-      // Only valid when CurOut == OrigIn (i.e., no prior add() calls).
-      if constexpr (std::is_same_v<CurOut, OrigIn>) {
-        head_ = action_ptr->input();
-      }
-      // If CurOut != OrigIn and tail_ is null, the builder was constructed
-      // incorrectly; head_ remains null and the pipeline is ill-formed.
-    }
-
-    auto next_tail = std::make_shared<AsyncChannel<ContextualItem<NextOut>>>(cfg.channel_cap);
-
-    auto action_raw = action_ptr.get();
-    starters_.push_back([action_raw, next_tail](Dispatcher &d) mutable {
-      action_raw->start(d, next_tail);
-    });
-
-    auto action_for_drain = action_ptr;
-    drainers_.push_back([action_for_drain]() -> Task<void> {
-      return action_for_drain->drain();
-    });
-
-    auto action_for_stop = action_ptr;
-    stoppers_.push_back([action_for_stop]() { action_for_stop->stop(); });
-
-    // Keep action alive through shared_ptr captured in lambdas above
-    return PipelineBuilder<OrigIn, NextOut>(head_, next_tail, std::move(starters_),
-                                           std::move(drainers_), std::move(stoppers_));
+  PipelineBuilder<OrigIn, NextOut> add(FnT fn, ActionConfig cfg = {}) {
+    begin(cfg.channel_cap);
+    auto out = std::make_shared<detail::Link<NextOut>>();
+    out->capacity = cfg.channel_cap;
+    stages_.push_back(std::make_shared<detail::ActionStage<CurOut, NextOut>>(
+        Action<CurOut, NextOut>(std::move(fn), std::move(cfg), tail_->get()), out));
+    PipelineBuilder<OrigIn, NextOut> next;
+    next.head_ = std::move(head_);
+    next.tail_ = std::move(out);
+    next.stages_ = std::move(stages_);
+    return next;
   }
 
-  /**
-   * @brief Finalize and build the pipeline.
-   *
-   * @returns `StaticPipeline<OrigIn, CurOut>`.
-   */
+  /// Without any stage it is a mere channel.
   [[nodiscard]] StaticPipeline<OrigIn, CurOut> build() {
-    if (!head_) {
-      // No actions added — trivial pass-through (only valid when OrigIn == CurOut)
-      head_ = std::make_shared<AsyncChannel<ContextualItem<OrigIn>>>(256);
-      if constexpr (std::is_same_v<OrigIn, CurOut>) {
-        tail_ = head_;
-      }
-    }
-    typename StaticPipeline<OrigIn, CurOut>::Internal internal{
-        .head_channel = head_,
-        .tail_channel = tail_,
-        .starters     = std::move(starters_),
-        .drainers     = std::move(drainers_),
-        .stoppers     = std::move(stoppers_),
-    };
-    return StaticPipeline<OrigIn, CurOut>(std::move(internal));
+    begin();
+    return {head_->get(), tail_->get(), std::move(stages_)};
   }
 
 private:
-  std::shared_ptr<AsyncChannel<ContextualItem<OrigIn>>> head_;
-  std::shared_ptr<AsyncChannel<ContextualItem<CurOut>>> tail_;
-  std::vector<std::function<void(Dispatcher &)>>        starters_;
-  std::vector<std::function<Task<void>()>>              drainers_;
-  std::vector<std::function<void()>>                    stoppers_;
+  template <typename, typename>
+  friend class PipelineBuilder;
 
-  // Pump coroutine: forwards ContextualItem<T> between two channels.
-  // If dst is closed (send returns broken_pipe), closes src so any
-  // upstream source_pump is also notified and can terminate.
-  template <typename T>
-  static Task<void> pump_channels(
-      std::shared_ptr<AsyncChannel<ContextualItem<T>>> src,
-      std::shared_ptr<AsyncChannel<ContextualItem<T>>> dst) {
-    for (;;) {
-      auto item = co_await src->recv();
-      if (!item) { dst->close(); co_return; }
-      auto r = co_await dst->send(std::move(*item));
-      if (!r) { src->close(); co_return; }  // dst closed → propagate upstream
+  void begin(size_t cap = 256) {
+    if (tail_) {
+      if (!tail_->channel) tail_->capacity = cap;
+      return;
+    }
+    if constexpr (std::is_same_v<OrigIn, CurOut>) {
+      tail_ = std::make_shared<detail::Link<CurOut>>();
+      tail_->capacity = cap;
+      head_ = tail_;
     }
   }
 
-  // Source pump coroutine: reads from SourceT and forwards into the pipeline
-  // head channel.  Implemented as a free function (not a lambda coroutine)
-  // so that parameters are heap-allocated in the coroutine frame —
-  // avoids GCC HALO stack-use-after-return.
-  template <typename T, typename SourceT>
-  static Task<void> source_pump(
-      std::shared_ptr<SourceT>                         src,
-      std::shared_ptr<AsyncChannel<ContextualItem<T>>> ch) {
-    for (;;) {
-      auto opt = co_await src->next();
-      if (!opt.has_value() || opt.value() == nullptr) {
-        ch->close();
-        co_return;
-      }
-      auto r = co_await ch->send(ContextualItem<T>{*opt.value(), {}});
-      if (!r) co_return;
-    }
-  }
-
-  // Sink pump coroutine: drains channel and forwards each value to SinkT::sink().
-  // Implemented as a free function (not a lambda coroutine) so that parameters
-  // are heap-allocated in the coroutine frame — avoids GCC HALO stack-use-after-return.
-  template <typename T, typename SinkT>
-  static Task<void> sink_pump(
-      std::shared_ptr<AsyncChannel<ContextualItem<T>>> ch,
-      std::shared_ptr<SinkT>                          snk) {
-    for (;;) {
-      auto item = co_await ch->recv();
-      if (!item) co_return;
-      co_await snk->sink(item->value);
-    }
-  }
-
+  std::shared_ptr<detail::Link<OrigIn>> head_;
+  std::shared_ptr<detail::Link<CurOut>> tail_;
+  std::vector<std::shared_ptr<detail::AnyStage>> stages_;
 };
 
-// ---------------------------------------------------------------------------
-// Deduction guide for PipelineBuilder
-// ---------------------------------------------------------------------------
-
-/**
- * @brief Helper that automatically deduces OrigIn when the first Action is added.
- *
- * @code
- * auto pipeline = pipeline_builder<RawEvent>()
- *     .add<ParsedEvent>(parse_fn)
- *     .build();
- * @endcode
- */
 template <typename OrigIn>
 PipelineBuilder<OrigIn, OrigIn> pipeline_builder() {
-  return PipelineBuilder<OrigIn, OrigIn>{};
+  return {};
 }
 
 } // namespace qbuem

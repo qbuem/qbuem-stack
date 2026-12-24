@@ -29,10 +29,19 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
+#include <array>
+#include <coroutine>
+#include <exception>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -55,12 +64,12 @@ struct SagaStep {
     /**
      * @brief Step execution function.
      *
-     * On success, returns a value wrapped in `Result<Out>`.
-     * On failure, returns an error wrapped in `Result<Out>`.
+     * Anything that can be the function of a pipeline stage: `Task<Result<Out>>(In)`, or
+     * `Out(In)` if it does not wait, and it can take an `ActionEnv` as well.
      *
      * @param input Step input value.
      */
-    std::function<Task<Result<Out>>(In)> execute;
+    StageFn<In, Out> execute;
 
     /**
      * @brief Compensation (rollback) function.
@@ -71,6 +80,13 @@ struct SagaStep {
      * @param input Original input value that the step processed.
      */
     std::function<Task<void>(In)> compensate;
+
+    /**
+     * @brief The same, but receives what the step gave. If it is set, `compensate` is not used.
+     *
+     * For what is only known afterwards, such as the number under which a payment was made.
+     */
+    std::function<Task<void>(Out)> undo = {};
 };
 
 /**
@@ -118,76 +134,146 @@ public:
      * @returns `Task<Result<T>>` with the final output on success, or an error on failure.
      */
     Task<Result<T>> run(T input, Context ctx = {}) {
-        // Record the input passed to each step for use during compensation.
-        std::vector<T> step_inputs;
-        step_inputs.reserve(steps_.size());
-
-        T current = std::move(input);
-
-        for (size_t i = 0; i < steps_.size(); ++i) {
-            step_inputs.push_back(current);
-
-            Result<T> result = co_await steps_[i].execute(current);
-
-            if (!result.has_value()) {
-                // Step i failed — perform reverse compensation from i-1 down to 0
-                co_await compensate_steps_(step_inputs, i);
-                co_return result;
-            }
-
-            current = std::move(result.value());
-        }
-
-        co_return current;
+        const ActionEnv env{.ctx = std::move(ctx), .stop = {}, .worker_idx = 0, .registry = &global_registry()};
+        co_return co_await run(std::move(input), env);
     }
 
     /**
-     * @brief Returns the list of compensation failures.
+     * @brief The same with an environment of yours, e.g. to use a saga as a stage of a pipeline.
      *
-     * If an exception occurs during compensation, the name of the failed step
-     * is recorded in this list (acting as a dead-letter queue).
-     *
-     * @returns List of step names where compensation failed.
+     * Allocates nothing if no step has to wait and at most four can be undone.
+     * @param env Must stay until the saga has ended, like the saga itself.
      */
-    const std::vector<std::string>& compensation_failures() const {
-        return compensation_failures_;
+    StageStep<T> run(T input, const ActionEnv& env) const {
+        Progress p(std::move(input));
+        for (; p.at < steps_.size(); ++p.at) {
+            StageStep<T> step = begin(p, env);
+            if (!step.await_ready()) return go_on(std::move(p), std::move(step), env);
+            if (!take(p, step)) {
+                if (!p.done.empty()) return undo(std::move(p));
+                if (p.thrown) std::rethrow_exception(p.thrown);
+                return Result<T>(unexpected(p.error));
+            }
+        }
+        return Result<T>(std::move(*p.current));
+    }
+
+    /// Names of the steps whose compensation threw, over all runs: these need to be looked after by hand.
+    [[nodiscard]] std::vector<std::string> compensation_failures() const {
+        const std::lock_guard lock(failures_->mu);
+        return failures_->names;
     }
 
 private:
-    /** @brief List of registered Saga steps. */
-    std::vector<SagaStep<T, T>> steps_;
+    struct Done {
+        size_t step;
+        T value; // the input of the step, or its result for `undo`
+    };
+    /// What can be undone, the latest last. The first few need no memory of their own.
+    class DoneList {
+    public:
+        [[nodiscard]] bool empty() const noexcept { return n_ == 0; }
+        void push(size_t step, T value) {
+            if (n_ < first_.size()) first_[n_].emplace(step, std::move(value));
+            else more_.emplace_back(step, std::move(value));
+            ++n_;
+        }
+        Done pop() {
+            --n_;
+            if (n_ < first_.size()) {
+                Done d = std::move(*first_[n_]);
+                first_[n_].reset();
+                return d;
+            }
+            Done d = std::move(more_.back());
+            more_.pop_back();
+            return d;
+        }
 
-    /**
-     * @brief Compensation failure record (dead-letter queue).
-     *
-     * Stores the names of steps whose compensation function failed.
-     * Subsequent compensation steps continue to execute even when a failure occurs.
-     */
-    std::vector<std::string> compensation_failures_;
+    private:
+        std::array<std::optional<Done>, 4> first_;
+        std::vector<Done> more_;
+        size_t n_ = 0;
+    };
+    struct Progress {
+        explicit Progress(T input) : current(std::move(input)) {}
+        size_t at = 0;
+        std::optional<T> current;
+        std::optional<T> before; ///< Input of the current step, if that can be undone.
+        DoneList done;
+        std::error_code error;
+        std::exception_ptr thrown;
+    };
 
-    /**
-     * @brief Compensates the specified range of steps in reverse order.
-     *
-     * Calls `compensate` on each step from `failed_idx - 1` down to 0.
-     * If an exception occurs during compensation, the step name is recorded in
-     * `compensation_failures_` and the remaining compensation steps continue.
-     *
-     * @param step_inputs List of original input values received by each step.
-     * @param failed_idx  Index of the failed step (this step is not compensated).
-     */
-    Task<void> compensate_steps_(const std::vector<T>& step_inputs, size_t failed_idx) {
-        // The step at failed_idx does not need compensation since its execute failed.
-        // Compensate the preceding steps (failed_idx - 1 down to 0) in reverse order.
-        for (size_t j = failed_idx; j-- > 0; ) {
+    StageStep<T> begin(Progress& p, const ActionEnv& env) const {
+        const auto& step = steps_[p.at];
+        // Kept only for steps that can be undone, and not for the last: nothing fails after it.
+        if (step.compensate && !step.undo && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
+        try {
+            return step.execute(std::move(*p.current), env);
+        } catch (...) {
+            p.thrown = std::current_exception();
+        }
+        return Result<T>(unexpected(std::error_code{}));
+    }
+    /// The result of a step that has ended. False if it has failed.
+    bool take(Progress& p, StageStep<T>& step) const {
+        if (p.thrown) return false;
+        try {
+            Result<T> r = step.await_resume();
+            if (!r) {
+                p.error = r.error();
+                return false;
+            }
+            p.current.emplace(std::move(*r));
+        } catch (...) {
+            p.thrown = std::current_exception();
+            return false;
+        }
+        if (p.before) p.done.push(p.at, std::move(*p.before));
+        else if (steps_[p.at].undo && p.at + 1 < steps_.size()) p.done.push(p.at, *p.current);
+        p.before.reset();
+        return true;
+    }
+    /// From a step on that has to wait.
+    Task<Result<T>> go_on(Progress p, StageStep<T> step, const ActionEnv& env) const {
+        for (;;) {
+            co_await Ended{step};
+            if (!take(p, step)) co_return co_await undo(std::move(p));
+            if (++p.at == steps_.size()) co_return std::move(*p.current);
+            step = begin(p, env);
+        }
+    }
+    /// Waits for a step, and leaves the result in it.
+    struct Ended {
+        StageStep<T>& step;
+        [[nodiscard]] bool await_ready() const noexcept { return step.await_ready(); }
+        auto await_suspend(std::coroutine_handle<> h) const noexcept { return step.await_suspend(h); }
+        void await_resume() const noexcept {}
+    };
+
+    /// The latest first. Then gives what has failed.
+    Task<Result<T>> undo(Progress p) const {
+        while (!p.done.empty()) {
+            Done d = p.done.pop();
+            const SagaStep<T, T>& step = steps_[d.step];
             try {
-                co_await steps_[j].compensate(step_inputs[j]);
+                co_await (step.undo ? step.undo : step.compensate)(std::move(d.value));
             } catch (...) {
-                // Record the compensation failure in the dead-letter queue and continue.
-                compensation_failures_.push_back(steps_[j].name);
+                const std::lock_guard lock(failures_->mu);
+                failures_->names.push_back(step.name);
             }
         }
-        co_return;
+        if (p.thrown) std::rethrow_exception(p.thrown);
+        co_return unexpected(p.error);
     }
+
+    std::vector<SagaStep<T, T>> steps_;
+    struct Failures {
+        std::mutex mu;
+        std::vector<std::string> names;
+    };
+    std::shared_ptr<Failures> failures_ = std::make_shared<Failures>(); // so that this can be moved
 };
 
 } // namespace qbuem

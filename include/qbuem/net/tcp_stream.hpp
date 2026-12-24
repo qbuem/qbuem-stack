@@ -75,7 +75,7 @@ public:
   TcpStream &operator=(const TcpStream &) = delete;
 
   /** @brief Move constructor. */
-  TcpStream(TcpStream &&other) noexcept : fd_(other.fd_) {
+  TcpStream(TcpStream &&other) noexcept : fd_(other.fd_), state_(other.state_) {
     other.fd_ = -1;
   }
 
@@ -84,6 +84,7 @@ public:
     if (this != &other) {
       if (fd_ >= 0) ::close(fd_);
       fd_ = other.fd_;
+      state_ = other.state_;
       other.fd_ = -1;
     }
     return *this;
@@ -100,65 +101,25 @@ public:
    * @param addr Remote socket address to connect to.
    * @returns TcpStream on success, or an error code on failure.
    */
-  static Task<Result<TcpStream>> connect(SocketAddr addr) {
-    int fd = net::make_socket(
-        addr.family() == SocketAddr::Family::IPv6 ? AF_INET6 : AF_INET,
-        SOCK_STREAM, 0);
-    if (fd < 0) {
-      co_return std::unexpected(
-          std::error_code(errno, std::system_category()));
+  static Step<Result<TcpStream>> connect(const SocketAddr &addr) {
+    sockaddr_storage to{};
+    socklen_t size{};
+    if (const auto r = addr.to_sockaddr(to, size); !r) return std::unexpected(r.error());
+    TcpStream stream(net::make_socket(to.ss_family, SOCK_STREAM, 0));
+    const int fd = stream.fd();
+    if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    const auto *peer = reinterpret_cast<const sockaddr *>(&to);
+    const int error = ::connect(fd, peer, size) == 0 ? 0 : errno;
+    if (error == EINPROGRESS || error == EINTR) {
+      // On this machine it is done by now, and asking takes less than waiting for the reactor.
+      // Not with connect(): macOS then says EISCONN of a connection that was refused, too.
+      sockaddr_storage other; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      socklen_t n = sizeof(other);
+      if (::getpeername(fd, reinterpret_cast<sockaddr *>(&other), &n) != 0) return wait_for(std::move(stream));
+      return Result<TcpStream>(std::move(stream));
     }
-
-    sockaddr_storage ss{};
-    socklen_t len{};
-    auto r = addr.to_sockaddr(ss, len);
-    if (!r) {
-      ::close(fd);
-      co_return std::unexpected(r.error());
-    }
-
-    int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&ss), len);
-    if (rc == 0) {
-      co_return TcpStream(fd);
-    }
-    if (errno != EINPROGRESS) {
-      auto ec = std::error_code(errno, std::system_category());
-      ::close(fd);
-      co_return std::unexpected(ec);
-    }
-
-    // EINPROGRESS: wait for a Reactor write event
-    struct ConnectAwaiter {
-      int fd_;
-      int err_ = 0;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) {
-          handle.resume();
-          return;
-        }
-        reactor->register_event(fd_, EventType::Write, [handle, this](int f) {
-          int so_err = 0;
-          socklen_t len = sizeof(so_err);
-          ::getsockopt(f, SOL_SOCKET, SO_ERROR, &so_err, &len);
-          err_ = so_err;
-          Reactor::current()->unregister_event(f, EventType::Write);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] int await_resume() const noexcept { return err_; }
-    };
-
-    int so_err = co_await ConnectAwaiter{fd};
-    if (so_err != 0) {
-      ::close(fd);
-      co_return std::unexpected(std::error_code(so_err, std::system_category()));
-    }
-    co_return TcpStream(fd);
+    if (error != 0) return std::unexpected(std::error_code(error, std::system_category()));
+    return Result<TcpStream>(std::move(stream));
   }
 
   // ─── Asynchronous I/O ────────────────────────────────────────────────────
@@ -171,12 +132,8 @@ public:
    * @param buf Buffer to store received data.
    * @returns Number of bytes read. 0 on EOF. error_code on failure.
    */
-  Task<Result<size_t>> read(std::span<std::byte> buf) {
-    ssize_t n = co_await AsyncRead{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+  StreamRead read(std::span<std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -187,12 +144,8 @@ public:
    * @param buf Buffer containing data to send.
    * @returns Number of bytes sent. error_code on failure.
    */
-  Task<Result<size_t>> write(std::span<const std::byte> buf) {
-    ssize_t n = co_await AsyncWrite{fd_, buf.data(), buf.size()};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+  StreamWrite write(std::span<const std::byte> buf) noexcept {
+    return {fd_, {buf.data(), buf.size()}, buf.size(), state_};
   }
 
   /**
@@ -207,17 +160,15 @@ public:
    * @returns empty Result on success; an error code (or connection_reset on a
    *          0-byte write) on failure.
    */
-  [[nodiscard]] Task<Result<void>> write_all(std::span<const std::byte> buf) {
-    size_t off = 0;
-    while (off < buf.size()) {
-      auto n = co_await write(buf.subspan(off));
-      if (!n) co_return std::unexpected(n.error());
-      if (*n == 0)
-        co_return std::unexpected(
-            std::make_error_code(std::errc::connection_reset));
-      off += *n;
+  [[nodiscard]] Step<Result<void>> write_all(std::span<const std::byte> buf) {
+    while (!buf.empty()) {
+      auto now = write(buf);
+      if (!now.await_ready()) return write_rest(buf);
+      const auto n = now.await_resume();
+      if (const auto e = no_progress(n)) return std::unexpected(e);
+      buf = buf.subspan(*n);
     }
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**
@@ -227,17 +178,15 @@ public:
    * @returns empty Result on success; connection_reset if EOF arrives before
    *          the buffer is full, or the underlying read error.
    */
-  [[nodiscard]] Task<Result<void>> read_exact(std::span<std::byte> buf) {
-    size_t off = 0;
-    while (off < buf.size()) {
-      auto n = co_await read(buf.subspan(off));
-      if (!n) co_return std::unexpected(n.error());
-      if (*n == 0)
-        co_return std::unexpected(
-            std::make_error_code(std::errc::connection_reset));
-      off += *n;
+  [[nodiscard]] Step<Result<void>> read_exact(std::span<std::byte> buf) {
+    while (!buf.empty()) {
+      auto now = read(buf);
+      if (!now.await_ready()) return read_rest(buf);
+      const auto n = now.await_resume();
+      if (const auto e = no_progress(n)) return std::unexpected(e);
+      buf = buf.subspan(*n);
     }
-    co_return Result<void>{};
+    return Result<void>{};
   }
 
   /**
@@ -248,34 +197,9 @@ public:
    * @param bufs Array of iovec entries, each pointing to an independent buffer.
    * @returns Total bytes read. 0 on EOF. error_code on failure.
    */
-  Task<Result<size_t>> readv(std::span<iovec> bufs) {
-    struct ReadvAwaiter {
-      int fd_;
-      iovec *iov_;
-      int iovcnt_;
-      ssize_t result_ = -1;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) { handle.resume(); return; }
-        reactor->register_event(fd_, EventType::Read, [handle, this](int f) {
-          result_ = ::readv(f, iov_, iovcnt_);
-          Reactor::current()->unregister_event(f, EventType::Read);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] ssize_t await_resume() const noexcept { return result_; }
-    };
-
-    ssize_t n = co_await ReadvAwaiter{fd_, bufs.data(),
-                                      static_cast<int>(bufs.size())};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+  StreamReadv readv(std::span<iovec> bufs) noexcept {
+    const detail::MsgOp<EventType::Read> op{bufs};
+    return {fd_, op, op.size(), state_};
   }
 
   /**
@@ -286,34 +210,9 @@ public:
    * @param bufs Array of const iovec entries, each pointing to a buffer to send.
    * @returns Total bytes sent. error_code on failure.
    */
-  Task<Result<size_t>> writev(std::span<const iovec> bufs) {
-    struct WritevAwaiter {
-      int fd_;
-      const iovec *iov_;
-      int iovcnt_;
-      ssize_t result_ = -1;
-
-      [[nodiscard]] bool await_ready() const noexcept { return false; }
-
-      void await_suspend(std::coroutine_handle<> handle) {
-        auto *reactor = Reactor::current();
-        if (reactor == nullptr) { handle.resume(); return; }
-        reactor->register_event(fd_, EventType::Write, [handle, this](int f) {
-          result_ = ::writev(f, iov_, iovcnt_);
-          Reactor::current()->unregister_event(f, EventType::Write);
-          handle.resume();
-        });
-      }
-
-      [[nodiscard]] ssize_t await_resume() const noexcept { return result_; }
-    };
-
-    ssize_t n = co_await WritevAwaiter{fd_, bufs.data(),
-                                       static_cast<int>(bufs.size())};
-    if (n < 0) {
-      co_return std::unexpected(std::error_code(errno, std::system_category()));
-    }
-    co_return static_cast<size_t>(n);
+  StreamWritev writev(std::span<const iovec> bufs) noexcept {
+    const detail::MsgOp<EventType::Write> op{bufs};
+    return {fd_, op, op.size(), state_};
   }
 
   // ─── Socket Options ──────────────────────────────────────────────────────
@@ -351,9 +250,42 @@ public:
    */
   [[nodiscard]] int fd() const noexcept { return fd_; }
 
+  /** @brief Before another thread uses it, on the thread that has: nothing may wait for it. */
+  void leave_reactor() noexcept {
+    if (Reactor *r = Reactor::current(); r != nullptr && fd_ >= 0) r->forget(fd_);
+    state_ = {};
+  }
+
 private:
+  static Task<Result<TcpStream>> wait_for(TcpStream stream) {
+    if (const int e = (co_await async_connected(stream.fd())).error; e != 0)
+      co_return std::unexpected(std::error_code(e, std::system_category()));
+    co_return std::move(stream);
+  }
+  static std::error_code no_progress(const Result<size_t> &n) noexcept {
+    if (!n) return n.error();
+    return *n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code{};
+  }
+  Task<Result<void>> write_rest(std::span<const std::byte> buf) {
+    while (!buf.empty()) {
+      const auto n = co_await write(buf);
+      if (const auto e = no_progress(n)) co_return std::unexpected(e);
+      buf = buf.subspan(*n);
+    }
+    co_return Result<void>{};
+  }
+  Task<Result<void>> read_rest(std::span<std::byte> buf) {
+    while (!buf.empty()) {
+      const auto n = co_await read(buf);
+      if (const auto e = no_progress(n)) co_return std::unexpected(e);
+      buf = buf.subspan(*n);
+    }
+    co_return Result<void>{};
+  }
+
   /** @brief The managed TCP socket file descriptor. */
   int fd_;
+  StreamState state_;
 };
 
 } // namespace qbuem

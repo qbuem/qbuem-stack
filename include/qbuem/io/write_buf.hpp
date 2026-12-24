@@ -2,16 +2,13 @@
 
 /**
  * @file qbuem/io/write_buf.hpp
- * @brief Write cork buffer — accumulates multiple chunks and flushes with a single writev().
+ * @brief Collects pieces of output, to send them with one call.
  * @ingroup qbuem_io_buffers
  *
- * `WriteBuf` gathers data across multiple `append()` calls and passes it
- * to a single `writev(2)` syscall via `as_iovec()`.
- * This minimises the number of syscalls and TCP packet fragmentation.
+ * `append()` copies into one block of memory, so it suits many small pieces. Large ones are
+ * better sent from where they are: see `IOVec`.
  *
  * ### Design principles
- * - Internal buffer is `std::vector<std::byte>` (planned to be replaced with Arena in the future)
- * - `as_iovec()` returns `IOVec<16>` — maximum 16-segment writev
  * - Buffer capacity is preserved after `clear()` (no reallocation)
  * @{
  */
@@ -27,7 +24,7 @@
 namespace qbuem {
 
 /**
- * @brief Write cork buffer — accumulates chunks then flushes with a single writev().
+ * @brief Collects pieces of output, to send them with one call.
  *
  * Use this to transmit data composed of multiple pieces — such as header + body
  * in HTTP responses or protocol frames — in a single system call.
@@ -131,12 +128,6 @@ public:
   void clear() noexcept { buf_.clear(); }
 
 private:
-  /**
-   * @brief Internal data store.
-   *
-   * Implemented as `std::vector` so it can be swapped for an Arena-based
-   * allocator in the future.
-   */
   std::vector<std::byte> buf_;
 };
 

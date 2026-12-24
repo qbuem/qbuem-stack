@@ -91,7 +91,10 @@ static void demo_tumbling() {
     // Second window: user_a 1 click
     push_event("user_a", 1, now + 210ms);
 
-    // Collect results (up to 3: user_a(1st), user_b(1st), user_a(2nd))
+    // A window is over when somebody comes later than its end. There is nobody any more: drain() gives out the rest.
+    disp.spawn(wa.drain());
+
+    // Collect results (3: user_a(1st), user_b(1st), user_a(2nd))
     std::vector<WindowResult> results;
     auto deadline = std::chrono::steady_clock::now() + 2s;
     while (results.size() < 3 && std::chrono::steady_clock::now() < deadline) {
@@ -141,8 +144,9 @@ static void demo_sliding() {
     Context ctx = Context{}.put(EventTime{now + 50ms});
     wa.try_push(ClickEvent{"alice", "/", 1}, ctx);
 
-    // Brief wait then collect results
-    std::this_thread::sleep_for(600ms);
+    // Give out what is there, then collect results
+    disp.spawn(wa.drain());
+    std::this_thread::sleep_for(100ms);
 
     std::vector<WindowResult> results;
     while (true) {
@@ -201,7 +205,8 @@ static void demo_session() {
     // Session 2: bob — new session after 300ms gap
     push("bob", now + 400ms);
 
-    std::this_thread::sleep_for(800ms);
+    disp.spawn(wa.drain());
+    std::this_thread::sleep_for(100ms);
 
     std::vector<WindowResult> results;
     while (true) {

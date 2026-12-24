@@ -2,462 +2,389 @@
 
 /**
  * @file qbuem/http/template_engine.hpp
- * @brief v2.6.0 TemplateEngine — zero-copy pre-compiled template rendering
+ * @brief Text with holes: templates that are read once and filled in per request.
  * @defgroup qbuem_template_engine TemplateEngine
  * @ingroup qbuem_http
  *
- * ## Overview
+ * | Written | Becomes |
+ * |---|---|
+ * | `{{key}}` | the value, with `& < > " '` escaped for HTML |
+ * | `{{{key}}}` | the value as it is |
+ * | `{{#if key}}…{{/if}}` | the inside, if the value or list is there and not empty |
+ * | `{{#each key}}…{{/each}}` | the inside for every item of the list, `{{.}}` is the item |
+ * | `{{> name}}` | the partial of that name |
+ * | `{{! text }}` | nothing |
  *
- * `TemplateEngine` compiles HTML/JSON/text templates into a sequence of
- * `Segment` instructions at initialisation time and renders them directly
- * into a caller-supplied `MutableBufferView` (or `std::string` fallback)
- * with **zero heap allocation** per render.
+ * Blocks and partials can be nested. A key without a value is empty text.
  *
- * ### Template syntax
- * ```
- * Hello, {{name}}!
- * Your score is {{score}}.
- * {{#if admin}}Admin panel{{/if}}
- * {{#each items}}  - {{.}}
- * {{/each}}
- * ```
+ * Escaping makes values safe between tags and inside quoted attributes. It does not make them
+ * safe inside `<script>`, `<style>`, unquoted attributes or as an address in `href`: a value
+ * `javascript:…` contains nothing to escape.
  *
- * - `{{key}}`          — variable substitution (HTML-escaped by default)
- * - `{{{key}}}`        — raw (unescaped) variable
- * - `{{#if key}}…{{/if}}`   — conditional block (truthy = non-empty string)
- * - `{{#each key}}…{{/each}}` — iteration over a `std::vector<std::string>` value
- * - `{{! comment }}`   — comment (stripped at compile time)
- * - `{{> partial}}`    — partial inclusion (pre-registered at compile time)
- *
- * ### Zero-copy model
- * Literal string segments are stored as `std::string_view` slices into the
- * original template source (which the caller must keep alive for the
- * lifetime of the compiled template).  No intermediate string is built
- * during rendering.
- *
- * ### Thread safety
- * `CompiledTemplate::render()` is const and reentrant — multiple reactor
- * threads may render the same compiled template concurrently.
- *
- * ## Usage Example
  * @code
  * TemplateEngine engine;
- *
- * // Register a partial
  * engine.add_partial("header", "<header>{{title}}</header>");
+ * const CompiledTemplate page = engine.compile("{{> header}}{{#if admin}}<b>Admin</b>{{/if}}");
  *
- * // Compile once (at startup)
- * auto tmpl = engine.compile(R"(
- *   {{> header}}
- *   <p>Hello, {{name}}!</p>
- *   {{#if admin}}<a href="/admin">Admin</a>{{/if}}
- * )");
- *
- * // Render per-request (zero allocation)
- * TemplateContext ctx;
+ * TemplateContext ctx;            // per request
  * ctx.set("title", "My App");
- * ctx.set("name",  req.query("user"));
- * ctx.set("admin", user.is_admin ? "1" : "");
- *
  * std::string out;
- * out.reserve(4096);
- * tmpl.render(ctx, out);
- * res.status(200).header("Content-Type", "text/html").body(std::move(out));
+ * page.render(ctx, out);
  * @endcode
  *
+ * A compiled template does not refer to its source or its engine. It can be copied, moved and
+ * rendered by several threads at once. Rendering allocates only to make the output longer.
  * @{
  */
 
-#include <qbuem/common.hpp>
-
-#include <cassert>
+#include <array>
 #include <cstddef>
-#include <functional>
-#include <optional>
-#include <span>
+#include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <variant>
+#include <utility>
 #include <vector>
 
-namespace qbuem {
-namespace http {
+namespace qbuem::http {
 
-// ─── TemplateContext ──────────────────────────────────────────────────────────
+/** @brief A template that is not well-formed. `line()` counts from 1 in the source or partial named in `what()`. */
+class TemplateError : public std::invalid_argument {
+public:
+  TemplateError(const std::string &where, size_t line, const std::string &what)
+      : std::invalid_argument(where + ":" + std::to_string(line) + ": " + what), line_(line) {}
+  [[nodiscard]] size_t line() const noexcept { return line_; }
+
+private:
+  size_t line_;
+};
 
 /**
- * @brief Per-render variable bindings passed to `CompiledTemplate::render()`.
+ * @brief The values for one rendering. Keys and values are copied.
  *
- * ### Values
- * - Scalar: `std::string_view` (caller owns lifetime for the render call)
- * - List:   `std::span<const std::string_view>` for `{{#each}}` iteration
- *
- * Construction and `set()` calls are cold-path; the render engine reads
- * values via `get()` / `get_list()` which use `unordered_map::find`.
+ * Meant for tens of keys: they are searched one after the other, which for so few is faster
+ * than a hash table and needs one allocation instead of one per key.
  */
 class TemplateContext {
 public:
-  TemplateContext() = default;
+  /** @brief Set a value. Replaces the one of the same key. */
+  void set(std::string_view key, std::string value) { put(scalars_, key, std::move(value)); }
 
-  /**
-   * @brief Bind a scalar variable.
-   *
-   * @param key   Variable name (must match `{{key}}` in template).
-   * @param value String value (caller must keep alive for the render duration).
-   */
-  void set(const std::string& key, const std::string& value) {
-    scalars_.insert_or_assign(key, value);
-  }
+  /** @brief Set a list for `{{#each key}}`. */
+  void set_list(std::string_view key, std::vector<std::string> items) { put(lists_, key, std::move(items)); }
 
-  /**
-   * @brief Bind a list variable for `{{#each key}}` iteration.
-   *
-   * @param key    Variable name.
-   * @param items  List of string values.
-   */
-  void set_list(const std::string& key, std::vector<std::string> items) {
-    lists_.insert_or_assign(key, std::move(items));
-  }
-
-  /** @brief Look up a scalar value (returns empty string_view if not found). */
+  /** @brief The value of @p key, empty if there is none. */
   [[nodiscard]] std::string_view get(std::string_view key) const noexcept {
-    auto it = scalars_.find(std::string(key));
-    if (it == scalars_.end()) return {};
-    return it->second;
+    const std::string *v = find(scalars_, key);
+    return v != nullptr ? std::string_view(*v) : std::string_view{};
   }
 
-  /** @brief Look up a list value (returns nullptr if not found). */
-  [[nodiscard]] const std::vector<std::string>* get_list(std::string_view key) const noexcept {
-    auto it = lists_.find(std::string(key));
-    if (it == lists_.end()) return nullptr;
-    return &it->second;
-  }
+  /** @brief The list of @p key or nullptr. */
+  [[nodiscard]] const std::vector<std::string> *get_list(std::string_view key) const noexcept { return find(lists_, key); }
 
-  /** @brief Return truthy-ness of a variable (non-empty = truthy). */
+  /** @brief Is there a value or a list of this key that is not empty? */
   [[nodiscard]] bool is_truthy(std::string_view key) const noexcept {
-    return !get(key).empty();
+    if (!get(key).empty()) return true;
+    const auto *list = get_list(key);
+    return list != nullptr && !list->empty();
   }
 
-  /** @brief Remove all bindings. */
-  void clear() noexcept { scalars_.clear(); lists_.clear(); }
+  /** @brief Forget all values. */
+  void clear() noexcept {
+    scalars_.clear();
+    lists_.clear();
+  }
 
 private:
-  std::unordered_map<std::string, std::string>              scalars_;
-  std::unordered_map<std::string, std::vector<std::string>> lists_;
-};
+  template <typename T>
+  using Table = std::vector<std::pair<std::string, T>>;
 
-// ─── Segment (compile-time IR) ────────────────────────────────────────────────
-
-/**
- * @brief Internal compile-time instruction segment.
- *
- * One of: Literal, Variable, RawVariable, IfBlock, EachBlock, Partial.
- * Stored as `std::variant` to avoid virtual dispatch.
- */
-struct SegLiteral   { std::string_view text; };
-struct SegVariable  { std::string key; bool escape = true; };
-struct SegIfBlock   { std::string key; std::vector<struct Segment> body; };
-struct SegEachBlock { std::string key; std::vector<struct Segment> body; };
-struct SegPartial   { std::string name; };
-
-struct Segment {
-  std::variant<SegLiteral, SegVariable, SegIfBlock, SegEachBlock, SegPartial> data;
-};
-
-// ─── CompiledTemplate ─────────────────────────────────────────────────────────
-
-/**
- * @brief A compiled template ready for repeated zero-allocation rendering.
- *
- * Constructed by `TemplateEngine::compile()`.  Immutable after compilation;
- * thread-safe for concurrent `render()` calls.
- */
-class CompiledTemplate {
-public:
-  /**
-   * @brief Render the template into the output string.
-   *
-   * @param ctx     Variable bindings for this render pass.
-   * @param output  Output buffer (callers should `reserve()` an appropriate capacity).
-   */
-  void render(const TemplateContext& ctx, std::string& output) const {
-    render_segments(segments_, ctx, output);
+  template <typename T>
+  static const T *find(const Table<T> &table, std::string_view key) noexcept {
+    for (const auto &[k, v] : table)
+      if (k == key) return &v;
+    return nullptr;
+  }
+  template <typename T>
+  static void put(Table<T> &table, std::string_view key, T value) {
+    for (auto &[k, v] : table) {
+      if (k == key) {
+        v = std::move(value);
+        return;
+      }
+    }
+    table.emplace_back(std::string(key), std::move(value));
   }
 
-  /**
-   * @brief Render and return as a new `std::string` (convenience overload).
-   */
-  [[nodiscard]] std::string render(const TemplateContext& ctx) const {
+  Table<std::string> scalars_;
+  Table<std::vector<std::string>> lists_;
+};
+
+/** @brief A template ready to be filled in. Made by `TemplateEngine::compile()`. */
+class CompiledTemplate {
+public:
+  /** @brief Most `each` blocks inside one another. */
+  static constexpr size_t kMaxLoops = 16;
+
+  /** @brief Append the filled in template to @p out. */
+  void render(const TemplateContext &ctx, std::string &out) const {
+    struct Loop {
+      const std::vector<std::string> *list = nullptr;
+      size_t next = 0;
+    };
+    std::array<Loop, kMaxLoops + 1> loops; // [0] is the outside, without an item
+    size_t depth = 0;
+    const auto item = [&]() -> const std::string * {
+      const Loop &l = loops[depth];
+      return l.list != nullptr ? &(*l.list)[l.next] : nullptr;
+    };
+    const auto value = [&](std::string_view key) -> std::string_view {
+      if (key != ".") return ctx.get(key);
+      const std::string *i = item();
+      return i != nullptr ? std::string_view(*i) : std::string_view{};
+    };
+
+    for (size_t at = 0; at < ops_.size(); ++at) {
+      const Op &op = ops_[at];
+      const std::string_view text = std::string_view(text_).substr(op.text, op.length);
+      switch (op.kind) {
+      case Kind::Literal: out += text; break;
+      case Kind::Raw: out += value(text); break;
+      case Kind::Escaped: append_escaped(out, value(text)); break;
+      case Kind::If:
+        if (text == "." ? value(text).empty() : !ctx.is_truthy(text)) at = op.other;
+        break;
+      case Kind::Each: {
+        const auto *list = ctx.get_list(text);
+        if (list == nullptr || list->empty()) {
+          at = op.other;
+        } else {
+          loops[++depth] = {list, 0};
+        }
+        break;
+      }
+      case Kind::EndEach:
+        if (++loops[depth].next < loops[depth].list->size()) {
+          at = op.other;
+        } else {
+          --depth;
+        }
+        break;
+      case Kind::EndIf: break;
+      }
+    }
+  }
+
+  /** @brief The filled in template as a new string. */
+  [[nodiscard]] std::string render(const TemplateContext &ctx) const {
     std::string out;
-    out.reserve(estimated_size_);
+    out.reserve(text_.size() + ops_.size() * 16);
     render(ctx, out);
     return out;
   }
 
-  /** @brief Source template text (kept for diagnostic purposes). */
-  [[nodiscard]] std::string_view source() const noexcept { return source_; }
-
-  /** @brief Number of top-level segments in the compiled IR. */
-  [[nodiscard]] size_t segment_count() const noexcept { return segments_.size(); }
+  /** @brief Number of steps that rendering goes through. */
+  [[nodiscard]] size_t segment_count() const noexcept { return ops_.size(); }
 
 private:
   friend class TemplateEngine;
 
-  std::string             source_owned_;    ///< Owned copy of the original template source
-  std::string_view        source_;          ///< View into source_owned_
-  std::vector<Segment>    segments_;        ///< Compiled instruction sequence
-  size_t                  estimated_size_ = 512; ///< Heuristic output size for reserve()
+  enum class Kind : uint8_t { Literal, Raw, Escaped, If, Each, EndIf, EndEach };
+  struct Op {
+    Kind kind;
+    uint32_t text = 0; ///< Where the literal or key is in `text_`.
+    uint32_t length = 0;
+    uint32_t other = 0; ///< The other end of a block.
+  };
 
-  // ── HTML escaping ─────────────────────────────────────────────────────────
-
-  static void append_escaped(std::string& out, std::string_view text) {
-    for (char c : text) {
-      switch (c) {
-      case '&':  out += "&amp;";  break;
-      case '<':  out += "&lt;";   break;
-      case '>':  out += "&gt;";   break;
-      case '"':  out += "&quot;"; break;
-      case '\'': out += "&#39;";  break;
-      default:   out += c;        break;
+  static void append_escaped(std::string &out, std::string_view s) {
+    size_t from = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+      std::string_view with;
+      switch (s[i]) {
+      case '&': with = "&amp;"; break;
+      case '<': with = "&lt;"; break;
+      case '>': with = "&gt;"; break;
+      case '"': with = "&quot;"; break;
+      case '\'': with = "&#39;"; break;
+      default: continue;
       }
+      out.append(s, from, i - from);
+      out += with;
+      from = i + 1;
     }
+    out.append(s, from);
   }
 
-  // ── Render engine (recursive, const) ─────────────────────────────────────
-
-  void render_segments(const std::vector<Segment>& segs,
-                       const TemplateContext& ctx,
-                       std::string& out,
-                       std::string_view each_item = {}) const
-  {
-    for (const auto& seg : segs) {
-      std::visit([&](const auto& s) {
-        using SType = std::decay_t<decltype(s)>;
-
-        if constexpr (std::is_same_v<SType, SegLiteral>) {
-          out += s.text;
-
-        } else if constexpr (std::is_same_v<SType, SegVariable>) {
-          // "." inside {{#each}} refers to the current item
-          std::string_view val;
-          if (s.key == "." && !each_item.empty())
-            val = each_item;
-          else
-            val = ctx.get(s.key);
-
-          if (s.escape)
-            append_escaped(out, val);
-          else
-            out += val;
-
-        } else if constexpr (std::is_same_v<SType, SegIfBlock>) {
-          if (ctx.is_truthy(s.key))
-            render_segments(s.body, ctx, out);
-
-        } else if constexpr (std::is_same_v<SType, SegEachBlock>) {
-          const auto* list = ctx.get_list(s.key);
-          if (list != nullptr) {
-            for (const auto& item : *list)
-              render_segments(s.body, ctx, out, item);
-          }
-
-        } else if constexpr (std::is_same_v<SType, SegPartial>) {
-          // Partial rendering is resolved by the engine at compile time;
-          // at render time we just output the pre-compiled segments.
-          // (Partials are inlined into the parent segment list by the compiler.)
-          (void)s;
-        }
-      }, seg.data);
-    }
-  }
+  std::string text_; ///< All literals and keys.
+  std::vector<Op> ops_;
 };
 
-// ─── TemplateEngine ───────────────────────────────────────────────────────────
-
 /**
- * @brief Compiles and caches templates; manages partial registrations.
+ * @brief Compiles templates and keeps partials.
  *
- * Create one `TemplateEngine` at application startup.  Compiled templates are
- * thread-safe and can be rendered concurrently by multiple reactor threads.
+ * Fill it at start: adding partials and `compile_cached()` must not happen at the same time as
+ * another call.
  */
 class TemplateEngine {
 public:
-  TemplateEngine() = default;
+  /** @brief Longest template, with its partials put in. */
+  static constexpr size_t kMaxSize = size_t{4} << 20;
+  /** @brief Most blocks and partials inside one another. */
+  static constexpr size_t kMaxDepth = 64;
+
+  /** @brief Add a partial for templates compiled from now on. */
+  void add_partial(std::string name, std::string source) { partials_.insert_or_assign(std::move(name), std::move(source)); }
 
   /**
-   * @brief Register a named partial template.
-   *
-   * Partials are inlined at compile time — registering them before calling
-   * `compile()` is required.
-   *
-   * @param name    Partial name (referenced as `{{> name}}`).
-   * @param source  Partial template source.
+   * @brief Compile @p source.
+   * @throws TemplateError for a tag without an end, blocks that do not match, unknown tags and
+   *         partials, a partial that includes itself, or a result above `kMaxSize`.
    */
-  void add_partial(const std::string& name, const std::string& source) {
-    partials_.insert_or_assign(name, source);
+  [[nodiscard]] CompiledTemplate compile(std::string_view source) const {
+    CompiledTemplate out;
+    Progress progress;
+    parse(source, {}, progress, 0, out);
+    out.text_.shrink_to_fit();
+    out.ops_.shrink_to_fit();
+    return out;
   }
 
   /**
-   * @brief Compile a template string into a `CompiledTemplate`.
-   *
-   * @param source  Template source (copied internally).
-   * @return        Compiled template ready for rendering.
+   * @brief The template kept under @p name. Compiled from @p source if there is none yet: a later
+   *        call with another source gets the first one.
+   * @returns A reference that stays valid as long as the engine.
    */
-  [[nodiscard]] CompiledTemplate compile(const std::string& source) const {
-    CompiledTemplate tmpl;
-    tmpl.source_owned_ = source;
-    tmpl.source_       = tmpl.source_owned_;
-    parse(tmpl.source_owned_, tmpl.segments_);
-    // Estimate output size from literal text length
-    tmpl.estimated_size_ = estimate_output_size(tmpl.segments_);
-    return tmpl;
+  const CompiledTemplate &compile_cached(std::string_view name, std::string_view source) {
+    if (const CompiledTemplate *known = get(name)) return *known;
+    return cache_.emplace(std::string(name), compile(source)).first->second;
   }
 
-  /**
-   * @brief Compile and cache a template under a name for later retrieval.
-   *
-   * @param name    Cache key.
-   * @param source  Template source.
-   * @return        Reference to the cached `CompiledTemplate`.
-   */
-  const CompiledTemplate& compile_cached(const std::string& name, const std::string& source) {
-    auto it = cache_.find(name);
-    if (it == cache_.end()) {
-      auto [ins, ok] = cache_.emplace(name, compile(source));
-      return ins->second;
-    }
-    return it->second;
-  }
-
-  /**
-   * @brief Retrieve a cached compiled template.
-   *
-   * @param name  Cache key.
-   * @return      Pointer to the cached template, or nullptr if not found.
-   */
-  [[nodiscard]] const CompiledTemplate* get(std::string_view name) const noexcept {
-    auto it = cache_.find(std::string(name));
-    if (it == cache_.end()) return nullptr;
-    return &it->second;
+  /** @brief The template kept under @p name or nullptr. */
+  [[nodiscard]] const CompiledTemplate *get(std::string_view name) const {
+    const auto it = cache_.find(name);
+    return it != cache_.end() ? &it->second : nullptr;
   }
 
 private:
-  std::unordered_map<std::string, std::string>         partials_;
-  mutable std::unordered_map<std::string, CompiledTemplate> cache_;
+  using Kind = CompiledTemplate::Kind;
 
-  // ── Parser ────────────────────────────────────────────────────────────────
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+  template <typename T>
+  using Table = std::unordered_map<std::string, T, Hash, std::equal_to<>>;
 
-  void parse(std::string_view src, std::vector<Segment>& out) const {
-    size_t pos = 0;
+  static std::string_view trim(std::string_view s) noexcept {
+    constexpr std::string_view kSpace = " \t\r\n";
+    const size_t from = s.find_first_not_of(kSpace);
+    if (from == std::string_view::npos) return {};
+    return s.substr(from, s.find_last_not_of(kSpace) - from + 1);
+  }
 
-    while (pos < src.size()) {
-      // Find next opening delimiter {{
-      const size_t open = src.find("{{", pos);
+  struct Progress {
+    std::vector<std::string_view> including; ///< Partials around the current place.
+    size_t read = 0;                         ///< Text gone through, partials every time.
+  };
 
-      if (open == std::string_view::npos) {
-        // Remaining text is all literal
-        if (pos < src.size())
-          out.push_back(Segment{SegLiteral{src.substr(pos)}});
+  static uint32_t add(CompiledTemplate &out, Kind kind, std::string_view text) {
+    // Neighbouring literals become one, unless a block starts or ends between them.
+    if (kind == Kind::Literal && !out.ops_.empty() && out.ops_.back().kind == Kind::Literal) {
+      out.text_ += text;
+      out.ops_.back().length += static_cast<uint32_t>(text.size());
+      return static_cast<uint32_t>(out.ops_.size() - 1);
+    }
+    out.ops_.push_back({kind, static_cast<uint32_t>(out.text_.size()), static_cast<uint32_t>(text.size()), 0});
+    out.text_ += text;
+    return static_cast<uint32_t>(out.ops_.size() - 1);
+  }
+
+  void parse(std::string_view src, std::string_view partial_name, Progress &progress, size_t loops,
+             CompiledTemplate &out) const {
+    auto &including = progress.including;
+    struct Open {
+      uint32_t op;
+      size_t pos;
+    };
+    std::vector<Open> open;
+    size_t start = 0;
+    const auto fail = [&](size_t pos, const std::string &what) {
+      size_t line = 1;
+      for (const char c : src.substr(0, pos)) line += c == '\n' ? 1 : 0;
+      throw TemplateError(partial_name.empty() ? "template" : "partial '" + std::string(partial_name) + "'", line, what);
+    };
+    // Every step comes from at least one byte, so this bounds the result and the time.
+    progress.read += src.size() + 1;
+    if (progress.read > kMaxSize) fail(0, "the template is too large");
+
+    for (size_t pos = 0; pos < src.size();) {
+      start = src.find("{{", pos);
+      if (start == std::string_view::npos) {
+        add(out, Kind::Literal, src.substr(pos));
         break;
       }
+      if (start > pos) add(out, Kind::Literal, src.substr(pos, start - pos));
 
-      // Emit literal before the tag
-      if (open > pos)
-        out.push_back(Segment{SegLiteral{src.substr(pos, open - pos)}});
+      const bool raw = src.substr(start + 2).starts_with('{');
+      const std::string_view closing = raw ? "}}}" : "}}";
+      const size_t inside = start + closing.size();
+      const size_t end = src.find(closing, inside);
+      if (end == std::string_view::npos) fail(start, "a tag without its end");
+      std::string_view tag = src.substr(inside, end - inside);
+      pos = end + closing.size();
 
-      // Determine tag type
-      const size_t tag_start = open + 2;
-      if (tag_start >= src.size()) break;
+      const char sign = raw || tag.empty() ? '\0' : tag.front();
+      if (sign == '!') continue;
+      if (sign == '#' || sign == '/' || sign == '>') tag.remove_prefix(1);
+      tag = trim(tag);
 
-      const bool is_raw    = (src[tag_start] == '{');
-      const bool is_block  = (src[tag_start] == '#');
-      const bool is_close  = (src[tag_start] == '/');
-      const bool is_partial= (src[tag_start] == '>');
-      const bool is_comment= (src[tag_start] == '!');
-
-      const std::string_view close_delim = is_raw ? "}}}" : "}}";
-      const size_t content_start = tag_start + (is_raw || is_block || is_close || is_partial || is_comment ? 1 : 0);
-      const size_t close = src.find(close_delim, tag_start);
-      if (close == std::string_view::npos) break; // Malformed — stop
-
-      std::string_view content = trim(src.substr(content_start, close - content_start));
-      pos = close + close_delim.size();
-
-      if (is_comment) {
-        // Skip comments
-        continue;
-      } else if (is_partial) {
-        // {{> partial_name}} — inline the partial's compiled segments
-        const std::string partial_name(content);
-        auto pit = partials_.find(partial_name);
-        if (pit != partials_.end()) {
-          // Recursively parse the partial and inline its segments
-          parse(pit->second, out);
-        }
-      } else if (is_raw) {
-        // {{{key}}} — raw (unescaped)
-        out.push_back(Segment{SegVariable{std::string(content), false}});
-        pos += 1; // skip extra }
-      } else if (is_block) {
-        // {{#if key}} or {{#each key}}
-        const bool is_if   = content.starts_with("if ");
-        const bool is_each = content.starts_with("each ");
-        const std::string_view block_key = is_if  ? trim(content.substr(3))
-                                         : is_each ? trim(content.substr(5))
-                                         : content;
-        const std::string_view end_tag = is_if ? "/if" : "/each";
-
-        // Find matching close tag — naive (non-nested) search
-        const std::string end_open  = std::string("{{") + std::string(end_tag) + "}}";
-        const size_t body_end = src.find(end_open, pos);
-        if (body_end == std::string_view::npos) break;
-
-        std::string_view body_src = src.substr(pos, body_end - pos);
-        std::vector<Segment> body_segs;
-        parse(body_src, body_segs);
-        pos = body_end + end_open.size();
-
-        if (is_if) {
-          out.push_back(Segment{SegIfBlock{std::string(block_key), std::move(body_segs)}});
-        } else {
-          out.push_back(Segment{SegEachBlock{std::string(block_key), std::move(body_segs)}});
-        }
-      } else if (is_close) {
-        // {{/...}} — handled by the block parser above; skip stray closes
-        continue;
+      if (sign == '#') {
+        const size_t space = tag.find_first_of(" \t\r\n");
+        const std::string_view word = tag.substr(0, space);
+        const std::string_view key = space == std::string_view::npos ? std::string_view{} : trim(tag.substr(space));
+        if (word != "if" && word != "each") fail(start, "unknown block '" + std::string(word) + "'");
+        if (!good_key(key)) fail(start, "'" + std::string(word) + "' needs one name");
+        if (open.size() + including.size() >= kMaxDepth) fail(start, "blocks are nested too deep");
+        if (word == "each" && ++loops > CompiledTemplate::kMaxLoops) fail(start, "too many 'each' inside one another");
+        open.push_back({add(out, word == "if" ? Kind::If : Kind::Each, key), start});
+      } else if (sign == '/') {
+        if (tag != "if" && tag != "each") fail(start, "unknown block '" + std::string(tag) + "'");
+        const Kind wanted = tag == "if" ? Kind::If : Kind::Each;
+        if (open.empty() || out.ops_[open.back().op].kind != wanted)
+          fail(start, "'/" + std::string(tag) + "' without its beginning");
+        const uint32_t first = open.back().op;
+        open.pop_back();
+        const uint32_t last = add(out, wanted == Kind::If ? Kind::EndIf : Kind::EndEach, {});
+        out.ops_[first].other = last;
+        out.ops_[last].other = first;
+        if (wanted == Kind::Each) --loops;
+      } else if (sign == '>') {
+        const auto partial = partials_.find(tag);
+        if (partial == partials_.end()) fail(start, "unknown partial '" + std::string(tag) + "'");
+        for (const std::string_view name : including)
+          if (name == tag) fail(start, "partial '" + std::string(tag) + "' includes itself");
+        if (including.size() + open.size() >= kMaxDepth) fail(start, "partials are nested too deep");
+        including.push_back(partial->first);
+        parse(partial->second, partial->first, progress, loops, out);
+        including.pop_back();
       } else {
-        // {{key}} — escaped variable
-        out.push_back(Segment{SegVariable{std::string(content), true}});
+        if (!good_key(tag)) fail(start, tag.empty() ? "a tag without a name" : "not a name: '" + std::string(tag) + "'");
+        add(out, raw ? Kind::Raw : Kind::Escaped, tag);
       }
     }
+    if (!open.empty()) fail(open.back().pos, "a block without its end");
   }
 
-  [[nodiscard]] static std::string_view trim(std::string_view sv) noexcept {
-    const auto not_space = [](char c){ return c != ' ' && c != '\t'; };
-    const auto begin = std::find_if(sv.begin(), sv.end(), not_space);
-    const auto end   = std::find_if(sv.rbegin(), sv.rend(), not_space).base();
-    if (begin >= end) return {};
-    return sv.substr(static_cast<size_t>(begin - sv.begin()),
-                     static_cast<size_t>(end - begin));
+  static bool good_key(std::string_view key) noexcept {
+    return !key.empty() && key.find_first_of(" \t\r\n{}") == std::string_view::npos;
   }
 
-  [[nodiscard]] static size_t estimate_output_size(const std::vector<Segment>& segs) noexcept {
-    size_t total = 0;
-    for (const auto& seg : segs) {
-      std::visit([&](const auto& s) {
-        using SType = std::decay_t<decltype(s)>;
-        if constexpr (std::is_same_v<SType, SegLiteral>)
-          total += s.text.size();
-        else
-          total += 32; // Heuristic for variable / block overhead
-      }, seg.data);
-    }
-    return total > 0 ? total : 512;
-  }
+  Table<std::string> partials_;
+  Table<CompiledTemplate> cache_;
 };
 
-/** @} */
+} // namespace qbuem::http
 
-} // namespace http
-} // namespace qbuem
+/** @} */

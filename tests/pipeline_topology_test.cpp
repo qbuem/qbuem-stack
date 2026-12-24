@@ -184,7 +184,7 @@ TEST(PipelineTopology, GraphSplitAndMerge) {
         .sink("plus")
         .sink("minus");
 
-    graph.start(guard.dispatcher);
+    ASSERT_TRUE(graph.start(guard.dispatcher));
     auto out = graph.output();
 
     std::vector<int> got;
@@ -246,7 +246,7 @@ TEST(PipelineTopology, GraphDestroyWhileRunningIsSafe) {
             .source("src")
             .sink("plus")
             .sink("minus");
-        graph.start(guard.dispatcher);
+        ASSERT_TRUE(graph.start(guard.dispatcher));
         // Fire items but do NOT drain/stop — leave node + fan-out workers mid-flight.
         guard.run_and_wait([&]() -> Task<void> {
             for (int i = 0; i < 16; ++i) co_await graph.push(i);

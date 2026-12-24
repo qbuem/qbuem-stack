@@ -184,10 +184,10 @@ static void demo_hkdf() {
     const std::string_view auth_label = "auth_key v1";
 
     std::array<uint8_t, 32> enc_key{}, auth_key{};
-    hkdf_expand_sha256(prk,
+    (void)hkdf_expand_sha256(prk, // fails only for more than 255 * 32 bytes
         {reinterpret_cast<const uint8_t*>(enc_label.data()), enc_label.size()},
         enc_key);
-    hkdf_expand_sha256(prk,
+    (void)hkdf_expand_sha256(prk, // fails only for more than 255 * 32 bytes
         {reinterpret_cast<const uint8_t*>(auth_label.data()), auth_label.size()},
         auth_key);
 
@@ -344,11 +344,11 @@ static void demo_aes_gcm() {
 
     std::vector<uint8_t> ciphertext(plaintext.size());
     AesGcmTag tag{};
-    ctx.seal(nonce,
-             {reinterpret_cast<const uint8_t*>(aad.data()),       aad.size()},
-             {reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()},
-             {ciphertext.data(), ciphertext.size()},
-             tag);
+    if (!ctx.seal(nonce,
+                  {reinterpret_cast<const uint8_t*>(aad.data()),       aad.size()},
+                  {reinterpret_cast<const uint8_t*>(plaintext.data()), plaintext.size()},
+                  ciphertext, tag))
+        return; // the output has another size than the input
 
     std::println("  ciphertext = {}...", to_hex(ciphertext.data(), 16));
     std::println("  GCM tag    = {}", to_hex(tag));
@@ -370,29 +370,16 @@ static void demo_aes_gcm() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §8  CSPRNG — random_bytes<N>, hw_random_fill, hw_seed_fill
+// §8  Random bytes from the kernel
 // ─────────────────────────────────────────────────────────────────────────────
 
 static void demo_random() {
-    std::println("-- §8  CSPRNG & Hardware Entropy --");
+    std::println("-- §8  Random bytes --");
 
-    std::println("  RDRAND available: {}", has_rdrand() ? "yes" : "no (kernel fallback)");
-    std::println("  RDSEED available: {}", has_rdseed() ? "yes" : "no (kernel fallback)");
-
-    // random_bytes<N>: stack-allocated, CSPRNG-backed
+    // random_bytes<N>: an array on the stack
     const auto key = random_bytes<32>();
     if (key)
         std::println("  random_bytes<32>  = {}...", to_hex(key->data(), 16));
-
-    // hw_random_fill: prefers RDRAND over getrandom
-    std::array<uint8_t, 32> hw_buf{};
-    if (hw_random_fill(hw_buf).has_value())
-        std::println("  hw_random<32>     = {}...", to_hex(hw_buf.data(), 16));
-
-    // hw_seed_fill: prefers RDSEED (for seeding other PRNGs)
-    std::array<uint8_t, 32> seed_buf{};
-    if (hw_seed_fill(seed_buf).has_value())
-        std::println("  hw_seed<32>       = {}...", to_hex(seed_buf.data(), 16));
 
     // Base64url token (suitable as session ID or CSRF token)
     std::array<uint8_t, 32> token_raw{};

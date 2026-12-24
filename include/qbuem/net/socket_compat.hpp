@@ -36,6 +36,14 @@ namespace qbuem::net {
   return 0;
 }
 
+/** @brief Make writing to a closed peer fail with EPIPE instead of raising SIGPIPE (macOS; Linux has MSG_NOSIGNAL). */
+inline void no_sigpipe([[maybe_unused]] int fd) noexcept {
+#ifdef SO_NOSIGPIPE
+  const int on = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
+#endif
+}
+
 /**
  * @brief Apply `FD_CLOEXEC` only (leaves the descriptor blocking).
  * @return 0 on success, -1 on failure (errno set).
@@ -44,6 +52,13 @@ namespace qbuem::net {
   int fdfl = ::fcntl(fd, F_GETFD, 0);
   if (fdfl < 0 || ::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC) < 0) return -1;
   return 0;
+}
+
+/// Close a socket that listens. io_uring keeps it for a while after close(), and even after the
+/// end of the process: without shutdown() clients could still connect, and nobody would answer.
+inline void close_listener(int fd) noexcept {
+  (void)::shutdown(fd, SHUT_RDWR);
+  ::close(fd);
 }
 
 /**
@@ -65,6 +80,7 @@ namespace qbuem::net {
     errno = e;
     return -1;
   }
+  no_sigpipe(fd);
   return fd;
 #endif
 }

@@ -14,6 +14,11 @@
  * - `InMemoryCheckpointStore`: In-memory reference implementation
  * - `CheckpointedPipeline<T>`: Checkpoint-aware pipeline wrapping DynamicPipeline<T>
  *
+ * The offset counts the items the pipeline has **accepted**, not those it has finished. What was
+ * still in its stages when the process died is before the saved offset and will not be repeated.
+ * If that must not happen, call `pipeline().drain()` before save_checkpoint(), or keep offsets
+ * where the results are written.
+ *
  * @{
  */
 
@@ -76,7 +81,7 @@ public:
    * @param metadata_json  User-defined metadata JSON string.
    * @returns `Result<void>{}` on success, or an error.
    */
-  virtual Task<Result<void>> save(std::string_view pipeline_name,
+  virtual Step<Result<void>> save(std::string_view pipeline_name,
                                    uint64_t offset,
                                    std::string_view metadata_json) = 0;
 
@@ -86,7 +91,7 @@ public:
    * @param pipeline_name Pipeline identifier.
    * @returns `CheckpointData` on success, or an error if no data exists or loading fails.
    */
-  virtual Task<Result<CheckpointData>> load(std::string_view pipeline_name) = 0;
+  virtual Step<Result<CheckpointData>> load(std::string_view pipeline_name) = 0;
 };
 
 // ─── InMemoryCheckpointStore ──────────────────────────────────────────────────
@@ -109,19 +114,16 @@ public:
    * @param metadata_json  User-defined metadata JSON string.
    * @returns Always `Result<void>{}`.
    */
-  Task<Result<void>> save(std::string_view pipeline_name,
+  Step<Result<void>> save(std::string_view pipeline_name,
                            uint64_t offset,
                            std::string_view metadata_json) override {
-    CheckpointData data;
-    data.offset        = offset;
-    data.metadata_json = std::string(metadata_json);
-    data.saved_at      = system_clock::now();
-
-    {
-      std::lock_guard lock(mutex_);
-      store_[std::string(pipeline_name)] = std::move(data);
-    }
-    co_return Result<void>{};
+    const std::lock_guard lock(mutex_);
+    auto it = store_.find(pipeline_name);
+    if (it == store_.end()) it = store_.try_emplace(std::string(pipeline_name)).first;
+    it->second.offset = offset;
+    it->second.metadata_json.assign(metadata_json); // the memory of the last one will do
+    it->second.saved_at = system_clock::now();
+    return Result<void>{};
   }
 
   /**
@@ -130,14 +132,14 @@ public:
    * @param pipeline_name Pipeline identifier.
    * @returns The stored `CheckpointData`, or `errc::no_such_file_or_directory` if not found.
    */
-  Task<Result<CheckpointData>> load(std::string_view pipeline_name) override {
+  Step<Result<CheckpointData>> load(std::string_view pipeline_name) override {
     std::lock_guard lock(mutex_);
-    auto it = store_.find(std::string(pipeline_name));
+    const auto it = store_.find(pipeline_name);
     if (it == store_.end()) {
-      co_return unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
+      return Result<CheckpointData>(unexpected(
+          std::make_error_code(std::errc::no_such_file_or_directory)));
     }
-    co_return it->second;
+    return Result<CheckpointData>(it->second);
   }
 
   /**
@@ -159,7 +161,11 @@ public:
 
 private:
   mutable std::mutex mutex_;
-  std::unordered_map<std::string, CheckpointData> store_;
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+  std::unordered_map<std::string, CheckpointData, Hash, std::equal_to<>> store_;
 };
 
 // ─── CheckpointedPipeline<T> ──────────────────────────────────────────────────
@@ -248,7 +254,7 @@ public:
     checkpoint_interval_t_ = every_t;
     checkpoint_interval_n_ = every_n;
     checkpoint_enabled_    = true;
-    last_checkpoint_time_  = system_clock::now();
+    last_checkpoint_.store(since_start(), std::memory_order_relaxed);
   }
 
   // ─── Item submission (with counter) ───────────────────────────────────────
@@ -264,35 +270,14 @@ public:
    * @param metadata_json Checkpoint metadata JSON (default: empty string).
    * @returns `Result<void>{}` or a push/checkpoint error.
    */
-  Task<Result<void>> push_counted(T item,
-                                   Context ctx = {},
-                                   std::string_view metadata_json = "") {
-    auto result = co_await pipeline_.push(std::move(item), std::move(ctx));
-    if (!result.has_value()) co_return result;
-
-    uint64_t count = items_processed_.fetch_add(1, std::memory_order_relaxed) + 1;
-
-    if (checkpoint_enabled_) {
-      bool by_count = (checkpoint_interval_n_ > 0) &&
-                      (count % checkpoint_interval_n_ == 0);
-
-      bool by_time = false;
-      {
-        auto now = system_clock::now();
-        std::lock_guard lock(time_mutex_);
-        if (now - last_checkpoint_time_ >= checkpoint_interval_t_) {
-          by_time = true;
-          last_checkpoint_time_ = now;
-        }
-      }
-
-      if (by_count || by_time) {
-        auto cp_result = co_await save_checkpoint(metadata_json);
-        if (!cp_result.has_value()) co_return cp_result;
-      }
-    }
-
-    co_return Result<void>{};
+  StageStep<void> push_counted(T item,
+                               Context ctx = {},
+                               std::string_view metadata_json = "") {
+    auto pushed = pipeline_.push(std::move(item), std::move(ctx));
+    if (!pushed.await_ready()) return count_after(std::move(pushed), metadata_json);
+    if (auto result = pushed.await_resume(); !result) return result;
+    if (is_checkpoint_due()) return save_checkpoint(metadata_json);
+    return Result<void>{};
   }
 
   // ─── Manual checkpoint operations ────────────────────────────────────────
@@ -303,9 +288,8 @@ public:
    * @param metadata_json User metadata JSON string to save (default: empty string).
    * @returns `Result<void>{}` on success, or an error.
    */
-  Task<Result<void>> save_checkpoint(std::string_view metadata_json = "") {
-    uint64_t offset = items_processed_.load(std::memory_order_acquire);
-    co_return co_await store_->save(name_, offset, metadata_json);
+  StageStep<void> save_checkpoint(std::string_view metadata_json = "") {
+    return store_->save(name_, items_processed_.load(std::memory_order_acquire), metadata_json);
   }
 
   /**
@@ -352,6 +336,28 @@ public:
   }
 
 private:
+  /// The pipeline was full.
+  Task<Result<void>> count_after(StageStep<void> pushed, std::string_view metadata_json) {
+    if (auto result = co_await pushed; !result) co_return result;
+    if (is_checkpoint_due()) co_return co_await save_checkpoint(metadata_json);
+    co_return Result<void>{};
+  }
+
+  /// Count an item.
+  bool is_checkpoint_due() {
+    const uint64_t count = items_processed_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!checkpoint_enabled_) return false;
+    // Of several threads only one finds that the time is over.
+    const int64_t now = since_start();
+    int64_t last = last_checkpoint_.load(std::memory_order_relaxed);
+    const bool by_time = now - last >= std::chrono::nanoseconds(checkpoint_interval_t_).count() &&
+                         last_checkpoint_.compare_exchange_strong(last, now, std::memory_order_relaxed);
+    return by_time || (checkpoint_interval_n_ > 0 && count % checkpoint_interval_n_ == 0);
+  }
+  static int64_t since_start() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   std::string                      name_;
   std::shared_ptr<ICheckpointStore> store_;
   DynamicPipeline<T>               pipeline_;
@@ -362,8 +368,7 @@ private:
   std::chrono::seconds             checkpoint_interval_t_{60};
   size_t                           checkpoint_interval_n_{1000};
 
-  mutable std::mutex               time_mutex_;
-  system_clock::time_point         last_checkpoint_time_{};
+  std::atomic<int64_t>             last_checkpoint_{0}; ///< Nanoseconds of the steady clock.
 };
 
 } // namespace qbuem

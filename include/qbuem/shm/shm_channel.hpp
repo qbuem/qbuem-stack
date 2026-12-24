@@ -2,684 +2,557 @@
 
 /**
  * @file qbuem/shm/shm_channel.hpp
- * @brief SHMChannel — zero-copy shared memory channel between processes.
+ * @brief Channel between processes of one machine, in shared memory.
  * @defgroup qbuem_shm_channel SHMChannel
  * @ingroup qbuem_shm
  *
- * ## Overview
- * `SHMChannel<T>` is an MPMC channel built on a `memfd_create(2)`-based
- * shared memory segment, achieving p99 IPC latency in the ~150 ns range.
+ * A ring of messages in memory that all processes map. Any number of them may send and receive;
+ * each message goes to one receiver. While messages are there, no system call is made and nothing
+ * is copied but the message itself, into the ring.
  *
- * ## Segment Layout
- * ```
- * [SHMHeader (64B)] → [MetadataRing (N × 32B)] → [DataArena (variable)]
- * ```
- *
- * ## Synchronization
- * - **Producer**: CAS(Tail) → write data → commit Sequence → `IORING_OP_FUTEX_WAKE`
- * - **Consumer**: try_recv() → if empty, `IORING_OP_FUTEX_WAIT` co_await → resume
- *
- * ## Key Properties
- * - **Zero Allocation**: no heap allocation on the hot path.
- * - **Zero Copy**: consumer accesses DataArena directly as a view.
- * - **Reactor Integration**: futex wait is issued as an io_uring SQE → non-blocking.
+ * Whoever has to wait lets its reactor look at the ring. Only when the reactor has nothing else to
+ * do and goes to sleep must it be woken, by a byte in a FIFO (a named pipe): a system call on both
+ * sides. With `Reactor::set_busy_poll()` that happens rarely or never.
  *
  * @code
- * // Producer process
- * auto ch = SHMChannel<MyMsg>::create("system.events", 1024);
- * co_await ch->send(msg);
+ * // One process
+ * auto ch = SHMChannel<Order>::create("orders", 1024);
+ * co_await (*ch)->send(order);
  *
- * // Consumer process
- * auto ch = SHMChannel<MyMsg>::open("system.events");
- * auto view = co_await ch->recv(); // zero-copy: direct view into DataArena
+ * // Another
+ * auto ch = SHMChannel<Order>::open("orders");
+ * while (auto order = co_await (*ch)->recv()) use((*order)->price); // read in the ring itself
  * @endcode
+ *
+ * ## Limits
+ * - Memory and FIFOs belong to the user who made them (mode 0600). Processes of that user are
+ *   trusted: `open()` checks the header, but a message can be changed by them while it is read.
+ * - They stay until `unlink()`, also when all processes have ended.
+ * - A process may be killed at any moment. What it was sending, or had received and not given back,
+ *   is lost; the others go on after some 10 ms if they keep asking, after a second if they sleep.
+ *   This works between processes that can see each other, not between containers with process
+ *   numbers of their own: there the channel stops when it gets to that message.
+ * - After `fork()` the child opens the channel for itself.
  * @{
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/shm/process_id.hpp>
+#include <qbuem/shm/shm_segment.hpp>
+#include <qbuem/shm/shm_wait.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
-#include <qbuem/shm/shm_compat.hpp>  // shm_open/shm_unlink (Android compat)
-#include <sys/mman.h>
-#include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
+#include <utility>
 
 namespace qbuem::shm {
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+// ─── Layout ───────────────────────────────────────────────────────────────────
 
-/** @brief Magic number for segment integrity verification (`QBUM` ASCII). */
-inline constexpr uint32_t kSHMMagic = 0x5142554D;
+inline constexpr uint64_t kSHMMagic = 0x3448434D45554251; // "QBUEMCH4": changes with the layout
 
-/** @brief Cache line size. */
-inline constexpr size_t kCacheLineSize = 64;
+/** @brief Who uses a channel: each object that has it open. */
+using SHMUser = detail::User;
+inline constexpr size_t kSHMMaxUsers = 511;
 
-// ─── SHMHeader ────────────────────────────────────────────────────────────────
-
-/**
- * @brief Shared memory segment control header (offset 0, 64B).
- *
- * Fits all critical state into a single cache line to minimize MESI protocol
- * conflicts.
- */
-// Three separate cache lines: the producer-written `tail` and consumer-written
-// `head` must NOT share a line, or every commit/consume ping-pongs the line
-// between cores (false sharing). Read-mostly metadata gets its own line so the
-// rare `state` write doesn't invalidate either hot index. (H4 / hardware pillar.)
-struct alignas(kCacheLineSize) SHMHeader {
-    alignas(kCacheLineSize) std::atomic<uint64_t> tail{0};   ///< Producer commit index (own line)
-    alignas(kCacheLineSize) std::atomic<uint64_t> head{0};   ///< Consumer consume index (own line)
-    alignas(kCacheLineSize) uint32_t              capacity{0};  ///< Ring slot count (power of two)
-    uint32_t              magic{kSHMMagic};  ///< Integrity check
-    std::atomic<uint32_t> state{1};          ///< bit0: Active, bit1: Draining, bit2: Error
-};
-static_assert(sizeof(SHMHeader) == 3 * kCacheLineSize,
-              "SHMHeader must span 3 cache lines: producer tail | consumer head | metadata");
-static_assert(alignof(SHMHeader) == kCacheLineSize);
-
-// ─── MetadataSlot ─────────────────────────────────────────────────────────────
-
-/**
- * @brief Ring buffer metadata slot (32B, Vyukov MPMC sequence style).
- *
- * Each slot stores only the location within the DataArena, not the message itself.
- */
-struct alignas(32) MetadataSlot {
-    std::atomic<uint64_t> seq{0};   ///< Vyukov sequence number (commit synchronization)
-    uint32_t              off{0};   ///< Offset within DataArena (bytes)
-    uint32_t              len{0};   ///< Payload byte count
-    uint64_t              tid{0};   ///< Type ID (schema validation)
-    uint32_t              flg{0};   ///< Flags: bit0=Multipart, bit1=Compressed, bit2=Encrypted
-    uint32_t              epc{0};   ///< Epoch (ABA prevention)
-};
-static_assert(sizeof(MetadataSlot) == 32, "MetadataSlot must be exactly 32 bytes");
-
-// ─── SHMEnvelope ─────────────────────────────────────────────────────────────
-
-/**
- * @brief 128B context envelope prepended to each message in the DataArena.
- *
- * Contains W3C Trace Context, span ID, type ID, and authentication token.
- */
-struct alignas(16) SHMEnvelope {
-    std::array<uint8_t, 16> trace_id{};     ///< W3C Trace ID (128-bit)
-    uint64_t                span_id{0};     ///< Span ID
-    uint64_t                type_id{0};     ///< Type identifier
-    std::array<uint8_t, 32> auth_token{};   ///< Authentication token
-    std::array<uint8_t, 64> reserved{};     ///< Reserved padding for future extension (128B alignment)
-};
-static_assert(sizeof(SHMEnvelope) == 128, "SHMEnvelope must be exactly 128 bytes");
-
-// ─── SHMSegment ───────────────────────────────────────────────────────────────
-
-/**
- * @brief RAII manager for a shared memory segment.
- *
- * Creates/opens a segment via `memfd_create(2)` (Linux) or `shm_open(3)` (macOS).
- * `munmap` + `close` are performed automatically on destruction.
- */
-class SHMSegment {
-public:
-    SHMSegment() = default;
-    ~SHMSegment();
-
-    SHMSegment(const SHMSegment&) = delete;
-    SHMSegment& operator=(const SHMSegment&) = delete;
-    SHMSegment(SHMSegment&&) noexcept;
-    SHMSegment& operator=(SHMSegment&&) noexcept;
-
-    /**
-     * @brief Creates a new shared memory segment.
-     * @param name  Segment name (up to 255 characters, may include `/`).
-     * @param size  Segment size in bytes (rounded up to page boundary).
-     * @returns Segment on success, error on failure.
-     */
-    static Result<SHMSegment> create(std::string_view name, size_t size) noexcept;
-
-    /**
-     * @brief Opens an existing shared memory segment.
-     * @param name  Segment name.
-     * @returns Segment on success, error on failure.
-     */
-    static Result<SHMSegment> open(std::string_view name) noexcept;
-
-    /** @brief Returns the segment base address (read-write). */
-    [[nodiscard]] void* base() const noexcept { return base_; }
-
-    /** @brief Returns the segment size. */
-    [[nodiscard]] size_t size() const noexcept { return size_; }
-
-    /** @brief Returns whether the segment is valid. */
-    [[nodiscard]] bool valid() const noexcept { return base_ != nullptr; }
-
-private:
-    void*  base_{nullptr};
-    size_t size_{0};
-    int    fd_{-1};
+/** @brief Start of the memory of a channel. What senders and receivers write is in lines of its own. */
+struct SHMHeader {
+  std::atomic<uint64_t> magic; ///< Written last by `create()`.
+  uint64_t capacity;           ///< Number of slots, a power of two.
+  uint32_t slot_size;
+  uint32_t value_size;
+  std::atomic<uint32_t> closed;
+  std::atomic<uint32_t> receivers_waiting; ///< Asleep, and no byte has been sent for them yet.
+  std::atomic<uint32_t> senders_waiting;
+  // Position * 4096 + who took the one before it.
+  alignas(kCacheLineSize) std::atomic<uint64_t> tail; ///< Next position to send to.
+  alignas(kCacheLineSize) std::atomic<uint64_t> head; ///< Next position to receive from.
+  alignas(kCacheLineSize) std::array<SHMUser, kSHMMaxUsers + 1> users; ///< The first is not used.
 };
 
-// ─── SHMChannel<T> ────────────────────────────────────────────────────────────
-
 /**
- * @brief Shared-memory-based MPMC async channel.
+ * @brief One message.
  *
- * @tparam T Type to transfer. Must satisfy `std::is_trivially_copyable<T>`.
+ * `seq` says for which position the slot is (the upper 52 bits), what state it is in (the lowest
+ * two), and a user (the ten between).
  *
- * ## Hot Path (send)
- * 1. Acquire slot via `Tail` CAS (lock-free).
- * 2. memcpy `T` directly into `DataArena[off]`.
- * 3. Commit `slot.seq`.
- * 4. If consumer is waiting, issue `IORING_OP_FUTEX_WAKE`.
- *
- * ## Hot Path (recv)
- * 1. `try_recv_view()`: check slot sequence → return DataArena view (no copy).
- * 2. If empty, `co_await IORING_OP_FUTEX_WAIT`.
+ * A position is taken by moving `tail` or `head` past it, together with the number of the user.
+ * That is all: with one sender nothing has to wait for the memory of another CPU. If the next one
+ * is taken by another user, that one first writes into the slot who has it, unless it is finished.
+ * So for each position that was taken and not finished one can tell by whom: see `owner_of()`.
  */
 template <typename T>
-class SHMChannel {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SHMChannel<T>: T must be trivially copyable");
-
-public:
-    /** @brief Handle type pointing to the channel from producer/consumer side. */
-    using Ptr = std::unique_ptr<SHMChannel<T>>;
-
-    /**
-     * @brief Creates a new SHM channel (producer side).
-     * @param name     Channel name (topic identifier).
-     * @param capacity Ring buffer slot count (rounded up to power of two).
-     * @returns Channel pointer or error.
-     */
-    static Result<Ptr> create(std::string_view name, size_t capacity) noexcept;
-
-    /**
-     * @brief Opens an existing SHM channel (consumer side).
-     * @param name Channel name.
-     * @returns Channel pointer or error.
-     */
-    static Result<Ptr> open(std::string_view name) noexcept;
-
-    /**
-     * @brief Removes the SHM name from the filesystem.
-     *
-     * The memory is freed after all handles are closed.
-     * Use this to clean up segments left in `/dev/shm` after process exit.
-     *
-     * @param name Channel name (same as passed to `create()`).
-     * @returns `Result<void>{}` on success, error otherwise.
-     */
-    static Result<void> unlink(std::string_view name) noexcept;
-
-    // ── Producer API ────────────────────────────────────────────────────────
-
-    /**
-     * @brief Sends a message.
-     *
-     * If the slot is full, waits via co_await backpressure.
-     * @param msg Message to send (a copy of T is stored in the DataArena).
-     * @returns Success or error (channel closed).
-     */
-    Task<Result<void>> send(const T& msg) noexcept;
-
-    /**
-     * @brief Non-blocking send attempt.
-     * @returns true on success, false if full or closed.
-     */
-    bool try_send(const T& msg) noexcept;
-
-    // ── Consumer API ────────────────────────────────────────────────────────
-
-    /**
-     * @brief Receives a message (zero-copy view).
-     *
-     * If the channel is empty, waits via `co_await IORING_OP_FUTEX_WAIT`.
-     * The returned `const T*` points directly into the DataArena and is valid
-     * until the next recv() call.
-     *
-     * @returns Message pointer or nullopt (channel closed).
-     */
-    Task<std::optional<const T*>> recv() noexcept;
-
-    /**
-     * @brief Non-blocking receive attempt (zero-copy).
-     * @returns Pointer if data is available, nullopt otherwise.
-     */
-    std::optional<const T*> try_recv() noexcept;
-
-    // ── Lifecycle ───────────────────────────────────────────────────────────
-
-    /** @brief Closes the channel (transitions to Draining state). */
-    void close() noexcept;
-
-    /** @brief Returns whether the channel is open. */
-    [[nodiscard]] bool is_open() const noexcept;
-
-    /** @brief Returns an approximate count of pending messages. */
-    [[nodiscard]] size_t size_approx() const noexcept;
-
-    /** @brief Returns the ring buffer capacity. */
-    [[nodiscard]] size_t capacity() const noexcept;
-
-private:
-    explicit SHMChannel(SHMSegment seg, size_t capacity) noexcept;
-
-    // Pointers to key regions within the segment (computed from base)
-    SHMHeader*    header() noexcept;
-    MetadataSlot* ring() noexcept;
-    uint8_t*      arena() noexcept;
-
-    [[nodiscard]] const SHMHeader*    header() const noexcept;
-    [[nodiscard]] const MetadataSlot* ring()   const noexcept;
-    [[nodiscard]] const uint8_t*      arena()  const noexcept;
-
-    // Compute DataArena offset from slot index
-    [[nodiscard]] uint32_t slot_to_offset(size_t slot_idx) const noexcept;
-
-    // Futex-uring synchronization (falls back to polling when io_uring is unavailable)
-    Task<void> futex_wait_recv() noexcept;
-    void       futex_wake_recv() noexcept;
-    Task<void> futex_wait_send() noexcept;
-    void       futex_wake_send() noexcept;
-
-    SHMSegment seg_;
-    size_t     capacity_;
-    T          recv_buf_{};  ///< per-instance copy buffer (zero-copy facade)
+struct alignas(kCacheLineAlign) alignas(T) SHMSlot {
+  std::atomic<uint64_t> seq;
+  T value;
 };
 
-// ─── Segment layout calculation helpers ──────────────────────────────────────
+static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free);
+
+namespace detail {
+
+enum SlotState : uint64_t {
+  kFree = 0,    ///< Or being written, by the user that took the position.
+  kWriting = 1, ///< Being written, by the user in the slot.
+  kReady = 2,   ///< Or being read.
+  kReading = 3, ///< Being read, by the user in the slot.
+};
+constexpr uint64_t slot_word(uint64_t pos, SlotState state, uint64_t owner = 0) noexcept { return pos << 12U | owner << 2U | state; }
+constexpr SlotState slot_state(uint64_t word) noexcept { return static_cast<SlotState>(word & 3U); }
+constexpr uint64_t position_of(uint64_t word) noexcept { return word >> 12U; }
+constexpr uint64_t slot_owner(uint64_t word) noexcept { return word >> 2U & 0x3ffU; }
+/// How far the position of a slot is ahead of `pos`. Both wrap.
+constexpr int64_t slot_ahead(uint64_t word, uint64_t pos) noexcept { return static_cast<int64_t>((word >> 12U << 12U) - (pos << 12U)) / 4096; }
+
+} // namespace detail
+
+// ─── SHMView ──────────────────────────────────────────────────────────────────
+
+template <typename T>
+class SHMChannel;
 
 /**
- * @brief Calculates the total SHM segment size required for the given capacity
- *        and message size.
+ * @brief A received message, still in the ring. Its slot becomes free when this is destroyed.
  *
- * @param capacity   Ring buffer slot count.
- * @param msg_size   Message (T) size in bytes.
- * @param envelope   Whether to prepend a `SHMEnvelope` to each slot.
- * @returns Required segment size (aligned to page boundary).
+ * Do not keep it for long: senders cannot go past it. It must not outlive the channel object.
  */
-[[nodiscard]] inline size_t calc_segment_size(size_t capacity,
-                                               size_t msg_size,
-                                               bool   envelope = false) noexcept {
-    size_t header_sz = sizeof(SHMHeader);
-    size_t ring_sz   = capacity * sizeof(MetadataSlot);
-    size_t per_slot  = envelope ? (sizeof(SHMEnvelope) + msg_size) : msg_size;
-    size_t arena_sz  = capacity * per_slot;
-    size_t total     = header_sz + ring_sz + arena_sz;
-    constexpr size_t kPage = 4096;
-    return (total + kPage - 1u) & ~(kPage - 1u);
-}
-
-// ─── SHMSegment implementation ───────────────────────────────────────────────
-
-inline SHMSegment::~SHMSegment() {
-    if (base_ != nullptr && base_ != MAP_FAILED)
-        ::munmap(base_, size_);
-    if (fd_ >= 0)
-        ::close(fd_);
-}
-
-inline SHMSegment::SHMSegment(SHMSegment&& o) noexcept
-    : base_(o.base_), size_(o.size_), fd_(o.fd_) {
-    o.base_ = nullptr;
-    o.size_ = 0;
-    o.fd_   = -1;
-}
-
-inline SHMSegment& SHMSegment::operator=(SHMSegment&& o) noexcept {
-    if (this != &o) {
-        if (base_ != nullptr && base_ != MAP_FAILED) ::munmap(base_, size_);
-        if (fd_ >= 0) ::close(fd_);
-        base_ = o.base_; size_ = o.size_; fd_ = o.fd_;
-        o.base_ = nullptr; o.size_ = 0; o.fd_ = -1;
-    }
+template <typename T>
+class SHMView {
+public:
+  SHMView(SHMView &&o) noexcept : channel_(std::exchange(o.channel_, nullptr)), value_(o.value_), pos_(o.pos_) {}
+  SHMView &operator=(SHMView &&o) noexcept {
+    SHMView other(std::move(o)); // takes the old message with it, whose slot is free at once
+    std::swap(channel_, other.channel_);
+    std::swap(value_, other.value_);
+    std::swap(pos_, other.pos_);
     return *this;
-}
+  }
+  SHMView(const SHMView &) = delete;
+  SHMView &operator=(const SHMView &) = delete;
+  ~SHMView() {
+    if (channel_ != nullptr) channel_->release(pos_);
+  }
 
-inline Result<SHMSegment> SHMSegment::create(std::string_view name,
-                                               size_t size) noexcept {
-    std::string shm_name;
-    shm_name.reserve(name.size() + 1);
-    if (name.empty() || name[0] != '/') shm_name += '/';
-    shm_name.append(name.data(), name.size());
+  const T &operator*() const noexcept { return *value_; }
+  const T *operator->() const noexcept { return value_; }
+  [[nodiscard]] const T *get() const noexcept { return value_; }
+  bool operator==(std::nullptr_t) const noexcept { return channel_ == nullptr; }
 
-    // create() owns the segment lifecycle, so remove any stale segment first: a
-    // segment leaked by a previous crash would otherwise make this fail. On
-    // macOS, ftruncate() only succeeds on a freshly-created object, so reusing a
-    // pre-existing segment returns EIO/EINVAL below. Best-effort unlink (ENOENT
-    // is fine) + O_EXCL guarantees we start from a clean, correctly-sized object.
-    shm_unlink(shm_name.c_str());
+private:
+  friend class SHMChannel<T>;
+  SHMView(SHMChannel<T> *c, const T *v, uint64_t pos) noexcept : channel_(c), value_(v), pos_(pos) {}
 
-    int fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0)
-        return std::unexpected(std::make_error_code(std::errc::io_error));
+  SHMChannel<T> *channel_;
+  const T *value_;
+  uint64_t pos_;
+};
 
-    if (::ftruncate(fd, static_cast<off_t>(size)) < 0) {
-        ::close(fd);
-        shm_unlink(shm_name.c_str());
-        return std::unexpected(std::make_error_code(std::errc::io_error));
+// ─── SHMChannel ───────────────────────────────────────────────────────────────
+
+/**
+ * @brief Channel in shared memory: see the top of this file.
+ *
+ * All functions may be called from any thread. A slot takes a cache line at least.
+ *
+ * @tparam T Trivially copyable, and without pointers: they mean nothing to another process.
+ */
+template <typename T>
+class SHMChannel : public Waitable {
+  static_assert(std::is_trivially_copyable_v<T>, "messages are copied as bytes");
+  static_assert(alignof(T) <= 4096);
+  using Slot = SHMSlot<T>;
+
+public:
+  using Ptr = std::unique_ptr<SHMChannel>;
+  using View = SHMView<T>;
+
+  ~SHMChannel() {
+    if (me_ != 0) detail::leave_user(header_->users[me_]);
+  }
+  SHMChannel(const SHMChannel &) = delete;
+  SHMChannel &operator=(const SHMChannel &) = delete;
+
+  /**
+   * @brief Make a new channel. One of the same name is replaced: those who have it keep the old one.
+   * @param name At most 30 characters on macOS, no '/'.
+   * @param capacity Number of messages, rounded up to a power of two.
+   */
+  static Result<Ptr> create(std::string_view name, size_t capacity) {
+    if (auto r = unlink(name); !r) return std::unexpected(r.error());
+    return make(name, capacity);
+  }
+
+  /** @brief Use a channel that another has made. Fails if it holds messages of another size. */
+  static Result<Ptr> open(std::string_view name) {
+    auto seg = SHMSegment::open(name);
+    if (!seg) return std::unexpected(seg.error());
+    // Another process has written this: believe nothing.
+    const auto *h = static_cast<const SHMHeader *>(seg->base());
+    if (seg->size() < kRing) return invalid();
+    if (h->magic.load(std::memory_order_acquire) == 0)
+      return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again)); // being made
+    const uint64_t capacity = h->capacity;
+    if (h->magic.load() != kSHMMagic || h->slot_size != sizeof(Slot) || h->value_size != sizeof(T) ||
+        !std::has_single_bit(capacity) || capacity > (seg->size() - kRing) / sizeof(Slot))
+      return invalid();
+    return finish(name, std::move(*seg), capacity, false);
+  }
+
+  /**
+   * @brief `open()`, or `create()` if there is none: for peers that start in any order.
+   *
+   * A closed channel is opened again, with the messages that are left in it.
+   */
+  static Result<Ptr> open_or_create(std::string_view name, size_t capacity) {
+    for (int i = 0;; ++i) {
+      auto r = open(name);
+      if (r) {
+        (*r)->header_->closed.store(0);
+        return r;
+      }
+      if (r.error() == std::errc::no_such_file_or_directory) {
+        r = make(name, capacity);
+        if (r || r.error() != std::errc::file_exists) return r;
+      } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
+        return r;
+      }
+      if (i == 200) return r; // half made, by a process that was killed, or of another type
+      ::usleep(500);          // another process is making it
     }
+  }
 
-    void* base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (base == MAP_FAILED) {
-        ::close(fd);
-        shm_unlink(shm_name.c_str());
-        return std::unexpected(std::make_error_code(std::errc::io_error));
-    }
+  /** @brief Remove the name. Processes that have the channel can go on using it. */
+  static Result<void> unlink(std::string_view name) {
+    ::unlink(detail::fifo_path(name, "r").c_str());
+    ::unlink(detail::fifo_path(name, "s").c_str());
+    return SHMSegment::unlink(name);
+  }
 
-    SHMSegment seg;
-    seg.base_ = base;
-    seg.size_ = size;
-    seg.fd_   = fd;
-    return seg;
-}
+  /** @brief Bytes of shared memory for so many messages. */
+  static constexpr size_t segment_size(size_t capacity) noexcept { return kRing + std::bit_ceil(capacity) * sizeof(Slot); }
 
-inline Result<SHMSegment> SHMSegment::open(std::string_view name) noexcept {
-    std::string shm_name;
-    shm_name.reserve(name.size() + 1);
-    if (name.empty() || name[0] != '/') shm_name += '/';
-    shm_name.append(name.data(), name.size());
+  // ── Sending ──────────────────────────────────────────────────────────────
 
-    int fd = shm_open(shm_name.c_str(), O_RDWR, 0600);
-    if (fd < 0)
-        return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
+  /** @brief Send if there is room. False if the channel is full or closed. */
+  bool try_send(const T &msg) noexcept {
+    return try_send_with([&](T &slot) { std::memcpy(static_cast<void *>(&slot), &msg, sizeof(T)); });
+  }
 
-    struct stat st{};
-    if (::fstat(fd, &st) < 0) {
-        ::close(fd);
-        return std::unexpected(std::make_error_code(std::errc::io_error));
-    }
-    size_t size = static_cast<size_t>(st.st_size);
+  /**
+   * @brief Send a message that is written in the ring itself, by `write(T&)`.
+   *
+   * What the slot held before is still there. Receivers of later messages wait for this one, so
+   * be quick, and do not throw.
+   */
+  template <typename F>
+  bool try_send_with(F &&write) noexcept {
+    if (!put(std::forward<F>(write))) return false;
+    wake_one(header_->receivers_waiting, receivers_);
+    return true;
+  }
 
-    void* base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (base == MAP_FAILED) {
-        ::close(fd);
-        return std::unexpected(std::make_error_code(std::errc::io_error));
-    }
+  /** @brief Send as many as there is room for, from the first on. Returns how many. */
+  size_t send_batch(std::span<const T> msgs) noexcept {
+    size_t n = 0;
+    while (n < msgs.size() && put([&](T &slot) { std::memcpy(static_cast<void *>(&slot), &msgs[n], sizeof(T)); })) ++n;
+    for (size_t i = 0; i < n && header_->receivers_waiting.load() != 0; ++i) wake_one(header_->receivers_waiting, receivers_);
+    return n;
+  }
 
-    SHMSegment seg;
-    seg.base_ = base;
-    seg.size_ = size;
-    seg.fd_   = fd;
-    return seg;
-}
+  /** @brief Send, and wait for room if there is none. `co_await` it: `Result<void>`, `broken_pipe` if closed. */
+  auto send(const T &msg) noexcept { return Wait<Sending>(*this, Sending{&msg}); }
 
-// ─── SHMChannel<T> template implementations ──────────────────────────────────
+  // ── Receiving ────────────────────────────────────────────────────────────
 
-template <typename T>
-SHMChannel<T>::SHMChannel(SHMSegment seg, size_t cap) noexcept
-    : seg_(std::move(seg)), capacity_(cap) {}
-
-template <typename T>
-SHMHeader* SHMChannel<T>::header() noexcept {
-    return static_cast<SHMHeader*>(seg_.base());
-}
-template <typename T>
-const SHMHeader* SHMChannel<T>::header() const noexcept {
-    return static_cast<const SHMHeader*>(seg_.base());
-}
-
-template <typename T>
-MetadataSlot* SHMChannel<T>::ring() noexcept {
-    return reinterpret_cast<MetadataSlot*>(
-        static_cast<uint8_t*>(seg_.base()) + sizeof(SHMHeader));
-}
-template <typename T>
-const MetadataSlot* SHMChannel<T>::ring() const noexcept {
-    return reinterpret_cast<const MetadataSlot*>(
-        static_cast<const uint8_t*>(seg_.base()) + sizeof(SHMHeader));
-}
-
-template <typename T>
-uint8_t* SHMChannel<T>::arena() noexcept {
-    return static_cast<uint8_t*>(seg_.base())
-         + sizeof(SHMHeader)
-         + capacity_ * sizeof(MetadataSlot);
-}
-template <typename T>
-const uint8_t* SHMChannel<T>::arena() const noexcept {
-    return static_cast<const uint8_t*>(seg_.base())
-         + sizeof(SHMHeader)
-         + capacity_ * sizeof(MetadataSlot);
-}
-
-template <typename T>
-uint32_t SHMChannel<T>::slot_to_offset(size_t slot_idx) const noexcept {
-    return static_cast<uint32_t>(slot_idx * sizeof(T));
-}
-
-template <typename T>
-Result<typename SHMChannel<T>::Ptr>
-SHMChannel<T>::create(std::string_view name, size_t capacity) noexcept {
-    // Round capacity up to next power of two
-    size_t cap = 1;
-    while (cap < capacity) cap <<= 1;
-
-    size_t seg_size = calc_segment_size(cap, sizeof(T));
-    auto seg_res = SHMSegment::create(name, seg_size);
-    if (!seg_res) return std::unexpected(seg_res.error());
-
-    // Placement-init header
-    auto* hdr = static_cast<SHMHeader*>(seg_res->base());
-    new (hdr) SHMHeader();
-    hdr->capacity = static_cast<uint32_t>(cap);
-    hdr->magic    = kSHMMagic;
-    hdr->state.store(1u, std::memory_order_release);
-
-    // Init Vyukov ring slots: seq[i] = i  (slot[i] is "free for write")
-    auto* slots = reinterpret_cast<MetadataSlot*>(
-        static_cast<uint8_t*>(seg_res->base()) + sizeof(SHMHeader));
-    for (size_t i = 0; i < cap; ++i) {
-        new (&slots[i]) MetadataSlot();
-        slots[i].seq.store(static_cast<uint64_t>(i), std::memory_order_relaxed);
-    }
-
-    return Ptr(new SHMChannel<T>(std::move(*seg_res), cap));
-}
-
-template <typename T>
-Result<typename SHMChannel<T>::Ptr>
-SHMChannel<T>::open(std::string_view name) noexcept {
-    auto seg_res = SHMSegment::open(name);
-    if (!seg_res) return std::unexpected(seg_res.error());
-
-    // The segment is shared memory written by another process — possibly one
-    // that crashed mid-write or is hostile. Every field read below is untrusted,
-    // so it must be validated before any pointer arithmetic derives ring()/
-    // arena() offsets from `capacity`. A forged capacity would otherwise make
-    // every slot/arena access index far past the end of the mapping.
-    const size_t seg_size = seg_res->size();
-    if (seg_size < sizeof(SHMHeader))
-        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-
-    const auto* hdr = static_cast<const SHMHeader*>(seg_res->base());
-    if (hdr->magic != kSHMMagic)
-        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-
-    const size_t cap = hdr->capacity;
-    // capacity must be a non-zero power of two: the lock-free index math is
-    // `pos & (capacity - 1)`, which only wraps correctly for powers of two.
-    if (cap == 0 || (cap & (cap - 1)) != 0)
-        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-
-    // The mapping must be large enough to hold the header + full metadata ring +
-    // data arena for `cap` slots of T. Computed with overflow-checked arithmetic
-    // so a forged capacity cannot wrap `required` around to a small value.
-    size_t ring_bytes = 0, arena_bytes = 0, required = sizeof(SHMHeader);
-    if (__builtin_mul_overflow(cap, sizeof(MetadataSlot), &ring_bytes) ||
-        __builtin_mul_overflow(cap, sizeof(T), &arena_bytes) ||
-        __builtin_add_overflow(required, ring_bytes, &required) ||
-        __builtin_add_overflow(required, arena_bytes, &required) ||
-        required > seg_size)
-        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-
-    return Ptr(new SHMChannel<T>(std::move(*seg_res), cap));
-}
-
-template <typename T>
-Result<void> SHMChannel<T>::unlink(std::string_view name) noexcept {
-    std::string shm_name;
-    shm_name.reserve(name.size() + 1);
-    if (name.empty() || name[0] != '/') shm_name += '/';
-    shm_name.append(name.data(), name.size());
-
-    if (shm_unlink(shm_name.c_str()) < 0 && errno != ENOENT)
-        return std::unexpected(std::make_error_code(std::errc::no_such_file_or_directory));
-    return Result<void>{};
-}
-
-template <typename T>
-bool SHMChannel<T>::try_send(const T& msg) noexcept {
-    auto* hdr = header();
-    if (!(hdr->state.load(std::memory_order_relaxed) & 1u)) return false;
-
-    uint64_t pos  = hdr->tail.load(std::memory_order_relaxed);
-    uint64_t mask = capacity_ - 1;
-
+  /** @brief The next message if there is one. */
+  std::optional<View> try_recv() noexcept {
+    uint64_t head = header_->head.load(std::memory_order_relaxed);
     for (;;) {
-        auto& slot    = ring()[pos & mask];
-        uint64_t seq  = slot.seq.load(std::memory_order_acquire);
-        int64_t  diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
-
-        if (diff == 0) {
-            if (hdr->tail.compare_exchange_weak(pos, pos + 1,
-                                                std::memory_order_relaxed)) {
-                uint32_t off = static_cast<uint32_t>((pos & mask) * sizeof(T));
-                std::memcpy(arena() + off, &msg, sizeof(T));
-                slot.off = off;
-                slot.len = sizeof(T);
-                slot.seq.store(pos + 1, std::memory_order_release);
-                return true;
-            }
-            // CAS failed — pos already updated by CAS
-        } else if (diff < 0) {
-            return false;  // full
-        } else {
-            pos = hdr->tail.load(std::memory_order_relaxed);
-        }
+      const uint64_t pos = detail::position_of(head);
+      Slot &slot = at(pos);
+      const uint64_t word = slot.seq.load();
+      const int64_t ahead = detail::slot_ahead(word, pos);
+      if (ahead == 0 && detail::slot_state(word) == detail::kReady) {
+        if (take(header_->head, head, detail::kReady)) return View(this, &slot.value, pos);
+      } else if (ahead <= 0) {
+        if (!stuck()) return std::nullopt;
+        head = header_->head.load(std::memory_order_relaxed);
+      } else {
+        const uint64_t now = header_->head.load(std::memory_order_relaxed);
+        // Still the same: the message was lost with its sender, and the slot is free for later.
+        if (now != head) head = now;
+        else (void)take(header_->head, head, detail::kReady);
+      }
     }
-}
+  }
 
-template <typename T>
-std::optional<const T*> SHMChannel<T>::try_recv() noexcept {
-    auto* hdr = header();
-    uint64_t pos  = hdr->head.load(std::memory_order_relaxed);
-    uint64_t mask = capacity_ - 1;
+  /** @brief Copy the next messages into `out`, as many as there are and fit. Returns how many. */
+  size_t try_recv_batch(std::span<T> out) noexcept {
+    size_t n = 0;
+    while (n < out.size()) {
+      auto v = try_recv();
+      if (!v) break;
+      std::memcpy(static_cast<void *>(&out[n++]), v->get(), sizeof(T));
+    }
+    return n;
+  }
 
+  /**
+   * @brief The next message. `co_await` it: `std::optional<SHMView<T>>`.
+   *
+   * Empty when the channel is closed and nothing is left, or after `stop()`.
+   */
+  auto recv() noexcept { return Wait<Receiving>(*this, Receiving{}); }
+
+  // ── State ────────────────────────────────────────────────────────────────
+
+  /** @brief No more messages, from any process. What has been sent can still be received. */
+  void close() noexcept {
+    header_->closed.store(1);
+    wake_all(header_->receivers_waiting, receivers_);
+    wake_all(header_->senders_waiting, senders_);
+  }
+
+  [[nodiscard]] bool is_open() const noexcept { return header_->closed.load() == 0; }
+  /** @brief Messages in the ring, about. */
+  [[nodiscard]] size_t size_approx() const noexcept {
+    const uint64_t tail = header_->tail.load(std::memory_order_relaxed);
+    const int64_t n = detail::slot_ahead(tail, detail::position_of(header_->head.load(std::memory_order_relaxed)));
+    return static_cast<size_t>(std::clamp<int64_t>(n, 0, static_cast<int64_t>(mask_ + 1)));
+  }
+  [[nodiscard]] size_t capacity() const noexcept { return static_cast<size_t>(mask_ + 1); }
+
+private:
+  friend View;
+  template <typename Channel, typename Op>
+  friend class detail::ShmWait;
+  template <typename Op>
+  using Wait = detail::ShmWait<SHMChannel, Op>;
+  template <typename F>
+  bool put(F &&write) noexcept {
+    if (header_->closed.load(std::memory_order_relaxed) != 0) return false;
+    uint64_t tail = header_->tail.load(std::memory_order_relaxed);
     for (;;) {
-        auto& slot    = ring()[pos & mask];
-        uint64_t seq  = slot.seq.load(std::memory_order_acquire);
-        int64_t  diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos + 1);
-
-        if (diff == 0) {
-            if (hdr->head.compare_exchange_weak(pos, pos + 1,
-                                                std::memory_order_relaxed)) {
-                // slot.off is written by the producer process through shared
-                // memory; a corrupt or hostile producer could point it outside
-                // the arena. Validate before dereferencing — one branch on the
-                // hot path is cheap insurance against an out-of-bounds read.
-                // (The acquire-load of slot.seq above makes this write visible.)
-                const uint32_t off = slot.off;
-                const size_t arena_bytes = capacity_ * sizeof(T);
-                if (off > arena_bytes - sizeof(T)) [[unlikely]] {
-                    // Corrupt slot: release it for reuse and report empty rather
-                    // than copy from an invalid offset.
-                    slot.seq.store(pos + mask + 1, std::memory_order_release);
-                    return std::nullopt;
-                }
-                std::memcpy(&recv_buf_, arena() + off, sizeof(T));
-                // Release slot for reuse: next writable turn = pos + capacity
-                slot.seq.store(pos + mask + 1, std::memory_order_release);
-                return &recv_buf_;
-            }
-            // CAS failed — pos already updated
-        } else if (diff < 0) {
-            return std::nullopt;  // empty
-        } else {
-            pos = hdr->head.load(std::memory_order_relaxed);
-        }
+      const uint64_t pos = detail::position_of(tail);
+      Slot &slot = at(pos);
+      const int64_t ahead = detail::slot_ahead(slot.seq.load(), pos);
+      if (ahead == 0) {
+        if (!take(header_->tail, tail, detail::kFree)) continue;
+        std::forward<F>(write)(slot.value);
+        slot.seq.store(detail::slot_word(pos, detail::kReady, me_));
+        return true;
+      }
+      if (ahead < 0 && !stuck()) return false; // full
+      const uint64_t now = header_->tail.load(std::memory_order_relaxed);
+      if (ahead > 0 && now == tail) return false; // impossible, unless somebody has damaged the memory
+      tail = now;
     }
-}
+  }
 
-template <typename T>
-Task<Result<void>> SHMChannel<T>::send(const T& msg) noexcept {
-    size_t spins = 0;
-    while (!try_send(msg)) {
-        if (!is_open())
-            co_return std::unexpected(std::make_error_code(std::errc::broken_pipe));
-        if (++spins > 128) {
-            co_await futex_wait_send();
-            spins = 0;
-        }
+  /// Take the position at `end`, which is `tail` or `head`. If not, `was` is what it is now.
+  bool take(std::atomic<uint64_t> &end, uint64_t &was, detail::SlotState unfinished) noexcept {
+    const uint64_t pos = detail::position_of(was);
+    const uint64_t other = detail::slot_owner(was);
+    if (other != me_ && other != 0) {
+      // Were it killed from now on, nobody could tell any more that it has the one before.
+      Slot &before = at(pos - 1);
+      uint64_t word = before.seq.load(std::memory_order_relaxed);
+      if (detail::slot_ahead(word, pos - 1) == 0 && detail::slot_state(word) == unfinished)
+        before.seq.compare_exchange_strong(word, detail::slot_word(pos - 1, static_cast<detail::SlotState>(unfinished + 1), other));
     }
-    futex_wake_recv();
-    co_return Result<void>{};
-}
+    const uint64_t next = detail::slot_word(pos + 1, detail::kFree, me_);
+    // Whoever sees that this one has it must also see what was written into the slot before.
+    if (other != me_) return end.compare_exchange_weak(was, next, std::memory_order_release, std::memory_order_relaxed);
+    return end.compare_exchange_weak(was, next, std::memory_order_relaxed); // an order would cost a lot
+  }
 
-template <typename T>
-Task<std::optional<const T*>> SHMChannel<T>::recv() noexcept {
-    size_t spins = 0;
-    for (;;) {
-        auto r = try_recv();
-        if (r) co_return r;
-        if (!is_open()) co_return std::nullopt;
-        if (++spins > 128) {
-            co_await futex_wait_recv();
-            spins = 0;
-        }
+  // ── Processes that were killed ───────────────────────────────────────────
+
+  /// Nothing to receive, or no room. Now and then see whether that is because of somebody who took a
+  /// position and has not finished for some time, and if so whether it still runs.
+  /// True if a slot has been freed.
+  bool stuck() noexcept {
+    const uint32_t looks = idle_looks_.load(std::memory_order_relaxed); // if threads count wrongly, no matter
+    idle_looks_.store(looks + 1, std::memory_order_relaxed);
+    if ((looks & 63U) != 0) return false;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    if (now < std::chrono::steady_clock::duration(look_next_.load(std::memory_order_relaxed))) return false;
+    look_next_.store((now + std::chrono::milliseconds(10)).count(), std::memory_order_relaxed);
+    return look_for_ended();
+  }
+  /// Who has position `pos`, that was taken by moving `end` and is unfinished? `word` is what its slot says.
+  [[nodiscard]] uint64_t owner_of(uint64_t pos, uint64_t word, const std::atomic<uint64_t> &end) const noexcept {
+    if ((word & 1U) != 0) return detail::slot_owner(word);
+    // The next one was taken by the same user, or it would be in the slot.
+    const uint64_t state = detail::slot_state(word);
+    for (uint64_t i = 1; i <= mask_; ++i) {
+      const uint64_t last = end.load();
+      if (detail::slot_ahead(last, pos + i) <= 0) return detail::slot_owner(last);
+      const uint64_t next = at(pos + i).seq.load();
+      if (detail::slot_ahead(next, pos + i) != 0 || detail::slot_state(next) != state) return detail::slot_owner(next);
     }
-}
+    return detail::slot_owner(end.load());
+  }
+  /// Free the slot of `pos` if whoever took it by moving `end` has ended, and is `user` if that is not 0.
+  bool free_if_ended(uint64_t pos, detail::SlotState unfinished, const std::atomic<uint64_t> &end, uint64_t user = 0) noexcept {
+    if (detail::slot_ahead(end.load(), pos) <= 0) return false; // not taken
+    Slot &slot = at(pos);
+    uint64_t word = slot.seq.load();
+    if (detail::slot_ahead(word, pos) != 0 || (word & 2U) != (unfinished & 2U)) return false; // finished
+    const uint64_t owner = owner_of(pos, word, end);
+    if ((user != 0 && owner != user) || !has_ended(owner)) return false;
+    // If somebody else has it after all, or it was finished before the end, this fails.
+    if (!slot.seq.compare_exchange_strong(word, detail::slot_word(pos + mask_ + 1, detail::kFree, owner))) return false;
+    wake_all(header_->receivers_waiting, receivers_); // there may be messages behind it
+    wake_all(header_->senders_waiting, senders_);
+    return true;
+  }
+  /// Those that the channel waits for: the oldest message, and the slot that is to be free next.
+  bool look_for_ended() noexcept {
+    const bool a = free_if_ended(detail::position_of(header_->head.load()), detail::kFree, header_->tail);
+    const bool b = free_if_ended(detail::position_of(header_->tail.load()) - mask_ - 1, detail::kReady, header_->head);
+    return a || b;
+  }
+  [[nodiscard]] bool has_ended(uint64_t user) const noexcept {
+    if (user == 0 || user > kSHMMaxUsers) return false;
+    return detail::user_has_ended(header_->users[user]);
+  }
+  /// Enter this object into the list of users. False if that is full.
+  bool enter() noexcept {
+    for (size_t i = 1; i <= kSHMMaxUsers; ++i) {
+      SHMUser &u = header_->users[i];
+      if (u.who.load(std::memory_order_acquire) != 0) {
+        if (!has_ended(i)) continue;
+        // Nothing may be left that has its number.
+        const uint64_t end = detail::position_of(header_->tail.load());
+        for (uint64_t k = 1; k <= mask_ + 1; ++k) {
+          (void)free_if_ended(end - k, detail::kFree, header_->tail, i);
+          (void)free_if_ended(end - k, detail::kReady, header_->head, i);
+        }
+      }
+      if (!detail::become_user(u)) continue;
+      me_ = i;
+      return true;
+    }
+    return false;
+  }
 
-template <typename T>
-void SHMChannel<T>::close() noexcept {
-    header()->state.fetch_and(~1u, std::memory_order_release);
-    futex_wake_recv();
-    futex_wake_send();
-}
+  static constexpr size_t kRing = (sizeof(SHMHeader) + alignof(Slot) - 1) / alignof(Slot) * alignof(Slot);
 
-template <typename T>
-bool SHMChannel<T>::is_open() const noexcept {
-    return (header()->state.load(std::memory_order_relaxed) & 1u) != 0u;
-}
+  SHMChannel(SHMSegment seg, uint64_t capacity) noexcept
+      : seg_(std::move(seg)), header_(static_cast<SHMHeader *>(seg_.base())),
+        ring_(reinterpret_cast<Slot *>(static_cast<char *>(seg_.base()) + kRing)), mask_(capacity - 1) {}
 
-template <typename T>
-size_t SHMChannel<T>::size_approx() const noexcept {
-    const auto* hdr = header();
-    uint64_t t = hdr->tail.load(std::memory_order_relaxed);
-    uint64_t h = hdr->head.load(std::memory_order_relaxed);
-    return (t >= h) ? static_cast<size_t>(t - h) : 0u;
-}
+  static std::unexpected<std::error_code> invalid() { return std::unexpected(std::make_error_code(std::errc::invalid_argument)); }
 
-template <typename T>
-size_t SHMChannel<T>::capacity() const noexcept { return capacity_; }
+  static Result<Ptr> make(std::string_view name, size_t capacity) {
+    if (capacity == 0 || capacity > (SIZE_MAX / 4) / sizeof(Slot)) return invalid();
+    capacity = std::bit_ceil(capacity);
+    auto seg = SHMSegment::create(name, segment_size(capacity));
+    if (!seg) return std::unexpected(seg.error());
+    auto r = finish(name, std::move(*seg), capacity, true);
+    if (!r) {
+      (void)unlink(name);
+      return r;
+    }
+    SHMHeader &h = *(*r)->header_; // all zero so far, but for this user
+    h.capacity = capacity;
+    h.slot_size = sizeof(Slot);
+    h.value_size = sizeof(T);
+    for (uint64_t i = 1; i < capacity; ++i) (*r)->ring_[i].seq.store(detail::slot_word(i, detail::kFree), std::memory_order_relaxed);
+    h.magic.store(kSHMMagic, std::memory_order_release);
+    return r;
+  }
 
-template <typename T>
-Task<void> SHMChannel<T>::futex_wait_recv() noexcept {
-    co_await qbuem::AsyncSleep{1};  // 1ms yield (fallback; replace with IORING_OP_FUTEX_WAIT)
-}
+  static Result<Ptr> finish(std::string_view name, SHMSegment seg, uint64_t capacity, bool create) {
+    Ptr c(new SHMChannel(std::move(seg), capacity));
+    if (auto r = c->receivers_.open(detail::fifo_path(name, "r"), create); !r) return std::unexpected(r.error());
+    if (auto r = c->senders_.open(detail::fifo_path(name, "s"), create); !r) return std::unexpected(r.error());
+    if (!c->enter()) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
+    if (!create) { // map all pages now, and not when the first messages come
+      const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+      const auto *p = static_cast<const volatile char *>(c->seg_.base());
+      for (size_t i = 0; i < segment_size(capacity); i += page) (void)p[i];
+    }
+    return c;
+  }
 
-template <typename T>
-void SHMChannel<T>::futex_wake_recv() noexcept {
-    // polling fallback — consumers wake up from AsyncSleep timer
-}
+  [[nodiscard]] Slot &at(uint64_t pos) const noexcept { return ring_[pos & mask_]; }
 
-template <typename T>
-Task<void> SHMChannel<T>::futex_wait_send() noexcept {
-    co_await qbuem::AsyncSleep{1};  // backpressure yield
-}
+  void release(uint64_t pos) noexcept {
+    at(pos).seq.store(detail::slot_word(pos + mask_ + 1, detail::kFree, me_));
+    wake_one(header_->senders_waiting, senders_);
+  }
 
-template <typename T>
-void SHMChannel<T>::futex_wake_send() noexcept {
-    // polling fallback
-}
+  // A sleeper adds itself to the count, then looks at the ring once more. Here the ring has been
+  // changed before the count is read. All of that is sequentially consistent, so one of the two
+  // sees the other. Each byte takes one from the count.
+  static bool take_one(std::atomic<uint32_t> &waiting) noexcept {
+    uint32_t n = waiting.load();
+    while (n != 0)
+      if (waiting.compare_exchange_weak(n, n - 1)) return true;
+    return false;
+  }
+  static void wake_one(std::atomic<uint32_t> &waiting, const detail::WakeFifo &fifo) noexcept {
+    if (waiting.load() != 0 && take_one(waiting)) fifo.wake();
+  }
+  static void wake_all(std::atomic<uint32_t> &waiting, const detail::WakeFifo &fifo) noexcept {
+    for (uint32_t n = std::min<uint32_t>(waiting.exchange(0), 4096); n != 0; --n) fifo.wake();
+  }
+
+  struct Receiving {
+    std::optional<View> result;
+    bool attempt(SHMChannel &c) noexcept {
+      const bool closed = !c.is_open(); // before: what was sent until then must not be missed
+      result = c.try_recv();
+      return result.has_value() || closed || c.stopped_.load();
+    }
+    void announce(SHMChannel &c) noexcept { c.header_->receivers_waiting.fetch_add(1); }
+    void retract(SHMChannel &c) noexcept { (void)take_one(c.header_->receivers_waiting); }
+    detail::WakeFifo &fifo(SHMChannel &c) noexcept { return c.receivers_; }
+    std::optional<View> take() noexcept { return std::move(result); }
+  };
+  struct Sending {
+    const T *msg;
+    bool sent = false;
+    bool attempt(SHMChannel &c) noexcept {
+      sent = c.try_send(*msg);
+      return sent || !c.is_open() || c.stopped_.load();
+    }
+    void announce(SHMChannel &c) noexcept { c.header_->senders_waiting.fetch_add(1); }
+    void retract(SHMChannel &c) noexcept { (void)take_one(c.header_->senders_waiting); }
+    detail::WakeFifo &fifo(SHMChannel &c) noexcept { return c.senders_; }
+    Result<void> take() noexcept {
+      if (!sent) return std::unexpected(std::make_error_code(std::errc::broken_pipe));
+      return {};
+    }
+  };
+
+  SHMSegment seg_;
+  SHMHeader *header_;
+  Slot *ring_;
+  uint64_t mask_;
+  uint64_t me_ = 0; ///< In the list of users.
+  alignas(kCacheLineSize) std::atomic<uint32_t> idle_looks_{0}; ///< See stuck().
+  std::atomic<std::chrono::steady_clock::rep> look_next_{0};
+  alignas(kCacheLineSize) detail::WakeFifo receivers_;
+  detail::WakeFifo senders_;
+};
 
 } // namespace qbuem::shm
 

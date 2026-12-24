@@ -1,14 +1,14 @@
 /**
  * @file tests/buf_pools_test.cpp
  * @brief Unit tests for GenerationPool (ABA-safe handle pool),
- *        LockFreeHashMap (open-addressed MPMC map), and the
+ *        ConcurrentHashMap (sharded map), and the
  *        ErasureCoder / gf256 Reed-Solomon erasure coding primitives.
  *
  * Coverage:
  *  - GenerationPool: distinct slots on acquire, release+re-acquire reuse,
  *    ABA safety (a stale handle resolves to nullptr after re-acquire bumps gen),
  *    exhaustion, and validity of fresh handles.
- *  - LockFreeHashMap: insert/find, update-in-place, miss, erase + miss-after,
+ *  - ConcurrentHashMap: insert/find, update-in-place, miss, erase + miss-after,
  *    re-insert after erase.
  *  - ErasureCoder: encode k data → m parity, then erase up to m shards and
  *    reconstruct, asserting byte-exact recovery over several erasure patterns.
@@ -23,7 +23,7 @@
 #include <gtest/gtest.h>
 
 #include <qbuem/buf/generation_pool.hpp>
-#include <qbuem/buf/lock_free_hash_map.hpp>
+#include <qbuem/buf/concurrent_hash_map.hpp>
 #include <qbuem/buf/simd_erasure.hpp>
 #include <qbuem/buf/spatial_grid.hpp>
 
@@ -206,15 +206,10 @@ TEST(GenerationPoolTest, EmplaceConstructs_ForEachLiveIterates_DestroyDestructs)
     EXPECT_EQ(g_counted_live, 0);
 }
 
-// ─── LockFreeHashMap ────────────────────────────────────────────────────────────
+// ─── ConcurrentHashMap ────────────────────────────────────────────────────────────
 
-TEST(LockFreeHashMapTest, CapacityRoundsUpToPowerOfTwo) {
-    LockFreeHashMap<uint64_t, uint32_t> map(100);
-    EXPECT_EQ(map.capacity(), 128u); // bit_ceil(100)
-}
-
-TEST(LockFreeHashMapTest, PutThenGetReturnsValue) {
-    LockFreeHashMap<uint64_t, uint32_t> map(64);
+TEST(ConcurrentHashMapTest, PutThenGetReturnsValue) {
+    ConcurrentHashMap<uint64_t, uint32_t> map(64);
     EXPECT_TRUE(map.put(42, 100u));
 
     auto v = map.get(42);
@@ -222,26 +217,26 @@ TEST(LockFreeHashMapTest, PutThenGetReturnsValue) {
     EXPECT_EQ(*v, 100u);
 }
 
-TEST(LockFreeHashMapTest, GetMissingKeyReturnsError) {
-    LockFreeHashMap<uint64_t, uint32_t> map(64);
+TEST(ConcurrentHashMapTest, GetMissingKeyReturnsError) {
+    ConcurrentHashMap<uint64_t, uint32_t> map(64);
     EXPECT_TRUE(map.put(7, 7u));
 
     auto v = map.get(9999); // never inserted
     EXPECT_FALSE(v.has_value());
 }
 
-TEST(LockFreeHashMapTest, PutSameKeyUpdatesInPlace) {
-    LockFreeHashMap<uint64_t, uint32_t> map(64);
+TEST(ConcurrentHashMapTest, PutSameKeyUpdatesInPlace) {
+    ConcurrentHashMap<uint64_t, uint32_t> map(64);
     EXPECT_TRUE(map.put(5, 1u));
-    EXPECT_TRUE(map.put(5, 2u)); // update existing key
+    EXPECT_FALSE(map.put(5, 2u)); // update existing key
 
     auto v = map.get(5);
     ASSERT_TRUE(v.has_value());
     EXPECT_EQ(*v, 2u);
 }
 
-TEST(LockFreeHashMapTest, MultipleKeysCoexist) {
-    LockFreeHashMap<uint64_t, uint64_t> map(256);
+TEST(ConcurrentHashMapTest, MultipleKeysCoexist) {
+    ConcurrentHashMap<uint64_t, uint64_t> map(256);
     for (uint64_t k = 1; k <= 50; ++k)
         ASSERT_TRUE(map.put(k, k * 1000));
 
@@ -252,8 +247,8 @@ TEST(LockFreeHashMapTest, MultipleKeysCoexist) {
     }
 }
 
-TEST(LockFreeHashMapTest, RemoveDeletesKey) {
-    LockFreeHashMap<uint64_t, uint32_t> map(64);
+TEST(ConcurrentHashMapTest, RemoveDeletesKey) {
+    ConcurrentHashMap<uint64_t, uint32_t> map(64);
     EXPECT_TRUE(map.put(11, 111u));
     ASSERT_TRUE(map.get(11).has_value());
 
@@ -265,11 +260,10 @@ TEST(LockFreeHashMapTest, RemoveDeletesKey) {
     EXPECT_FALSE(map.remove(123456));
 }
 
-TEST(LockFreeHashMapTest, ReinsertAfterRemoveReusesTombstone) {
-    LockFreeHashMap<uint64_t, uint32_t> map(64);
+TEST(ConcurrentHashMapTest, ReinsertAfterRemove) {
+    ConcurrentHashMap<uint64_t, uint32_t> map(64);
     EXPECT_TRUE(map.put(21, 1u));
     EXPECT_TRUE(map.remove(21));
-    // Re-insert the same key — should claim the tombstone slot.
     EXPECT_TRUE(map.put(21, 99u));
 
     auto v = map.get(21);
@@ -277,10 +271,10 @@ TEST(LockFreeHashMapTest, ReinsertAfterRemoveReusesTombstone) {
     EXPECT_EQ(*v, 99u);
 }
 
-TEST(LockFreeHashMapTest, RemoveDoesNotBreakProbeChain) {
+TEST(ConcurrentHashMapTest, RemoveDoesNotBreakProbeChain) {
     // Force a probe chain by inserting many keys, then remove an early one and
     // verify later keys (which may probe past the removed slot) are still found.
-    LockFreeHashMap<uint64_t, uint32_t> map(16);
+    ConcurrentHashMap<uint64_t, uint32_t> map(16);
     for (uint64_t k = 1; k <= 10; ++k)
         ASSERT_TRUE(map.put(k, static_cast<uint32_t>(k)));
 
@@ -366,7 +360,7 @@ TEST(ErasureGF256Test, FastMulMatchesSlowMulAndInverseIsCorrect) {
 TEST(ErasureCoderTest, EncodeIsDeterministicAndNonTrivial) {
     ErasureFixture f(4, 2, 64);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     // Parity shards must have been written (at least one non-zero byte across
     // the parity region, given non-zero data).
@@ -386,7 +380,7 @@ TEST(ErasureCoderTest, EncodeIsDeterministicAndNonTrivial) {
 TEST(ErasureCoderTest, ReconstructSingleDataShard) {
     ErasureFixture f(4, 2, 128);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     // std::vector<bool> is bit-packed and has no .data(); use a contiguous
     // bool buffer so we can form a std::span<const bool>.
@@ -421,7 +415,7 @@ TEST(ErasureCoderTest, ReconstructEveryTwoErasurePattern) {
     for (int i = 0; i < k + m; ++i) {
         for (int j = i + 1; j < k + m; ++j) {
             ErasureFixture f(k, m, len);
-            ec.encode(std::span<std::span<std::byte>>(f.shards));
+            ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
             std::array<bool, 16> present;
             present.fill(true);
@@ -484,7 +478,7 @@ TEST(ErasureCoderTest, ReconstructRS8x4MultiplePatterns) {
 
     for (auto& pat : patterns) {
         ErasureFixture f(k, m, len);
-        ec.encode(std::span<std::span<std::byte>>(f.shards));
+        ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
         std::array<bool, 16> present;
         present.fill(true);
@@ -524,7 +518,7 @@ TEST(ErasureCoderTest, ReconstructRS8x4MultiplePatterns) {
 TEST(ErasureCoderTest, ReconstructFailsWhenTooManyLost) {
     ErasureFixture f(4, 2, 64);
     ErasureCoder ec(f.k, f.m);
-    ec.encode(std::span<std::span<std::byte>>(f.shards));
+    ASSERT_TRUE(ec.encode(std::span<std::span<std::byte>>(f.shards)));
 
     std::array<bool, 16> present;
     present.fill(true);

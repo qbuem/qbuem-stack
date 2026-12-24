@@ -5,9 +5,9 @@
  * ## Coverage — db/connection_pool.hpp
  * - IConnection                — connection interface (query, prepare, ping)
  * - IConnectionPool            — pool interface (acquire, active_count, idle_count)
- * - LockFreeConnectionPool     — lock-free O(1) connection pool
+ * - ConnectionPool             — connection pool of one thread
  * - PoolConfig                 — pool configuration (min_size/max_size/idle_timeout_ms)
- * - LockFreeConnectionPool::acquire()  — connection acquisition
+ * - ConnectionPool::acquire()  — connection acquisition
  * - PooledConnection           — RAII connection ownership
  *
  * ## Coverage — core/session_store.hpp
@@ -82,7 +82,7 @@ public:
     explicit MockResultSet(std::vector<std::vector<std::string>> rows)
         : raw_rows_(std::move(rows)), pos_(0) {}
 
-    Task<const IRow*> next() override {
+    Step<const IRow*> next() override {
         if (pos_ >= raw_rows_.size()) co_return nullptr;
         current_ = std::make_unique<MockRow>(raw_rows_[pos_++]);
         co_return current_.get();
@@ -103,7 +103,7 @@ public:
     explicit MockStatement(int conn_id, std::string sql)
         : conn_id_(conn_id), sql_(std::move(sql)) {}
 
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     execute(std::span<const DbValue> /*params*/ = {}) override {
         std::println("  [MockStmt#{}] execute: {}", conn_id_, sql_);
         std::vector<std::vector<std::string>> rows = {
@@ -113,7 +113,7 @@ public:
         co_return std::unique_ptr<IResultSet>(std::make_unique<MockResultSet>(std::move(rows)));
     }
 
-    Task<Result<uint64_t>>
+    Step<Result<uint64_t>>
     execute_dml(std::span<const DbValue> /*params*/ = {}) override {
         std::println("  [MockStmt#{}] execute_dml: {}", conn_id_, sql_);
         co_return uint64_t{1};
@@ -137,13 +137,13 @@ public:
         return ConnectionState::Idle;
     }
 
-    Task<Result<std::unique_ptr<IStatement>>>
+    Step<Result<std::unique_ptr<IStatement>>>
     prepare(std::string_view sql) override {
         std::println("  [MockConn#{}] prepare: {}", id_, sql);
         co_return std::unique_ptr<IStatement>(std::make_unique<MockStatement>(id_, std::string(sql)));
     }
 
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     query(std::string_view sql, std::span<const DbValue> /*params*/ = {}) override {
         std::println("  [MockConn#{}] query: {}", id_, sql);
         std::vector<std::vector<std::string>> rows = {
@@ -153,14 +153,14 @@ public:
         co_return std::unique_ptr<IResultSet>(std::make_unique<MockResultSet>(std::move(rows)));
     }
 
-    Task<Result<std::unique_ptr<ITransaction>>>
+    Step<Result<std::unique_ptr<ITransaction>>>
     begin(IsolationLevel /*level*/ = IsolationLevel::ReadCommitted) override {
         co_return unexpected(std::make_error_code(std::errc::not_supported));
     }
 
-    Task<Result<void>> close() override { co_return Result<void>{}; }
+    Step<Result<void>> close() override { co_return Result<void>{}; }
 
-    Task<bool> ping() override { co_return true; }
+    Step<bool> ping() override { co_return true; }
 
     int id() const noexcept { return id_; }
 
@@ -169,16 +169,16 @@ private:
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §2  LockFreeConnectionPool demo
+// §2  ConnectionPool demo
 // ─────────────────────────────────────────────────────────────────────────────
 
 static std::atomic<bool> g_pool_done{false};
 
 static Task<void> demo_connection_pool_task() {
-    std::println("── §2  LockFreeConnectionPool ──");
+    std::println("── §2  ConnectionPool ──");
 
     // Connection factory: creates MockConnection instances
-    LockFreeConnectionPool pool(
+    ConnectionPool pool(
         []() -> Task<Result<std::unique_ptr<IConnection>>> {
             int id = ++g_conn_id_counter;
             co_return std::unique_ptr<IConnection>(std::make_unique<MockConnection>(id));
@@ -252,7 +252,7 @@ static Task<void> demo_connection_pool_task() {
 // Minimal in-process ISessionStore implementation for demonstration
 class LocalSessionStore final : public ISessionStore {
 public:
-    Task<Result<std::optional<std::string>>>
+    Step<Result<std::optional<std::string>>>
     get(std::string_view session_id) override {
         std::lock_guard lock(mu_);
         auto it = data_.find(std::string(session_id));
@@ -261,7 +261,7 @@ public:
         co_return std::optional<std::string>{it->second};
     }
 
-    Task<Result<void>>
+    Step<Result<void>>
     set(std::string_view session_id, std::string value,
         std::chrono::seconds /*ttl*/ = std::chrono::seconds{3600}) override {
         std::lock_guard lock(mu_);
@@ -269,13 +269,13 @@ public:
         co_return Result<void>{};
     }
 
-    Task<Result<void>> del(std::string_view session_id) override {
+    Step<Result<void>> del(std::string_view session_id) override {
         std::lock_guard lock(mu_);
         data_.erase(std::string(session_id));
         co_return Result<void>{};
     }
 
-    Task<Result<void>>
+    Step<Result<void>>
     touch(std::string_view /*session_id*/,
           std::chrono::seconds /*ttl*/ = std::chrono::seconds{3600}) override {
         // No real expiry tracking in this demo store — just succeed

@@ -59,6 +59,7 @@
 
 #include <qbuem/core/awaiters.hpp>
 
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/http/request.hpp>
@@ -90,6 +91,7 @@
 #include <mutex>
 #include <optional>
 #include <algorithm>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -242,7 +244,7 @@ struct ScaleRequest {
     static std::optional<ScaleRequest> from_json(std::string_view body) {
         try {
             auto r = qbuem::fuse<ScaleRequest>(std::string(body));
-            if (r.stage.empty() || r.workers <= 0) return std::nullopt;
+            if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
             return r;
         } catch (...) { return std::nullopt; }
     }
@@ -852,9 +854,10 @@ struct TradingPlatform {
     }
 
     /// Auto-scaler: scale_out/scale_in based on queue depth
+    std::stop_source stopping;
+
     static Task<void> run_autoscaler(TradingPlatform* p) {
-        for (;;) {
-            co_await qbuem::sleep(500);
+        while (co_await qbuem::with_stop(qbuem::sleep(500), p->stopping.get_token())) {
 
             if (!p->auto_scale_on.load()) continue;
 
@@ -918,7 +921,7 @@ static AsyncHandler make_post_order(TradingPlatform& p) {
         // inject auth info into Context
         auto ctx = Context{}
             .put(RequestId{std::string(req.header("X-Request-ID"))})
-            .put(AuthSubject{std::string(req.header("X-Auth-Sub"))});
+            .put(AuthSubject{std::string(req.attribute("X-Auth-Sub"))});
 
         // submit to Pipeline (async)
         auto resp_ch = p.begin_order(*cmd, ctx);
@@ -993,21 +996,21 @@ static Handler make_cancel_order(TradingPlatform& p) {
 }
 
 /// GET /api/v1/events — SSE real-time event stream
-static AsyncHandler make_sse_events(TradingPlatform& p) {
-    return [&p](const Request& /*req*/, Response& res) -> Task<void> {
+static AsyncHandler make_sse_events(TradingPlatform& p, App& app) {
+    return [&p, &app](const Request& /*req*/, Response& res) -> Task<void> {
         // subscribe to MessageBus "order.completed" (streaming)
         auto stream = p.bus->subscribe_stream<OrderEvent>("order.completed", 64);
 
         SseStream sse(res);
-        sse.send(qbuem::write(SseConnectedEvent{"connected", "order.completed"}), "connected");
+        co_await sse.send_async(qbuem::write(SseConnectedEvent{"connected", "order.completed"}), "connected");
 
-        // stop after at most 30 events (demo)
-        for (int i = 0; i < 30; ++i) {
-            auto ev = co_await stream->recv();
-            if (!ev) break;
-            sse.send(qbuem::write(*ev), "order");
+        while (sse.is_open()) {
+            auto ev = co_await qbuem::with_stop(qbuem::with_timeout(stream->recv(), 15s), app.stopping());
+            if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
+            if (!ev) { co_await sse.heartbeat_async(); continue; } // nothing happened: is anybody there?
+            if (!*ev) break;                                       // the bus has been closed
+            co_await sse.send_async(qbuem::write(**ev), "order");
         }
-        sse.close();
     };
 }
 
@@ -1032,10 +1035,18 @@ static Handler make_get_stats(TradingPlatform& p) {
     };
 }
 
+/// The one who asks is known from the middleware. Answers 403 to all others.
+static bool is_admin(const Request& req, Response& res) {
+    if (req.attribute("X-Auth-Sub") == "admin") return true;
+    res.status(403).body(qbuem::write(ErrorResponse{"for administrators only"}));
+    return false;
+}
+
 /// POST /api/v1/admin/scale — manual scale adjustment
 /// Body: {"stage": "validate"|"enrich"|"risk", "workers": N}
 static Handler make_post_scale(TradingPlatform& p) {
     return [&p](const Request& req, Response& res) {
+        if (!is_admin(req, res)) return;
         auto req_dto = ScaleRequest::from_json(req.body());
         if (!req_dto) {
             res.status(400).body(qbuem::write(ErrorResponse{"required: stage, workers"})); return;
@@ -1061,6 +1072,7 @@ static Handler make_post_scale(TradingPlatform& p) {
 /// Body: {"stage": "persist", "mode": "fast"|"normal"}
 static Handler make_post_hotswap(TradingPlatform& p) {
     return [&p](const Request& req, Response& res) {
+        if (!is_admin(req, res)) return;
         auto req_dto = HotswapRequest::from_json(req.body());
         if (!req_dto) {
             res.status(400).body(qbuem::write(ErrorResponse{"required: stage, mode"})); return;
@@ -1091,6 +1103,7 @@ static Handler make_post_hotswap(TradingPlatform& p) {
 /// Body: {"stage": "enrich2", "enabled": "true"|"false"}
 static Handler make_post_toggle(TradingPlatform& p) {
     return [&p](const Request& req, Response& res) {
+        if (!is_admin(req, res)) return;
         auto req_dto = ToggleRequest::from_json(req.body());
         if (!req_dto) {
             res.status(400).body(qbuem::write(ErrorResponse{"required: stage, enabled"})); return;
@@ -1306,7 +1319,7 @@ int main() {
     app.get ("/api/v1/orders",          make_get_orders(platform));
     app.get ("/api/v1/orders/:id",      make_get_order(platform));
     app.del ("/api/v1/orders/:id",      make_cancel_order(platform));
-    app.get ("/api/v1/events",          make_sse_events(platform));
+    app.get ("/api/v1/events",          make_sse_events(platform, app));
     app.get ("/api/v1/stats",           make_get_stats(platform));
     app.post("/api/v1/admin/scale",     make_post_scale(platform));
     app.post("/api/v1/admin/hotswap",   make_post_hotswap(platform));
@@ -1328,7 +1341,7 @@ int main() {
     });
 
     // ── Launch demo simulation coroutine ─────────────────────────────────
-    pipeline_disp.spawn(run_demo(platform, pipeline_disp));
+    pipeline_disp.spawn(qbuem::with_stop(run_demo(platform, pipeline_disp), platform.stopping.get_token()));
 
     // ── Start HTTP server (blocking) ─────────────────────────────────────
     std::println("[server] listening on :8080");
@@ -1342,6 +1355,8 @@ int main() {
     }
 
     // ── Shutdown ──────────────────────────────────────────────────────────
+    platform.stopping.request_stop();
+    pipeline_disp.drain(std::chrono::milliseconds(200)); // the stages wait for more until they are stopped
     pipeline_disp.stop();
     pipeline_thread.join();
     return 0;

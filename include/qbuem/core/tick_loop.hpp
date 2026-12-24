@@ -36,7 +36,7 @@
  * // inside a Task<void> spawned on the dispatcher:
  * for (;;) {
  *   loop.advance([&](qbuem::TickInfo t) { world.step(t.index); broadcast(); });
- *   co_await qbuem::sleep(loop.next_sleep_ms());   // drift-compensated wait
+ *   co_await qbuem::sleep(loop.next_sleep());   // drift-compensated wait
  * }
  * @endcode
  *
@@ -52,6 +52,7 @@
  * @{
  */
 
+#include <qbuem/core/log_buckets.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -59,16 +60,8 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
-#include <time.h>  // nanosleep (POSIX)
 
-#if defined(__x86_64__) || defined(__i386__)
-#  include <immintrin.h>
-#  define QBUEM_TICK_PAUSE() _mm_pause()
-#elif defined(__aarch64__) || defined(__arm__)
-#  define QBUEM_TICK_PAUSE() __asm__ volatile("yield")
-#else
-#  define QBUEM_TICK_PAUSE() ((void)0)
-#endif
+#include <qbuem/core/micro_ticker.hpp>
 
 namespace qbuem {
 
@@ -90,31 +83,15 @@ struct TickInfo {
 // ─── TickHistogram ────────────────────────────────────────────────────────────
 
 /**
- * @brief Fixed-bucket latency histogram (zero-alloc, atomic, cross-thread read).
+ * @brief Histogram of times, which allocates nothing.
  *
- * Buckets are explicit nanosecond upper bounds tuned for tick jitter/work
- * (100 ns … 1 s). `record()` runs on the tick thread; `percentile()`/`count()`
- * may be read concurrently from another thread (relaxed atomics — exact for
- * monitoring).
+ * Eight buckets for each doubling: a percentile is at most an eighth too high. `record()` runs on the
+ * tick thread; the others may be called by any thread meanwhile. Takes 2 KB.
  */
 class TickHistogram {
 public:
-  /** @brief Bucket upper bounds in nanoseconds (1 µs … 1 s; last is catch-all). */
-  static constexpr std::array<uint64_t, 16> kBounds = {
-      1'000,        5'000,        10'000,        25'000,
-      50'000,       100'000,      250'000,       500'000,
-      1'000'000,    5'000'000,    10'000'000,    50'000'000,
-      100'000'000,  500'000'000,  1'000'000'000, 0xFFFFFFFFFFFFFFFFull};
-
-  /** @brief Record a sample (nanoseconds). Hot-path; ~16 comparisons, no alloc. */
-  void record(uint64_t ns) noexcept {
-    for (size_t i = 0; i < kBounds.size(); ++i) {
-      if (ns <= kBounds[i]) {
-        counts_[i].fetch_add(1, std::memory_order_relaxed);
-        return;
-      }
-    }
-  }
+  /** @brief Record a sample (nanoseconds). One atomic addition. */
+  void record(uint64_t ns) noexcept { counts_[detail::LogBuckets::of(ns)].fetch_add(1, std::memory_order_relaxed); }
 
   /** @brief Total recorded samples. */
   [[nodiscard]] uint64_t count() const noexcept {
@@ -124,32 +101,18 @@ public:
   }
 
   /**
-   * @brief Approximate percentile (returns the bucket upper bound it falls in).
    * @param p Fraction in [0, 1], e.g. 0.99 for p99.
-   * @returns The ns upper bound of the bucket containing the p-th sample
-   *          (resolution is the bucket width); 0 if no samples.
+   * @returns The upper end of the bucket with the p-th sample; 0 without samples. From 8.6 s on it is
+   *          UINT64_MAX, which only says that it was longer than that.
    */
-  [[nodiscard]] uint64_t percentile(double p) const noexcept {
-    uint64_t total = count();
-    if (total == 0) return 0;
-    // ceil so e.g. p99.9 of 100 samples needs the 100th sample (the outlier),
-    // not the 99th — otherwise tail outliers are invisible.
-    uint64_t threshold = static_cast<uint64_t>(std::ceil(p * static_cast<double>(total)));
-    if (threshold == 0) threshold = 1;
-    uint64_t cum = 0;
-    for (size_t i = 0; i < kBounds.size(); ++i) {
-      cum += counts_[i].load(std::memory_order_relaxed);
-      if (cum >= threshold) return kBounds[i];
-    }
-    return kBounds.back();
-  }
+  [[nodiscard]] uint64_t percentile(double p) const noexcept { return detail::LogBuckets::percentile(counts_, p); }
 
   void reset() noexcept {
     for (auto& c : counts_) c.store(0, std::memory_order_relaxed);
   }
 
 private:
-  std::array<std::atomic<uint64_t>, 16> counts_{};
+  std::array<std::atomic<uint64_t>, detail::LogBuckets::kCount> counts_{};
 };
 
 // ─── TickStats ────────────────────────────────────────────────────────────────
@@ -278,8 +241,15 @@ public:
     return advance(Clock::now(), std::forward<F>(fn));
   }
 
+  /** @brief Time until the next deadline, for `co_await sleep()`. 0 if a tick is due. */
+  [[nodiscard]] std::chrono::nanoseconds next_sleep(Clock::time_point now) const noexcept {
+    if (!started_) return interval_;
+    return std::max<std::chrono::nanoseconds>(next_deadline_ - now, std::chrono::nanoseconds::zero());
+  }
+  [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return next_sleep(Clock::now()); }
+
   /**
-   * @brief Milliseconds until the next deadline, for a reactor `sleep()` wait.
+   * @brief The same in milliseconds, for others that wait.
    * @returns 0 if a tick is already due (wake immediately to catch up), else the
    *          rounded-up ms to the next deadline (minimum 1).
    */
@@ -314,29 +284,23 @@ public:
    */
   template <std::invocable<TickInfo> F>
   void run_pinned(F&& fn) {
-    running_.store(true, std::memory_order_relaxed);
+    const detail::LoopSwitch::Run running(switch_);
     next_deadline_ = Clock::now() + interval_;
     started_ = true;
-
-    while (running_.load(std::memory_order_relaxed)) {
-      precise_wait_until(next_deadline_);
-      if (!running_.load(std::memory_order_relaxed)) break;
-      advance(Clock::now(), fn);
-    }
+    while (running.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
   }
 
-  /** @brief Ask `run_pinned()` to exit. Thread-safe / signal-safe. */
-  void stop() noexcept { running_.store(false, std::memory_order_relaxed); }
-  [[nodiscard]] bool running() const noexcept {
-    return running_.load(std::memory_order_relaxed);
-  }
+  /** @brief End `run_pinned()`, from any thread or signal handler. If it has not begun yet, it will
+   *  return at once. */
+  void stop() noexcept { switch_.stop(); }
+  [[nodiscard]] bool running() const noexcept { return switch_.running(); }
 
   /**
    * @brief Take a metrics snapshot.
    *
    * Safe to call from ANY thread concurrently with the driving thread: it reads
    * only atomics (counters, the EWMA load, and the histogram buckets). It does
-   * NOT read live scheduling state — use `behind()` / `next_sleep_ms()` for that
+   * NOT read live scheduling state — use `behind()` / `next_sleep()` for that
    * (those read the non-atomic deadline/clock and must be called on the driving
    * thread). `backlog_events` is the monitor-side "falling behind" signal.
    */
@@ -348,12 +312,13 @@ public:
     s.backlog_events = backlog_events_.load(std::memory_order_relaxed);
     s.max_lateness_ns = max_lateness_ns_.load(std::memory_order_relaxed);
     s.max_work_ns = max_work_ns_.load(std::memory_order_relaxed);
-    s.jitter_p50_ns = hist_jitter_.percentile(0.50);
-    s.jitter_p99_ns = hist_jitter_.percentile(0.99);
-    s.jitter_p999_ns = hist_jitter_.percentile(0.999);
-    s.work_p50_ns = hist_work_.percentile(0.50);
-    s.work_p99_ns = hist_work_.percentile(0.99);
-    s.work_p999_ns = hist_work_.percentile(0.999);
+    // A percentile is the upper end of its bucket, which may be more than there ever was.
+    s.jitter_p50_ns = std::min(hist_jitter_.percentile(0.50), s.max_lateness_ns);
+    s.jitter_p99_ns = std::min(hist_jitter_.percentile(0.99), s.max_lateness_ns);
+    s.jitter_p999_ns = std::min(hist_jitter_.percentile(0.999), s.max_lateness_ns);
+    s.work_p50_ns = std::min(hist_work_.percentile(0.50), s.max_work_ns);
+    s.work_p99_ns = std::min(hist_work_.percentile(0.99), s.max_work_ns);
+    s.work_p999_ns = std::min(hist_work_.percentile(0.999), s.max_work_ns);
     s.load = load_.load(std::memory_order_relaxed);
     return s;
   }
@@ -379,27 +344,12 @@ private:
     return ms < 1 ? 1 : static_cast<int>(ms);
   }
 
-  void precise_wait_until(Clock::time_point deadline) noexcept {
-    const auto now = Clock::now();
-    const auto sleep_ns = (deadline - now) - cfg_.spin_window;
-    if (sleep_ns > std::chrono::nanoseconds::zero()) {
-      ::timespec ts{};
-      ts.tv_sec = static_cast<time_t>(
-          std::chrono::duration_cast<std::chrono::seconds>(sleep_ns).count());
-      ts.tv_nsec = static_cast<long>(
-          (sleep_ns - std::chrono::seconds(ts.tv_sec)).count());
-      ::nanosleep(&ts, nullptr);
-    }
-    while (running_.load(std::memory_order_relaxed) && Clock::now() < deadline)
-      QBUEM_TICK_PAUSE();
-  }
-
   TickConfig               cfg_;
   std::chrono::nanoseconds interval_;
   Clock::time_point        next_deadline_{};
   uint64_t                 tick_ = 0;
   bool                     started_ = false;
-  std::atomic<bool>        running_{false};
+  detail::LoopSwitch       switch_;
 
   // Metrics (atomic → readable from a monitoring thread; relaxed = monitoring).
   std::atomic<uint64_t> ticks_{0};

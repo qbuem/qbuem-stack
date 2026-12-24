@@ -70,13 +70,13 @@ static TestReq make_req(const char* method, const char* path,
 
 // ─── Test encoders (zero external deps) ─────────────────────────────────────────
 
-// A deterministic, dependency-free "encoder": reverses the input bytes.
+// A deterministic, dependency-free "encoder": reverses the input and drops a byte, since what does not get shorter is not used.
 // encode() always succeeds, so it isolates the policy logic of compress_response
 // from any real compression algorithm.
 class ReverseEncoder final : public IBodyEncoder {
 public:
     bool encode(std::string_view src, std::string& dst) noexcept override {
-        dst.assign(src.rbegin(), src.rend());
+        dst.assign(src.rbegin(), src.empty() ? src.rend() : src.rend() - 1);
         ++calls_;
         return true;
     }
@@ -235,7 +235,7 @@ TEST(CompressResponseTest, CompressibleBodyOverThresholdIsEncoded) {
     EXPECT_EQ(res.get_header("Content-Encoding"), "rev");
     EXPECT_EQ(res.get_header("Vary"), "Accept-Encoding");
     // Reverse encoder → body must equal the reversed original, i.e. changed.
-    std::string reversed(original.rbegin(), original.rend());
+    std::string reversed(original.rbegin(), original.rend() - 1);
     EXPECT_EQ(res.get_body(), reversed);
     EXPECT_NE(res.get_body(), original);
 }
@@ -362,6 +362,6 @@ TEST(CompressResponseTest, AcceptEncodingMatchesAmongMultipleTokens) {
 
     EXPECT_EQ(enc.calls(), 1);
     EXPECT_EQ(res.get_header("Content-Encoding"), "rev");
-    std::string reversed(body.rbegin(), body.rend());
+    std::string reversed(body.rbegin(), body.rend() - 1);
     EXPECT_EQ(res.get_body(), reversed);
 }

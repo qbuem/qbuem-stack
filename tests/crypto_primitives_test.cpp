@@ -11,13 +11,16 @@
  * - PBKDF2-HMAC-SHA-256 (determinism + known-answer)
  * - HKDF-SHA-256        (RFC 5869 known-answer test — extract + expand)
  * - ChaCha20-Poly1305   (RFC 8439 round-trip, tamper detection)
- * - AES-GCM             (round-trip when AES-NI available)
- * - CSPRNG              (random_fill, hw_random_fill, random_bytes<N>)
+ * - AES-GCM             (round-trip when the processor has AES)
+ * - The instructions of the processor against plain C++ ()
+ * - CSPRNG              (random_fill, random_bytes<N>)
  */
 
+#include <qbuem/crypto.hpp>
 #include <qbuem/crypto/crypto.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <string>
@@ -523,7 +526,7 @@ TEST(HkdfSha256, Rfc5869A1Expand) {
 
     // OKM length = 42 bytes
     std::array<uint8_t, 42> okm{};
-    hkdf_expand_sha256(prk, info, okm);
+    ASSERT_TRUE(hkdf_expand_sha256(prk, info, okm));
 
     EXPECT_EQ(to_hex(okm.data(), 42),
               "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
@@ -540,12 +543,12 @@ TEST(HkdfSha256, Deterministic) {
 
     std::array<uint8_t, 32> okm1{}, okm2{};
     const auto prk = hkdf_extract_sha256(salt, ikm);
-    hkdf_expand_sha256(prk,
+    ASSERT_TRUE(hkdf_expand_sha256(prk,
         {reinterpret_cast<const uint8_t*>(info.data()), info.size()},
-        okm1);
-    hkdf_expand_sha256(prk,
+        okm1));
+    ASSERT_TRUE(hkdf_expand_sha256(prk,
         {reinterpret_cast<const uint8_t*>(info.data()), info.size()},
-        okm2);
+        okm2));
     EXPECT_EQ(okm1, okm2);
 }
 
@@ -561,10 +564,10 @@ TEST(HkdfSha256, DifferentContextsDifferentKeys) {
     const std::string_view info2 = "authentication_key";
 
     std::array<uint8_t, 32> okm1{}, okm2{};
-    hkdf_expand_sha256(prk,
-        {reinterpret_cast<const uint8_t*>(info1.data()), info1.size()}, okm1);
-    hkdf_expand_sha256(prk,
-        {reinterpret_cast<const uint8_t*>(info2.data()), info2.size()}, okm2);
+    ASSERT_TRUE(hkdf_expand_sha256(prk,
+        {reinterpret_cast<const uint8_t*>(info1.data()), info1.size()}, okm1));
+    ASSERT_TRUE(hkdf_expand_sha256(prk,
+        {reinterpret_cast<const uint8_t*>(info2.data()), info2.size()}, okm2));
     EXPECT_NE(okm1, okm2);
 }
 
@@ -620,7 +623,7 @@ TEST(Poly1305, Rfc8439Section252KAT) {
     const std::array<uint8_t, 16> expected = {
         0xa8,0x06,0x1d,0xc1,0x30,0x51,0x36,0xc6,0xc2,0x2b,0x8b,0xaf,0x0c,0x01,0x27,0xa9};
 
-    Poly1305 mac{std::span<const uint8_t>(key)};
+    Poly1305 mac{key};
     mac.update({reinterpret_cast<const uint8_t*>(msg.data()), msg.size()});
     const Poly1305Tag tag = mac.finalize();
     EXPECT_EQ(std::memcmp(tag.data(), expected.data(), expected.size()), 0);
@@ -865,11 +868,11 @@ TEST(AesGcm128, SealOpenRoundTrip) {
 
     std::vector<uint8_t> ct(pt.size());
     AesGcmTag tag{};
-    ctx.seal(nonce,
+    ASSERT_TRUE(ctx.seal(nonce,
              {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()},
              {reinterpret_cast<const uint8_t*>(pt.data()),  pt.size()},
              {ct.data(), ct.size()},
-             tag);
+             tag));
 
     std::vector<uint8_t> recovered(pt.size());
     auto open_result = ctx.open(
@@ -923,8 +926,8 @@ TEST(AesGcm128, NistKnownAnswerVector) {
 
     std::vector<uint8_t> ct(pt.size());
     AesGcmTag tag{};
-    ctx->seal(nonce, {aad.data(), aad.size()}, {pt.data(), pt.size()},
-              {ct.data(), ct.size()}, tag);
+    ASSERT_TRUE(ctx->seal(nonce, {aad.data(), aad.size()}, {pt.data(), pt.size()},
+              {ct.data(), ct.size()}, tag));
 
     EXPECT_EQ(ct, exp_ct);
     EXPECT_EQ(std::vector<uint8_t>(tag.begin(), tag.end()), exp_tag);
@@ -953,11 +956,11 @@ TEST(AesGcm256, SealOpenRoundTrip) {
 
     std::vector<uint8_t> ct(pt.size());
     AesGcmTag tag{};
-    ctx.seal(nonce,
+    ASSERT_TRUE(ctx.seal(nonce,
              {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()},
              {reinterpret_cast<const uint8_t*>(pt.data()),  pt.size()},
              {ct.data(), ct.size()},
-             tag);
+             tag));
 
     std::vector<uint8_t> recovered(pt.size());
     auto open_result = ctx.open(
@@ -985,10 +988,10 @@ TEST(AesGcm256, TamperedCiphertextFails) {
     const std::string_view pt = "secret";
     std::vector<uint8_t> ct(pt.size());
     AesGcmTag tag{};
-    ctx.seal(nonce, {},
+    ASSERT_TRUE(ctx.seal(nonce, {},
              {reinterpret_cast<const uint8_t*>(pt.data()), pt.size()},
              {ct.data(), ct.size()},
-             tag);
+             tag));
 
     // Tamper with ciphertext.
     ct[0] ^= 0xffu;
@@ -1029,49 +1032,108 @@ TEST(CryptoRandom, RandomBytesNonZero) {
     EXPECT_FALSE(all_zero);
 }
 
-TEST(CryptoRandom, HwRandomFillNonZero) {
-    std::array<uint8_t, 32> buf{};
-    auto r = hw_random_fill(buf);
-    ASSERT_TRUE(r.has_value());
-    bool all_zero = true;
-    for (auto b : buf) if (b != 0) { all_zero = false; break; }
-    EXPECT_FALSE(all_zero);
+// ─── The instructions of the processor and plain C++ must agree ──────────────
+
+TEST(CryptoAcceleration, Sha2HardwareEqualsScalar) {
+    std::array<uint8_t, 128 * 5> blocks{};
+    ASSERT_TRUE(random_fill(blocks).has_value());
+    Sha256Context a;
+    Sha512Context b;
+    auto a1 = a.state();
+    auto a2 = a.state();
+    auto b1 = b.state();
+    auto b2 = b.state();
+    for (size_t n : {0U, 1U, 2U, 5U}) {
+        detail::sha256::compress(a1, blocks.data(), n);
+        detail::sha256::compress_scalar(a2, blocks.data(), n);
+        EXPECT_EQ(a1, a2) << n;
+        detail::sha512::compress(b1, blocks.data(), n);
+        detail::sha512::compress_scalar(b2, blocks.data(), n);
+        EXPECT_EQ(b1, b2) << n;
+    }
 }
 
-TEST(CryptoRandom, HwSeedFillNonZero) {
-    std::array<uint8_t, 32> buf{};
-    auto r = hw_seed_fill(buf);
-    ASSERT_TRUE(r.has_value());
-    bool all_zero = true;
-    for (auto b : buf) if (b != 0) { all_zero = false; break; }
-    EXPECT_FALSE(all_zero);
+TEST(CryptoAcceleration, Sha2InPiecesEqualsAtOnce) {
+    std::array<uint8_t, 600> data{};
+    ASSERT_TRUE(random_fill(data).has_value());
+    const std::span<const uint8_t> all(data);
+    for (size_t n = 0; n <= 300; ++n) {
+        for (size_t cut : {size_t{0}, n / 3, n / 2, n}) {
+            Sha256Context a;
+            a.update(all.first(cut));
+            a.update(all.subspan(cut, n - cut));
+            ASSERT_EQ(a.finalize(), sha256(all.first(n))) << n << ' ' << cut;
+            Sha512Context b;
+            b.update(all.first(cut));
+            b.update(all.subspan(cut, n - cut));
+            ASSERT_EQ(b.finalize(), sha512(all.first(n))) << n << ' ' << cut;
+        }
+    }
 }
 
-TEST(CryptoRandom, HasRdrandReturnsBool) {
-    bool v = has_rdrand();
-    (void)v;
-    SUCCEED();
+// The vector code takes long inputs, one character at a time here is the plain rule of RFC 4648.
+TEST(CryptoAcceleration, Base64OfEveryLengthAndEveryBadCharacter) {
+    constexpr std::string_view kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::array<uint8_t, 200> data{};
+    ASSERT_TRUE(random_fill(data).has_value());
+    for (size_t n = 0; n <= data.size(); ++n) {
+        std::string want;
+        for (size_t i = 0; i < n; i += 3) {
+            uint32_t v = 0;
+            for (size_t k = 0; k < 3; ++k) v = v << 8 | (i + k < n ? data[i + k] : 0U);
+            for (size_t k = 0; k < 4; ++k) want += k <= n - i ? kAlphabet[v >> (18 - 6 * k) & 63] : '=';
+        }
+        const std::span<const uint8_t> in(data.data(), n);
+        ASSERT_EQ(base64_encode(in), want) << n;
+        const auto back = base64_decode(want);
+        ASSERT_TRUE(back.has_value()) << n;
+        ASSERT_TRUE(std::ranges::equal(*back, in, [](char c, uint8_t b) { return static_cast<uint8_t>(c) == b; })) << n;
+    }
+    const std::string good = base64_encode(std::span<const uint8_t>(data.data(), 150));
+    for (size_t at = 0; at < good.size(); ++at) {
+        for (int c = 0; c < 256; ++c) {
+            if (c == '=' && at + 1 == good.size()) continue; // padding, right if the bits before it are 0
+            std::string bad = good;
+            bad[at] = static_cast<char>(c);
+            ASSERT_EQ(base64_decode(bad).has_value(), kAlphabet.find(static_cast<char>(c)) != std::string_view::npos) << at << ' ' << c;
+        }
+    }
 }
 
-TEST(CryptoRandom, HasRdseedReturnsBool) {
-    bool v = has_rdseed();
-    (void)v;
-    SUCCEED();
+// Every length, so that all of the paths for long and short messages are taken.
+TEST(CryptoAcceleration, AeadsRefuseEveryChangedByte) {
+    const auto key = random_bytes<32>().value();
+    const auto nonce = random_bytes<12>().value();
+    std::vector<uint8_t> text(700);
+    ASSERT_TRUE(random_fill(text).has_value());
+    const auto aes = AesGcm256::create(key);
+    for (size_t n = 0; n <= text.size(); n += n < 300 ? 1 : 37) {
+        const std::span<const uint8_t> in(text.data(), n);
+        const std::span<const uint8_t> aad(text.data(), n % 40);
+        std::vector<uint8_t> sealed(n);
+        std::vector<uint8_t> opened(n);
+        AeadTag tag{};
+        ASSERT_TRUE(chacha20_poly1305_seal(key, nonce, aad, in, sealed, tag).has_value());
+        ASSERT_TRUE(chacha20_poly1305_open(key, nonce, aad, sealed, tag, opened).has_value());
+        ASSERT_TRUE(std::ranges::equal(opened, in));
+        if (n != 0) {
+            sealed[n * 7 % n] ^= 1;
+            ASSERT_FALSE(chacha20_poly1305_open(key, nonce, aad, sealed, tag, opened).has_value());
+        }
+        if (!aes) continue; // a processor without the instructions
+        ASSERT_TRUE(aes->seal(nonce, aad, in, sealed, tag).has_value());
+        ASSERT_TRUE(aes->open(nonce, aad, sealed, tag, opened).has_value());
+        ASSERT_TRUE(std::ranges::equal(opened, in));
+        tag[n % 16] ^= 0x10;
+        ASSERT_FALSE(aes->open(nonce, aad, sealed, tag, opened).has_value());
+    }
 }
 
-TEST(CryptoRandom, Rdrand64ConsecutiveDiffer) {
-    if (!has_rdrand()) GTEST_SKIP() << "RDRAND not supported";
-    uint64_t a = 0, b = 0;
-    EXPECT_TRUE(rdrand64(a));
-    EXPECT_TRUE(rdrand64(b));
-    // Collision probability: 2^-64.
-    EXPECT_NE(a, b);
-}
-
-TEST(CryptoRandom, Rdseed64ConsecutiveDiffer) {
-    if (!has_rdseed()) GTEST_SKIP() << "RDSEED not supported";
-    uint64_t a = 0, b = 0;
-    EXPECT_TRUE(rdseed64(a));
-    EXPECT_TRUE(rdseed64(b));
-    EXPECT_NE(a, b);
+TEST(CryptoCommon, ConstantTimeEqualAndTokens) {
+    EXPECT_TRUE(qbuem::constant_time_equal("hello", "hello"));
+    EXPECT_FALSE(qbuem::constant_time_equal("hello", "hellp"));
+    EXPECT_FALSE(qbuem::constant_time_equal("hello", "hello "));
+    EXPECT_TRUE(qbuem::constant_time_equal("", ""));
+    EXPECT_NE(qbuem::csrf_token(), qbuem::csrf_token());
+    EXPECT_GE(qbuem::csrf_token(128).size(), 22U);
 }

@@ -2,287 +2,282 @@
 
 /**
  * @file qbuem/pipeline/action.hpp
- * @brief Pipeline action — Action<In, Out>
+ * @brief A pipeline stage: workers that take items from a channel, call a function and pass on the results.
  * @defgroup qbuem_action Action
  * @ingroup qbuem_pipeline
  *
- * Action is a processing stage in a pipeline.
- * It manages a pool of worker coroutines, dequeues items from the input channel,
- * applies the processing function, and puts results into the output channel.
+ * @code
+ * Action<std::string, Order> parse([](std::string s) -> Task<Result<Order>> { co_return parse_order(s); },
+ *                                  {.min_workers = 4});
+ * auto out = std::make_shared<AsyncChannel<ContextualItem<Order>>>(256);
+ * parse.start(dispatcher, out);
+ * co_await parse.push("...");
+ * co_await parse.drain();
+ * @endcode
  *
- * ## Action function signatures
- * ```cpp
- * // Full: context + cancellation token + worker index
- * Task<Result<Out>>(In item, ActionEnv env)
- *
- * // Simple: cancellation token only
- * Task<Result<Out>>(In item, std::stop_token stop)
- *
- * // Plain: minimal
- * Task<Result<Out>>(In item)
- * ```
- *
- * ## State patterns
- * - **Stateless**: no lambda captures
- * - **Immutable**: `const shared_ptr<T>` capture
- * - **Mutable(WorkerLocal)**: `WorkerLocal<T>` + `env.worker_idx`
- * - **External**: accessed via `ServiceRegistry`
- *
+ * With one worker the results have the order of the items; with several they do not.
+ * The dispatcher has to outlive the action.
  * @{
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/dispatcher.hpp>
-#include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/action_env.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
-#include <qbuem/pipeline/context.hpp>
+#include <qbuem/pipeline/observability.hpp>
 #include <qbuem/pipeline/slo.hpp>
+#include <qbuem/pipeline/stage.hpp>
 
-#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
-#include <stop_token>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
 
-/**
- * @brief Pipeline action — coroutine worker pool based processing stage.
- *
- * @tparam In  Input type.
- * @tparam Out Output type.
- */
+/// Independent of the types a stage works with.
+struct ActionConfig {
+  size_t min_workers = 1;   ///< How many start() starts, at least 1.
+  size_t max_workers = 4;   ///< `ActionEnv::worker_idx` is always below this (or min_workers, if larger).
+  size_t channel_cap = 256; ///< Input channel, rounded up to a power of two.
+  /// Start another worker whenever the input is more than half full, up to max_workers. Those
+  /// above min_workers leave when the input is empty. Gives up the order of the items.
+  bool auto_scale = false;
+  ServiceRegistry *registry = nullptr; ///< What `ActionEnv::registry` is. Null: global_registry().
+  std::string name;                    ///< For the observer and on_violation.
+  std::optional<SloConfig> slo;        ///< Checked after every 1024 items.
+  std::shared_ptr<PipelineObserver> observer; ///< Called by the workers: must be thread-safe and quick.
+  ItemErrorFn on_error;                ///< The function gave an error or threw; the item is lost.
+};
+
+namespace detail {
+
 template <typename In, typename Out>
-class Action {
-public:
-  /** @brief Normalized Action processing function type (Full signature). */
-  using Fn = std::function<Task<Result<Out>>(In, ActionEnv)>;
+struct ActionState : StageState<In, Out> {
+  StageFn<In, Out> fn;
+  ActionConfig cfg;
+  std::optional<ErrorBudgetTracker> slo;
+  Dispatcher *dispatcher = nullptr;
+  std::atomic<uint64_t> items{0};
 
-  /**
-   * @brief Action configuration struct.
-   */
-  struct Config {
-    size_t min_workers   = 1;    ///< Minimum number of workers
-    size_t max_workers   = 4;    ///< Maximum number of workers
-    size_t channel_cap   = 256;  ///< Input channel capacity
-    bool   auto_scale    = true; ///< Load-based automatic scaling
-    bool   keyed_ordering = false; ///< Guarantee ordering for the same key (when order matters)
-    ServiceRegistry *registry = nullptr; ///< Pipeline ServiceRegistry
-    /**
-     * @brief SLO (Service Level Objective) configuration.
-     *
-     * When set, tracks latency and error rate SLOs for this action.
-     * `std::nullopt` disables SLO tracking (default).
-     *
-     * Example:
-     * @code
-     * Action<int,int> a{fn, {.slo = qbuem::SloConfig{
-     *     .p99_target_us  = 5000,   // 5ms p99
-     *     .p999_target_us = 20000,  // 20ms p999
-     *     .error_budget   = 0.001,  // 0.1% error budget
-     * }}};
-     * @endcode
-     */
-    std::optional<SloConfig> slo; ///< SLO configuration (disabled when absent)
-  };
+  std::mutex mu;
+  std::vector<bool> numbers; ///< Which worker numbers are in use.
+  size_t running = 0;
+  std::atomic<size_t> wanted{0};
 
-  /**
-   * @brief Construct an Action.
-   *
-   * @tparam FnT Function type satisfying the ActionFn<FnT, In, Out> concept.
-   * @param fn   Processing function (Full/Simple/Plain signatures all accepted).
-   * @param cfg  Action configuration.
-   */
-  template <typename FnT>
-    requires ActionFn<FnT, In, Out>
-  Action(FnT fn, Config cfg = {})
-      : fn_(to_full_action_fn<FnT, In, Out>(std::move(fn))),
-        cfg_(std::move(cfg)),
-        in_channel_(std::make_shared<AsyncChannel<ContextualItem<In>>>(cfg_.channel_cap)) {}
-
-  Action(const Action &) = delete;
-  Action &operator=(const Action &) = delete;
-  Action(Action &&) = default;
-  Action &operator=(Action &&) = default;
-
-  // -------------------------------------------------------------------------
-  // Item submission
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Push an item into the Action's input channel (with backpressure).
-   *
-   * @param item Item to process.
-   * @param ctx  Item context (default: empty Context).
-   */
-  Task<Result<void>> push(In item, Context ctx = {}) {
-    co_return co_await in_channel_->send(
-        ContextualItem<In>{std::move(item), std::move(ctx)});
+  /// A number for another worker, if one is wanted.
+  std::optional<size_t> join(size_t limit) {
+    const std::lock_guard lock(mu);
+    if (running >= limit) return std::nullopt;
+    const auto free = std::ranges::find(numbers, false);
+    const auto i = static_cast<size_t>(free - numbers.begin());
+    if (free == numbers.end()) numbers.push_back(true);
+    else *free = true;
+    ++running;
+    this->enter();
+    return i;
   }
 
-  /**
-   * @brief Attempt to push an item without blocking.
-   *
-   * @returns `true` on success, `false` when the channel is full.
-   */
-  bool try_push(In item, Context ctx = {}) {
-    return in_channel_->try_send(
-        ContextualItem<In>{std::move(item), std::move(ctx)});
-  }
-
-  // -------------------------------------------------------------------------
-  // Lifecycle
-  // -------------------------------------------------------------------------
-
-  /**
-   * @brief Start the Action — spawn `min_workers` coroutines on the Dispatcher.
-   *
-   * @param dispatcher Dispatcher that runs the coroutines.
-   * @param out        Output channel (nullptr discards results).
-   */
-  void start(Dispatcher &dispatcher,
-             std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
-    out_channel_ = out;
-    stop_src_    = std::make_unique<std::stop_source>();
-
-    for (size_t i = 0; i < cfg_.min_workers; ++i) {
-      worker_count_.fetch_add(1, std::memory_order_relaxed);
-      dispatcher.spawn(worker_loop(i, dispatcher));
+  /// May this worker go because there are too many?
+  bool retire(size_t number, size_t limit) {
+    {
+      const std::lock_guard lock(mu);
+      if (running <= limit) return false;
+      gone(number);
     }
+    this->leave();
+    return true;
   }
-
-  /**
-   * @brief Close the input channel and wait for all workers to finish.
-   *
-   * The output channel is closed automatically after `drain()` completes.
-   */
-  Task<void> drain() {
-    in_channel_->close();
-    // Wait for all workers to exit
-    while (worker_count_.load(std::memory_order_acquire) > 0) {
-      struct Yield {
-        bool await_ready() noexcept { return false; }
-        void await_suspend(std::coroutine_handle<> h) noexcept {
-          if (auto *r = Reactor::current())
-            r->post([h]() mutable { h.resume(); });
-          else
-            h.resume();
-        }
-        void await_resume() noexcept {}
-      };
-      co_await Yield{};
+  void end(size_t number) {
+    {
+      const std::lock_guard lock(mu);
+      gone(number);
     }
-    if (out_channel_)
-      out_channel_->close();
-    co_return;
-  }
-
-  /**
-   * @brief Immediately stop the Action (send cancellation signal).
-   */
-  void stop() {
-    if (stop_src_) stop_src_->request_stop();
-    in_channel_->close();
-  }
-
-  /**
-   * @brief Adjust the worker count to `n`.
-   *
-   * @param n New target worker count.
-   * @param dispatcher Dispatcher used to spawn new workers.
-   */
-  void scale_to(size_t n, Dispatcher &dispatcher) {
-    size_t current = worker_count_.load(std::memory_order_relaxed);
-    if (n > current) {
-      for (size_t i = current; i < n; ++i) {
-        worker_count_.fetch_add(1, std::memory_order_relaxed);
-        dispatcher.spawn(worker_loop(i, dispatcher));
-      }
-    } else if (n < current) {
-      target_workers_.store(n, std::memory_order_release);
-    }
-  }
-
-  void scale_out(Dispatcher &dispatcher) {
-    scale_to(worker_count_.load() + 1, dispatcher);
-  }
-
-  void scale_in() {
-    size_t c = worker_count_.load(std::memory_order_relaxed);
-    if (c > cfg_.min_workers)
-      target_workers_.store(c - 1, std::memory_order_release);
-  }
-
-  /**
-   * @brief Return the output channel.
-   */
-  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const {
-    return out_channel_;
-  }
-
-  /**
-   * @brief Return the input channel.
-   */
-  [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<In>>> input() const {
-    return in_channel_;
+    this->leave();
   }
 
 private:
-  // -------------------------------------------------------------------------
-  // Worker loop
-  // -------------------------------------------------------------------------
-  Task<void> worker_loop(size_t worker_idx, [[maybe_unused]] Dispatcher &dispatcher) {
-    auto stop_token = stop_src_ ? stop_src_->get_token() : std::stop_token{};
+  void gone(size_t number) {
+    numbers[number] = false;
+    --running;
+  }
+};
 
-    for (;;) {
-      // Scale-in check: if target_workers_ < our index, exit
-      size_t target = target_workers_.load(std::memory_order_acquire);
-      if (target > 0 && worker_idx >= target) {
-        break;
+template <typename In, typename Out>
+Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number);
+
+template <typename In, typename Out>
+size_t add_workers(const std::shared_ptr<ActionState<In, Out>> &st, size_t limit) {
+  size_t added = 0;
+  while (const auto number = st->join(limit)) {
+    st->dispatcher->spawn(action_worker(st, *number));
+    ++added;
+  }
+  return added;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wsubobject-linkage" // items may be of a type that only one file knows
+#endif
+template <typename In, typename Out>
+Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number) {
+  using Clock = std::chrono::steady_clock;
+  const ActionConfig &cfg = st->cfg;
+  const OwnStop stop(st->stop.get_token());
+  const bool timed = cfg.observer != nullptr || st->slo.has_value();
+  ServiceRegistry *registry = cfg.registry != nullptr ? cfg.registry : &global_registry();
+
+  ActionEnv env{.ctx = {}, .stop = stop.token(), .worker_idx = number, .registry = registry};
+
+  // One that is alone takes and hands on several items at once if they are waiting anyway. More of them would take
+  // them away from each other.
+  constexpr size_t kMost = std::min(kGroup<ContextualItem<In>>, kGroup<ContextualItem<Out>>);
+  Group<ContextualItem<In>, kMost> waiting;
+  Group<ContextualItem<Out>, kMost> results;
+  GroupPace pace(cfg.auto_scale ? 1 : kMost);
+
+  for (;;) {
+    std::optional<ContextualItem<In>> item;
+    if (waiting.empty()) {
+      auto receiving = st->in->recv();
+      item = co_await receiving;
+      if (!item) break;
+      if (!receiving.has_waited() && st->wanted.load(std::memory_order_relaxed) == 1) {
+        if (const size_t others = pace.others(); others != 0)
+          pace.begin(st->in->try_recv_each(others, [&](ContextualItem<In> &&i) { waiting.push(std::move(i)); }));
       }
-
-      // Receive next item from input channel
-      auto citem = co_await in_channel_->recv();
-      if (!citem) break; // EOS
-
-      // Build ActionEnv
-      ActionEnv env{
-          .ctx        = citem->ctx,
-          .stop       = stop_token,
-          .worker_idx = worker_idx,
-          .registry   = cfg_.registry ? cfg_.registry : &global_registry(),
-      };
-
-      // Execute the action
-      auto result = co_await fn_(std::move(citem->value), env);
-
-      // Forward result to output channel
-      if (result.has_value() && out_channel_) {
-        co_await out_channel_->send(
-            ContextualItem<Out>{std::move(*result), env.ctx});
+    } else {
+      item.emplace(waiting.pop());
+    }
+    if (st->stop.stop_requested()) break;
+    const size_t wanted = st->wanted.load(std::memory_order_relaxed);
+    if (cfg.auto_scale && st->in->size_approx() > st->in->capacity() / 2) {
+      const size_t limit = std::max(wanted, cfg.max_workers);
+      if (const auto another = st->join(limit)) {
+        if (cfg.observer) cfg.observer->on_scale_event(cfg.name, st->workers.size() - 1, st->workers.size());
+        st->dispatcher->spawn(action_worker(st, *another));
       }
-      // On error: item is dropped (DLQ support comes in v0.8.0)
     }
 
-    size_t remaining = worker_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (remaining == 0 && out_channel_)
-      out_channel_->close();
-    co_return;
+    const uint64_t id = timed ? st->items.fetch_add(1, std::memory_order_relaxed) : 0;
+    if (cfg.observer) cfg.observer->on_item_start(cfg.name, id);
+    const auto began = timed ? Clock::now() : Clock::time_point{};
+
+    env.ctx = std::move(item->ctx);
+    std::optional<Result<Out>> result;
+    try {
+      auto step = st->fn(std::move(item->value), env);
+      // What is finished does not wait for something that has to wait itself.
+      if (!results.empty() && !step.start() && !co_await hand_on(*st->out, results)) st->in->close();
+      result.emplace(co_await std::move(step));
+    } catch (...) {
+      result.emplace(unexpected(error_of(std::current_exception())));
+    }
+
+    if (timed) {
+      const auto took = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began);
+      if (cfg.observer) {
+        if (*result) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
+        else cfg.observer->on_error(cfg.name, result->error());
+      }
+      if (st->slo) {
+        if (*result) st->slo->record_success(took);
+        else st->slo->record_error();
+        if (id % 1024 == 1023) st->slo->check_slo();
+      }
+    }
+    if (!*result) {
+      if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+    } else if (st->out && (!waiting.empty() || !results.empty())) {
+      results.push(ContextualItem<Out>{std::move(**result), std::move(env.ctx)});
+    } else if (st->out) {
+      // An error means that nobody wants results any more.
+      if (!co_await st->out->send(ContextualItem<Out>{std::move(**result), std::move(env.ctx)})) st->in->close();
+    }
+
+    if (!waiting.empty()) continue;
+    if (!results.empty() && !co_await hand_on(*st->out, results)) st->in->close();
+    pace.end();
+
+    const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
+    if (st->workers.size_approx() > limit && st->retire(number, limit)) {
+      if (cfg.observer) cfg.observer->on_scale_event(cfg.name, st->workers.size() + 1, st->workers.size());
+      co_return;
+    }
+  }
+  if (!results.empty()) (void)co_await hand_on(*st->out, results); // stopped: what has been done is still handed on
+  st->end(number);
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#  pragma GCC diagnostic pop
+#endif
+
+} // namespace detail
+
+template <typename In, typename Out>
+class Action : public detail::StageHandle<detail::ActionState<In, Out>, In, Out> {
+  using State = detail::ActionState<In, Out>;
+  using Handle = detail::StageHandle<State, In, Out>;
+
+public:
+  using Config = ActionConfig;
+
+  /**
+   * @param fn `Out(In)`, `Result<Out>(In)` or, if it waits for something, `Task<Result<Out>>(In)`,
+   *           with a `std::stop_token` or an `ActionEnv` as second argument if it likes. Several workers call it at the same time.
+   */
+  template <typename FnT>
+    requires ActionFn<FnT, In, Out>
+  explicit Action(FnT fn, Config cfg = {}) : Action(std::move(fn), std::move(cfg), nullptr) {}
+
+  /// Take the items from an existing channel.
+  template <typename FnT>
+    requires ActionFn<FnT, In, Out>
+  Action(FnT fn, Config cfg, std::shared_ptr<AsyncChannel<ContextualItem<In>>> in)
+      : Handle(std::make_shared<State>()) {
+    State &st = *this->state_;
+    st.fn = std::move(fn);
+    st.cfg = std::move(cfg);
+    st.cfg.min_workers = std::max<size_t>(st.cfg.min_workers, 1);
+    if (st.cfg.slo) st.slo.emplace(*st.cfg.slo, st.cfg.name);
+    st.in = in ? std::move(in) : std::make_shared<AsyncChannel<ContextualItem<In>>>(st.cfg.channel_cap);
   }
 
-  // -------------------------------------------------------------------------
-  // Data members
-  // -------------------------------------------------------------------------
-  Fn                                                    fn_;
-  Config                                                cfg_;
-  std::shared_ptr<AsyncChannel<ContextualItem<In>>>     in_channel_;
-  std::shared_ptr<AsyncChannel<ContextualItem<Out>>>    out_channel_;
-  std::unique_ptr<std::stop_source>                     stop_src_;
-  std::atomic<size_t>                                   worker_count_{0};
-  std::atomic<size_t>                                   target_workers_{0}; // 0 = unlimited
+  /// Start the workers. Without `out` the results are thrown away. To be called once.
+  void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
+    this->state_->out = std::move(out);
+    this->state_->dispatcher = &dispatcher;
+    scale_to(this->state_->cfg.min_workers, dispatcher);
+  }
+
+  /// Have `n` workers. If there are more, a worker leaves after its current or next item.
+  void scale_to(size_t n, Dispatcher & /*the one of start()*/) {
+    const auto &st = this->state_;
+    if (st->dispatcher == nullptr || st->in->is_closed()) return;
+    n = std::max<size_t>(n, 1);
+    st->wanted.store(n, std::memory_order_relaxed);
+    detail::add_workers(st, n);
+  }
+  /// One more.
+  void scale_out(Dispatcher &dispatcher) { scale_to(this->state_->wanted.load() + 1, dispatcher); }
+  /// One less, but not less than min_workers.
+  void scale_in() {
+    const auto &st = this->state_;
+    const size_t n = st->wanted.load();
+    if (n > st->cfg.min_workers) st->wanted.store(n - 1);
+  }
+
+  [[nodiscard]] size_t worker_count() const noexcept { return this->state_->workers.size(); }
+  /// Null without `Config::slo`.
+  [[nodiscard]] const ErrorBudgetTracker *slo() const noexcept {
+    return this->state_->slo ? &*this->state_->slo : nullptr;
+  }
 };
 
 } // namespace qbuem

@@ -1,411 +1,244 @@
+#include "syntax.hpp"
+
 #include <qbuem/http/parser.hpp>
 
-#include <cctype>
-#include <charconv>
-#include <cstring>
-#include <string>
-
-// ── SIMD availability detection ───────────────────────────────────────────────
-#if defined(__AVX2__)
-#  include <immintrin.h>
-#  define QBUEM_HAS_AVX2 1
-#elif defined(__SSE2__)
-#  include <emmintrin.h>
-#  define QBUEM_HAS_SSE2 1
-#elif defined(__ARM_NEON)
-#  include <arm_neon.h>
-#  define QBUEM_HAS_NEON 1
-#endif
+#include <algorithm>
+#include <cstdint>
 
 namespace qbuem {
 
-// ---------------------------------------------------------------------------
-// find_header_end — locate "\r\n\r\n" in [data, data+len).
-// Returns offset of the first '\r' in the terminator, or SIZE_MAX if not found.
-// Uses SIMD to scan 16/32 bytes at a time on x86/ARM.
-// ---------------------------------------------------------------------------
-static size_t find_header_end(const char *data, size_t len) noexcept {
-  if (len < 4) return SIZE_MAX;
+using namespace syntax;
 
-#if defined(QBUEM_HAS_AVX2)
-  const __m256i v_cr = _mm256_set1_epi8('\r');
-  size_t i = 0;
-  for (; i + 32 <= len; i += 32) {
-    __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i));
-    uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_cr)));
-    while (mask != 0u) {
-      int bit = __builtin_ctz(mask);
-      size_t off = i + static_cast<size_t>(bit);
-      if (off + 3 < len &&
-          data[off+1] == '\n' && data[off+2] == '\r' && data[off+3] == '\n')
-        return off;
-      mask &= mask - 1;
+// Request line and header. Returns 0 if they are fine, -1 if the end is missing, else the status
+// to answer with. RFC 9112 is applied to the letter where peers that read a message differently
+// could be played off against each other.
+int HttpParser::parse_head(std::string_view data, Request &req) {
+  req.clear();
+  size_t at = data.starts_with("\r\n") ? 2 : 0; // §2.2: an empty line before the request
+
+  const char *const end = data.data() + data.size();
+  const char *p = data.data() + at; // every byte is looked at once
+  const char *line = p;
+  // What is wrong with a line counts when all of it is there.
+  const auto wrong = [&](int status) { return std::find(line, end, '\n') == end ? -1 : status; };
+  // At the end of a line? Else it is wrong, or more has to come: a bare LF or CR does not end one.
+  const auto at_crlf = [&] { return end - p >= 2 && p[0] == '\r' && p[1] == '\n'; };
+  const auto text = [](const char *from, const char *to) { return std::string_view(from, static_cast<size_t>(to - from)); };
+
+  p = skip<kToken>(p, end);
+  const std::string_view method = text(line, p);
+  if (method.empty() || p == end || *p != ' ') return wrong(400);
+  const char *const target_at = ++p;
+  p = skip<kTarget>(p, end);
+  std::string_view target = text(target_at, p);
+  if (target.empty() || p == end || *p != ' ') return wrong(400);
+  const char *const version_at = ++p;
+  p = skip<kText>(p, end);
+  const std::string_view version = text(version_at, p);
+  if (!at_crlf()) return wrong(400);
+  if (version != "HTTP/1.1") {
+    const auto is_digit = [&](size_t i) { return version[i] >= '0' && version[i] <= '9'; };
+    if (version.size() != 8 || !version.starts_with("HTTP/") || !is_digit(5) || version[6] != '.' || !is_digit(7)) return 400;
+    if (version != "HTTP/1.0") return 505;
+  }
+  p += 2;
+  http_1_0_ = version == "HTTP/1.0";
+  if (target.front() != '/') { // §3.2.2: a server must take the absolute form too
+    const size_t scheme = target.find("://");
+    if (scheme == 4 || scheme == 5) {
+      if (!ascii_iequals(target.substr(0, scheme), scheme == 4 ? "http" : "https")) return 400;
+      target.remove_prefix(std::min(target.find_first_of("/?", scheme + 3), target.size()));
+      if (target.empty()) target = "/";
     }
   }
-  // Scalar tail
-  for (; i + 3 < len; ++i) {
-    if (data[i]=='\r' && data[i+1]=='\n' && data[i+2]=='\r' && data[i+3]=='\n')
-      return i;
+  req.set_method(string_to_method(method));
+  req.set_path(target);
+
+  std::string_view length;
+  bool has_length = false;
+  bool has_host = false;
+  chunked_ = false;
+  for (;;) {
+    line = p;
+    if (at_crlf()) break;
+    p = skip<kToken>(p, end);
+    const std::string_view name = text(line, p);
+    // §5.1: no space in or after a name. That includes folded lines.
+    if (name.empty() || p == end || *p != ':') return wrong(400);
+    ++p;
+    while (p != end && (*p == ' ' || *p == '\t')) ++p;
+    const char *const value_at = p;
+    p = skip<kText>(p, end);
+    if (!at_crlf()) return wrong(400);
+    const char *value_end = p;
+    while (value_end != value_at && (value_end[-1] == ' ' || value_end[-1] == '\t')) --value_end;
+    const std::string_view value = text(value_at, value_end);
+    p += 2;
+    switch (name.size()) {
+    case 4:
+      if (!ascii_iequals(name, "Host")) break;
+      if (has_host) return 400;
+      has_host = true;
+      break;
+    case 14: // §6.3: two lengths are two opinions about where the request ends
+      if (!ascii_iequals(name, "Content-Length")) break;
+      if (has_length) return 400;
+      has_length = true;
+      length = value;
+      break;
+    case 17:
+      if (!ascii_iequals(name, "Transfer-Encoding")) break;
+      if (chunked_) return 400;
+      if (!ascii_iequals(value, "chunked")) return 501; // a body we cannot delimit
+      chunked_ = true;
+      break;
+    default: break;
+    }
+    if (!req.add_header(name, value)) return 431;
   }
-#elif defined(QBUEM_HAS_SSE2)
-  const __m128i v_cr = _mm_set1_epi8('\r');
-  size_t i = 0;
-  for (; i + 16 <= len; i += 16) {
-    __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data + i));
-    uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_cr)));
-    while (mask != 0u) {
-      int bit = __builtin_ctz(mask);
-      size_t off = i + static_cast<size_t>(bit);
-      if (off + 3 < len &&
-          data[off+1] == '\n' && data[off+2] == '\r' && data[off+3] == '\n')
-        return off;
-      mask &= mask - 1;
+  at = static_cast<size_t>(p + 2 - data.data());
+  if (at > MAX_HEADER_SIZE) return 431;
+  if (chunked_ && (has_length || http_1_0_)) return 400;
+
+  body_length_ = 0;
+  if (has_length) {
+    if (length.empty()) return 400;
+    for (const char c : length) {
+      if (c < '0' || c > '9') return 400;
+      if (body_length_ > UINT64_MAX / 100) return 400;
+      body_length_ = body_length_ * 10 + static_cast<uint64_t>(c - '0');
     }
   }
-  for (; i + 3 < len; ++i) {
-    if (data[i]=='\r' && data[i+1]=='\n' && data[i+2]=='\r' && data[i+3]=='\n')
-      return i;
-  }
-#elif defined(QBUEM_HAS_NEON)
-  // AArch64-optimised `\r\n\r\n` scanner.
-  //
-  // Strategy (mirrors AVX2 path — Architectural Symmetry per H2):
-  // 1. Compare 16 bytes against '\r' → 16-lane mask (0x00 or 0xFF per byte).
-  // 2. Use vshrn_n_u16 + vget_lane_u64 to compact the mask into a 64-bit
-  //    integer where each nibble represents one input byte.
-  // 3. __builtin_ctzll isolates the first set nibble (lane) in O(1).
-  // 4. Scalar confirmation of the 4-byte sequence at the candidate offset.
-  //
-  // This eliminates the previous O(16) inner loop and matches the x86 path's
-  // bitmask-driven iteration (mask &= mask-1 equivalent).
-  const uint8x16_t v_cr = vdupq_n_u8(static_cast<uint8_t>('\r'));
-  size_t i = 0;
-  for (; i + 16 <= len; i += 16) {
-    const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t *>(data + i));
-    const uint8x16_t cmp   = vceqq_u8(chunk, v_cr);
-
-    // Fast early-out: if no '\r' in these 16 bytes, skip immediately.
-    // vmaxvq_u8 → UMAXV instruction, one cycle on AArch64.
-    if (vmaxvq_u8(cmp) == 0) continue;
-
-    // Compact the 16-byte mask to a 64-bit word (each nibble = 1 byte).
-    // vshrn_n_u16: narrows 16-bit lanes to 8-bit (high 4 bits of each 0xFF/0x00 lane).
-    const uint8x8_t  narrow = vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4);
-    uint64_t         mask64 = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
-
-    // Iterate over set nibbles (each set nibble = candidate '\r' position).
-    while (mask64) {
-      // __builtin_ctzll: find lowest set bit; divide by 4 to get byte index.
-      const int lane = __builtin_ctzll(mask64) >> 2;
-      const size_t off = i + static_cast<size_t>(lane);
-      if (off + 3 < len &&
-          data[off+1] == '\n' && data[off+2] == '\r' && data[off+3] == '\n')
-        return off;
-      // Clear the lowest set nibble and continue scanning.
-      mask64 &= mask64 - 1;
-    }
-  }
-  for (; i + 3 < len; ++i) {
-    if (data[i]=='\r' && data[i+1]=='\n' && data[i+2]=='\r' && data[i+3]=='\n')
-      return i;
-  }
-#else
-  // Scalar fallback — use memmem-equivalent loop
-  for (size_t i = 0; i + 3 < len; ++i) {
-    if (data[i]=='\r' && data[i+1]=='\n' && data[i+2]=='\r' && data[i+3]=='\n')
-      return i;
-  }
-#endif
-  return SIZE_MAX;
+  head_size_ = at;
+  base_ = data.data();
+  return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Helper: parse a hex character → value, or -1 on bad input.
-// ---------------------------------------------------------------------------
-static int hex_digit(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
+HttpBodyReader HttpBodyReader::chunked() noexcept {
+  HttpBodyReader r;
+  r.chunked_ = true;
+  r.complete_ = false;
+  return r;
 }
 
-// ---------------------------------------------------------------------------
-// HttpParser::parse
-//
-// Two-phase design:
-//   Phase 1 – request-line + headers (byte-by-byte state machine).
-//   Phase 2 – body (skip-ahead: fixed-length or chunked).
-// ---------------------------------------------------------------------------
+int HttpBodyReader::next(std::string_view &data, std::string_view &part) {
+  part = {};
+  while (!complete_) {
+    if (left_ > 0) {
+      part = data.substr(0, static_cast<size_t>(std::min<uint64_t>(left_, data.size())));
+      data.remove_prefix(part.size());
+      left_ -= part.size();
+      if (left_ == 0) {
+        complete_ = !chunked_;
+        in_chunk_ = chunked_;
+      }
+      return 0;
+    }
+    if (in_chunk_) {
+      if (!data.empty() && data[0] != '\r') return 400;
+      if (data.size() < 2) return 0;
+      if (data[1] != '\n') return 400;
+      data.remove_prefix(2);
+      in_chunk_ = false;
+    }
+
+    const size_t end = data.find('\n');
+    if (end == std::string_view::npos) return data.size() > kMaxChunkLine ? 400 : 0;
+    if (end == 0 || data[end - 1] != '\r' || end > kMaxChunkLine) return 400;
+    const std::string_view line = data.substr(0, end - 1);
+    if (!all(line, kText)) return 400;
+    data.remove_prefix(end + 1);
+
+    if (last_chunk_) { // the trailer section: skipped, but to its very end
+      trailer_size_ += line.size() + 2;
+      if (trailer_size_ > HttpParser::MAX_HEADER_SIZE) return 431;
+      complete_ = line.empty();
+      continue;
+    }
+
+    uint64_t size = 0;
+    size_t digits = 0;
+    for (; digits < line.size(); ++digits) {
+      const int d = hex_digit(line[digits]);
+      if (d < 0) break;
+      if (size >> 56U != 0) return 413;
+      size = size * 16 + static_cast<uint64_t>(d);
+    }
+    const std::string_view extension = trim_ows(line.substr(digits));
+    if (digits == 0 || (!extension.empty() && extension.front() != ';')) return 400;
+    // Tiny chunks with long extensions would have us read far more than the body.
+    if (body_ > UINT64_MAX / 32 - size) return 413;
+    body_ += size;
+    around_ += end + 3;
+    if (around_ > 16 * 1024 + 16 * body_) return 400;
+    left_ = size;
+    last_chunk_ = size == 0;
+  }
+  return 0;
+}
+
+// Take in what has arrived of a chunked body. Same results as parse_head().
+int HttpParser::parse_chunks(std::string_view data) {
+  data.remove_prefix(at_);
+  for (;;) {
+    const size_t before = data.size();
+    std::string_view part;
+    const int r = chunks_.next(data, part);
+    at_ += before - data.size();
+    if (r != 0) return r;
+    // Refuse what is too large when it is announced.
+    if (part.size() + chunks_.left() > max_body_ - chunk_body_.size()) return 413;
+    chunk_body_ += part;
+    if (chunks_.is_complete()) return 0;
+    if (part.empty() && (chunks_.left() == 0 || data.empty())) return -1;
+  }
+}
+
 std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
-  size_t pos   = 0;
-  size_t start = 0;
+  if (state_ == State::Complete) return total_;
+  if (state_ == State::Error) return std::nullopt;
 
-  // ── SIMD fast-path: if headers are not yet complete, check whether the
-  //    header terminator (\r\n\r\n) has arrived before running the FSM.
-  //    This avoids re-running the byte-by-byte FSM on incomplete data.
-  if (!headers_complete_ && state_ != State::Body &&
-      state_ != State::ChunkSize && state_ != State::Complete &&
-      state_ != State::Error) {
-    if (find_header_end(data.data(), data.size()) == SIZE_MAX) {
-      // Headers incomplete — nothing to parse yet.
-      header_bytes_ += data.size();
-      if (header_bytes_ > MAX_HEADER_SIZE) {
-        error_status_ = 400;
-        state_ = State::Error;
-        return std::nullopt;
-      }
-      return data.size(); // consumed but not complete
-    }
-    // Reset header_bytes_; we'll count properly in the FSM below.
-    header_bytes_ = 0;
+  int r = 0;
+  if (state_ == State::Head) {
+    // Read a header that came in pieces again only when its end is there.
+    const bool worth_it =
+        seen_ == 0 || data.find("\r\n\r\n", seen_ > 3 ? seen_ - 3 : 0) != std::string_view::npos;
+    seen_ = data.size();
+    r = worth_it ? parse_head(data, req) : -1;
+    if (r < 0) return data.size() > MAX_HEADER_SIZE ? fail(431) : std::optional<size_t>(0);
+    if (r > 0) return fail(r);
+    if (body_length_ > max_body_) return fail(413);
+    state_ = State::Body;
+    at_ = head_size_;
+    chunks_ = HttpBodyReader::chunked();
   }
 
-  // ── Phase 1: request line + headers ──────────────────────────────────────
-  while (pos < data.size() &&
-         state_ != State::Body      &&
-         state_ != State::ChunkSize &&
-         state_ != State::Complete  &&
-         state_ != State::Error) {
-
-    char c = data[pos];
-
-    switch (state_) {
-
-    case State::Method:
-      if (c == ' ') {
-        req.set_method(string_to_method(data.substr(start, pos - start)));
-        state_ = State::Path;
-        start  = pos + 1;
-      }
-      break;
-
-    case State::Path:
-      if (c == ' ') {
-        req.set_path(data.substr(start, pos - start));
-        state_ = State::Version;
-        start  = pos + 1;
-      }
-      break;
-
-    case State::Version:
-      if (c == '\n') {
-        state_ = State::HeaderKey;
-        start  = pos + 1;
-      }
-      break;
-
-    case State::HeaderKey:
-      if (c == ':') {
-        current_header_key_ = data.substr(start, pos - start);
-        state_ = State::HeaderValue;
-        start  = pos + 1;
-        // Skip optional single space after ':'
-        if (pos + 1 < data.size() && data[pos + 1] == ' ') {
-          ++pos;
-          ++start;
-        }
-      } else if (c == '\n') {
-        // Empty header line → end of headers
-        headers_complete_ = true;
-
-        // ── HTTP Request Smuggling guard ──────────────────────────────────
-        // RFC 7230 §3.3.3 rule 3: if both TE and CL are present, reject.
-        std::string_view te = req.header("Transfer-Encoding");
-        std::string_view cl = req.header("Content-Length");
-
-        if (!te.empty() && !cl.empty()) {
-          error_status_ = 400;
-          state_        = State::Error;
-          return std::nullopt;
-        }
-
-        // Determine body mode
-        if (te == "chunked") {
-          chunked_ = true;
-          state_   = State::ChunkSize;
-          start    = pos + 1;
-        } else if (!cl.empty()) {
-          // Parse Content-Length without exceptions (std::stoul throws on
-          // malformed input → std::terminate; the value is attacker-controlled).
-          unsigned long parsed = 0;
-          const auto [last_ptr, ec] =
-              std::from_chars(cl.data(), cl.data() + cl.size(), parsed);
-          if (ec != std::errc{} || last_ptr != cl.data() + cl.size()) {
-            error_status_ = 400;  // malformed Content-Length
-            state_        = State::Error;
-            return std::nullopt;
-          }
-          body_length_ = parsed;
-          if (body_length_ > MAX_BODY_SIZE) {
-            error_status_ = 413;
-            state_        = State::Error;
-            return std::nullopt;
-          }
-          state_ = State::Body;
-          start  = pos + 1;
-        } else {
-          state_ = State::Complete;
-        }
-      } else {
-        // Track total header bytes for Large Header Bomb protection
-        ++header_bytes_;
-        if (header_bytes_ > MAX_HEADER_SIZE) {
-          error_status_ = 400;
-          state_        = State::Error;
-          return std::nullopt;
-        }
-      }
-      // Ignore '\r'
-      break;
-
-    case State::HeaderValue:
-      if (c == '\r') {
-        // ignore
-      } else if (c == '\n') {
-        std::string_view value = data.substr(start, pos - start - 1); // strip \r
-        // Header-injection guard: value must not contain bare \r or \n
-        for (char ch : value) {
-          if (ch == '\r' || ch == '\n') {
-            error_status_ = 400;
-            state_        = State::Error;
-            return std::nullopt;
-          }
-        }
-        header_bytes_ += current_header_key_.size() + value.size() + 4; // ": \r\n"
-        if (header_bytes_ > MAX_HEADER_SIZE) {
-          error_status_ = 400;
-          state_        = State::Error;
-          return std::nullopt;
-        }
-        req.add_header(current_header_key_, value);
-        state_ = State::HeaderKey;
-        start  = pos + 1;
-      }
-      break;
-
-    default:
-      break;
-    }
-
-    ++pos;
+  if (chunked_) {
+    r = parse_chunks(data);
+    if (r > 0) return fail(r);
+    if (r < 0) return 0;
+    total_ = at_;
+  } else {
+    if (data.size() - head_size_ < body_length_) return 0;
+    total_ = head_size_ + static_cast<size_t>(body_length_);
   }
 
-  if (state_ == State::Error)    return std::nullopt;
-  if (state_ == State::Complete) return pos;
+  // The buffer has grown and moved since the header was read: so must the views into it.
+  if (data.data() != base_) (void)parse_head(data, req);
+  req.set_body(chunked_ ? std::string_view(chunk_body_) : data.substr(head_size_, static_cast<size_t>(body_length_)));
+  state_ = State::Complete;
+  return total_;
+}
 
-  // ── Phase 2a: fixed-length body ──────────────────────────────────────────
-  if (state_ == State::Body) {
-    // `start` was set to (pos of first body byte) when we left phase 1.
-    // But `pos` may have been incremented one extra time after the while loop.
-    // Re-derive body start: it is wherever `start` was last set in phase 1.
-    size_t body_start = start;
-    size_t avail = (body_start < data.size()) ? (data.size() - body_start) : 0;
-
-    if (avail < body_length_) {
-      return body_start; // need more data
-    }
-
-    req.set_body(data.substr(body_start, body_length_));
-    state_ = State::Complete;
-    return body_start + body_length_;
-  }
-
-  // ── Phase 2b: chunked body ───────────────────────────────────────────────
-  if (state_ == State::ChunkSize || state_ == State::ChunkData ||
-      state_ == State::ChunkDataEnd) {
-    // `pos` is already positioned at start of first chunk-size line
-    // (or wherever parsing left off in a previous partial call).
-
-    while (state_ != State::Complete && state_ != State::Error) {
-
-      if (state_ == State::ChunkSize) {
-        // Find end of chunk-size line (\r\n)
-        size_t eol = data.find("\r\n", pos);
-        if (eol == std::string_view::npos)
-          return pos; // need more data
-
-        // Parse hex size, ignore chunk extensions (anything after ';')
-        std::string_view size_tok = data.substr(pos, eol - pos);
-        size_t ext = size_tok.find(';');
-        if (ext != std::string_view::npos)
-          size_tok = size_tok.substr(0, ext);
-
-        chunk_remaining_ = 0;
-        for (char hc : size_tok) {
-          int d = hex_digit(hc);
-          if (d < 0) {
-            error_status_ = 400;
-            state_        = State::Error;
-            return std::nullopt;
-          }
-          chunk_remaining_ = chunk_remaining_ * 16 + static_cast<size_t>(d);
-          if (chunk_remaining_ > MAX_BODY_SIZE) {
-            error_status_ = 413;
-            state_        = State::Error;
-            return std::nullopt;
-          }
-        }
-
-        pos = eol + 2; // advance past \r\n
-
-        if (chunk_remaining_ == 0) {
-          // Last chunk (size 0).  Consume optional trailing headers and \r\n.
-          size_t trailer_end = data.find("\r\n", pos);
-          if (trailer_end == std::string_view::npos)
-            return pos; // need more data for trailing CRLF
-
-          req.set_body(chunk_body_);
-          state_ = State::Complete;
-          return trailer_end + 2;
-        }
-
-        if (chunk_body_.size() + chunk_remaining_ > MAX_BODY_SIZE) {
-          error_status_ = 413;
-          state_        = State::Error;
-          return std::nullopt;
-        }
-
-        state_ = State::ChunkData;
-
-      } else if (state_ == State::ChunkData) {
-        size_t avail = (pos < data.size()) ? (data.size() - pos) : 0;
-
-        if (avail < chunk_remaining_) {
-          // Partial chunk — consume what we have
-          chunk_body_.append(data.data() + pos, avail);
-          chunk_remaining_ -= avail;
-          pos += avail;
-          return pos; // need more data
-        }
-
-        // Full chunk data available
-        chunk_body_.append(data.data() + pos, chunk_remaining_);
-        pos  += chunk_remaining_;
-        chunk_remaining_ = 0;
-        state_ = State::ChunkDataEnd;
-
-      } else { // ChunkDataEnd
-        // Consume the \r\n that follows each chunk's data
-        if (pos + 2 > data.size())
-          return pos; // need more data
-
-        if (data[pos] != '\r' || data[pos + 1] != '\n') {
-          error_status_ = 400;
-          state_        = State::Error;
-          return std::nullopt;
-        }
-
-        pos   += 2;
-        state_ = State::ChunkSize;
-      }
-    }
-
-    if (state_ == State::Error)    return std::nullopt;
-    if (state_ == State::Complete) return pos;
-  }
-
-  // Incomplete (still parsing headers, or unexpected state)
-  return pos;
+void HttpParser::reset() noexcept {
+  if (chunk_body_.capacity() > 64 * 1024) chunk_body_ = std::string();
+  else chunk_body_.clear();
+  state_ = State::Head;
+  chunked_ = http_1_0_ = false;
+  error_status_ = 0;
+  seen_ = head_size_ = total_ = at_ = 0;
+  body_length_ = 0;
+  base_ = nullptr; // chunks_ is set when the next body begins
 }
 
 } // namespace qbuem

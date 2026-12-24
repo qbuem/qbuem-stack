@@ -1,13 +1,12 @@
 /**
  * @file examples/03-memory/lockfree_bench/lockfree_bench.cpp
- * @brief Lock-free primitive benchmarks vs. standard library equivalents.
+ * @brief Containers of the library and of the standard library, side by side.
  *
  * ## What this example demonstrates
  *
- * Direct performance comparison of qbuem-stack's zero-allocation primitives
- * against their standard-library counterparts:
+ * The same work with a container of the library and with one of the standard library:
  *
- *   1. `LockFreeHashMap<uint64_t, uint32_t>` vs. `std::mutex + std::unordered_map`
+ *   1. `ConcurrentHashMap<uint64_t, uint32_t>` vs. `std::mutex + std::unordered_map`
  *   2. `IntrusiveList<T>` vs. `std::list<T>` (heap-allocating)
  *   3. `GenerationPool<T>` vs. `std::vector<std::shared_ptr<T>>`
  *
@@ -20,27 +19,17 @@
  * ## Run
  *   ./build/examples/lockfree_bench
  *
- * ## Expected output (approximate, hardware-dependent)
+ * ## What to expect
  *
- *   [LockFreeHashMap]
- *     LockFreeHashMap:           ~120 ns/op  throughput: ~8.3M ops/s
- *     std::mutex + unordered_map: ~680 ns/op  throughput: ~1.5M ops/s
- *     Speedup: 5.6×
- *
- *   [IntrusiveList]
- *     IntrusiveList (zero-alloc): ~12 ns/op
- *     std::list (heap):          ~180 ns/op
- *     Speedup: 15×
- *
- *   [GenerationPool]
- *     GenerationPool acquire/release: ~18 ns/op
- *     make_shared / reset:            ~95 ns/op
- *     Speedup: 5.3×
+ * With one thread there is little to gain. On an Apple M1 Pro: hash map 26 and 26 ns, list 17 and
+ * 21 ns, pool 31 and 30 ns. The hash map pays off when several threads use it: 6.7 times the
+ * operations of a map with a mutex, with four threads. The other two are useful for what they
+ * can do (no allocation, handles that notice when their object is gone), not for speed.
  */
 
 #include <qbuem/buf/generation_pool.hpp>
 #include <qbuem/buf/intrusive_list.hpp>
-#include <qbuem/buf/lock_free_hash_map.hpp>
+#include <qbuem/buf/concurrent_hash_map.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -99,7 +88,7 @@ static void bench_hash_map() {
     constexpr size_t kCapacity = 4096;
     constexpr size_t kKeys     = 1024;
 
-    std::println("\n[1] Hash Map: LockFreeHashMap vs. std::mutex + std::unordered_map");
+    std::println("\n[1] Hash Map: ConcurrentHashMap vs. std::mutex + std::unordered_map");
     std::println("    Workload: {:} keys, mixed put/get (75 % get, 25 % put)", kKeys);
 
     // Build a random key set (no key 0 — it is reserved).
@@ -112,7 +101,7 @@ static void bench_hash_map() {
     });
 
     // Pre-populate both maps with half the keys.
-    qbuem::LockFreeHashMap<uint64_t, uint32_t> lf_map(kCapacity);
+    qbuem::ConcurrentHashMap<uint64_t, uint32_t> lf_map(kCapacity);
     std::unordered_map<uint64_t, uint32_t>     std_map;
     std::mutex                                  std_mtx;
 
@@ -123,7 +112,7 @@ static void bench_hash_map() {
 
     std::atomic<uint32_t> key_idx{0};
 
-    // LockFreeHashMap benchmark
+    // ConcurrentHashMap benchmark
     const auto lf_res = bench("lf_map", 500ms, [&] {
         const uint32_t i   = key_idx.fetch_add(1, std::memory_order_relaxed) % kKeys;
         const uint64_t key = keys[i];
@@ -150,7 +139,7 @@ static void bench_hash_map() {
         }
     });
 
-    std::println("    LockFreeHashMap:            {:>8.1f} ns/op  {:>10.0f} ops/s",
+    std::println("    ConcurrentHashMap:            {:>8.1f} ns/op  {:>10.0f} ops/s",
                  lf_res.ns_per_op, lf_res.ops_per_sec);
     std::println("    std::mutex+unordered_map:   {:>8.1f} ns/op  {:>10.0f} ops/s",
                  std_res.ns_per_op, std_res.ops_per_sec);
@@ -286,8 +275,8 @@ static void bench_concurrent_hash_map() {
         return k;
     });
 
-    // LockFreeHashMap — no mutex needed
-    qbuem::LockFreeHashMap<uint64_t, uint32_t> lf_map(kCapacity);
+    // ConcurrentHashMap — no mutex needed
+    qbuem::ConcurrentHashMap<uint64_t, uint32_t> lf_map(kCapacity);
     for (size_t i = 0; i < keys.size() / 2; ++i)
         (void)lf_map.put(keys[i], static_cast<uint32_t>(i));
 
@@ -342,7 +331,7 @@ static void bench_concurrent_hash_map() {
     const double lf_ops_s  = static_cast<double>(lf_ops.load()) / elapsed_s;
     const double std_ops_s = static_cast<double>(std_ops.load()) / elapsed_s;
 
-    std::println("    LockFreeHashMap ({} threads): {:>12.0f} total ops/s", kThreads, lf_ops_s);
+    std::println("    ConcurrentHashMap ({} threads): {:>12.0f} total ops/s", kThreads, lf_ops_s);
     std::println("    std::mutex+map  ({} threads): {:>12.0f} total ops/s", kThreads, std_ops_s);
     std::println("    Speedup: {:.1f}×  (lock contention collapses throughput under load)",
                  lf_ops_s / std_ops_s);
@@ -351,7 +340,7 @@ static void bench_concurrent_hash_map() {
 // ── Main ──────────────────────────────────────────────────────────────────────
 
 int main() {
-    std::println("=== qbuem-stack Lock-Free Primitive Benchmark ===");
+    std::println("=== qbuem-stack containers and the standard library ===");
     std::println("Each benchmark runs for 500 ms per variant.\n");
 
     bench_hash_map();
@@ -359,10 +348,5 @@ int main() {
     bench_generation_pool();
     bench_concurrent_hash_map();
 
-    std::println("\n=== Key Takeaways ===");
-    std::println("  LockFreeHashMap:   eliminates mutex contention; O(1) wait-free reads.");
-    std::println("  IntrusiveList:     zero heap allocation; O(1) insert/remove.");
-    std::println("  GenerationPool:    ABA-safe handles; reuses fixed slots without malloc.");
-    std::println("  All three satisfy qbuem's Pillar 3 (Zero Allocation) on the hot path.");
     return 0;
 }

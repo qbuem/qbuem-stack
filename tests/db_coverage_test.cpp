@@ -27,6 +27,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
 
 #include <qbuem/db/value.hpp>
 #include <qbuem/db/driver.hpp>
@@ -38,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -57,6 +59,8 @@ static T sync_await(Task<T>&& t) {
     // After one resume the coroutine has run to its co_return (no real suspend).
     return std::move(*t.handle.promise().value);
 }
+template <typename T>
+static T sync_await(Step<T> s) { return sync_await(Task<T>(std::move(s))); }
 
 static void sync_await_void(Task<void>&& t) {
     t.handle.resume();
@@ -117,16 +121,15 @@ TEST(DbValueDeep, EmptyTextAndBlob) {
     EXPECT_EQ(vbl.get<BufferView>().size(), 0u);
 }
 
-TEST(DbValueDeep, BlobEqualityIsIdentityBased) {
+TEST(DbValueDeep, BlobsAreEqualIfTheirBytesAre) {
     static const uint8_t a[] = {1, 2, 3};
     static const uint8_t b[] = {1, 2, 3};
     Value va = BufferView{a, sizeof(a)};
     Value va2 = BufferView{a, sizeof(a)};
     Value vb = BufferView{b, sizeof(b)};
-    // Same pointer + size → equal.
     EXPECT_EQ(va, va2);
-    // Same bytes but different pointer → NOT equal (identity comparison).
-    EXPECT_NE(va, vb);
+    EXPECT_EQ(va, vb);
+    EXPECT_NE(va, Value(BufferView(b, 2)));
 }
 
 TEST(DbValueDeep, FloatEqualityAndTypeTagSeparation) {
@@ -138,9 +141,9 @@ TEST(DbValueDeep, FloatEqualityAndTypeTagSeparation) {
 
 TEST(DbValueDeep, BoundParamsFilledToBrim) {
     BoundParams<3> p;
-    p.bind(int64_t{10});
-    p.bind(2.0);
-    p.bind(std::string_view{"x"});
+    EXPECT_TRUE(p.bind(int64_t{10}));
+    EXPECT_TRUE(p.bind(2.0));
+    EXPECT_TRUE(p.bind(std::string_view{"x"}));
     auto sp = p.span();
     EXPECT_EQ(sp.size(), 3u);
     EXPECT_EQ(sp[0].get<int64_t>(), 10);
@@ -151,7 +154,7 @@ TEST(DbValueDeep, BoundParamsFilledToBrim) {
 TEST(DbValueDeep, BoundParamsSpanReflectsPartialFill) {
     BoundParams<8> p;
     EXPECT_EQ(p.span().size(), 0u);  // nothing bound yet
-    p.bind(int64_t{7});
+    EXPECT_TRUE(p.bind(int64_t{7}));
     EXPECT_EQ(p.span().size(), 1u);
 }
 
@@ -188,7 +191,7 @@ struct MockResultSet final : IResultSet {
     uint64_t             affected_{0};
     uint64_t             last_id_{0};
 
-    Task<const IRow*> next() override {
+    Step<const IRow*> next() override {
         if (cursor_ < rows_.size()) {
             const IRow* r = &rows_[cursor_++];
             co_return r;
@@ -201,7 +204,7 @@ struct MockResultSet final : IResultSet {
 
 struct MockStatement final : IStatement {
     bool fail_{false};
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     execute(std::span<const Value> /*params*/ = {}) override {
         if (fail_)
             co_return std::unexpected(std::make_error_code(std::errc::io_error));
@@ -209,7 +212,7 @@ struct MockStatement final : IStatement {
         rs->affected_ = 0;
         co_return std::unique_ptr<IResultSet>(std::move(rs));
     }
-    Task<Result<uint64_t>>
+    Step<Result<uint64_t>>
     execute_dml(std::span<const Value> params = {}) override {
         if (fail_)
             co_return std::unexpected(std::make_error_code(std::errc::io_error));
@@ -225,14 +228,14 @@ struct MockConnection final : IConnection {
 
     [[nodiscard]] ConnectionState state() const noexcept override { return state_; }
 
-    Task<Result<std::unique_ptr<IStatement>>>
+    Step<Result<std::unique_ptr<IStatement>>>
     prepare(std::string_view /*sql*/) override {
         if (fail_prepare_)
             co_return std::unexpected(std::make_error_code(std::errc::invalid_argument));
         co_return std::unique_ptr<IStatement>(std::make_unique<MockStatement>());
     }
 
-    Task<Result<std::unique_ptr<IResultSet>>>
+    Step<Result<std::unique_ptr<IResultSet>>>
     query(std::string_view /*sql*/, std::span<const Value> /*params*/ = {}) override {
         if (fail_query_)
             co_return std::unexpected(std::make_error_code(std::errc::connection_refused));
@@ -248,25 +251,25 @@ struct MockConnection final : IConnection {
         co_return std::unique_ptr<IResultSet>(std::move(rs));
     }
 
-    Task<Result<std::unique_ptr<ITransaction>>>
+    Step<Result<std::unique_ptr<ITransaction>>>
     begin(IsolationLevel /*level*/ = IsolationLevel::ReadCommitted) override {
         // Transactions are out of scope for this mock — report unsupported cleanly.
         co_return std::unexpected(std::make_error_code(std::errc::not_supported));
     }
 
-    Task<Result<void>> close() override {
+    Step<Result<void>> close() override {
         state_ = ConnectionState::Closed;
         co_return Result<void>{};
     }
 
-    Task<bool> ping() override { co_return state_ != ConnectionState::Closed; }
+    Step<bool> ping() override { co_return state_ != ConnectionState::Closed; }
 };
 
 // Minimal driver implementing IDBDriver for DriverRegistry tests.
 struct MockDriver final : IDBDriver {
     std::string_view name_{"mockdb"};
     [[nodiscard]] std::string_view driver_name() const noexcept override { return name_; }
-    Task<Result<std::unique_ptr<IConnectionPool>>>
+    Step<Result<std::unique_ptr<IConnectionPool>>>
     pool(std::string_view /*dsn*/, PoolConfig /*config*/ = {}) override {
         co_return std::unexpected(std::make_error_code(std::errc::not_supported));
     }
@@ -342,8 +345,8 @@ TEST(DbDriverMock, PrepareValueAndErrorPaths) {
 
     // Statement execute_dml value path returns param count.
     BoundParams<2> p;
-    p.bind(int64_t{1});
-    p.bind(int64_t{2});
+    EXPECT_TRUE(p.bind(int64_t{1}));
+    EXPECT_TRUE(p.bind(int64_t{2}));
     auto dml = sync_await((*ok)->execute_dml(p.span()));
     ASSERT_TRUE(dml.has_value());
     EXPECT_EQ(*dml, 2u);
@@ -560,7 +563,7 @@ static_assert(std::is_trivially_copyable_v<Quote>);
 }  // namespace
 
 TEST(SmartCacheTest, PutGetHit) {
-    SmartCache<Quote, 64> cache("unused-name");
+    SmartCache<Quote, 64> cache;
     Quote q{100.0, 100.5, 1000};
     cache.put("AAPL", q);
 
@@ -569,15 +572,15 @@ TEST(SmartCacheTest, PutGetHit) {
     EXPECT_EQ(*got, q);
     EXPECT_EQ(cache.size(), 1u);
 
-    EXPECT_EQ(cache.stats().hits.load(), 1u);
-    EXPECT_EQ(cache.stats().writes.load(), 1u);
+    EXPECT_EQ(cache.stats().hits, 1u);
+    EXPECT_EQ(cache.stats().writes, 1u);
 }
 
 TEST(SmartCacheTest, MissOnUnknownKey) {
     SmartCache<Quote, 64> cache;
     auto got = cache.get("NOPE");
     EXPECT_FALSE(got.has_value());
-    EXPECT_EQ(cache.stats().misses.load(), 1u);
+    EXPECT_EQ(cache.stats().misses, 1u);
     EXPECT_EQ(cache.size(), 0u);
 }
 
@@ -589,7 +592,7 @@ TEST(SmartCacheTest, OverwriteSameKeyUpdatesValue) {
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bid, 2.0);
     EXPECT_EQ(cache.size(), 1u);  // still one slot
-    EXPECT_EQ(cache.stats().writes.load(), 2u);
+    EXPECT_EQ(cache.stats().writes, 2u);
 }
 
 TEST(SmartCacheTest, InvalidateRemovesEntry) {
@@ -656,35 +659,78 @@ TEST(SmartCacheTest, EvictionWhenFull) {
     cache.put("k2", Quote{2, 2, 2});  // all probe slots full → eviction
     // Still at capacity (one of k0/k1 was evicted).
     EXPECT_LE(cache.size(), 2u);
-    EXPECT_GE(cache.stats().evictions.load(), 1u);
+    EXPECT_GE(cache.stats().evictions, 1u);
     // The freshly inserted key must be present.
     auto got = cache.get("k2");
     ASSERT_TRUE(got.has_value());
     EXPECT_EQ(got->bid, 2.0);
 }
 
-TEST(SmartCacheTest, LongKeyTruncatedToKeyLen) {
-    // KeyLen 8 → put() stores strncpy(key, src, 7) + NUL, i.e. only the first
-    // 7 chars survive. Capacity 1 → exactly one slot, so probing always lands
-    // on it regardless of which hash the lookup key produces (this isolates the
-    // truncation behaviour from open-addressing early-exit on empty slots).
-    SmartCache<Quote, 1, 8> cache;
-    std::string long_key = "abcdefghIJKLMNOP";  // 16 chars, > KeyLen
-    cache.put(long_key, Quote{1, 2, 3});
-    // The 7-char truncated prefix matches the stored slot key "abcdefg\0".
-    auto got = cache.get("abcdefg");
-    ASSERT_TRUE(got.has_value());
-    EXPECT_EQ(got->volume, 3);
-    // The original full key does NOT match: key_matches strncmp over KeyLen=8
-    // compares the stored "abcdefg\0" against "abcdefgh..." and differs at
-    // index 7 (NUL vs 'h') — truncation is lossy, as documented.
-    EXPECT_FALSE(cache.get(long_key).has_value());
+TEST(SmartCacheTest, KeysAreNeverCutOff) {
+    SmartCache<int, 4, 8> cache;
+    EXPECT_TRUE(cache.put("abcdefgh", 1));
+    EXPECT_TRUE(cache.put("abcdefg", 2));
+    EXPECT_TRUE(cache.put("", 3));
+    EXPECT_FALSE(cache.put("abcdefghi", 4));
+    EXPECT_FALSE(cache.get("abcdefghi"));
+    EXPECT_FALSE(cache.invalidate("abcdefghi"));
+    const std::string text = "abcdefgh and more"; // a view need not end with a zero
+    EXPECT_EQ(cache.get(std::string_view(text).substr(0, 8)), 1);
+    EXPECT_EQ(cache.get(std::string_view(text).substr(0, 7)), 2);
+    EXPECT_EQ(cache.get(""), 3);
 }
 
-TEST(SmartCacheTest, EmptyNameConstructorWorks) {
-    SmartCache<Quote, 16> cache;  // default empty name → in-process only
-    cache.put("ok", Quote{4, 4, 4});
-    EXPECT_TRUE(cache.get("ok").has_value());
+TEST(SmartCacheTest, RemovingOneKeepsTheOthers) {
+    SmartCache<int, 1024> cache;
+    for (int i = 0; i < 300; ++i) cache.put(std::to_string(i), i);
+    ASSERT_EQ(cache.stats().evictions, 0U);
+    for (int i = 0; i < 300; i += 2) EXPECT_TRUE(cache.invalidate(std::to_string(i)));
+    for (int i = 1; i < 300; i += 2) EXPECT_EQ(cache.get(std::to_string(i)), i);
+    EXPECT_EQ(cache.size(), 150U);
+}
+
+TEST(SmartCacheTest, OldestMakesWay) {
+    SmartCache<int, 4> cache;
+    for (int i = 0; i < 20; ++i) cache.put(std::to_string(i), i);
+    for (int i = 0; i < 16; ++i) EXPECT_FALSE(cache.get(std::to_string(i)));
+    for (int i = 16; i < 20; ++i) EXPECT_EQ(cache.get(std::to_string(i)), i);
+}
+
+// Several writers and readers of few keys: no value may be torn or belong to another key.
+TEST(SmartCacheTest, ManyThreads) {
+    struct Wide { std::array<uint64_t, 9> x; };
+    SmartCache<Wide, 8> cache; // of 12 keys: entries change their key all the time
+    std::atomic<int> bad{0};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<bool> stop{false};
+    std::vector<std::jthread> threads;
+    for (uint64_t t = 0; t < 3; ++t)
+        threads.emplace_back([&, t] {
+            for (uint64_t i = 0; i < 30'000; ++i) {
+                const uint64_t k = (i * 7 + t) % 12;
+                Wide w;
+                w.x.fill((i << 8U) | k);
+                cache.put("key" + std::to_string(k), w);
+                if (i % 50 == 0) cache.invalidate("key" + std::to_string(t));
+            }
+        });
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 3; ++t)
+        readers.emplace_back([&] {
+            for (uint64_t i = 0; !stop; ++i) {
+                const uint64_t k = i % 12;
+                const auto v = cache.get("key" + std::to_string(k));
+                if (!v) continue;
+                ++hits;
+                for (const uint64_t x : v->x)
+                    if (x != v->x[0] || (x & 0xFFU) != k) ++bad;
+            }
+        });
+    threads.clear();
+    stop = true;
+    readers.clear();
+    EXPECT_EQ(bad, 0);
+    EXPECT_GT(hits, 0U);
 }
 
 TEST(SmartCacheTest, SupportsTrivialScalarValue) {
@@ -695,4 +741,83 @@ TEST(SmartCacheTest, SupportsTrivialScalarValue) {
     EXPECT_EQ(*got, 42);
     cache.put("answer", 43);
     EXPECT_EQ(*cache.get("answer"), 43);
+}
+
+// Readers never see a value that is half of one and half of another, or that belongs to another key.
+TEST(SmartCacheTorn, ReadersAndWriters) {
+  struct Value {
+    uint64_t key, round, sum;
+    std::array<uint64_t, 6> more;
+  };
+  auto cache = std::make_unique<qbuem::SmartCache<Value, 64, 40>>(); // small: entries are pushed out all the time
+  const auto name = [](uint64_t k) { return std::string(k % 33, 'k') + std::to_string(k); };
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> seen{0};
+  std::vector<std::jthread> threads;
+  for (unsigned t = 0; t < 2; ++t) {
+    threads.emplace_back([&, t] {
+      for (uint64_t i = t; !stop; ++i) {
+        const uint64_t k = i * 7 % 100;
+        Value v{k, i, k * 31 + i, {}};
+        v.more.fill(i);
+        cache->put(name(k), v, i % 3 == 0 ? 1'000'000'000 : 0);
+        if (i % 64 == 0) cache->invalidate(name(k));
+      }
+    });
+    threads.emplace_back([&, t] {
+      for (uint64_t i = t; !stop; ++i) {
+        const auto v = cache->get(name(i % 100));
+        if (!v) continue;
+        ++seen;
+        EXPECT_EQ(v->key, i % 100);
+        EXPECT_EQ(v->sum, v->key * 31 + v->round);
+        for (const uint64_t m : v->more) EXPECT_EQ(m, v->round);
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  stop = true;
+  threads.clear();
+  EXPECT_GT(seen, 0U);
+}
+
+// Keys that differ only in their length or their last byte, of every length.
+TEST(SmartCacheTorn, KeysOfEveryLength) {
+  auto cache = std::make_unique<qbuem::SmartCache<int, 4096, 40>>();
+  std::string key;
+  for (int n = 0; n <= 40; ++n) {
+    EXPECT_TRUE(cache->put(key, n));
+    key += n % 3 == 0 ? '\0' : 'x';
+  }
+  EXPECT_FALSE(cache->put(key, 41)) << "too long";
+  key.clear();
+  for (int n = 0; n <= 40; ++n) {
+    EXPECT_EQ(cache->get(key), n);
+    std::string other = key;
+    if (n > 0) {
+      other.back() = 'y';
+      EXPECT_EQ(cache->get(other), std::nullopt);
+    }
+    key += n % 3 == 0 ? '\0' : 'x';
+  }
+}
+
+TEST(SmartCacheTorn, ExpiresOnTime) {
+  using Clock = std::chrono::steady_clock;
+  auto cache = std::make_unique<qbuem::SmartCache<int, 64>>();
+  constexpr auto kTime = std::chrono::milliseconds(180); // longer than what the rough clock decides
+  const auto before = Clock::now();
+  EXPECT_TRUE(cache->put("k", 1, std::chrono::nanoseconds(kTime).count()));
+  const auto after = Clock::now();
+  for (;;) {
+    const auto asked = Clock::now();
+    const bool there = cache->get("k").has_value();
+    const auto answered = Clock::now();
+    if (answered < before + kTime) {
+      EXPECT_TRUE(there);
+    }
+    if (asked < after + kTime) continue;
+    EXPECT_FALSE(there);
+    break;
+  }
 }

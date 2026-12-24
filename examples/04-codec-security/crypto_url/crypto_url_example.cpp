@@ -5,12 +5,8 @@
  * ## Coverage — crypto.hpp
  * - constant_time_equal()   — timing-safe string comparison
  * - random_fill()           — CSPRNG random byte generation
- * - hw_entropy_fill()       — hardware entropy (RDRAND or fallback)
- * - hw_seed_fill()          — seeding entropy (RDSEED or fallback)
  * - generate_csrf_token()   — URL-safe Base64 CSRF token
  * - secure_token_hex()      — hex security token
- * - rdrand64() / rdseed64() — x86 RDRAND / RDSEED (if supported)
- * - has_rdrand() / has_rdseed() — CPU feature detection
  *
  * ## Coverage — url.hpp
  * - url_decode()            — percent-decoding (+ → space included)
@@ -106,41 +102,11 @@ static void demo_random() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §3  Hardware entropy (RDRAND / RDSEED)
-// ─────────────────────────────────────────────────────────────────────────────
-
-static void demo_hw_entropy() {
-    std::println("-- §3  Hardware entropy --");
-
-    std::println("  RDRAND supported: {}", has_rdrand() ? "yes" : "no (fallback used)");
-    std::println("  RDSEED supported: {}", has_rdseed() ? "yes" : "no (fallback used)");
-
-    // hw_entropy_fill: RDRAND or getrandom fallback
-    std::array<std::byte, 32> entropy{};
-    hw_entropy_fill(entropy.data(), entropy.size());
-    std::println("  hw_entropy(32B): {}", to_hex(entropy.data(), 8)); // Print first 8 bytes only
-
-    // hw_seed_fill: RDSEED or fallback
-    std::array<std::byte, 16> seed{};
-    hw_seed_fill(seed.data(), seed.size());
-    std::println("  hw_seed(16B):    {}\n", to_hex(seed.data(), 8));
-
-    // Direct RDRAND call (if supported)
-    if (has_rdrand()) {
-        uint64_t r = 0;
-        bool ok = rdrand64(r);
-        std::println("  rdrand64(): ok={} value={}\n",
-                    ok ? "yes" : "no",
-                    std::format("0x{:016x}", r));
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// §4  Security token generation
+// §3  Security token generation
 // ─────────────────────────────────────────────────────────────────────────────
 
 static void demo_tokens() {
-    std::println("-- §4  Security token generation --");
+    std::println("-- §3  Security token generation --");
 
     // CSRF token (URL-safe Base64)
     std::string csrf1 = csrf_token(256);
@@ -165,11 +131,11 @@ static void demo_tokens() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §5  Timing-safe comparison
+// §4  Timing-safe comparison
 // ─────────────────────────────────────────────────────────────────────────────
 
 static void demo_constant_time() {
-    std::println("-- §5  Timing-safe string comparison --");
+    std::println("-- §4  Timing-safe string comparison --");
 
     std::string token_a = "correct_token_secret_value";
     std::string token_b = "correct_token_secret_value";
@@ -192,7 +158,6 @@ int main() {
 
     demo_url();
     demo_random();
-    demo_hw_entropy();
     demo_tokens();
     demo_constant_time();
 

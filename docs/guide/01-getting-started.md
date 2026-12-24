@@ -1,153 +1,85 @@
-# Getting Started
+# Getting started
 
-qbuem-stack is a **header-centric, zero-dependency C++23 infrastructure library**
-for building Web Application Servers (WAS), inter-process communication (IPC),
-and high-throughput data pipelines. It gives you an async runtime (coroutines +
-a per-core reactor), an HTTP/1.1+2 and WebSocket server, a composable pipeline
-engine, shared-memory IPC, crypto primitives, zero-allocation memory pools, a
-resilience toolkit, and distributed tracing — all with **no third-party
-dependencies in the public headers**.
+## What it needs
 
----
+- Linux (x86-64 or ARM64) or macOS on Apple silicon. No Windows. Other POSIX systems are not tested.
+- GCC 13, Clang 18 or a current Xcode, and CMake 3.20.
+- Optional on Linux: `liburing`, for the io_uring reactor. Without it there is epoll.
 
-## Supported platforms
+Nothing else: the library uses the C++23 standard library and the system. qbuem-json is only
+fetched for its own tests and examples.
 
-| Platform | Reactor backend | Notes |
-|---|---|---|
-| **Linux x86_64** | io_uring (kernel ≥ 5.x) or epoll | io_uring is auto-detected; epoll is the universal fallback |
-| **Linux ARM64** (Jetson-class boards) | io_uring or epoll | same as above |
-| **macOS aarch64** (Apple Silicon) | kqueue | `EVFILT_READ/WRITE/USER/TIMER` |
-
-Windows and exotic-hardware backends (RDMA, AF_XDP, NVMe-passthrough, PCIe/VFIO,
-eBPF) are **out of scope by design** — they would require third-party libraries
-or special hardware, which breaks the zero-dependency contract.
-
----
-
-## The four pillars
-
-Everything in the library is built to honor these. They are enforced in review
-(see the root `CLAUDE.md`) and they shape every API:
-
-| Pillar | What it means for you |
-|---|---|
-| **Zero Latency** | No blocking syscalls, mutexes, or `std::format` on hot paths. Timeouts ≤ 1 ms. |
-| **Zero Copy** | Buffers move as `std::span`/`string_view`; scatter-gather (`IOVec<N>` + `scattered_span`) writes with one `writev`. |
-| **Zero Allocation** | Per-request `Arena`, `FixedPoolResource` pools, `inplace_function`. No `new`/`std::function`/`shared_ptr` on hot paths. |
-| **Zero Dependency** | C++23 stdlib + OS/arch intrinsics only. No third-party `#include` in `include/`. |
-
-**Errors are values, never exceptions.** Almost every fallible call returns
-`Result<T>` (= `std::expected<T, std::error_code>`) or `Task<Result<T>>`.
-Throwing inside a coroutine calls `std::terminate()` — always `co_return
-unexpected(...)` instead.
-
----
-
-## Build & install
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-cd build && ctest --output-on-failure
-```
-
-- **Compiler:** GCC 13+ or Clang 17+ (C++23, no extensions).
-- **liburing** is used for the io_uring reactor when present and **falls back to
-  epoll automatically** when absent — there is no hard dependency.
-- Optional `qbuem-json` (via CMake `FetchContent`) only enables JSON examples.
-
-| CMake option | Default | Description |
-|---|---|---|
-| `QBUEM_BUILD_TESTS` | ON | Unit tests under `tests/` |
-| `QBUEM_BUILD_EXAMPLES` | ON | All examples under `examples/` |
-| `QBUEM_BUILD_BENCH` | ON | Benchmarks under `bench/` |
-| `QBUEM_ENABLE_LTO` | OFF | Interprocedural optimization (LTO) for library targets |
-| `QBUEM_ENABLE_NATIVE_CRYPTO` | OFF | Host hardware SHA-2/AES for the crypto module (~11× SHA-256; host-targeting) |
-| `QBUEM_JSON_TAG` | `"main"` | optional `qbuem-json` tag |
-
-Consume from your own CMake project:
+## Use it in a project
 
 ```cmake
-find_package(qbuem-stack CONFIG REQUIRED)
-target_link_libraries(my_app PRIVATE qbuem-stack::qbuem)
+include(FetchContent)
+FetchContent_Declare(qbuem-stack
+    GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
+    GIT_TAG        v3.0.0)
+FetchContent_MakeAvailable(qbuem-stack)
+
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```
 
----
+Or install it, and use `find_package(qbuem-stack 3 REQUIRED)`:
 
-## Hello, server
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+cmake --build build --parallel
+cmake --install build --prefix /opt/qbuem
+```
+
+Link to less if you need less. Each component brings what it depends on:
+
+| Component | Contains |
+| :-- | :-- |
+| `qbuem` | everything |
+| `reactor` | tasks, reactors, dispatcher, timers |
+| `pipeline`, `pipeline-graph`, `resilience`, `channel` | channels and pipelines |
+| `http` | parser, router, HTTP client, HTTP/2 protocol, without the server |
+| `net`, `io`, `codec`, `transport`, `server-base` | sockets, files, framing |
+| `crypto`, `arena`, `buf`, `result`, `context`, `tracing`, `metrics` | headers only |
+
+## A server
 
 ```cpp
 #include <qbuem/qbuem_stack.hpp>
 
+using namespace qbuem;
+
 int main() {
-    qbuem::App app;
+  App app; // a thread per core
 
-    app.get("/hello", [](const qbuem::Request& req, qbuem::Response& res) {
-        res.status(200).body("Zero allocation hello");
-    });
+  app.get("/hello", [](const Request &, Response &res) { res.body("hello"); });
 
-    app.get("/user/:id", [](const qbuem::Request& req, qbuem::Response& res)
-        -> qbuem::Task<void> {
-        res.status(200).body("{\"id\":\"" + std::string(req.param("id")) + "\"}");
-        co_return;
-    });
+  app.get("/users/:id", [](const Request &req, Response &res) -> Task<void> {
+    co_await sleep(10); // other requests go on
+    res.header("Content-Type", "text/plain").body("user " + std::string(req.param("id")));
+  });
 
-    app.health_check();          // GET /health → {"status":"ok"}
-    app.metrics_endpoint();      // GET /metrics → Prometheus text
-    return app.listen(8080) ? 0 : 1;
+  return app.listen(8080) ? 0 : 1; // until SIGINT or SIGTERM
 }
 ```
 
----
+A handler that returns `Task<void>` may wait with `co_await`. One that returns `void` must not
+block: its thread serves other connections too. See [blocking work](02-core-and-async.md#work-that-blocks).
 
-## The mental model: reactor + coroutines
+## Options of the build
 
-qbuem-stack is **shared-nothing, one-thread-per-reactor** (the Nginx/Redis
-model). The `Dispatcher` owns one `Reactor` per CPU core. A coroutine
-(`Task<T>`) `co_await`s an awaiter (`AsyncRead`/`AsyncWrite`/`AsyncSleep`/
-`AsyncAccept`), which registers an event on the current reactor and resumes the
-coroutine **on the same thread** when the event fires.
+| Option | Default | Meaning |
+| :-- | :-- | :-- |
+| `QBUEM_BUILD_TESTS`, `_EXAMPLES`, `_BENCH`, `QBUEM_INSTALL` | on, if this is the main project | |
+| `QBUEM_IOURING` | on | Linux: build the io_uring reactor if liburing is found |
+| `BUILD_SHARED_LIBS` | off | |
+| `QBUEM_ENABLE_LTO` | off | link-time optimization |
+| `QBUEM_ENABLE_NATIVE_CRYPTO` | off | compile for the machine of the build. Rarely needed: AES, SHA-2 and base64 choose their instructions when the program runs |
+| `QBUEM_SANITIZE` | | `asan` (with UBSan) or `tsan` |
+| `QBUEM_WERROR` | off | warnings are errors |
 
-Two invariants follow:
-1. A reactor and everything it owns (allocators, `TimerWheel`, `Task` frames)
-   live on **one thread** and are not thread-safe. Touch another reactor only
-   via `Reactor::post()` / `Dispatcher::post()`.
-2. **Never `resume()` a coroutine across threads** — marshal with `post()`.
+## Run the tests
 
-See **[Core & Async Runtime](./02-core-and-async.md)** for the full treatment.
-
----
-
-## How to choose — feature map
-
-| You want to… | Look at |
-|---|---|
-| Run async code, understand `Task`/`Reactor`/`Dispatcher`, use `Arena`/pools | **[02 — Core & Async](./02-core-and-async.md)** |
-| Build a processing pipeline (static/dynamic/DAG), add retry/circuit-breaker, batching, windows | **[03 — Pipeline](./03-pipeline.md)** |
-| Serve HTTP/1.1, HTTP/2, WebSocket, gRPC; route; middleware; the curl-free fetch client | **[04 — HTTP & Server](./04-http-and-server.md)** |
-| Hash, MAC, derive keys, encrypt (AEAD), parse JWTs | **[05 — Crypto & Security](./05-crypto-and-security.md)** |
-| TCP/UDP/Unix sockets, UDS FD passing, scatter-gather I/O, shared-memory IPC | **[06 — Networking, I/O & SHM](./06-net-io-shm.md)** |
-| Zero-alloc pools, `inplace_function`, codecs, HTTP middleware, spatial bitsets | **[07 — Buffers, Codecs & Middleware](./07-buffers-codecs-middleware.md)** |
-| DB connection pool / cache interfaces, tracing, config + `Secret<T>` | **[08 — DB, Tracing & Config](./08-db-tracing-config.md)** |
-
-Every section documents each feature with **what it is · when to use it · how to
-use it (real, copy-pasteable code) · gotchas**, and points at a runnable example
-under [`examples/`](../../examples/).
-
----
-
-## Where things live
-
-```
-include/qbuem/
-  core/        Task, Reactor (epoll/io_uring/kqueue), Dispatcher, Arena, TimerWheel, awaiters, TickLoop/TickScheduler
-  pipeline/    Static/Dynamic/Graph pipelines, channels, actions, resilience, windows
-  http/        HTTP/1.1 parser, Request/Response, Router, fetch client
-  server/      HTTP1/HTTP2/WebSocket/gRPC connection handlers
-  crypto/      SHA/HMAC/HKDF/PBKDF2/ChaCha20-Poly1305/AES-GCM/Base64/CSPRNG
-  security/    SIMD JWT parser, JwtAuthAction
-  net/ io/ shm/  sockets, scatter-gather, buffers, shared memory
-  buf/ codec/ middleware/  pools, framing, HTTP middleware, spatial bitsets
-  db/ tracing/ config/ compat/  DB interfaces, W3C tracing, config, std::print shim
-  qbuem_stack.hpp   umbrella → App / StackController
+```bash
+cmake -B build -DQBUEM_SANITIZE=asan && cmake --build build --parallel && ctest --test-dir build
+CXX=clang++ TIME=30 fuzz/run_fuzz.sh
 ```

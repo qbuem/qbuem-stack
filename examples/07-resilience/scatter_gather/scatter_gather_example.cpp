@@ -1,122 +1,127 @@
 /**
  * @file scatter_gather_example.cpp
- * @brief ScatterGatherAction / DebounceAction / ThrottleAction usage example.
+ * @brief ScatterGatherAction, DebounceAction and ThrottleAction at work.
  *
- * Coverage:
- * - ScatterGatherAction Config setup (max_parallel, channel_cap)
- * - try_push success/failure (backpressure)
- * - input() channel access + size_approx
- * - scatter / process / gather lambda semantics
- * - DebounceAction Config + try_push
- * - ThrottleAction Config + try_push
+ * - Scatter-gather: a sentence is split into words, they are worked on side by side, one result comes out.
+ * - A full input: try_push() says no.
+ * - Debounce: of items that follow each other quickly only the last passes.
+ * - Throttle: a burst passes at once, the others at the given rate. None is lost.
+ *
+ * Ends with 1 if something else comes out than expected.
  */
 
-#include <qbuem/pipeline/event_actions.hpp>
 #include <qbuem/compat/print.hpp>
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/dispatcher.hpp>
+#include <qbuem/pipeline/event_actions.hpp>
 
-#include <cassert>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace qbuem;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 
-// ─── 1. ScatterGatherAction config + try_push ─────────────────────────────────
+namespace {
 
-static void demo_scatter_gather() {
-    std::println("[ScatterGatherAction] config + try_push demo");
-
-    // Scatter a sentence into words → process each word length → gather max length
-    auto scatter_fn = [](std::string sentence) -> std::vector<std::string> {
-        std::vector<std::string> words;
-        std::istringstream iss(sentence);
-        std::string w;
-        while (iss >> w) words.push_back(w);
-        return words;
-    };
-
-    auto process_fn = [](std::string word, ActionEnv) -> Task<Result<size_t>> {
-        co_return Result<size_t>(word.size());
-    };
-
-    auto gather_fn = [](std::string /*orig*/,
-                        std::vector<size_t> lengths) -> size_t {
-        size_t mx = 0;
-        for (auto l : lengths) if (l > mx) mx = l;
-        return mx;
-    };
-
-    // Limit batch execution to max_parallel=3
-    ScatterGatherAction<std::string, std::string, size_t, size_t> action(
-        scatter_fn, process_fn, gather_fn,
-        {.max_parallel = 3, .channel_cap = 16}
-    );
-
-    assert(action.input() != nullptr);
-
-    // Successful try_push
-    assert(action.try_push("hello world foo bar"));
-    assert(action.try_push("the quick brown fox"));
-    assert(action.input()->size_approx() == 2u);
-    std::println("[ScatterGatherAction] input queue size={}",
-                action.input()->size_approx());
-
-    // Returns false when channel is full
-    ScatterGatherAction<int, int, int, int> small(
-        [](int n) -> std::vector<int> { return {n}; },
-        [](int x, ActionEnv) -> Task<Result<int>> { co_return Result<int>(x); },
-        [](int, std::vector<int> v) -> int { return v.empty() ? 0 : v[0]; },
-        {.max_parallel = 2, .channel_cap = 2}
-    );
-    assert(small.try_push(1));
-    assert(small.try_push(2));
-    bool full_blocked = !small.try_push(3);
-    assert(full_blocked);
-    std::println("[ScatterGatherAction] backpressure: OK");
-
-    std::println("[ScatterGatherAction] OK");
+void check(bool ok, const char *what) {
+  std::println("  {} {}", ok ? "ok " : "NOT", what);
+  if (!ok) std::exit(EXIT_FAILURE);
 }
 
-// ─── 2. DebounceAction ────────────────────────────────────────────────────────
+template <typename T>
+using Output = AsyncChannel<ContextualItem<T>>;
 
-static void demo_debounce() {
-    using namespace std::chrono_literals;
-    std::println("[DebounceAction] config + try_push demo");
-
-    DebounceAction<int> action({.gap = 50ms, .channel_cap = 32});
-    assert(action.input() != nullptr);
-
-    for (int i = 0; i < 5; ++i)
-        action.try_push(i);
-
-    assert(action.input()->size_approx() == 5u);
-    std::println("[DebounceAction] input={} events queued",
-                action.input()->size_approx());
-    std::println("[DebounceAction] OK");
+/// Up to @p n results, for at most five seconds.
+template <typename T>
+std::vector<T> collect(Output<T> &out, size_t n) {
+  std::vector<T> got;
+  for (const auto end = Clock::now() + 5s; got.size() < n && Clock::now() < end;) {
+    if (auto item = out.try_recv()) got.push_back(std::move(item->value));
+    else std::this_thread::sleep_for(1ms);
+  }
+  return got;
 }
 
-// ─── 3. ThrottleAction ───────────────────────────────────────────────────────
-
-static void demo_throttle() {
-    std::println("[ThrottleAction] config + try_push demo");
-
-    // 1000 items/second, burst of 10
-    ThrottleAction<int> action({.rate_per_sec = 1000u, .burst = 10u, .channel_cap = 64u});
-    assert(action.input() != nullptr);
-
-    for (int i = 0; i < 8; ++i)
-        action.try_push(i);
-
-    assert(action.input()->size_approx() == 8u);
-    std::println("[ThrottleAction] input={} items queued",
-                action.input()->size_approx());
-    std::println("[ThrottleAction] OK");
+std::vector<std::string> words(const std::string &sentence) {
+  std::istringstream in(sentence);
+  std::vector<std::string> all;
+  for (std::string w; in >> w;) all.push_back(w);
+  return all;
 }
+
+// Stands for a question to another service: this is where doing it side by side helps.
+Task<Result<size_t>> length(std::string word, ActionEnv) {
+  co_await sleep(50);
+  co_return word.size();
+}
+
+void scatter_gather(Dispatcher &dispatcher) {
+  std::println("[ScatterGatherAction] the longest word, 50 ms per word");
+  ScatterGatherAction<std::string, std::string, size_t, size_t> action(
+      words, length,
+      [](const std::string &, std::vector<size_t> lengths) { return lengths.empty() ? size_t{0} : std::ranges::max(lengths); },
+      {.max_parallel = 4, .channel_cap = 2});
+
+  check(action.try_push("hello world foo bar"), "the first is taken");
+  check(action.try_push("a considerably longer sentence"), "the second is taken");
+  check(!action.try_push("one more"), "the third is not: the input is full");
+
+  auto out = std::make_shared<Output<size_t>>(16);
+  const auto begin = Clock::now();
+  action.start(dispatcher, out);
+  const auto got = collect(*out, 2);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
+  std::println("  2 sentences with 4 words each took {} ms, one word after the other would be 400", ms);
+  check(got == std::vector<size_t>{5, 12}, "the longest words have 5 and 12 letters");
+  action.stop();
+}
+
+void debounce(Dispatcher &dispatcher) {
+  std::println("[DebounceAction] five items at once, gap 50 ms");
+  DebounceAction<int> action({.gap = 50ms, .channel_cap = 32});
+  for (int i = 1; i <= 5; ++i) check(action.try_push(i), "taken");
+  auto out = std::make_shared<Output<int>>(16);
+  action.start(dispatcher, out);
+  check(collect(*out, 1) == std::vector{5}, "the last one passes");
+  std::this_thread::sleep_for(100ms);
+  check(!out->try_recv(), "and nothing else");
+  action.stop();
+}
+
+void throttle(Dispatcher &dispatcher) {
+  std::println("[ThrottleAction] 30 items, 100 per second, 10 at once");
+  ThrottleAction<int> action({.rate_per_sec = 100, .burst = 10, .channel_cap = 64});
+  std::vector<int> sent;
+  for (int i = 0; i < 30; ++i) {
+    if (!action.try_push(i)) check(false, "taken");
+    sent.push_back(i);
+  }
+  auto out = std::make_shared<Output<int>>(64);
+  const auto begin = Clock::now();
+  action.start(dispatcher, out);
+  const auto got = collect(*out, 30);
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - begin).count();
+  std::println("  took {} ms", ms);
+  check(got == sent, "all arrive, in order");
+  check(ms >= 190, "the 20 after the burst take 10 ms each");
+  action.stop();
+}
+
+} // namespace
 
 int main() {
-    demo_scatter_gather();
-    demo_debounce();
-    demo_throttle();
-    std::println("scatter_gather_example: ALL OK");
-    return 0;
+  Dispatcher dispatcher(1); // before the actions, which must go first
+  std::jthread thread([&] { dispatcher.run(); });
+  scatter_gather(dispatcher);
+  debounce(dispatcher);
+  throttle(dispatcher);
+  dispatcher.drain();
+  dispatcher.stop();
 }

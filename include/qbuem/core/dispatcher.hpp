@@ -13,6 +13,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/platform_reactor.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -36,7 +37,7 @@ namespace qbuem {
  * 1. **Thread pool management**: Creates and manages `thread_count` worker threads.
  * 2. **Reactor assignment**: Assigns an independent Reactor to each worker thread.
  * 3. **Listener registration**: Registers incoming fds with specific worker Reactors.
- * 4. **Load distribution**: Selects workers based on fd hash.
+ * 4. **Distribution**: a descriptor belongs to worker `fd % thread_count()`, spawned tasks go to the workers in turn.
  *
  * ### Usage Example
  * @code
@@ -66,9 +67,20 @@ public:
    * @param thread_count Number of worker threads. Defaults to the hardware
    *                     concurrency count (`std::thread::hardware_concurrency()`).
    *                     Passing 0 creates at least 1 thread.
+   * @param kind         What to wait with, see `make_reactor()`.
    */
-  explicit Dispatcher(
-      size_t thread_count = std::thread::hardware_concurrency());
+  explicit Dispatcher(size_t thread_count = std::thread::hardware_concurrency(),
+                      ReactorKind kind = ReactorKind::Default);
+
+  /**
+   * @brief After run() has returned.
+   *
+   * What was spawned and is resumed by a thread that is not one of these may still be on its last
+   * steps then: `drain()` first, which waits for that.
+   */
+  ~Dispatcher();
+  Dispatcher(const Dispatcher &) = delete;
+  Dispatcher &operator=(const Dispatcher &) = delete;
 
   /**
    * @brief Start all worker threads and block until they complete.
@@ -91,6 +103,11 @@ public:
    */
   void stop();
 
+  /// `Reactor::set_busy_poll()` for all threads.
+  void set_busy_poll(std::chrono::nanoseconds limit) noexcept {
+    for (auto &r : reactors_) r->set_busy_poll(limit);
+  }
+
   /**
    * @brief Register an incoming fd with a worker Reactor.
    *
@@ -109,7 +126,7 @@ public:
    * @note Register before calling `run()` to have the fd watched from the
    *       moment the event loop starts.
    */
-  Result<void> register_listener(int fd, std::function<void(int)> callback);
+  Result<void> register_listener(int fd, EventCallback callback);
 
   /**
    * @brief Return the worker Reactor assigned to the given fd.
@@ -142,7 +159,7 @@ public:
    * @returns `Result<void>{}` on success, or an error code on failure.
    */
   Result<void> register_listener_at(int fd, size_t reactor_idx,
-                                    std::function<void(int)> callback);
+                                    EventCallback callback);
 
   /**
    * @brief Select a worker Reactor in round-robin order and enqueue a callback.
@@ -152,7 +169,7 @@ public:
    *
    * @param fn Callback to run on the worker thread.
    */
-  void post(std::function<void()> fn);
+  void post(PostCallback fn);
 
   /**
    * @brief Enqueue a callback on a specific worker Reactor by index.
@@ -160,13 +177,14 @@ public:
    * @param reactor_idx Worker index in the range 0 ~ thread_count()-1.
    * @param fn          Callback to run on the worker thread.
    */
-  void post_to(size_t reactor_idx, std::function<void()> fn);
+  void post_to(size_t reactor_idx, PostCallback fn);
 
   /**
    * @brief Run a coroutine Task as fire-and-forget on a round-robin worker.
    *
-   * Calls `task.detach()` then passes the coroutine handle to a worker thread
-   * via `post()`. The frame self-destructs when the coroutine completes.
+   * The coroutine begins on a worker thread, through `post()`, and destroys itself when it ends. Beyond
+   * its own frame nothing is allocated. What it throws goes to the handler of
+   * `set_unhandled_exception_handler()`; without one the program ends.
    *
    * @warning To wake another Reactor thread from within a coroutine, do NOT
    *          call `handle.resume()` directly. Always delegate via the target
@@ -174,19 +192,14 @@ public:
    *
    * @param task Task<void> to run as fire-and-forget. Ownership is transferred.
    */
-  void spawn(Task<void> task);
+  void spawn(Task<void> task) { spawn_on(next_worker(), std::move(task)); }
 
   /**
    * @brief Task<Result<void>> overload — ignores the result and runs fire-and-forget.
    *
-   * Converts Task<Result<void>> to Task<void> and spawns it.
    * Errors inside the coroutine are silently discarded (handle them explicitly if logging is needed).
    */
-  void spawn(Task<Result<void>> task) {
-    spawn([](Task<Result<void>> t) -> Task<void> {
-        co_await std::move(t);
-    }(std::move(task)));
-  }
+  void spawn(Task<Result<void>> task) { spawn_on(next_worker(), std::move(task)); }
 
   /**
    * @brief Run a coroutine Task as fire-and-forget on a specific worker.
@@ -195,12 +208,13 @@ public:
    * @param task        Task<void> to run as fire-and-forget.
    */
   void spawn_on(size_t reactor_idx, Task<void> task);
+  void spawn_on(size_t reactor_idx, Task<Result<void>> task); ///< @overload Ignores the result.
 
   /**
    * @brief Number of spawned coroutines that have not yet completed.
    *
-   * Every `spawn()` / `spawn_on()` increments this; the count drops back as
-   * each coroutine runs to completion. Useful for observability and for
+   * Every `spawn()` / `spawn_on()` increments this; the count drops back when
+   * a coroutine has ended, also with an exception, and its memory is free. Useful for observability and for
    * implementing graceful shutdown (see `drain()`).
    */
   [[nodiscard]] size_t in_flight() const noexcept {
@@ -228,8 +242,15 @@ public:
   size_t drain(std::chrono::milliseconds timeout = std::chrono::seconds{5});
 
 private:
-  /** @brief Running state flag. Used for synchronization between `run()` and `stop()`. */
-  std::atomic<bool> running_{false};
+  size_t next_worker() noexcept {
+    const size_t n = next_post_idx_.fetch_add(1, std::memory_order_relaxed);
+    return reactors_.empty() ? 0 : n % reactors_.size();
+  }
+  template <typename T>
+  void spawn_at(size_t reactor_idx, Task<T> task);
+
+  /** @brief Set by `stop()`, also before `run()`, which then returns at once. */
+  std::atomic<bool> stopped_{false};
 
   /** @brief Round-robin counter for `post()`. */
   std::atomic<size_t> next_post_idx_{0};

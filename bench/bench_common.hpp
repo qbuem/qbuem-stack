@@ -8,16 +8,15 @@
  * - No external dependencies (std::chrono + POSIX only)
  * - Compiler optimization prevention: DoNotOptimize()
  * - Statistics: avg, min, max, throughput (ops/s, MB/s)
+ * - No goals: a number is good or bad only for a purpose and on a machine
  */
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <functional>
-#include <numeric>
+#include <format>
 #include <qbuem/compat/print.hpp>
 #include <string>
-#include <vector>
 
 namespace bench {
 
@@ -30,7 +29,11 @@ inline void do_not_optimize(T const& value) {
 
 template <typename T>
 inline void do_not_optimize(T& value) {
+#ifdef __clang__
     asm volatile("" : "+r,m"(value) : : "memory");
+#else
+    asm volatile("" : "+m"(value) : : "memory"); // GCC refuses the other one for some constants
+#endif
 }
 
 inline void clobber_memory() {
@@ -65,55 +68,49 @@ struct Result {
                / (total_ns * 1e-9) / (1024.0 * 1024.0);
     }
 
+    /// Empty if there is only one sample, as from run_batch().
+    std::string range() const {
+        return min_ns < max_ns ? std::format("  [min={:6.1f} max={:8.1f}]", min_ns, max_ns) : std::string();
+    }
+
     void print() const {
-        std::print("  {:<40}  {:8.1f} ns/op  {:10.0f} ops/s  [min={:6.1f} max={:8.1f}]\n",
-               name, avg_ns(), ops_per_sec(), min_ns, max_ns);
+        std::println("  {:<48}  {:8.1f} ns/op  {:10.0f} ops/s{}", name, avg_ns(), ops_per_sec(), range());
     }
 
     void print_throughput(size_t bytes_per_iter) const {
-        std::print("  {:<40}  {:8.1f} ns/op  {:10.0f} ops/s  {:7.1f} MB/s  [min={:6.1f} max={:8.1f}]\n",
-               name, avg_ns(), ops_per_sec(),
-               mb_per_sec(bytes_per_iter), min_ns, max_ns);
+        std::println("  {:<48}  {:8.1f} ns/op  {:10.0f} ops/s  {:7.1f} MB/s{}", name, avg_ns(),
+                     ops_per_sec(), mb_per_sec(bytes_per_iter), range());
     }
 };
 
 // ─── Benchmark runner ─────────────────────────────────────────────────────────
 
+/// How many calls are timed together by run(): reading the clock takes some 20 to 40 ns itself.
+inline constexpr uint64_t kCallsPerSample = 100;
+
 /**
- * @brief Run a single benchmark.
+ * @brief Time a function.
  *
- * @param name         Benchmark name
- * @param warmup_iter  Warmup iteration count (JIT, branch prediction prep)
- * @param measure_iter Measurement iteration count
- * @param fn           Benchmark function (1 iteration)
+ * The least and the most are those of the averages of 100 calls, not of single calls.
+ *
+ * @param warmup_iter  Calls before the measurement
+ * @param measure_iter Calls that are measured, rounded up to hundreds
  */
-Result run(const std::string& name,
-           uint64_t warmup_iter,
-           uint64_t measure_iter,
-           std::function<void()> fn) {
-    // Warmup
-    for (uint64_t i = 0; i < warmup_iter; ++i) {
-        fn();
-        clobber_memory();
-    }
+template <typename Fn>
+Result run(const std::string& name, uint64_t warmup_iter, uint64_t measure_iter, Fn&& fn) {
+    for (uint64_t i = 0; i < warmup_iter; ++i) { fn(); clobber_memory(); }
 
-    // Measure
-    std::vector<double> samples;
-    samples.reserve(static_cast<size_t>(measure_iter));
-
-    for (uint64_t i = 0; i < measure_iter; ++i) {
+    const uint64_t samples = (measure_iter + kCallsPerSample - 1) / kCallsPerSample;
+    double total = 0, least = 1e300, most = 0;
+    for (uint64_t s = 0; s < samples; ++s) {
         const uint64_t t0 = now_ns();
-        fn();
-        clobber_memory();
-        const uint64_t t1 = now_ns();
-        samples.push_back(static_cast<double>(t1 - t0));
+        for (uint64_t i = 0; i < kCallsPerSample; ++i) { fn(); clobber_memory(); }
+        const double ns = static_cast<double>(now_ns() - t0);
+        total += ns;
+        least = std::min(least, ns / kCallsPerSample);
+        most  = std::max(most, ns / kCallsPerSample);
     }
-
-    double total = std::accumulate(samples.begin(), samples.end(), 0.0);
-    double mn    = *std::min_element(samples.begin(), samples.end());
-    double mx    = *std::max_element(samples.begin(), samples.end());
-
-    return Result{name, measure_iter, total, mn, mx};
+    return Result{name, samples * kCallsPerSample, total, least, most};
 }
 
 /**
@@ -125,11 +122,12 @@ Result run(const std::string& name,
  * @param measure_runs  Measurement fn() call count
  * @param fn            Batch processing function
  */
+template <typename Fn>
 Result run_batch(const std::string& name,
                  uint64_t           batch_size,
                  uint64_t           warmup_runs,
                  uint64_t           measure_runs,
-                 std::function<void()> fn) {
+                 Fn&&               fn) {
     for (uint64_t i = 0; i < warmup_runs; ++i) { fn(); clobber_memory(); }
 
     const uint64_t t0 = now_ns();
@@ -149,14 +147,6 @@ inline void section(const char* title) {
     std::println("\n╔══════════════════════════════════════════════════════════╗");
     std::print("║  {:<57}║\n", title);
     std::println("╚══════════════════════════════════════════════════════════╝");
-}
-
-inline void pass(const char* msg) {
-    std::println("  \033[32m✓\033[0m {}", msg);
-}
-
-inline void fail(const char* msg) {
-    std::println("  \033[31m✗\033[0m {}", msg);
 }
 
 } // namespace bench

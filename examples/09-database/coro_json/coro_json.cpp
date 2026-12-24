@@ -43,21 +43,6 @@ struct EchoResponse {
 };
 QBUEM_JSON_FIELDS(EchoResponse, echo_message, echo_name, ok)
 
-// ─── JSON parsing helper (DOM engine) ────────────────────────────────────────
-// req.body() is raw bytes (std::string_view).
-// Uses the DOM engine to demonstrate SafeValue chaining.
-static qbuem::Value parse_body(const Request& req) {
-    qbuem::Document doc;
-    std::string_view b = req.body();
-    if (b.empty())
-        return qbuem::Value{};
-    try {
-        return qbuem::parse(doc, b);
-    } catch (...) {
-        return qbuem::Value{};
-    }
-}
-
 // GET /user/:id — async coroutine handler
 Task<void> async_user_handler(const Request& req, Response& res) {
     std::println("[Async] GET {}", req.path());
@@ -77,7 +62,15 @@ Task<void> async_user_handler(const Request& req, Response& res) {
 
 // POST /echo — parse request with DOM SafeValue chaining + serialize response with Nexus
 Task<void> echo_handler(const Request& req, Response& res) {
-    qbuem::Value body = parse_body(req);
+    // Values point into the document, so it has to stay as long as they are used.
+    qbuem::Document doc;
+    qbuem::Value body;
+    try {
+        body = qbuem::parse(doc, req.body());
+    } catch (const std::exception& e) {
+        res.status(400).body(e.what());
+        co_return;
+    }
 
     // .get("key") | fallback — propagates nullopt when key is missing or type mismatch
     std::string msg  = body.get("message") | std::string("(no message)");

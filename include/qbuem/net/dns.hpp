@@ -2,215 +2,245 @@
 
 /**
  * @file qbuem/net/dns.hpp
- * @brief Async DNS resolver — non-blocking hostname resolution via thread + Reactor::post().
- * @defgroup qbuem_dns DNS Resolver
+ * @brief Find the addresses of a host without blocking the reactor.
+ * @defgroup qbuem_dns DNS
  * @ingroup qbuem_net
  *
- * ## Design
- * `getaddrinfo(3)` is a blocking syscall. Calling it on the reactor thread stalls the
- * entire event loop. `DnsResolver::resolve()` offloads the call to a detached thread,
- * then posts the coroutine resume back to the originating reactor via `Reactor::post()`.
- *
- * ## Hostname vs IP literal
- * If the host string is already a numeric IPv4 or IPv6 address, `inet_pton` succeeds
- * and no thread is spawned — resolution completes synchronously in `await_ready()`.
- *
- * ## Thread safety
- * Each call to `resolve()` spawns exactly one short-lived detached thread. The thread
- * writes its result to a shared_ptr-owned slot and then resumes the coroutine through
- * `Reactor::post()`, ensuring the resume happens on the correct reactor thread.
- *
- * ## Usage
  * @code
- * auto addr = co_await DnsResolver::resolve("httpbin.org", 80);
- * if (!addr) co_return std::unexpected(addr.error());
- * auto stream = co_await TcpStream::connect(*addr);
+ * auto address = co_await DnsResolver::resolve("example.com", 80);
+ * if (!address) std::println("{}", address.error().message());
+ * auto stream = co_await connect_tcp("example.com", 80);        // tries all addresses
  * @endcode
  *
+ * It asks the system (`getaddrinfo()`), so /etc/hosts and the like are respected. That call
+ * blocks: it runs in threads for that purpose, up to 16 and created when needed, and more lookups
+ * wait for a free one. Nothing is cached here; whether the system does it depends on the system.
+ * Going to a thread and back costs some 5 to 20 µs, an address in place of a name costs nothing.
  * @{
  */
 
 #include <qbuem/common.hpp>
-#include <qbuem/core/reactor.hpp>
+#include <qbuem/core/cancel.hpp>
+#include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/core/thread.hpp>
 #include <qbuem/net/socket_addr.hpp>
+#include <qbuem/net/tcp_stream.hpp>
 
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-
+#include <algorithm>
 #include <atomic>
-#include <coroutine>
-#include <memory>
+#include <cerrno>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <netdb.h>
+#include <optional>
 #include <string>
-#include <thread>  // std::jthread
+#include <string_view>
+#include <sys/socket.h>
+#include <system_error>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace qbuem {
 
-/**
- * @brief Async DNS resolver.
- *
- * Provides a single static coroutine entry point `resolve()` that resolves a
- * hostname to a `SocketAddr` without blocking the reactor event loop.
- */
+/** @brief The errors of `getaddrinfo()`: EAI_NONAME, EAI_AGAIN, ... */
+inline const std::error_category &dns_category() noexcept {
+  static const struct : std::error_category {
+    [[nodiscard]] const char *name() const noexcept override { return "dns"; }
+    [[nodiscard]] std::string message(int e) const override { return ::gai_strerror(e); }
+  } category;
+  return category;
+}
+
 class DnsResolver {
 public:
-  /**
-   * @brief Maximum concurrent in-flight resolver threads (process-wide).
-   *
-   * `getaddrinfo` is offloaded to a short-lived thread per call. Without a cap,
-   * a burst of concurrent hostname connects (e.g. a fetch fan-out) would spawn
-   * one OS thread each → thread exhaustion / OOM. Beyond this cap, resolve()
-   * fails fast with `errc::resource_unavailable_try_again` rather than spawning.
-   */
-  static constexpr int kMaxConcurrentResolves = 64;
+  /** @brief Lookups that can run at the same time in this process. */
+  static constexpr size_t kMaxThreads = 16;
 
-  /** @brief Current number of in-flight resolver threads. */
-  [[nodiscard]] static std::atomic<int>& inflight() noexcept {
-    static std::atomic<int> n{0};
-    return n;
+  /**
+   * @brief Remember the addresses of names for so long. 0, as it is at first: ask the system each time.
+   *
+   * The system does not say how long an address is good for, so this is for you to decide: until
+   * then connections go to the old address. Failures are not remembered. For the whole process.
+   */
+  static void keep_for(std::chrono::nanoseconds time) {
+    Cache &c = cache();
+    const std::lock_guard lock(c.mu);
+    c.keep = std::max(time, std::chrono::nanoseconds(0));
+    c.is_on.store(c.keep.count() > 0, std::memory_order_relaxed);
+    c.names.clear();
   }
 
   /**
-   * @brief Resolve a hostname to a `SocketAddr` asynchronously.
-   *
-   * - If `host` is a numeric IPv4 or IPv6 literal, resolution is immediate (no thread).
-   * - Otherwise, `getaddrinfo(3)` runs on a detached thread and the coroutine is
-   *   resumed on the calling reactor thread via `Reactor::post()`.
-   *
-   * @param host  Hostname or IP literal (e.g. "httpbin.org", "127.0.0.1", "::1").
-   * @param port  Port number in host byte order.
-   * @returns     Resolved `SocketAddr` on success, or an error code on failure.
-   *
-   * @code
-   * auto addr = co_await DnsResolver::resolve("example.com", 80);
-   * if (!addr) co_return std::unexpected(addr.error());
-   * @endcode
+   * @brief All addresses of a host, never none, best first in the opinion of the system.
+   * @param host A name, or an IPv4 or IPv6 address (without brackets). "localhost" and names below
+   *             it are this machine, whatever the system says (RFC 6761).
    */
-  [[nodiscard]] static Task<Result<SocketAddr>> resolve(const std::string& host,
-                                                         uint16_t port) {
-    co_return co_await Awaiter{host, port};
+  [[nodiscard]] static Step<Result<std::vector<SocketAddr>>> resolve_all(std::string host, uint16_t port) {
+    if (host.empty() || host.find('\0') != std::string::npos)
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    if (const auto a = literal(host, port)) return Result<std::vector<SocketAddr>>(std::in_place, 1, *a);
+    if (is_localhost(host)) return Result<std::vector<SocketAddr>>({*SocketAddr::from_ipv4("127.0.0.1", port), *SocketAddr::from_ipv6("::1", port)});
+    if (cache().is_on.load(std::memory_order_relaxed))
+      if (auto known = cache().find(host)) {
+        for (SocketAddr &a : *known) a = with_port(a, port);
+        return Result<std::vector<SocketAddr>>(std::move(*known));
+      }
+    return ask(std::move(host), port);
+  }
+
+  /** @brief One address of a host: the first for IPv4, or if there is none, for IPv6. */
+  [[nodiscard]] static Step<Result<SocketAddr>> resolve(std::string host, uint16_t port) {
+    if (host.find('\0') == std::string::npos)
+      if (const auto a = literal(host, port)) return Result<SocketAddr>(*a);
+    auto all = resolve_all(std::move(host), port);
+    if (all.await_ready()) return best(all.await_resume());
+    return [](Step<Result<std::vector<SocketAddr>>> a) -> Task<Result<SocketAddr>> { co_return best(co_await a); }(std::move(all));
   }
 
 private:
-  // ── Shared state between coroutine and resolver thread ───────────────────
+  static Result<SocketAddr> best(const Result<std::vector<SocketAddr>> &all) {
+    if (!all) return std::unexpected(all.error());
+    for (const SocketAddr &a : *all)
+      if (a.family() == SocketAddr::Family::IPv4) return a;
+    return all->front();
+  }
+  static bool is_localhost(std::string_view host) noexcept {
+    if (host.ends_with('.')) host.remove_suffix(1);
+    constexpr std::string_view kName = "localhost";
+    if (host.size() < kName.size()) return false;
+    const size_t at = host.size() - kName.size();
+    return (at == 0 || host[at - 1] == '.') &&
+           std::ranges::equal(host.substr(at), kName, [](char a, char b) { return (a >= 'A' && a <= 'Z' ? a + 32 : a) == b; });
+  }
 
-  struct State {
-    Result<SocketAddr> result{
-        std::unexpected(std::make_error_code(std::errc::address_not_available))};
+  struct Cache {
+    static constexpr size_t kMost = 1024;
+    struct Hash {
+      using is_transparent = void;
+      size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct Known {
+      std::vector<SocketAddr> addresses;
+      std::chrono::steady_clock::time_point until;
+    };
+    std::optional<std::vector<SocketAddr>> find(std::string_view host) {
+      const std::lock_guard lock(mu);
+      const auto it = names.find(host);
+      if (it == names.end() || it->second.until <= std::chrono::steady_clock::now()) return std::nullopt;
+      return it->second.addresses;
+    }
+    void put(const std::string &host, const std::vector<SocketAddr> &addresses) {
+      const std::lock_guard lock(mu);
+      if (keep.count() == 0) return;
+      const auto now = std::chrono::steady_clock::now();
+      if (names.size() >= kMost && !names.contains(host)) {
+        std::erase_if(names, [&](const auto &n) { return n.second.until <= now; });
+        if (names.size() >= kMost) names.erase(names.begin());
+      }
+      const bool ends = keep < std::chrono::steady_clock::time_point::max() - now;
+      names[host] = {addresses, ends ? now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(keep) : std::chrono::steady_clock::time_point::max()};
+    }
+    std::atomic<bool> is_on{false};
+    std::mutex mu;
+    std::chrono::nanoseconds keep{0};
+    std::unordered_map<std::string, Known, Hash, std::equal_to<>> names;
   };
+  static Cache &cache() {
+    static Cache &c = *new Cache; // NOLINT(cppcoreguidelines-owning-memory): lookups may outlast the end of main()
+    return c;
+  }
+  static SocketAddr with_port(const SocketAddr &a, uint16_t port) {
+    sockaddr_storage s{};
+    socklen_t n{};
+    (void)a.to_sockaddr(s, n);
+    if (s.ss_family == AF_INET6) return SocketAddr::from_sockaddr_in6(*reinterpret_cast<const sockaddr_in6 *>(&s), port);
+    return SocketAddr::from_sockaddr_in(*reinterpret_cast<const sockaddr_in *>(&s), port);
+  }
 
-  // ── Coroutine awaiter ─────────────────────────────────────────────────────
+  static std::optional<SocketAddr> literal(const std::string &host, uint16_t port) {
+    if (const auto a = SocketAddr::from_ipv4(host.c_str(), port)) return *a;
+    if (const auto a = SocketAddr::from_ipv6(host.c_str(), port)) return *a;
+    return std::nullopt;
+  }
+  static Task<Result<std::vector<SocketAddr>>> ask(std::string host, uint16_t port) {
+    co_return co_await threads().run([host = std::move(host), port] { return lookup(host, port); });
+  }
 
-  struct Awaiter {
-    std::string host;
-    uint16_t    port;
-    std::shared_ptr<State> state{std::make_shared<State>()};
+  static OffloadPool &threads() {
+    // Never destroyed: the end of the program must not wait for a name server.
+    static OffloadPool &pool = *new OffloadPool(kMaxThreads); // NOLINT(cppcoreguidelines-owning-memory)
+    return pool;
+  }
 
-    // ── Try fast-path: numeric IP literal ────────────────────────────────
-
-    [[nodiscard]] bool await_ready() noexcept {
-      // Try IPv4 literal
-      {
-        auto r = SocketAddr::from_ipv4(host.c_str(), port);
-        if (r) { state->result = *r; return true; }
-      }
-      // Try IPv6 literal
-      {
-        auto r = SocketAddr::from_ipv6(host.c_str(), port);
-        if (r) { state->result = *r; return true; }
-      }
-      return false; // needs async resolution
+  static Result<std::vector<SocketAddr>> lookup(const std::string &host, uint16_t port) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *list = nullptr;
+    if (const int e = ::getaddrinfo(host.c_str(), nullptr, &hints, &list); e != 0) {
+      if (e == EAI_SYSTEM) return std::unexpected(std::error_code(errno, std::system_category()));
+      return std::unexpected(std::error_code(e, dns_category()));
     }
-
-    void await_suspend(std::coroutine_handle<> handle) const {
-      // Capture reactor pointer before spawning — Reactor::current() is
-      // thread-local and only valid on the reactor thread.
-      // NOTE: the reactor must outlive any in-flight resolve (do not destroy the
-      // Dispatcher while a DNS lookup is pending); the resumed post() targets it.
-      Reactor* reactor = Reactor::current();
-      auto     st      = state;
-
-      // Bound concurrent resolver threads — fail fast instead of exhausting
-      // OS threads under a connect flood.
-      if (inflight().fetch_add(1, std::memory_order_acq_rel) >=
-          kMaxConcurrentResolves) {
-        inflight().fetch_sub(1, std::memory_order_acq_rel);
-        st->result = std::unexpected(
-            std::make_error_code(std::errc::resource_unavailable_try_again));
-        if (reactor != nullptr)
-          reactor->post([handle]() mutable { handle.resume(); });
-        else
-          handle.resume();
-        return;
-      }
-
-      // Move host into the lambda to avoid an extra string copy.
-      // port is a struct member — capture by value via explicit init-capture.
-      // qbuem::Thread, immediately detach()ed: a one-shot fire-and-forget worker.
-      qbuem::Thread([host = host,
-                   port = port,
-                   st,
-                   handle,
-                   reactor]() mutable {
-        // ── getaddrinfo (blocking) ────────────────────────────────────────
-        addrinfo hints{};
-        hints.ai_family   = AF_UNSPEC;   // IPv4 or IPv6
-        hints.ai_socktype = SOCK_STREAM;
-
-        addrinfo* res = nullptr;
-        int rc = ::getaddrinfo(host.c_str(), nullptr, &hints, &res);
-        if (rc != 0 || res == nullptr) {
-          st->result = std::unexpected(
-              std::make_error_code(std::errc::address_not_available));
-        } else {
-          // Prefer IPv4; fall back to IPv6.
-          // Use from_sockaddr_in / from_sockaddr_in6 to avoid the
-          // inet_ntop → string → inet_pton round-trip.
-          SocketAddr found;
-          bool       have_addr = false;
-
-          for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-            if (ai->ai_family == AF_INET) {
-              auto* sa4 = reinterpret_cast<const sockaddr_in*>(ai->ai_addr);
-              found     = SocketAddr::from_sockaddr_in(*sa4, port);
-              have_addr = true;
-              break;
-            }
-          }
-          if (!have_addr) {
-            for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
-              if (ai->ai_family == AF_INET6) {
-                auto* sa6 = reinterpret_cast<const sockaddr_in6*>(ai->ai_addr);
-                found     = SocketAddr::from_sockaddr_in6(*sa6, port);
-                have_addr = true;
-                break;
-              }
-            }
-          }
-          ::freeaddrinfo(res);
-          if (have_addr) st->result = found;
-        }
-
-        inflight().fetch_sub(1, std::memory_order_acq_rel);
-
-        // ── Resume coroutine on the reactor thread ────────────────────────
-        if (reactor != nullptr) {
-          reactor->post([handle]() mutable { handle.resume(); });
-        } else {
-          handle.resume(); // no reactor (e.g. unit test context)
-        }
-      }).detach();
+    std::vector<SocketAddr> all;
+    for (const addrinfo *i = list; i != nullptr; i = i->ai_next) {
+      if (i->ai_family == AF_INET)
+        all.push_back(SocketAddr::from_sockaddr_in(*reinterpret_cast<const sockaddr_in *>(i->ai_addr), port));
+      else if (i->ai_family == AF_INET6)
+        all.push_back(SocketAddr::from_sockaddr_in6(*reinterpret_cast<const sockaddr_in6 *>(i->ai_addr), port));
     }
-
-    [[nodiscard]] Result<SocketAddr> await_resume() {
-      return std::move(state->result);
-    }
-  };
+    ::freeaddrinfo(list);
+    if (all.empty()) return std::unexpected(std::error_code(EAI_NONAME, dns_category()));
+    if (cache().is_on.load(std::memory_order_relaxed)) cache().put(host, all);
+    return all;
+  }
 };
+
+/**
+ * @brief Connect to a host by its name.
+ *
+ * Tries its addresses one after the other. One that does not answer gets `patience`, only the last
+ * as long as the system waits; put `with_timeout()` around it to limit the whole.
+ *
+ * @returns The connection, or the error of the first address: the one the system thinks best of.
+ */
+[[nodiscard]] inline Step<Result<TcpStream>> connect_tcp(std::string host, uint16_t port,
+                                                         std::chrono::milliseconds patience = std::chrono::seconds(2)) {
+  struct Rest {
+    /// From the attempt at address `i` on.
+    static Task<Result<TcpStream>> of(std::vector<SocketAddr> all, size_t i, Step<Result<TcpStream>> attempt,
+                                      std::chrono::milliseconds patience) {
+      std::error_code first;
+      while (true) {
+        auto s = i + 1 < all.size() ? co_await with_timeout(std::move(attempt), patience) : co_await attempt;
+        if (s) co_return std::move(*s);
+        if (!first) first = s.error();
+        if (++i == all.size()) co_return std::unexpected(first);
+        attempt = TcpStream::connect(all[i]);
+      }
+    }
+    static Task<Result<TcpStream>> after(Step<Result<std::vector<SocketAddr>>> lookup, std::chrono::milliseconds patience) {
+      auto all = co_await lookup;
+      if (!all) co_return std::unexpected(all.error());
+      auto attempt = TcpStream::connect(all->front());
+      co_return co_await of(std::move(*all), 0, std::move(attempt), patience);
+    }
+  };
+  auto lookup = DnsResolver::resolve_all(std::move(host), port);
+  if (!lookup.await_ready()) return Rest::after(std::move(lookup), patience);
+  auto all = lookup.await_resume();
+  if (!all) return std::unexpected(all.error());
+  auto attempt = TcpStream::connect(all->front());
+  if (all->size() == 1) return attempt;
+  if (attempt.await_ready()) {
+    auto s = attempt.await_resume();
+    if (s) return Result<TcpStream>(std::move(*s));
+    attempt = Result<TcpStream>(std::unexpected(s.error()));
+  }
+  return Rest::of(std::move(*all), 0, std::move(attempt), patience);
+}
 
 } // namespace qbuem
 
-/** @} */ // end of qbuem_dns
+/** @} */
