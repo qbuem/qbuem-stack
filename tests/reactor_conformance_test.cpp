@@ -949,6 +949,78 @@ TEST_P(ReactorTest, WaitingToWriteDoesNotEndTheWatchForReading) {
   }
 }
 
+// As WebSocket connections do: the callback stays, and one read that did not fill its buffer is enough while the
+// fd is watched. The end must not get lost, also if it comes together with the last bytes.
+TEST_P(ReactorTest, OneShortReadIsEnoughWhileWatched) {
+  size_t skipped = 0;
+  for (int round = 0; round < 60; ++round) {
+    Pair p;
+    uint64_t ticket = 0;
+    size_t got = 0;
+    bool end = false;
+    ASSERT_TRUE(r->wait_event(p.a, EventType::Read, [&](int fd) {
+      while (true) {
+        const bool watched = r->is_watching(fd, EventType::Read, ticket);
+        std::array<char, 64> buf{};
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
+        if (n < 0) return;
+        if (n == 0) {
+          end = true;
+          (void)r->unregister_event(fd, EventType::Read);
+          return;
+        }
+        got += static_cast<size_t>(n);
+        if (watched && static_cast<size_t>(n) < buf.size()) {
+          ++skipped;
+          return;
+        }
+      }
+    }, ticket));
+    size_t sent = 0;
+    for (int i = 0; i < 5; ++i) {
+      put(p.b);
+      ++sent;
+      if (i % 2 == round % 2) (void)r->poll(0);
+      ASSERT_TRUE(pump([&] { return got == sent; })) << "round " << round << ", byte " << i;
+    }
+    put(p.b, "last");
+    if (round % 3 == 0) (void)r->poll(0); // the bytes alone, then the end
+    p.close_b();
+    ASSERT_TRUE(pump([&] { return end; }, 500)) << "round " << round;
+    EXPECT_EQ(got, sent + 4);
+  }
+  EXPECT_GT(skipped, 60U); // else this tests nothing
+}
+
+// And as streams do: one wait after the other, without a read that must fail before each.
+TEST_P(ReactorTest, StreamsDoNotMissTheEnd) {
+  for (int round = 0; round < 40; ++round) {
+    Pair p;
+    TcpStream s(std::exchange(p.a, -1));
+    size_t got = 0;
+    bool end = false;
+    auto reader = [](TcpStream &from, size_t &bytes, bool &over) -> Task<void> {
+      std::array<std::byte, 64> buf{};
+      while (true) {
+        const auto n = co_await from.read(buf);
+        if (!n || *n == 0) break;
+        bytes += *n;
+      }
+      over = true;
+    }(s, got, end);
+    (void)reader.resume();
+    for (int i = 0; i < 4; ++i) {
+      put(p.b, "abc");
+      ASSERT_TRUE(pump([&] { return got == 3U * (static_cast<size_t>(i) + 1); })) << "round " << round;
+    }
+    put(p.b, "last");
+    if (round % 2 == 0) (void)r->poll(0);
+    p.close_b();
+    ASSERT_TRUE(pump([&] { return end; }, 500)) << "round " << round;
+    EXPECT_EQ(got, 16U);
+  }
+}
+
 Task<Result<size_t>> as_task(TcpStream &s, std::span<std::byte> buf) { return s.read(buf); }
 
 TEST_P(ReactorTest, StreamReadConvertsToATask) {

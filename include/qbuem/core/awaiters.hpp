@@ -249,7 +249,7 @@ struct StreamState {
  * @brief One read from or write to a stream socket: `Result<size_t>`, without an allocation.
  *
  * Tries first and waits if it must. The read is skipped if the last one emptied the socket and
- * the reactor has watched it since. Converts to a `Task` where one is needed.
+ * the reactor has watched it since, or looks at it when it is asked to wait. Converts to a `Task` where one is needed.
  *
  * @tparam Op `ssize_t(int fd)` that does not block.
  */
@@ -268,7 +268,7 @@ public:
     if constexpr (Type == EventType::Read) {
       if (state_->drained) {
         Reactor *reactor = Reactor::current();
-        if (reactor != nullptr && reactor->is_watching(fd_, Type, state_->read_ticket)) return false;
+        if (reactor != nullptr && (reactor->looks_when_it_waits() || reactor->is_watching(fd_, Type, state_->read_ticket))) return false;
       }
     }
     ++detail::t_immediate_io;

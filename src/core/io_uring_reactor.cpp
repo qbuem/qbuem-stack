@@ -319,6 +319,7 @@ int IOUringReactor::wait(int64_t timeout_ns) {
                  .generation = generation,
                  .sides = (low & kWriteBit) != 0 ? kWrite : kRead,
                  .forced = cqe->res < 0,
+                 .ended = cqe->res < 0 || (cqe->res & (POLLRDHUP | POLLHUP | POLLERR)) != 0,
                  .rearm = cqe->res >= 0 && !more});
     }
   }

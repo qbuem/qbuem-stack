@@ -447,7 +447,8 @@ protected:
       // macOS resets connections when 128 (kern.ipc.somaxconn) wait to be accepted.
       const int error = errno;
       if (error != ECONNRESET || attempt == 200) {
-        ADD_FAILURE() << "connect: " << error;
+        ADD_FAILURE() << "connect: " << error << ", attempt " << attempt << ", to port " << ntohs(a.sin_port) << ", the server has "
+                      << app.port() << " and " << app.snapshot_metrics().active_connections << " connections";
         return fd;
       }
       ::close(fd);

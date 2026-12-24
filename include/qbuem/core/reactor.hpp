@@ -149,6 +149,13 @@ public:
   }
 
   /**
+   * @brief Whether waiting for an fd looks at it first, for the same price.
+   *
+   * Then nobody needs to try a read that will fail: `register_event()` reports what is there already.
+   */
+  [[nodiscard]] virtual bool looks_when_it_waits() const noexcept { return false; }
+
+  /**
    * @brief Register a one-shot timer to call a callback after the specified delay.
    *
    * Timers are one-shot. For repeating timers, re-register inside the callback.

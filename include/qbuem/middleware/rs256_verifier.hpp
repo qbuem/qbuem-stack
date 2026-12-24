@@ -6,9 +6,9 @@
  *        signed with RS256.
  * @ingroup qbuem_middleware
  *
- * Needs the public keys of the provider, a JSON Web Key Set (RFC 7517). qbuem-stack has no TLS
- * and does not fetch it: do that with the client of your choice and hand it over, again every
- * now and then, because providers change their keys.
+ * Needs the public keys of the provider, a JSON Web Key Set (RFC 7517), and does not fetch it: do that
+ * with `FetchClient` and a `tls_connector()`, and again every now and then, because providers change
+ * their keys. `IdTokens` of qbuem-auth does it by itself.
  *
  * @code
  * auto v = std::make_shared<Rs256JwtVerifier>(parse_jwks(jwks_json));
@@ -18,7 +18,7 @@
  * v->set_keys(parse_jwks(newer_jwks_json));  // at any time, from any thread
  * @endcode
  *
- * A check takes some 40 µs, which is why there is a `CachingTokenVerifier`.
+ * A check takes some 22 µs, which is why there is a `CachingTokenVerifier`.
  */
 
 #include <array>

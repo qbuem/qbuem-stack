@@ -293,6 +293,8 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
   faster (Apple M). On x86-64 nothing changes.
 - `SpscChannel`: 14 → 4.2 ns in one thread, 17–24 → 6.3 ns per value between two. New: `SpscQueue`, for threads that never
   sleep, and `send_batch()` and `try_recv_batch()` that cost little more than for one value, also in `AsyncChannel`.
+- io_uring: no read that must fail before each wait, and WebSocket connections stop reading when the socket is empty, as
+  with epoll. `Reactor::looks_when_it_waits()` is new, with a default for own reactors.
 - `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
   `HTTP/` and two digits is answered with 400, no longer with 505.
 - `SmartCache::get()` with a time limit 61 → 44 ns. `TimerWheel::next_expiry_ms()` keeps its answer.

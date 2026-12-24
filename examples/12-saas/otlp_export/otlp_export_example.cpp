@@ -4,8 +4,8 @@
  *
  * `OtlpHttpExporter` implements the `SpanExporter` port: it batches completed
  * spans on a background thread and hands each batch to an INJECTED transport as
- * an OTLP/HTTP JSON body. You provide the transport (the core has no TLS and the
- * fetch client is coroutine-native, so byte delivery is deployment-specific):
+ * an OTLP/HTTP JSON body. You provide the transport, because the
+ * fetch client needs the reactor of your program, and the exporter has a thread of its own:
  *
  *   // Inside your app's dispatcher, POST to a local collector:
  *   OtlpHttpExporter exporter([&](std::string_view json) {

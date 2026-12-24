@@ -351,15 +351,19 @@ constant, so it shows what the system takes:
 
 | | no library | uWebSockets | `App` | `App`, io_uring |
 | :-- | --: | --: | --: | --: |
-| GET, 1 connection | 2.54 | **2.92** | 3.06 | 3.50 |
-| GET, 64 connections | 114 | **138** | 141 | 178 |
-| the same, 16 requests at once on each | 176 | 476 | **422** | 430 |
-| WebSocket, 64 bytes, 1 connection | | **2.60** | 2.73 | 2.94 |
-| the same, 64 connections | | **114** | 115 | 130 |
-| WebSocket, 16 KB, 1 connection | | **4.6** | 4.9 | 5.0 |
-| the same, 64 connections | | **258** | 263 | 274 |
+| GET, 1 connection | 2.58 | **2.92** | 3.08 | 3.33 |
+| GET, 64 connections | 117 | **139** | 140 | 150 |
+| the same, 16 requests at once on each | 178 | 477 | **417** | 419 |
+| WebSocket, 64 bytes, 1 connection | | **2.62** | 2.79 | 2.79 |
+| the same, 64 connections | | **115** | 116 | 118 |
+| WebSocket, 16 KB, 1 connection | | **4.5** | 4.6 | 4.7 |
+| the same, 64 connections | | 257 | **246** | 248 |
 
-So uWebSockets is still 1 to 6 % faster, except with many requests at once. It was built without TLS and compression.
+With one connection uWebSockets is 2 to 6 % faster, with 64 there is no difference that counts, and with many requests or
+bytes at once `App` is ahead. uWebSockets was built without TLS and compression.
+
+io_uring only tells here that a socket is ready. A loop without a library that also reads and sends through the ring took 10 to 20 %
+less than one with `epoll_wait()` for 64 connections, and no less for one. `App` does not do that.
 
 | Hash maps for several threads, ns per operation | `ConcurrentHashMap` | `boost::concurrent_flat_map` 1.83 | `tbb::concurrent_hash_map` |
 | :-- | --: | --: | --: |

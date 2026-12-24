@@ -112,7 +112,7 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
     w.armed &= static_cast<uint8_t>(~side);
     return ec;
   }
-  w.ticket[i] = generation;
+  if (!repeated) w.ticket[i] = generation; // else it is the same wait, and somebody may hold its ticket
   if ((changed & 1U) != 0) w.generation[0] = generation;
   if ((changed & 2U) != 0) w.generation[1] = generation;
   if ((changed & kReplaced) != 0) {
@@ -172,7 +172,7 @@ Result<void> ReactorBase::wait_event(int fd, EventType type, EventCallback callb
   }
   ticket = 0;
   auto r = register_event(fd, type, std::move(callback));
-  if (const Watch *w = find(fd); r && keeps_interest_ && w != nullptr && w->ticket[i] != 0)
+  if (const Watch *w = find(fd); r && w != nullptr && w->ticket[i] != 0)
     ticket = uint64_t{id_} << 32 | w->ticket[i];
   return r;
 }
