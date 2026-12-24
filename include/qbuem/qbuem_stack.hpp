@@ -482,8 +482,10 @@ public:
    *   3. When all are closed, or after @p drain_timeout_ms, the threads end.
    *
    * A handler that is still suspended then is abandoned: it never goes on, and its memory is
-   * not freed, because what it waits for may refer to it. One that waits for long, such as for
-   * events, should end when `stopping()` says so.
+   * not freed, because what it waits for may refer to it. (Unless there is another `listen()`: then
+   * it does go on.) One that waits for long, such as for events, should end when `stopping()` says so.
+   *
+   * Between two calls of `listen()`, or before the first, it is for the next one, which returns at once.
    *
    * @param drain_timeout_ms Longest time to wait. 0: do not wait at all.
    */
@@ -517,12 +519,16 @@ private:
   friend class StackController;
   struct Worker; // what one thread has, see src/http/server.cpp
 
-  void forget_last_stop();
+  void begin_run();
+  void end_run();
+  void forget_stop_in_advance();
   Result<void> serve(const std::vector<int> &listen_fds);
   void one_less_alive();
 
   // The dispatcher runs what is still posted when it is destroyed, so it goes first.
   std::vector<std::unique_ptr<Worker>> workers_;
+  std::atomic<uint64_t> run_{1};   // the number of this listen(), or of the next if there is none now
+  std::atomic<uint64_t> alive_{0}; // connections, and threads that still accept
   Dispatcher dispatcher_;
   Router     router_;
 
@@ -541,8 +547,10 @@ private:
   // Drain flag: set on SIGTERM/SIGINT; readiness probe returns 503 when true.
   std::atomic<bool> draining_{false};
 
-  mutable std::mutex stopping_mutex_; // for the object, that listen() replaces
-  std::stop_source stopping_;
+  mutable std::mutex stopping_mutex_; // for the next three
+  std::stop_source stopping_;         // listen() replaces it
+  uint64_t stopped_run_ = 0;          // the last that stop() was for
+  bool ending_ = false;               // the threads have ended, but listen() has not returned
 
   // Max concurrent connections (0 = unlimited).
   std::atomic<uint64_t> max_connections_{0};
@@ -553,7 +561,6 @@ private:
   bool handle_signals_ = true;
   std::function<void()> on_signal_; // instead of stop(), for StackController
   std::atomic<uint16_t> port_{0};
-  std::atomic<uint64_t> alive_{0}; // connections, and threads that still accept
   int stop_timer_ = -1;            // of the first thread
 
   // Server start time (set on listen()/listen_unix()).

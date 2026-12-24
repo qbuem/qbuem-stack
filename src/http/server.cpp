@@ -303,8 +303,8 @@ struct App::Worker {
   void accept_all();
   void adopt(int fd, const Peer &peer);
   void refuse(int fd) const;
-  void drain();
-  void wait_for_websockets();
+  void drain(uint64_t run);
+  void wait_for_websockets(uint64_t run);
   void close_connections();
   [[nodiscard]] bool only_handlers_left() const noexcept;
 
@@ -1844,7 +1844,7 @@ void App::one_less_alive() {
   if (alive_.fetch_sub(1, std::memory_order_acq_rel) == 1) dispatcher_.stop();
 }
 
-void App::Worker::drain() {
+void App::Worker::drain(uint64_t run) {
   if (draining) return;
   draining = true;
   if (listen_fd >= 0) {
@@ -1853,12 +1853,13 @@ void App::Worker::drain() {
   }
   close_connections();
   for (auto &[path, server] : ws) server->close_all();
-  wait_for_websockets();
+  wait_for_websockets(run);
 }
 
-void App::Worker::wait_for_websockets() {
+void App::Worker::wait_for_websockets(uint64_t run) {
+  if (run != app.run_.load(std::memory_order_acquire)) return; // the time limit came first
   const bool open = std::ranges::any_of(ws, [](const auto &s) { return s.second->connection_count() > 0; });
-  if (open && reactor->register_timer(5, [this](int) { wait_for_websockets(); })) return;
+  if (open && reactor->register_timer(5, [this, run](int) { wait_for_websockets(run); })) return;
   app.one_less_alive();
 }
 
@@ -1876,27 +1877,39 @@ bool App::Worker::only_handlers_left() const noexcept {
   return true;
 }
 
+// What this posts may still wait there when the server has ended, because of another stop(). It says which
+// listen() it is for, so that it does not end the next one.
 void App::stop(int drain_timeout_ms) {
-  draining_.store(true, std::memory_order_release);
-  std::stop_source stopping = [this] {
+  uint64_t run = 0;
+  std::stop_source stopping = [&] {
     const std::scoped_lock lock(stopping_mutex_);
+    if (!ending_) {
+      run = stopped_run_ = run_.load(std::memory_order_relaxed);
+      draining_.store(true, std::memory_order_release);
+    }
     return stopping_;
   }();
   stopping.request_stop(); // without the lock: this may call something that asks for it
-  if (drain_timeout_ms <= 0) {
-    dispatcher_.stop();
-    return;
-  }
-  for (size_t i = 0; i < dispatcher_.thread_count(); ++i)
-    dispatcher_.post_to(i, [w = workers_[i].get()] { w->drain(); });
-  dispatcher_.post_to(0, [this, drain_timeout_ms] {
-    if (stop_timer_ >= 0) return; // the first one counts
-    const auto t = workers_[0]->reactor->register_timer(drain_timeout_ms, [this](int) {
-      stop_timer_ = -1;
-      dispatcher_.stop();
+  if (run == 0) return;    // it ends already
+  for (size_t i = 1; i < workers_.size() && drain_timeout_ms > 0; ++i)
+    dispatcher_.post_to(i, [this, run, i] {
+      if (run == run_.load(std::memory_order_acquire)) workers_[i]->drain(run);
     });
-    if (t) stop_timer_ = *t;
-    else dispatcher_.stop();
+  dispatcher_.post_to(0, [this, run, drain_timeout_ms] {
+    if (run != run_.load(std::memory_order_acquire)) return;
+    if (drain_timeout_ms <= 0) {
+      dispatcher_.stop();
+      return;
+    }
+    if (stop_timer_ < 0) { // the first one counts
+      const auto t = workers_[0]->reactor->register_timer(drain_timeout_ms, [this](int) {
+        stop_timer_ = -1;
+        dispatcher_.stop();
+      });
+      if (t) stop_timer_ = *t;
+      else dispatcher_.stop();
+    }
+    workers_[0]->drain(run); // after the timer: this may be the end
   });
 }
 
@@ -1972,16 +1985,31 @@ App::App(size_t thread_count, ReactorKind kind) : dispatcher_(thread_count, kind
 
 App::~App() = default;
 
-// Before anybody can see that the server is there: a stop() from then on is for this run.
-void App::forget_last_stop() {
-  draining_.store(false, std::memory_order_release);
+// Before anybody can see that the server is there: from then on they ask whether it is stopping.
+void App::begin_run() {
   const std::scoped_lock lock(stopping_mutex_);
-  if (stopping_.stop_requested()) stopping_ = std::stop_source();
+  if (stopped_run_ == 0 || stopped_run_ == run_.load(std::memory_order_relaxed)) return; // stop() came first
+  stopped_run_ = 0;
+  stopping_ = std::stop_source();
+  draining_.store(false, std::memory_order_release);
+}
+
+// The threads have ended. Nothing that was meant for them has an effect any more.
+void App::end_run() {
+  const std::scoped_lock lock(stopping_mutex_);
+  ending_ = true;
+  run_.fetch_add(1, std::memory_order_release);
+  alive_.fetch_add(1, std::memory_order_relaxed); // connections that end from now on do not stop the dispatcher
+}
+
+void App::forget_stop_in_advance() {
+  const std::scoped_lock lock(stopping_mutex_);
+  run_.fetch_add(1, std::memory_order_release);
 }
 
 Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-  forget_last_stop();
+  begin_run();
   std::vector<int> fds;
   for (size_t i = 0; i < dispatcher_.thread_count(); ++i) {
     const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6);
@@ -1998,7 +2026,7 @@ Result<void> App::listen(int port, bool ipv6) {
 }
 
 Result<void> App::listen_unix(std::string_view path) {
-  forget_last_stop();
+  begin_run();
   auto socket = UnixSocket::bind(path);
   if (!socket) return std::unexpected(socket.error());
   const std::string name(path);
@@ -2019,7 +2047,11 @@ Result<void> App::serve(const std::vector<int> &fds) {
   // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
   std::signal(SIGPIPE, SIG_IGN);
 
-  alive_.store(workers_.size(), std::memory_order_relaxed);
+  // Handlers that still waited when the last listen() returned go on in this one.
+  size_t alive = workers_.size();
+  for (const auto &w : workers_)
+    for (const auto *c = w->connections; c != nullptr; c = c->next) ++alive;
+  alive_.store(alive, std::memory_order_relaxed);
   for (size_t i = 0; i < workers_.size(); ++i) {
     Worker &w = *workers_[i];
     w.draining = false;
@@ -2048,6 +2080,7 @@ Result<void> App::serve(const std::vector<int> &fds) {
     if (!result) break;
   }
   if (result) dispatcher_.run();
+  end_run();
 
   // The threads have ended. Close what is left; only handlers that still wait for something
   // stay as they are, because what they wait for may yet touch them.
@@ -2069,6 +2102,8 @@ Result<void> App::serve(const std::vector<int> &fds) {
     }
   }
   Reactor::set_current(outer);
+  const std::scoped_lock lock(stopping_mutex_);
+  ending_ = false;
   return result;
 }
 

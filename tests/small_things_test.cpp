@@ -388,6 +388,44 @@ TEST_F(OnADispatcher, AcceptorHandsOverEveryConnectionUntilItIsStopped) {
 }
 
 // Without descriptors it cannot accept, and takes those who wait when there are some again.
+// Each stop() ends one run(), also if it comes while that begins.
+TEST_F(OnADispatcher, AcceptorIsStoppedOnceForEachStop) {
+  Acceptor acceptor;
+  std::atomic<int> begun{0};
+  std::atomic<bool> second{false}; // asked for the second stop()
+  std::promise<int> early;
+  constexpr int kRounds = 1000;
+  std::thread stopper([&] {
+    for (int i = 1; i <= kRounds; ++i) {
+      while (begun.load() < i) {}
+      for (int k = 0; k < i % 100 * 20; ++k) (void)begun.load(); // at different moments of the beginning
+      acceptor.stop();
+    }
+  });
+  dispatcher.spawn([](Acceptor &a, std::atomic<int> &b, std::atomic<bool> &asked, std::promise<int> &p) -> Task<void> {
+    const auto ignore = [](int fd, SocketAddr) { ::close(fd); };
+    int n = 0;
+    for (int i = 1; i <= kRounds; ++i) {
+      asked = false;
+      b.store(i);
+      EXPECT_TRUE(co_await a.run(*SocketAddr::from_ipv4("127.0.0.1", 0), ignore));
+      (void)Reactor::current()->register_timer(1, [&](int) {
+        asked = true;
+        a.stop();
+      });
+      EXPECT_TRUE(co_await a.run(*SocketAddr::from_ipv4("127.0.0.1", 0), ignore));
+      if (!asked) {
+        ++n;
+        while (!asked) co_await sleep(1); // its stop() ends the run() after it
+        EXPECT_TRUE(co_await a.run(*SocketAddr::from_ipv4("127.0.0.1", 0), ignore));
+      }
+    }
+    p.set_value(n);
+  }(acceptor, begun, second, early));
+  EXPECT_EQ(early.get_future().get(), 0);
+  stopper.join();
+}
+
 TEST_F(OnADispatcher, AcceptorWithoutDescriptors) {
   Acceptor acceptor;
   std::atomic<int> accepted{0};

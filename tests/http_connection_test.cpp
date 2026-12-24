@@ -1390,6 +1390,119 @@ TEST_P(Server, StopAsSoonAsItListens) {
   }
 }
 
+// What is left of one listen() must not end the next one, at once or after a while.
+class ListenAgain : public Server {
+protected:
+  using Server::Server;
+  void end(int drain_timeout_ms) {
+    app.stop(drain_timeout_ms);
+    thread.join();
+  }
+  // Whether listen() is still at work `time` after it began.
+  void begin_and_expect_it_lasts(std::chrono::milliseconds time) {
+    std::atomic<bool> over{false};
+    thread = std::thread([this, &over] {
+      EXPECT_TRUE(app.listen(0));
+      over = true;
+    });
+    for (const auto until = std::chrono::steady_clock::now() + time; std::chrono::steady_clock::now() < until && !over;)
+      std::this_thread::sleep_for(1ms);
+    while (app.port() == 0 && !over) std::this_thread::sleep_for(1ms);
+    EXPECT_FALSE(over);
+    if (!over) {
+      EXPECT_TRUE(has(ask("GET /hello"), "hi"));
+      app.stop();
+    }
+    thread.join();
+  }
+  void several_stops() {
+    for (int round = 0; round < 40; ++round) {
+      run();
+      std::thread other([this] { app.stop(20); });
+      app.stop(20);
+      other.join();
+      thread.join();
+      // One of them may have come after the end, and then it is for the next listen(). Let one take it.
+      app.stop(0);
+      EXPECT_TRUE(app.listen(0));
+      begin_and_expect_it_lasts(40ms);
+    }
+  }
+};
+INSTANTIATE_TEST_SUITE_P(Reactors, ListenAgain, ::testing::ValuesIn(kinds()),
+                         [](const auto &info) { return info.param.first; });
+
+TEST_P(ListenAgain, AfterARequestThatNeverCameToItsEnd) {
+  run();
+  const int fd = connect();
+  put(fd, "GET /hello HTTP/1.1\r\nX-Half: ");
+  while (app.snapshot_metrics().active_connections == 0) std::this_thread::sleep_for(1ms);
+  std::this_thread::sleep_for(20ms); // it has been read
+  end(30);
+  ::close(fd);
+  begin_and_expect_it_lasts(50ms);
+}
+
+TEST_P(ListenAgain, WhileAHandlerOfTheLastTimeStillWaits) {
+  std::atomic<int> waiting{0};
+  std::atomic<int> gone_on{0};
+  app.get("/long", AsyncHandler([&](const Request &, Response &res) -> Task<void> {
+    ++waiting;
+    co_await sleep(200);
+    ++gone_on;
+    res.body("late");
+  }));
+  run();
+  const int fd = connect();
+  put(fd, "GET /long HTTP/1.1\r\nConnection: close\r\n\r\n");
+  while (waiting == 0) std::this_thread::sleep_for(1ms);
+  end(20);
+  ::close(fd);
+  begin_and_expect_it_lasts(400ms); // the handler goes on, and its connection ends, meanwhile
+  EXPECT_EQ(gone_on, 1);
+}
+
+TEST_P(ListenAgain, AfterAWebSocketThatDoesNotAnswer) {
+  app.ws("/ws", {});
+  run();
+  const int fd = connect();
+  put(fd, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+  std::array<char, 1024> buf{};
+  ASSERT_GT(read_some(fd, buf.data(), buf.size()), 0);
+  end(30); // the Close frame gets no answer
+  begin_and_expect_it_lasts(50ms);
+  ::close(fd);
+}
+
+TEST_P(ListenAgain, AfterAStopThatTookEffectBeforeItReturned) {
+  for (int round = 0; round < 60; ++round) {
+    run();
+    end(20);
+    begin_and_expect_it_lasts(40ms);
+  }
+}
+
+TEST_P(ListenAgain, AfterSeveralStops) { several_stops(); }
+class ListenAgainWithThreads : public ListenAgain {
+protected:
+  ListenAgainWithThreads() : ListenAgain(4) {}
+};
+INSTANTIATE_TEST_SUITE_P(Reactors, ListenAgainWithThreads, ::testing::ValuesIn(kinds()),
+                         [](const auto &info) { return info.param.first; });
+TEST_P(ListenAgainWithThreads, AfterSeveralStops) { several_stops(); }
+
+TEST_P(ListenAgain, AStopBeforehandCounts) {
+  for (const int limit : {5000, 0}) {
+    app.stop(limit);
+    const auto begin = std::chrono::steady_clock::now();
+    EXPECT_TRUE(app.listen(0));
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, 4s);
+    EXPECT_TRUE(app.stopping().stop_requested());
+    begin_and_expect_it_lasts(20ms);
+  }
+}
+
 TEST_P(Server, CanBeStoppedByAHandlerAndListenAgain) {
   app.get("/stop", [&](const Request &, Response &res) {
     app.stop();
