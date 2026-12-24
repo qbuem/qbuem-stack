@@ -18,6 +18,8 @@
  * A node's result goes to every successor whose condition holds, as a copy, and to output() if
  * the node is a sink. A node with several predecessors gets the items of all of them; its input
  * ends when all of them have ended. A result that no edge takes is dropped.
+ *
+ * The dispatcher has to outlive the graph: declare it first.
  * @{
  */
 

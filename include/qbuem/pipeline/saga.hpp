@@ -80,6 +80,13 @@ struct SagaStep {
      * @param input Original input value that the step processed.
      */
     std::function<Task<void>(In)> compensate;
+
+    /**
+     * @brief The same, but receives what the step gave. If it is set, `compensate` is not used.
+     *
+     * For what is only known afterwards, such as the number under which a payment was made.
+     */
+    std::function<Task<void>(Out)> undo = {};
 };
 
 /**
@@ -160,15 +167,15 @@ public:
 private:
     struct Done {
         size_t step;
-        T input;
+        T value; // the input of the step, or its result for `undo`
     };
     /// What can be undone, the latest last. The first few need no memory of their own.
     class DoneList {
     public:
         [[nodiscard]] bool empty() const noexcept { return n_ == 0; }
-        void push(size_t step, T input) {
-            if (n_ < first_.size()) first_[n_].emplace(step, std::move(input));
-            else more_.emplace_back(step, std::move(input));
+        void push(size_t step, T value) {
+            if (n_ < first_.size()) first_[n_].emplace(step, std::move(value));
+            else more_.emplace_back(step, std::move(value));
             ++n_;
         }
         Done pop() {
@@ -201,7 +208,7 @@ private:
     StageStep<T> begin(Progress& p, const ActionEnv& env) const {
         const auto& step = steps_[p.at];
         // Kept only for steps that can be undone, and not for the last: nothing fails after it.
-        if (step.compensate && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
+        if (step.compensate && !step.undo && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
         try {
             return step.execute(std::move(*p.current), env);
         } catch (...) {
@@ -210,7 +217,7 @@ private:
         return Result<T>(unexpected(std::error_code{}));
     }
     /// The result of a step that has ended. False if it has failed.
-    static bool take(Progress& p, StageStep<T>& step) {
+    bool take(Progress& p, StageStep<T>& step) const {
         if (p.thrown) return false;
         try {
             Result<T> r = step.await_resume();
@@ -224,6 +231,7 @@ private:
             return false;
         }
         if (p.before) p.done.push(p.at, std::move(*p.before));
+        else if (steps_[p.at].undo && p.at + 1 < steps_.size()) p.done.push(p.at, *p.current);
         p.before.reset();
         return true;
     }
@@ -250,7 +258,7 @@ private:
             Done d = p.done.pop();
             const SagaStep<T, T>& step = steps_[d.step];
             try {
-                co_await step.compensate(std::move(d.input));
+                co_await (step.undo ? step.undo : step.compensate)(std::move(d.value));
             } catch (...) {
                 const std::lock_guard lock(failures_->mu);
                 failures_->names.push_back(step.name);

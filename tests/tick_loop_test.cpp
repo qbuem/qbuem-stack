@@ -135,9 +135,10 @@ TEST(TickHistogram, PercentileBuckets) {
   for (int i = 0; i < 99; ++i) h.record(1'000);
   h.record(100'000'000);
   EXPECT_EQ(h.count(), 100u);
-  // p50 falls in the 1µs region; p99/p999 reach the large outlier bucket.
-  EXPECT_LE(h.percentile(0.50), 1'000u);
+  EXPECT_GE(h.percentile(0.50), 1'000u);
+  EXPECT_LE(h.percentile(0.99), 1'125u);
   EXPECT_GE(h.percentile(0.999), 100'000'000u);
+  EXPECT_LE(h.percentile(0.999), 112'500'000u);
 }
 
 TEST(TickHistogram, EmptyReturnsZero) {

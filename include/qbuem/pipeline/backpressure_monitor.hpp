@@ -37,13 +37,13 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/log_buckets.hpp>
 #include <qbuem/core/striped.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -61,30 +61,14 @@ namespace qbuem {
  * @brief What happens in one stage, counted by any number of threads.
  *
  * Every thread has counters of its own, which are added up when somebody looks at them. Counting takes no lock.
+ * Takes 16 KB.
  */
 class StageMetrics {
+  enum : size_t { kEnqueued, kDequeued, kErrors, kBytes, kFirstBucket };
+
 public:
-  /** @brief Latency histogram bucket count (powers-of-two µs boundaries). */
-  static constexpr size_t kBuckets = 8;
-
-  /**
-   * @brief Bucket upper bounds in nanoseconds.
-   *
-   * Buckets: <1µs, <5µs, <10µs, <50µs, <100µs, <500µs, <1ms, >=1ms
-   */
-  static constexpr std::array<uint64_t, kBuckets> kBucketBounds = {
-      1'000ULL,    //  0: < 1 µs
-      5'000ULL,    //  1: < 5 µs
-      10'000ULL,   //  2: < 10 µs
-      50'000ULL,   //  3: < 50 µs
-      100'000ULL,  //  4: < 100 µs
-      500'000ULL,  //  5: < 500 µs
-      1'000'000ULL,//  6: < 1 ms
-      UINT64_MAX,  //  7: >= 1 ms
-  };
-
   // ── To look at ────────────────────────────────────────────────────────────
-  using Counter = detail::StripedCounterView<4 + kBuckets>;
+  using Counter = detail::StripedCounterView<kFirstBucket + detail::LogBuckets::kCount>;
   Counter enqueue_total_{counts_, kEnqueued}; ///< Total items enqueued
   Counter dequeue_total_{counts_, kDequeued}; ///< Total items dequeued (= processed)
   Counter error_total_{counts_, kErrors};     ///< Total errors/drops
@@ -157,23 +141,11 @@ public:
   }
 
   /**
-   * @brief The upper bound of the bucket in which the percentile is: the true value is at most this.
+   * @brief The latency that @p p percent do not exceed; at most an eighth too high.
    *
-   * Above 1 ms it is only known to be more; the result is then UINT64_MAX. 0 without any data.
+   * From 8.6 s on it is UINT64_MAX, which only says that it was longer than that. 0 without any data.
    */
-  [[nodiscard]] uint64_t percentile_ns(double p) const noexcept {
-    uint64_t total = 0;
-    std::array<uint64_t, kBuckets> counts{};
-    for (size_t i = 0; i < kBuckets; ++i) total += counts[i] = counts_.sum(kFirstBucket + i);
-    if (total == 0) return 0;
-    const auto rank = std::max<uint64_t>(static_cast<uint64_t>(std::ceil(static_cast<double>(total) * p / 100.0)), 1);
-    uint64_t seen = 0;
-    for (size_t i = 0; i < kBuckets; ++i) {
-      seen += counts[i];
-      if (seen >= rank) return kBucketBounds[i];
-    }
-    return kBucketBounds.back();
-  }
+  [[nodiscard]] uint64_t percentile_ns(double p) const noexcept { return detail::LogBuckets::percentile(latencies(), p / 100.0); }
 
   /** @brief Return the fill ratio [0.0, 1.0] of the backing channel. */
   [[nodiscard]] double fill_ratio() const noexcept {
@@ -184,13 +156,13 @@ public:
 
 private:
   friend class BackpressureMonitor;
-  enum : size_t { kEnqueued, kDequeued, kErrors, kBytes, kFirstBucket };
-  static size_t bucket_of(uint64_t ns) noexcept {
-    size_t i = 0;
-    while (ns > kBucketBounds[i]) ++i; // the last bound is the largest number
-    return i;
+  static size_t bucket_of(uint64_t ns) noexcept { return detail::LogBuckets::of(ns); }
+  [[nodiscard]] std::array<uint64_t, detail::LogBuckets::kCount> latencies() const noexcept {
+    std::array<uint64_t, detail::LogBuckets::kCount> counts{};
+    for (size_t i = 0; i < counts.size(); ++i) counts[i] = counts_.sum(kFirstBucket + i);
+    return counts;
   }
-  detail::StripedCounters<4 + kBuckets> counts_;
+  detail::StripedCounters<kFirstBucket + detail::LogBuckets::kCount> counts_;
 };
 
 // ─── StagePressure (snapshot) ────────────────────────────────────────────────
@@ -391,9 +363,10 @@ private:
     s.dequeue_total  = m.dequeue_total_.load(std::memory_order_relaxed);
     s.error_total    = m.error_total_.load(std::memory_order_relaxed);
     s.bytes_total    = m.bytes_total_.load(std::memory_order_relaxed);
-    s.latency_p50_ns  = m.percentile_ns(50.0);
-    s.latency_p99_ns  = m.percentile_ns(99.0);
-    s.latency_p999_ns = m.percentile_ns(99.9);
+    const auto latencies = m.latencies();
+    s.latency_p50_ns  = detail::LogBuckets::percentile(latencies, 0.5);
+    s.latency_p99_ns  = detail::LogBuckets::percentile(latencies, 0.99);
+    s.latency_p999_ns = detail::LogBuckets::percentile(latencies, 0.999);
     s.is_saturated    = (s.fill_ratio >= 0.80);
 
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - m.since_).count();

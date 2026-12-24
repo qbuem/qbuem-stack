@@ -335,7 +335,49 @@ TEST(SagaOrchestratorTest, FailureTriggersCompensation) {
     });
 }
 
+// `undo` gets what the step gave, `compensate` what it was given; with and without waiting.
+TEST(SagaOrchestratorTest, UndoReceivesTheResult) {
+    RunGuard rg;
+    rg.run_and_wait([]() -> Task<void> {
+        for (const bool waits : {false, true}) {
+            std::vector<std::string> seen;
+            SagaOrchestrator<int> saga;
+            for (const int n : {1, 2, 3, 4, 5, 6}) { // more than are kept in place
+                SagaStep<int, int> step{.name = std::to_string(n), .execute = [](int x) -> int { return x * 2; }, .compensate = {}};
+                if (waits) step.execute = [](int x) -> Task<Result<int>> { co_await qbuem::sleep(1); co_return x * 2; };
+                step.compensate = [&seen, n](int x) -> Task<void> { seen.push_back("c" + std::to_string(n) + ":" + std::to_string(x)); co_return; };
+                if (n % 2 == 0) step.undo = [&seen, n](int x) -> Task<void> { seen.push_back("u" + std::to_string(n) + ":" + std::to_string(x)); co_return; };
+                saga.add_step(std::move(step));
+            }
+            saga.add_step({.name = "no", .execute = [](int) -> Result<int> { return unexpected(std::make_error_code(std::errc::io_error)); }, .compensate = {}});
+            const auto r = co_await saga.run(1);
+            EXPECT_FALSE(r.has_value());
+            const std::vector<std::string> want{"u6:64", "c5:16", "u4:16", "c3:4", "u2:4", "c1:1"};
+            EXPECT_EQ(seen, want) << waits;
+        }
+    });
+}
+
 // ─── MessageBus ───────────────────────────────────────────────────────────────
+
+// Calls that are waiting for their turn when the subscription ends are not made any more.
+TEST(MessageBusTest, NoCallAfterCancel) {
+    RunGuard rg;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    rg.run_and_wait([&rg, calls]() -> Task<void> {
+        MessageBus bus;
+        bus.start(rg.dispatcher);
+        auto sub = bus.subscribe("t", [calls](MessageBus::Msg, Context) -> Task<Result<void>> {
+            calls->fetch_add(1);
+            co_return Result<void>{};
+        });
+        for (int i = 0; i < 10; ++i) EXPECT_TRUE(bus.try_publish("t", i));
+        sub.cancel(); // on the thread that would call it
+        const int before = calls->load();
+        co_await qbuem::sleep(20);
+        EXPECT_EQ(calls->load(), before);
+    });
+}
 
 TEST(MessageBusTest, SubscribeAndPublish) {
     RunGuard rg(2);

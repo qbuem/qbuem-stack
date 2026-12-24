@@ -52,6 +52,7 @@
  * @{
  */
 
+#include <qbuem/core/log_buckets.hpp>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -82,31 +83,15 @@ struct TickInfo {
 // ─── TickHistogram ────────────────────────────────────────────────────────────
 
 /**
- * @brief Fixed-bucket latency histogram (zero-alloc, atomic, cross-thread read).
+ * @brief Histogram of times, which allocates nothing.
  *
- * Buckets are explicit nanosecond upper bounds tuned for tick jitter/work
- * (100 ns … 1 s). `record()` runs on the tick thread; `percentile()`/`count()`
- * may be read concurrently from another thread (relaxed atomics — exact for
- * monitoring).
+ * Eight buckets for each doubling: a percentile is at most an eighth too high. `record()` runs on the
+ * tick thread; the others may be called by any thread meanwhile. Takes 2 KB.
  */
 class TickHistogram {
 public:
-  /** @brief Bucket upper bounds in nanoseconds (1 µs … 1 s; last is catch-all). */
-  static constexpr std::array<uint64_t, 16> kBounds = {
-      1'000,        5'000,        10'000,        25'000,
-      50'000,       100'000,      250'000,       500'000,
-      1'000'000,    5'000'000,    10'000'000,    50'000'000,
-      100'000'000,  500'000'000,  1'000'000'000, 0xFFFFFFFFFFFFFFFFull};
-
-  /** @brief Record a sample (nanoseconds). Hot-path; ~16 comparisons, no alloc. */
-  void record(uint64_t ns) noexcept {
-    for (size_t i = 0; i < kBounds.size(); ++i) {
-      if (ns <= kBounds[i]) {
-        counts_[i].fetch_add(1, std::memory_order_relaxed);
-        return;
-      }
-    }
-  }
+  /** @brief Record a sample (nanoseconds). One atomic addition. */
+  void record(uint64_t ns) noexcept { counts_[detail::LogBuckets::of(ns)].fetch_add(1, std::memory_order_relaxed); }
 
   /** @brief Total recorded samples. */
   [[nodiscard]] uint64_t count() const noexcept {
@@ -116,32 +101,18 @@ public:
   }
 
   /**
-   * @brief Approximate percentile (returns the bucket upper bound it falls in).
    * @param p Fraction in [0, 1], e.g. 0.99 for p99.
-   * @returns The ns upper bound of the bucket containing the p-th sample
-   *          (resolution is the bucket width); 0 if no samples.
+   * @returns The upper end of the bucket with the p-th sample; 0 without samples. From 8.6 s on it is
+   *          UINT64_MAX, which only says that it was longer than that.
    */
-  [[nodiscard]] uint64_t percentile(double p) const noexcept {
-    uint64_t total = count();
-    if (total == 0) return 0;
-    // ceil so e.g. p99.9 of 100 samples needs the 100th sample (the outlier),
-    // not the 99th — otherwise tail outliers are invisible.
-    uint64_t threshold = static_cast<uint64_t>(std::ceil(p * static_cast<double>(total)));
-    if (threshold == 0) threshold = 1;
-    uint64_t cum = 0;
-    for (size_t i = 0; i < kBounds.size(); ++i) {
-      cum += counts_[i].load(std::memory_order_relaxed);
-      if (cum >= threshold) return kBounds[i];
-    }
-    return kBounds.back();
-  }
+  [[nodiscard]] uint64_t percentile(double p) const noexcept { return detail::LogBuckets::percentile(counts_, p); }
 
   void reset() noexcept {
     for (auto& c : counts_) c.store(0, std::memory_order_relaxed);
   }
 
 private:
-  std::array<std::atomic<uint64_t>, 16> counts_{};
+  std::array<std::atomic<uint64_t>, detail::LogBuckets::kCount> counts_{};
 };
 
 // ─── TickStats ────────────────────────────────────────────────────────────────

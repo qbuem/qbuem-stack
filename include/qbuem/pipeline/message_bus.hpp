@@ -75,7 +75,10 @@ public:
       return *this;
     }
 
-    /// A message that is being delivered may still arrive.
+    /**
+     * The handler is not called any more afterwards, if this is done by the thread that calls it. Another thread may be
+     * calling it at this moment, and a coroutine that has begun goes on: what it uses has to stay until it has ended.
+     */
     void cancel() {
       if (const auto t = std::exchange(topic_, {}).lock()) t->remove(id_);
     }
@@ -275,6 +278,7 @@ private:
     Handler handler;
     size_t cap = 0;
     std::atomic<size_t> running{0};
+    std::atomic<bool> cancelled{false};
     std::unique_ptr<AnyStream> stream;
     std::shared_ptr<void> keep;
     [[nodiscard]] bool alive() const { return !stream || stream->alive(); }
@@ -297,7 +301,13 @@ private:
       old = std::exchange(subscribers, std::move(next));
     }
     void remove(size_t id) {
-      change([&](List &l) { std::erase_if(l, [&](const auto &s) { return s->id == id; }); });
+      change([&](List &l) {
+        std::erase_if(l, [&](const auto &s) {
+          if (s->id != id) return false;
+          s->cancelled.store(true, std::memory_order_release); // calls that try_publish() has asked for
+          return true;
+        });
+      });
     }
     bool try_send(const Subscriber &s, const std::type_info &type, const void *msg) {
       const auto r = s.stream->try_send(type, msg);
@@ -384,7 +394,7 @@ private:
     }
     d->spawn([](std::shared_ptr<Subscriber> sub, Msg m, Context c) -> Task<void> {
       try {
-        (void)co_await sub->handler(std::move(m), std::move(c));
+        if (!sub->cancelled.load(std::memory_order_acquire)) (void)co_await sub->handler(std::move(m), std::move(c));
       } catch (...) { // there is nobody to tell
       }
       sub->running.fetch_sub(1, std::memory_order_relaxed);

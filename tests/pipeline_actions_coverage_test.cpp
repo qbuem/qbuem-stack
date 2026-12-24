@@ -672,15 +672,32 @@ TEST(StageMetricsCoverageTest, PercentileEmptyIsZero) {
 
 TEST(StageMetricsCoverageTest, PercentileWithSamples) {
     StageMetrics m;
-    // All samples land in bucket 0 (< 1µs).
     for (int i = 0; i < 100; ++i) m.observe_latency(500);
-    // The upper bound of the bucket: at most 1 µs.
-    EXPECT_EQ(m.percentile_ns(50.0), 1'000u);
-    // Add a large sample (>=1ms => last bucket).
+    EXPECT_GE(m.percentile_ns(50.0), 500u);
+    EXPECT_LE(m.percentile_ns(50.0), 562u);
     m.observe_latency(2'000'000);
-    // The highest of 101 is above 1 ms: more than that is not known.
-    EXPECT_EQ(m.percentile_ns(99.0), 1'000u);
-    EXPECT_EQ(m.percentile_ns(99.9), UINT64_MAX);
+    EXPECT_LE(m.percentile_ns(99.0), 562u);
+    EXPECT_GE(m.percentile_ns(99.9), 2'000'000u);
+    EXPECT_LE(m.percentile_ns(99.9), 2'250'000u);
+    for (int i = 0; i < 1000; ++i) m.observe_latency(10'000'000'000);
+    EXPECT_EQ(m.percentile_ns(99.0), UINT64_MAX) << "longer than it can tell";
+}
+
+// Without gaps, in order, and never more than an eighth too high.
+TEST(StageMetricsCoverageTest, BucketsOfAllValues) {
+    using B = detail::LogBuckets;
+    uint64_t lower = 0;
+    for (size_t i = 0; i + 1 < B::kCount; ++i) {
+        const uint64_t upper = B::upper(i);
+        ASSERT_GE(upper, lower);
+        ASSERT_EQ(B::of(lower), i);
+        ASSERT_EQ(B::of(upper), i);
+        ASSERT_LE(upper - lower, lower / 8);
+        lower = upper + 1;
+    }
+    EXPECT_EQ(lower, uint64_t{1} << B::kEnd);
+    EXPECT_EQ(B::of(lower), B::kCount - 1);
+    EXPECT_EQ(B::of(UINT64_MAX), B::kCount - 1);
 }
 
 TEST(BackpressureMonitorCoverageTest, RegisterStageAndSnapshot) {
