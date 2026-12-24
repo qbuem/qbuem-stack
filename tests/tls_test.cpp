@@ -288,6 +288,51 @@ TEST_P(Tls, TheEndAndWhatOnlyLooksLikeIt) {
   }(s.port));
 }
 
+// For those who wait for the socket themselves: the event that they get must lead to the bytes, however often
+// the transport has seen the socket empty before.
+TEST_P(Tls, TryReadLooksEveryTime) {
+  std::atomic<int> said{0};
+  Server s([&said](SSL *ssl, int) {
+    for (int i = 0; i < 50 && !read_request(ssl).empty(); ++i) {
+      std::this_thread::sleep_for(1ms); // the client waits already
+      ++said;
+      if (!write_all(ssl, i % 2 == 0 ? "short" : std::string(40'000, 'x'))) return;
+    }
+    SSL_shutdown(ssl);
+  });
+  run([](uint16_t port) -> Task<void> {
+    auto t = co_await TlsTransport::connect(trusting(), "localhost", port);
+    CO_ASSERT(t);
+    std::array<std::byte, 9000> b{};
+    EXPECT_EQ((*t)->try_read({}), size_t{0});
+    for (int i = 0; i < 50; ++i) {
+      EXPECT_EQ((*t)->try_read(b).error(), std::errc::operation_would_block);
+      EXPECT_TRUE(co_await write_n(**t, "more\r\n\r\n"));
+      const size_t wanted = i % 2 == 0 ? 5 : 40'000;
+      size_t got = 0;
+      while (got < wanted) {
+        auto n = (*t)->try_read(b);
+        if (!n && n.error() == std::errc::operation_would_block) {
+          int events = 0;
+          const auto later = co_await with_timeout(async_when_ready<EventType::Read>((*t)->fd(), [&](int) -> ssize_t { return ++events; }), 5s);
+          CO_ASSERT(later);
+          n = (*t)->try_read(b);
+          if (!n && n.error() == std::errc::operation_would_block) continue; // a part of a record
+        }
+        CO_ASSERT(n);
+        CO_ASSERT(*n > 0);
+        got += *n;
+      }
+      EXPECT_EQ(got, wanted);
+    }
+    EXPECT_EQ(co_await (*t)->read(b), size_t{0}); // and the usual way goes on working
+    EXPECT_EQ((*t)->try_read(b), size_t{0});
+    EXPECT_TRUE(co_await (*t)->close());
+    EXPECT_EQ((*t)->try_read(b).error(), std::errc::not_connected);
+  }(s.port));
+  EXPECT_EQ(said, 50);
+}
+
 TEST_P(Tls, FetchHttps) {
   std::atomic<int> requests{0};
   Server s([&](SSL *ssl, int) {

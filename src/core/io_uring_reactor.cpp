@@ -271,6 +271,7 @@ void IOUringReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t gene
 }
 
 int IOUringReactor::wait(int64_t timeout_ns) {
+  ++looks_;
   io_uring *ring = &impl_->ring;
   if (const uint64_t self = this_thread_number(); impl_->owner != self) {
     if (impl_->one_thread && impl_->owner != 0) {

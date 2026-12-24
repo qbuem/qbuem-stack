@@ -288,6 +288,13 @@ public:
     return read_later(buf);
   }
 
+  [[nodiscard]] Result<size_t> try_read(std::span<std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    auto now = read_some(buf);
+    if (!now.attempt()) return std::unexpected(std::make_error_code(std::errc::operation_would_block));
+    return checked(now.await_resume());
+  }
+
   /** @brief When it returns, all that was taken is in the hands of the system. */
   Step<Result<size_t>> write(std::span<const std::byte> buf) override {
     if (buf.empty()) return Result<size_t>(0);

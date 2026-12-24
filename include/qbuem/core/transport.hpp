@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <span>
 #include <string_view>
+#include <system_error>
 
 namespace qbuem {
 
@@ -51,6 +52,16 @@ public:
    *          On error, an `errc::*` code.
    */
   virtual Step<Result<size_t>> read(std::span<std::byte> buf) = 0;
+
+  /**
+   * @brief Read what is there, without waiting: `errc::operation_would_block` if that is nothing.
+   *
+   * For code that waits for the socket in its own way. `read()` is no way to find out: it may know that
+   * waiting is due without looking at the socket, and leaves that to the reactor.
+   */
+  [[nodiscard]] virtual Result<size_t> try_read(std::span<std::byte> /*buf*/) {
+    return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
+  }
 
   /**
    * @brief Transmit data from `buf`: at least one byte, not necessarily all.

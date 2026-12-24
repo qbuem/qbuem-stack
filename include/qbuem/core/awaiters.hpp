@@ -242,6 +242,7 @@ inline auto async_accept(int fd) noexcept {
 struct StreamState {
   uint64_t read_ticket = 0;
   uint64_t write_ticket = 0;
+  uint64_t look = 0;    ///< `Reactor::last_look()` when the socket was found empty.
   bool drained = false; ///< The last read took everything there was.
 };
 
@@ -249,7 +250,8 @@ struct StreamState {
  * @brief One read from or write to a stream socket: `Result<size_t>`, without an allocation.
  *
  * Tries first and waits if it must. The read is skipped if the last one emptied the socket and
- * the reactor has watched it since, or looks at it when it is asked to wait. Converts to a `Task` where one is needed.
+ * the reactor has watched it since, or has not looked at its fds since and will do so. So what the reactor
+ * could know is always found. Converts to a `Task` where one is needed.
  *
  * @tparam Op `ssize_t(int fd)` that does not block.
  */
@@ -268,7 +270,8 @@ public:
     if constexpr (Type == EventType::Read) {
       if (state_->drained) {
         Reactor *reactor = Reactor::current();
-        if (reactor != nullptr && (reactor->looks_when_it_waits() || reactor->is_watching(fd_, Type, state_->read_ticket))) return false;
+        if (reactor != nullptr && ((state_->look != 0 && state_->look == reactor->last_look()) || reactor->is_watching(fd_, Type, state_->read_ticket)))
+          return false;
       }
     }
     ++detail::t_immediate_io;
@@ -303,8 +306,11 @@ public:
     do result_ = op_(fd_);
     while (result_ < 0 && errno == EINTR);
     error_ = result_ < 0 ? errno : 0;
-    if constexpr (Type == EventType::Read)
+    if constexpr (Type == EventType::Read) {
       state_->drained = result_ > 0 ? static_cast<size_t>(result_) < wanted_ : detail::would_block(error_);
+      if (state_->drained)
+        if (const Reactor *reactor = Reactor::current()) state_->look = reactor->last_look();
+    }
     return !detail::would_block(error_);
   }
 

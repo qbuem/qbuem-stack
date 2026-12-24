@@ -41,7 +41,7 @@ public:
   Result<void> unregister_event(int fd, EventType type) final;
   Result<void> wait_event(int fd, EventType type, EventCallback callback, uint64_t &ticket) final;
   [[nodiscard]] bool is_watching(int fd, EventType type, uint64_t ticket) noexcept final;
-  [[nodiscard]] bool looks_when_it_waits() const noexcept final { return !keeps_interest_; }
+  [[nodiscard]] uint64_t last_look() const noexcept final { return keeps_interest_ ? 0 : uint64_t{id_} << 40 | looks_; }
   void forget(int fd) noexcept final;
   Result<int> register_timer(int timeout_ms, EventCallback callback) final;
   Result<int> register_timer(std::chrono::nanoseconds delay, EventCallback callback) final;
@@ -114,6 +114,7 @@ protected:
   /// `kMaxEvents` times. Returns 0 or an errno value.
   virtual int wait(int64_t timeout_ns) = 0;
 
+  uint64_t looks_ = 1; ///< See last_look(): a backend that does not keep interest counts its waits.
   /// Call back for what is no event of an fd, after `has_finished_` was set. Returns how many.
   virtual int run_finished() { return 0; }
   bool has_finished_ = false;

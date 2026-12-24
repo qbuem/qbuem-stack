@@ -382,6 +382,23 @@ TEST(CorePlainTransport, ConstructionStoresFd) {
   EXPECT_EQ(t.fd(), 7);
 }
 
+TEST(CorePlainTransport, TryReadDoesNotWait) {
+  std::array<int, 2> fd{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd.data()), 0);
+  PlainTransport t{fd[0]};
+  std::array<std::byte, 8> b{};
+  EXPECT_EQ(t.try_read(b).error(), std::errc::operation_would_block);
+  EXPECT_EQ(t.try_read({}), size_t{0});
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(::write(fd[1], "abc", 3), 3);
+    EXPECT_EQ(t.try_read(b), size_t{3});
+    EXPECT_EQ(t.try_read(b).error(), std::errc::operation_would_block);
+  }
+  ::close(fd[1]);
+  EXPECT_EQ(t.try_read(b), size_t{0});
+  ::close(fd[0]);
+}
+
 TEST(CorePlainTransport, HandshakeIsNoOpOk) {
   PlainTransport t{-1};
   auto r = sync_value(t.handshake());

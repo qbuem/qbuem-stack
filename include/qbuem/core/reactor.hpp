@@ -149,11 +149,13 @@ public:
   }
 
   /**
-   * @brief Whether waiting for an fd looks at it first, for the same price.
+   * @brief The number of the last time that this reactor looked at its fds, other than that of any other reactor.
    *
-   * Then nobody needs to try a read that will fail: `register_event()` reports what is there already.
+   * A socket that was empty since then need not be tried before a wait: `register_event()` looks at it, for the
+   * same price. After the next look it has to be, as something may have come. 0: `register_event()` costs more
+   * than a read that fails.
    */
-  [[nodiscard]] virtual bool looks_when_it_waits() const noexcept { return false; }
+  [[nodiscard]] virtual uint64_t last_look() const noexcept { return 0; }
 
   /**
    * @brief Register a one-shot timer to call a callback after the specified delay.

@@ -80,6 +80,14 @@ public:
     return detail::step_of(StreamRead{fd_, {buf.data(), buf.size()}, buf.size(), state_});
   }
 
+  /** @brief Reads what is there, without waiting. */
+  [[nodiscard]] Result<size_t> try_read(std::span<std::byte> buf) override {
+    if (buf.empty()) return Result<size_t>(0);
+    StreamRead now{fd_, {buf.data(), buf.size()}, buf.size(), state_};
+    (void)now.attempt();
+    return now.await_resume();
+  }
+
   /**
    * @brief Asynchronously writes data to the socket.
    *

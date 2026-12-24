@@ -165,16 +165,23 @@ TEST_P(ReactorTest, TimerIsNeverEarlyAlsoWhenSetAfterALongWait) {
 
 TEST_P(ReactorTest, TimersAroundASlotOfTheWheelFireInOrderAndOnTime) {
   std::vector<int> order;
+  std::vector<std::pair<double, int>> due; // on a busy computer the later ones may be set milliseconds after the first
   const auto start = Clock::now();
   for (const int ms : {300, 257, 256, 255, 1, 128}) {
     ASSERT_TRUE(r->register_timer(ms, [&, ms](int) {
       EXPECT_GE(ms_since(start), ms);
       order.push_back(ms);
     }));
+    due.emplace_back(ms_since(start) + ms, ms);
   }
   const double cpu = cpu_ms();
   while (order.size() < 6) ASSERT_TRUE(r->poll(-1));
-  EXPECT_EQ(order, (std::vector{1, 128, 255, 256, 257, 300}));
+  std::ranges::sort(due);
+  double least = 1000;
+  for (size_t i = 1; i < due.size(); ++i) least = std::min(least, due[i].first - due[i - 1].first);
+  std::vector<int> expected;
+  for (const auto &d : due) expected.push_back(d.second);
+  if (least > 0.5) EXPECT_EQ(order, expected); // else it is not known which of two is first
   EXPECT_LT(cpu_ms() - cpu, 100) << "the loop must sleep between timers";
 }
 
@@ -885,6 +892,37 @@ TEST_P(ReactorTest, StreamsMissNothing) {
     for (auto &p : pairs) p.close_b();
     ASSERT_TRUE(pump([&] { return open == 0; })) << "round " << round;
     ASSERT_EQ(got, sent);
+  }
+}
+
+// What has come before the reactor's last round is there at once: a client that has rested sees that way whether the
+// server has gone. Reads that are not waited for would not do for that.
+TEST_P(ReactorTest, ReadsFindWhatHasComeMeanwhile) {
+  for (const bool end : {false, true}) {
+    Pair p;
+    TcpStream s(std::exchange(p.a, -1));
+    std::array<std::byte, 16> buf{};
+    int before = 0;
+    Task<void> t = [](TcpStream &stream, std::array<std::byte, 16> &b, int &n) -> Task<void> {
+      while (true) {
+        const auto got = co_await stream.read(b);
+        if (!got || *got == 0) break;
+        n += static_cast<int>(*got);
+        if (n == 3) break;
+      }
+    }(s, buf, before);
+    t.resume();
+    for (int i = 0; i < 3; ++i) {
+      put(p.b);
+      ASSERT_TRUE(pump([&] { return before == i + 1; }));
+    }
+    EXPECT_TRUE(t.await_ready());
+    if (end) p.close_b();
+    else put(p.b);
+    pump_for(5);
+    auto now = s.read(buf);
+    ASSERT_TRUE(now.await_ready()) << (end ? "the end" : "a byte");
+    EXPECT_EQ(now.await_resume(), size_t{end ? 0U : 1U});
   }
 }
 
