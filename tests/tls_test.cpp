@@ -2,6 +2,7 @@
 
 #include "reactor_kinds.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/http/fetch.hpp>
@@ -422,6 +423,48 @@ TEST_P(Tls, SessionsAreOfNoUseToOthers) {
   mine = s.ctx.exchange(mine);
   EXPECT_TRUE(connect());
   SSL_CTX_free(mine);
+}
+
+// A connection that is lent from thread to thread, as pools do. The reactors take turns here on one thread.
+TEST_P(Tls, GoesFromReactorToReactor) {
+  Server server(echo);
+  std::array<int, 2> pair{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair.data()), 0);
+  ::fcntl(pair[0], F_SETFL, O_NONBLOCK);
+  TcpStream plain(pair[0]);
+  const std::unique_ptr<Reactor> second = make_reactor(GetParam().second);
+  std::unique_ptr<TlsTransport> tls;
+  for (int i = 0; i < 20; ++i) {
+    Reactor *const now = i % 2 == 0 ? reactor.get() : second.get();
+    Reactor::set_current(now);
+    auto task = [](std::unique_ptr<TlsTransport> &t, TcpStream &p, uint16_t port, int peer) -> Task<void> {
+      if (!t) {
+        auto made = co_await TlsTransport::connect(trusting(), "localhost", port);
+        EXPECT_TRUE(made) << made.error().message();
+        if (!made) co_return;
+        t = std::move(*made);
+      }
+      EXPECT_TRUE(co_await write_n(*t, "ping"));
+      EXPECT_EQ(co_await read_n(*t, 4), "ping");
+      std::array<std::byte, 8> b{};
+      auto later = [](int fd) -> Task<void> { // so that the read has to wait
+        co_await sleep(2);
+        EXPECT_EQ(::write(fd, "x", 1), 1);
+      }(peer);
+      later.start();
+      EXPECT_EQ((co_await p.read(b)).value_or(0), 1U);
+      co_await later;
+      t->leave_reactor();
+      p.leave_reactor();
+    }(tls, plain, server.port, pair[1]);
+    task.resume();
+    const auto end = std::chrono::steady_clock::now() + 10s;
+    while (!task.await_ready() && std::chrono::steady_clock::now() < end) (void)now->poll(10);
+    ASSERT_TRUE(task.await_ready()) << "it hangs in round " << i;
+  }
+  ::close(pair[1]);
+  tls.reset();
+  Reactor::set_current(reactor.get());
 }
 
 TEST(TlsThreads, ShareAContext) {

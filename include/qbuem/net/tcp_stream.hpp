@@ -250,6 +250,12 @@ public:
    */
   [[nodiscard]] int fd() const noexcept { return fd_; }
 
+  /** @brief Before another thread uses it, on the thread that has: nothing may wait for it. */
+  void leave_reactor() noexcept {
+    if (Reactor *r = Reactor::current(); r != nullptr && fd_ >= 0) r->forget(fd_);
+    state_ = {};
+  }
+
 private:
   static Task<Result<TcpStream>> wait_for(TcpStream stream) {
     if (const int e = (co_await async_connected(stream.fd())).error; e != 0)

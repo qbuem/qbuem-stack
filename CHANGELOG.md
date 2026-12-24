@@ -22,7 +22,7 @@ was not possible without changing interfaces. Numbers: [docs/performance.md](doc
   by default, because it occupies a CPU. `SHMChannel`, there and back after 2 ms without a message, Linux epoll:
   p50 28 → 0.5 µs, p99 213 → 5 µs.
 - `post()` to another thread makes a system call only if that thread is asleep.
-- `Reactor::forget(fd)`, for an fd that goes to another thread, and `IConnection::rest()`, which `ConnectionPool` calls
+- `Reactor::forget(fd)`, for an fd that goes to another thread, `leave_reactor()` of `TcpStream` and `ITransport`, and `IConnection::rest()`, which `ConnectionPool` calls
   for that purpose when a connection comes back.
 - A receiver of an `SHMChannel` is woken through the FIFO only if its reactor sleeps. While that is awake it looks at the
   ring itself.

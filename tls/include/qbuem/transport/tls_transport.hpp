@@ -320,6 +320,11 @@ public:
     return quiet;
   }
 
+  void leave_reactor() noexcept override {
+    tcp_.leave_reactor();
+    state_ = {};
+  }
+
   [[nodiscard]] std::string_view negotiated_protocol() const noexcept override {
     const unsigned char *name = nullptr;
     unsigned n = 0;

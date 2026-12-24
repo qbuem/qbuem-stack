@@ -87,6 +87,9 @@ public:
    */
   [[nodiscard]] virtual bool is_quiet() noexcept { return true; }
 
+  /** @brief Before another thread uses it, on the thread that has: nothing may wait for it. */
+  virtual void leave_reactor() noexcept {}
+
   /**
    * @brief Return the protocol name negotiated via ALPN.
    *
