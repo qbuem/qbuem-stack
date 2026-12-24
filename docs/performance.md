@@ -351,16 +351,17 @@ constant, so it shows what the system takes:
 
 | | no library | uWebSockets | `App` | `App`, io_uring |
 | :-- | --: | --: | --: | --: |
-| GET, 1 connection | 2.58 | **2.92** | 3.08 | 3.33 |
-| GET, 64 connections | 117 | **139** | 140 | 150 |
-| the same, 16 requests at once on each | 178 | 477 | **417** | 419 |
-| WebSocket, 64 bytes, 1 connection | | **2.62** | 2.79 | 2.79 |
-| the same, 64 connections | | **115** | 116 | 118 |
-| WebSocket, 16 KB, 1 connection | | **4.5** | 4.6 | 4.7 |
-| the same, 64 connections | | 257 | **246** | 248 |
+| GET, 1 connection | 2.62 | **2.88** | 2.96 | 3.21 |
+| GET, 64 connections | 116 | 139 | **135** | 141 |
+| the same, 16 requests at once on each | 176 | 480 | 407 | **399** |
+| WebSocket, 64 bytes, 1 connection | | **2.62** | 2.71 | 2.79 |
+| the same, 64 connections | | 114 | **112** | 115 |
+| WebSocket, 16 KB, 1 connection | | **4.54** | 4.58 | 4.62 |
+| the same, 64 connections | | 261 | **248** | 249 |
 
-With one connection uWebSockets is 2 to 6 % faster, with 64 there is no difference that counts, and with many requests or
-bytes at once `App` is ahead. uWebSockets was built without TLS and compression.
+With one connection uWebSockets is 1 to 3 % faster, with 64 `App` is by 2 to 5 %, and with many requests at once by 15 %.
+Differences of 2 % are at the limit of what this measures (medians of 5 rounds; the clock has steps of 42 ns). uWebSockets
+was built without TLS and compression.
 
 io_uring only tells here that a socket is ready. A loop without a library that also reads and sends through the ring took 10 to 20 %
 less than one with `epoll_wait()` for 64 connections, and no less for one. `App` does not do that.
@@ -369,12 +370,18 @@ less than one with `epoll_wait()` for 64 connections, and no less for one. `App`
 | :-- | --: | --: | --: |
 | read a number by a number, 10,000 entries | **10** | 11 | 16–18 |
 | the same with 1,000,000 | **38** | 47 | 116–119 |
-| read by a text of 21 characters | 28 | **23** | 37 |
-| half of them writes | **13** | 14 | 18 |
+| read by a text of 20 characters | 27 | **24** | 35 |
+| the same, only writes that change the value | **29** | 32 | 38 |
+| numbers as keys, half of them writes | **13** | 14 | 18 |
 | 4 threads read, for each | **10** | 37–46 | 97–107 |
 | 4 threads, 10 % writes | **21–41** | 39–43 | 41–53 |
-| 4 threads, half of them writes | 70–77 | 46–86 | **42** |
+| 4 threads, half of them writes, median and middle half | **43–48** (37–64) | 65–72 (51–82) | 78–85 (53–105) |
 | 4 threads read the same 8 entries | **5** | 70–107 | 171–184 |
+
+The times of threads that write depend on which cores the machine gives them; the row with half writes is from two times 25
+rounds that took turns. An earlier version of this table had five, and by chance TBB ahead. With texts as keys and four
+threads the three do not differ by more than one of them does from round to round (medians 46–96 ns), nor do 256 or 1024
+locks instead of 64.
 
 Numbers, enums and pointers as keys with plain values of up to 64 bytes are read without a lock. With other types readers
 lock too, and four of them wait for each other as in the other two.

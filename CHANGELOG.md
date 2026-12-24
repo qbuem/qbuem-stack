@@ -307,6 +307,10 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - The programs in `examples/` are run by CI, with requests and with sanitizers. Before, they were only compiled: some
   crashed at the end, leaked, or printed something other than what they claimed, and the events of `game_server` and
   `trading_platform` never reached a browser.
+- `ConcurrentHashMap::put()` and `try_put()` copy a key only when it is new. To change the value of a text key 59 → 29 ns.
+- `App` takes 0.1 µs less for a request over one connection (3.13 → 3.02 µs there and back, Linux, loopback). Fields that are
+  not there are not searched for, the parser does not build itself anew for each request, and `recv()`, `send()` and
+  `epoll_wait()` are no cancellation points, for which glibc takes 14 ns each in a program with threads.
 - `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
   `HTTP/` and two digits is answered with 400, no longer with 505.
 - `SmartCache::get()` with a time limit 61 → 44 ns. `TimerWheel::next_expiry_ms()` keeps its answer.

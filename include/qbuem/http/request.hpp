@@ -65,6 +65,16 @@ using StringMap = std::unordered_map<std::string, std::string,
   return true;
 }
 
+namespace detail {
+/// One of 64 bits for a field name, the same in any case. Of a set of names it tells at once that another one is not
+/// in it, unless both have the same bit.
+[[nodiscard]] constexpr uint64_t name_bit(std::string_view name) noexcept {
+  if (name.empty()) return 1;
+  const auto lower = [](char c) { return static_cast<unsigned>(static_cast<unsigned char>(c)) | 0x20U; };
+  return uint64_t{1} << ((lower(name.front()) + name.size() * 5 + lower(name.back()) * 11) & 63U);
+}
+} // namespace detail
+
 /** Strip optional whitespace (SP / HTAB) from both ends of a field value. */
 [[nodiscard]] constexpr std::string_view trim_ows(std::string_view s) noexcept {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
@@ -179,7 +189,7 @@ public:
 
   /** Return a header value. Field names are case-insensitive (RFC 9110 §5.1). */
   std::string_view header(std::string_view key) const noexcept {
-    // Linear scan over flat inline array — O(n), cache-friendly, zero allocation.
+    if ((header_names_ & detail::name_bit(key)) == 0) return {};
     for (uint8_t i = 0; i < header_count_; ++i)
       if (ascii_iequals(headers_flat_[i].first, key))
         return headers_flat_[i].second;
@@ -264,6 +274,7 @@ public:
     path_ = query_string_ = body_ = {};
     remote_addr_.clear();
     header_count_ = param_count_ = 0;
+    header_names_ = 0;
     if (attribute_count_ > kKeptAttributes) attributes_.clear();
     for (size_t i = 0; i < std::min(attribute_count_, kKeptAttributes); ++i)
       if (attributes_[i].second.capacity() > kKeptValue) attributes_[i].second = {};
@@ -302,6 +313,7 @@ public:
   bool add_header(std::string_view key, std::string_view value) noexcept {
     if (header_count_ >= kMaxInlineHeaders) [[unlikely]] return false;
     headers_flat_[header_count_++] = {key, value};
+    header_names_ |= detail::name_bit(key);
     return true;
   }
 
@@ -372,6 +384,7 @@ private:
   // INVARIANT: the receive buffer MUST outlive this Request object.
   std::array<std::pair<std::string_view, std::string_view>, kMaxInlineHeaders>
       headers_flat_{};
+  uint64_t header_names_ = 0; // name_bit() of each
   uint8_t header_count_ = 0;
 
   // Inline flat-array path-parameter storage.

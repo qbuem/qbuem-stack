@@ -103,6 +103,45 @@ TEST(ConcurrentHashMap, KindsOfKeys) {
   EXPECT_EQ(pointers.get(nullptr), false);
 }
 
+struct CountsCopies {
+  int id = 0;
+  static inline int copies = 0;
+  explicit CountsCopies(int i) : id(i) {}
+  CountsCopies(const CountsCopies &o) : id(o.id) { ++copies; }
+  CountsCopies(CountsCopies &&) noexcept = default;
+  CountsCopies &operator=(const CountsCopies &) = default;
+  CountsCopies &operator=(CountsCopies &&) noexcept = default;
+  ~CountsCopies() = default;
+  bool operator==(const CountsCopies &o) const { return id == o.id; }
+};
+struct HashOfId {
+  size_t operator()(const CountsCopies &k) const noexcept { return static_cast<size_t>(k.id); }
+};
+
+// A key may be a long text: it is copied when it is new, and not to change a value.
+TEST(ConcurrentHashMap, CopiesAKeyOnlyWhenItIsNew) {
+  ConcurrentHashMap<CountsCopies, int, HashOfId> m;
+  const CountsCopies key(1);
+  CountsCopies::copies = 0;
+  EXPECT_TRUE(m.put(key, 1));
+  EXPECT_EQ(CountsCopies::copies, 1);
+  EXPECT_FALSE(m.put(key, 2));
+  EXPECT_FALSE(m.try_put(key, 3));
+  EXPECT_EQ(CountsCopies::copies, 1);
+  EXPECT_TRUE(m.put(CountsCopies(2), 4));
+  EXPECT_TRUE(m.try_put(CountsCopies(3), 5));
+  EXPECT_EQ(CountsCopies::copies, 1);
+  EXPECT_EQ(m.get(key), 2);
+  EXPECT_EQ(m.size(), 3U);
+
+  ConcurrentHashMap<std::string, int> texts;
+  EXPECT_TRUE(texts.put("a literal", 1)); // these still compile, and mean the same
+  EXPECT_FALSE(texts.put({"a literal"}, 2));
+  std::string moved = "a text that is too long to be stored in place";
+  EXPECT_TRUE(texts.put(std::move(moved), 3));
+  EXPECT_EQ(texts.get("a text that is too long to be stored in place"), 3);
+}
+
 TEST(ConcurrentHashMap, AnExceptionLeavesItUnlocked) {
   ConcurrentHashMap<int, std::string> texts;
   ConcurrentHashMap<int, int> numbers;

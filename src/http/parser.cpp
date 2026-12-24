@@ -231,11 +231,14 @@ std::optional<size_t> HttpParser::parse(std::string_view data, Request &req) {
 }
 
 void HttpParser::reset() noexcept {
-  std::string body = std::move(chunk_body_);
-  body.clear();
-  if (body.capacity() > 64 * 1024) body = std::string();
-  *this = HttpParser(max_body_);
-  chunk_body_ = std::move(body);
+  if (chunk_body_.capacity() > 64 * 1024) chunk_body_ = std::string();
+  else chunk_body_.clear();
+  state_ = State::Head;
+  chunked_ = http_1_0_ = false;
+  error_status_ = 0;
+  seen_ = head_size_ = total_ = at_ = 0;
+  body_length_ = 0;
+  base_ = nullptr; // chunks_ is set when the next body begins
 }
 
 } // namespace qbuem

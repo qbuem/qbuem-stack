@@ -1,4 +1,5 @@
 #include <qbuem/core/epoll_reactor.hpp>
+#include <qbuem/core/socket_calls.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -93,7 +94,11 @@ int EpollReactor::wait(int64_t timeout_ns) {
       if (timerfd_settime(timer_, TFD_TIMER_ABSTIME, &when, nullptr) != 0) return errno;
       alarm_ = until;
     }
+#ifdef QBUEM_DIRECT_CALLS
+    const int n = static_cast<int>(::syscall(SYS_epoll_pwait, epoll_, events.data(), kMaxEvents, timeout_ns == 0 ? 0 : -1, nullptr, 0));
+#else
     const int n = epoll_wait(epoll_, events.data(), kMaxEvents, timeout_ns == 0 ? 0 : -1);
+#endif
     if (n < 0) return errno;
     bool rang = false;
     for (int i = 0; i < n; ++i) {
