@@ -83,7 +83,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `DynamicPipeline` | exchanging steps while it runs | 4 stages: 0.58 µs, 4 alloc. | |
 | `PipelineGraph` | branches and joins | three nodes: 89 ns per item, 0 alloc. | |
 | `AsyncChannel` | passing values between coroutines and threads, with back-pressure | send and receive: 7 ns | |
-| `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 3 ns; 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
+| `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
 | `MessageBus` | topics within the process | publish and receive: 59 ns, 0 alloc. | |
 | `BatchAction`, `ThrottleAction`, `WindowedAction` | writing in blocks, limits of other services, sums over time | 37, 57 and 117 ns per item | |
@@ -187,7 +187,7 @@ measuring program itself are included, one for each item or message in the first
 | `SpatialGrid`; `GridBitset`, one cell | | |
 | ChaCha20-Poly1305, 16 KB | 23.6 µs | 22.8 µs |
 | **Slower** | | |
-| `AsyncChannel`, filled with 1000 and emptied, one thread, per value | 2.7 ns | 6.8 ns |
+| `AsyncChannel`, filled with 1000 and emptied, one thread, per value | 2.7 ns | 3.5 ns |
 
 That one pays for races that were repaired. `SmartCache::get()` was slower as well (18 ns, 9.6–12 in 2.1); it has been
 made faster since, but was not compared with 2.1 again.

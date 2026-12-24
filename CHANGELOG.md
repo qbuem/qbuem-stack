@@ -289,7 +289,9 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
 - Coroutines use the memory of those that have ended, in each thread: `TaskGroup` 59 → 33 ns per task, `SagaOrchestrator`
   66 → 38 ns; HTTP/2 and gRPC with coroutines, `TcpStream`, `UnixSocket` and stages that are coroutines allocate nothing
   for them. Not in builds with a sanitizer. `QBUEM_NO_RECYCLER` turns it off.
-- `SpscChannel`: 14 → 3.1 ns in one thread, 17–24 → 4.0 ns per value between two. New: `SpscQueue`, for threads that never
+- `AsyncChannel` on ARM: filled with 1000 values and emptied 13 → 7.4 ns per value, streams through pipelines 6 to 13 %
+  faster (Apple M). On x86-64 nothing changes.
+- `SpscChannel`: 14 → 4.2 ns in one thread, 17–24 → 6.3 ns per value between two. New: `SpscQueue`, for threads that never
   sleep, and `send_batch()` and `try_recv_batch()` that cost little more than for one value, also in `AsyncChannel`.
 - `HttpParser` looks at each byte of a header once: 703 bytes 361 → 140 ns, 28 bytes 39 → 29 ns. A version that is not
   `HTTP/` and two digits is answered with 400, no longer with 505.

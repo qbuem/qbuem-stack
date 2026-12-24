@@ -37,6 +37,14 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(__SANITIZE_THREAD__)
+#  define QBUEM_RING_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define QBUEM_RING_TSAN 1
+#  endif
+#endif
+
 namespace qbuem {
 
 namespace detail {
@@ -73,7 +81,7 @@ public:
       Slot &slot = slots_[pos & mask_];
       const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - pos);
       if (ahead == 0) {
-        if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        if (claim(tail_, pos, 1)) {
           claimed();
           ::new (static_cast<void *>(slot.storage)) T(std::move(value));
           slot.sequence.store(pos + 1, std::memory_order_release);
@@ -94,7 +102,7 @@ public:
       Slot &slot = slots_[pos & mask_];
       const auto ahead = static_cast<int64_t>(slot.sequence.load(std::memory_order_acquire) - (pos + 1));
       if (ahead == 0) {
-        if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        if (claim(head_, pos, 1)) {
           claimed();
           T *item = std::launder(reinterpret_cast<T *>(slot.storage));
           std::optional<T> out(std::move(*item));
@@ -121,7 +129,7 @@ public:
         const uint64_t now = tail_.load(std::memory_order_relaxed);
         if (now == pos) return 0;
         pos = now;
-      } else if (tail_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+      } else if (claim(tail_, pos, n)) {
         claimed();
         for (size_t i = 0; i < n; ++i) {
           Slot &slot = slots_[(pos + i) & mask_];
@@ -142,7 +150,7 @@ public:
         const uint64_t now = head_.load(std::memory_order_relaxed);
         if (now == pos) return 0;
         pos = now;
-      } else if (head_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+      } else if (claim(head_, pos, n)) {
         claimed();
         for (size_t i = 0; i < n; ++i) {
           Slot &slot = slots_[(pos + i) & mask_];
@@ -166,7 +174,7 @@ public:
         const uint64_t now = head_.load(std::memory_order_relaxed);
         if (now == pos) return 0;
         pos = now;
-      } else if (head_.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+      } else if (claim(head_, pos, n)) {
         claimed();
         for (size_t i = 0; i < n; ++i) {
           Slot &slot = slots_[(pos + i) & mask_];
@@ -216,6 +224,21 @@ public:
 
 private:
   static constexpr uint64_t kClosed = uint64_t{1} << 63;
+
+  /**
+   * Moves an end. Whoever looks for sleepers afterwards must not do so before this can be seen, or both sides miss each
+   * other. x86 has that with every CAS. On ARM a fence after a plain one costs half as much as one with an order:
+   * 7 instead of 13 ns for sending and receiving on one thread (Apple M), and about the same on a Neoverse N2.
+   */
+  static bool claim(std::atomic<uint64_t> &end, uint64_t &pos, uint64_t n) noexcept {
+#if defined(__aarch64__) && !defined(QBUEM_RING_TSAN) // TSan knows nothing of fences, so it checks the other way
+    if (!end.compare_exchange_weak(pos, pos + n, std::memory_order_relaxed)) return false;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return true;
+#else
+    return end.compare_exchange_weak(pos, pos + n, std::memory_order_seq_cst, std::memory_order_relaxed);
+#endif
+  }
 
   /// How many slots from `pos` on can be written (0) or read (1). They stay so until `pos` is claimed.
   [[nodiscard]] size_t ready(uint64_t pos, uint64_t what, size_t most) const noexcept {
@@ -336,5 +359,7 @@ private:
 };
 
 } // namespace qbuem
+
+#undef QBUEM_RING_TSAN
 
 /** @} */

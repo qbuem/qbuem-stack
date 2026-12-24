@@ -153,8 +153,8 @@ HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 | | Linux | macOS |
 | :-- | --: | --: |
 | `AsyncChannel`: `try_send` and `try_recv`, one thread | 6.7 ns | 7.7 ns |
-| `SpscChannel`: the same | 3.1 ns | |
-| `SpscChannel`: two threads, per value | 4.0 ns | |
+| `SpscChannel`: the same | 4.2 ns | |
+| `SpscChannel`: two threads, per value | 6.3 ns | |
 | `SHMChannel`: `try_send` and `try_recv`, one thread | 9.6 ns | 10.3 ns |
 | `SHMChannel`: two threads, per value | 11 ns | 3 ns |
 
@@ -277,22 +277,23 @@ processor, GCC 14, `-O3 -march=native`, medians of 5 to 7 runs, versions of Dece
 
 | Queues of 1024 numbers | one thread | there and back | 1 : 1, per value | 2 : 2, per value |
 | :-- | --: | --: | --: | --: |
-| `SpscQueue` | 3.0 | **125** | 4.4 | |
-| `SpscChannel` | 3.1 | **125** | **4.0** | |
-| rigtorp `SPSCQueue` | 5.6 | **125** | 5.0 | |
-| `atomic_queue`, SPSC | **1.5** | 167 | 13 | |
-| `AsyncChannel` | 13 | **166** | **15** | **58** |
-| rigtorp `MPMCQueue` | 25 | **166** | **15** | **57** |
-| `atomic_queue` | **5.0** | 250 | 68 | 141 |
-| moodycamel `ConcurrentQueue` | 20 | 250 | 56 | 75 |
+| `SpscQueue` | 3.1 | **125** | **4.2** | |
+| `SpscChannel` | 4.2 | **125** | 6.3 | |
+| rigtorp `SPSCQueue` | 5.4 | **125** | 4.4 | |
+| `atomic_queue`, SPSC | **1.5** | 167 | 14 | |
+| `AsyncChannel` | 7.4 | **125–166** | **15** | **52** |
+| rigtorp `MPMCQueue` | 25 | 166 | 16 | 87 |
+| `atomic_queue` | **5.0** | 250 | 63 | 120 |
+| moodycamel `ConcurrentQueue` | 20 | 250 | 53 | 115 |
 
+With two senders and two receivers the times vary by a third from run to run.
 A coroutine can wait for the two channels; the other libraries' queues have nothing for that.
 
 | Batches of 32, one thread, per value | |
 | :-- | --: |
 | `SpscChannel`, `SpscQueue` | **0.7** |
-| `AsyncChannel` | 2.7 |
-| moodycamel `ConcurrentQueue` | 1.4 |
+| `AsyncChannel` | 2.8 |
+| moodycamel `ConcurrentQueue` | 1.5 |
 
 | Read the header of a request | 28 bytes | 703 bytes, 9 fields |
 | :-- | --: | --: |
