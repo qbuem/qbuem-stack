@@ -905,6 +905,40 @@ TEST_F(WsStrain, SilentClientsAreDropped) {
   ::close(fd);
 }
 
+// The last handle closes the socket. The reactor must be done with its number by then: for ThreadSanitizer.
+TEST_F(WsStrain, LastHandleGoesInAnotherThread) {
+  std::mutex mu;
+  std::vector<std::shared_ptr<WsConnection<>>> over;
+  std::atomic<int> closed{0};
+  start({.on_close = [&](auto c, uint16_t) {
+    const std::lock_guard lock(mu);
+    over.push_back(std::move(c));
+    ++closed;
+  }});
+  std::atomic<bool> stop{false};
+  std::thread other([&] {
+    while (!stop) {
+      const std::lock_guard lock(mu);
+      over.clear();
+    }
+  });
+  constexpr int kTimes = 300;
+  for (int i = 0; i < kTimes; ++i) {
+    const int fd = dial();
+    put(fd, hello());
+    BlockingWsClient reader(fd);
+    std::string head;
+    EXPECT_TRUE(reader.read_handshake(head));
+    const linger now{.l_onoff = 1, .l_linger = 0};
+    if (i % 2 == 0) ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    ::close(fd);
+  }
+  for (int i = 0; i < 3000 && closed < kTimes; ++i) std::this_thread::sleep_for(1ms);
+  stop = true;
+  other.join();
+  EXPECT_EQ(closed, kTimes);
+}
+
 // Clients that send, vanish, send garbage; messages and closes from other threads.
 TEST_F(WsStrain, Chaos) {
   std::mutex mu;

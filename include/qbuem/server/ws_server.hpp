@@ -474,8 +474,10 @@ private:
     if (state_ == State::Closed) return;
     const Self self = this->shared_from_this();
     state_ = State::Closed;
-    (void)reactor_->unregister_event(fd_, EventType::Read);
-    if (std::exchange(waiting_to_write_, false)) (void)reactor_->unregister_event(fd_, EventType::Write);
+    // Not only unregister_event(): whoever has the last handle closes the socket, perhaps in another thread, and the
+    // reactor must not touch its number any more.
+    reactor_->forget(fd_);
+    waiting_to_write_ = false;
     stop_timer();
     ::shutdown(fd_, SHUT_RDWR); // the application may keep this object, and with it the socket
     in_ = {};
