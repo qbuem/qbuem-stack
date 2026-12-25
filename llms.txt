@@ -18,6 +18,7 @@ middlewares in `qbuem::middleware`, cryptography in `qbuem::crypto`, tracing in 
 - [Monolith or services, message buses, what to decide](docs/guide/16-architecture.md)
 - [Modules with a queue each: tell, ask, broadcast, ask all](docs/guide/17-modules.md)
 - [Requests that take long: jobs, back-pressure, failure](docs/guide/19-long-work.md)
+- [Orchestration of steps and of programs](docs/guide/20-orchestration.md)
 - [Is it enough for your project?](docs/guide/18-fit.md)
 - [Tasks and threads](docs/guide/02-core-and-async.md)
 - [Pipelines](docs/guide/03-pipeline.md)

@@ -14,6 +14,7 @@ each function are in the comments of its header, and in the reference that Doxyg
 - [Designing a system](16-architecture.md): monolith or services, message buses, what to decide beforehand
 - [Modules that send each other events](17-modules.md): tell, ask, broadcast, ask all; one way in; small messages and large data
 - [Requests that take long](19-long-work.md): states, back-pressure, tries, time limits, cancelling, crashes
+- [Orchestration](20-orchestration.md): of steps, and of programs with launchd, systemd, containers, Kubernetes
 - [Is it enough for your project?](18-fit.md) By kind of project, and what has not been shown
 
 **Main features**

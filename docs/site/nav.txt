@@ -10,6 +10,7 @@ Start
   guide/16-architecture.md Monolith or services
   guide/17-modules.md Modules and events
   guide/19-long-work.md Requests that take long
+  guide/20-orchestration.md Orchestration
   guide/18-fit.md Is it enough for you?
 Main features
   guide/02-core-and-async.md Tasks and threads

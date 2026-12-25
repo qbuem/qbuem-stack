@@ -14,6 +14,8 @@
  * Only the coroutine of `Jobs` touches the states, and it never waits for anybody: neither for the workers nor for who
  * looks on. So the two queues cannot wait for each other, and a slow browser holds up nothing.
  *
+ * All is in memory. `on_change` is where a program of yours writes to its database and its log.
+ *
  * The program is its own client: it goes through all cases over HTTP and ends with 1 if something is wrong.
  */
 #include "../../06-ipc-messaging/modules/inbox.hpp"
@@ -32,10 +34,13 @@
 #include <cstdint>
 #include <deque>
 #include <format>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -90,17 +95,19 @@ using WorkQueue = AsyncChannel<Work>;
 
 class Jobs {
 public:
-  static constexpr size_t kKeep = 1000;   ///< Ended jobs that can still be asked for.
   static constexpr size_t kWatchers = 64; ///< Of one job.
+  /// Hears of each new state, in order. Must not block: pass it on, such as to a module that writes to a database.
+  using OnChange = std::function<void(const Status &, const std::string &key, const std::string &input)>;
 
-  Jobs(std::shared_ptr<JobsBox> box, std::shared_ptr<WorkQueue> queue, int workers)
-      : box_(std::move(box)), queue_(std::move(queue)), workers_(workers) {}
+  /// @param keep So many ended jobs can still be asked for.
+  Jobs(std::shared_ptr<JobsBox> box, std::shared_ptr<WorkQueue> queue, int workers, size_t keep, OnChange on_change = {})
+      : box_(std::move(box)), queue_(std::move(queue)), workers_(workers), keep_(keep), on_change_(std::move(on_change)) {}
 
   Task<void> run() {
     while (workers_ > 0) {
-      auto message = co_await box_->recv();
-      if (!message) break;
-      std::visit([this](auto &m) { on(m); }, *message);
+      auto message = co_await next();
+      end_late_ones();
+      if (message) std::visit([this](auto &m) { on(m); }, *message);
     }
     box_->close();
     while (box_->try_recv()) {} // who asks now hears that nobody is here
@@ -110,9 +117,32 @@ private:
   struct Job {
     Status status;
     std::string key, input;
+    Clock::time_point until;
     std::stop_source stop;
     std::vector<Reply<Status>> watchers;
   };
+
+  using Message = JobsBox::value_type;
+
+  /// The next message, or nothing when the time of a job is over.
+  Task<std::optional<Message>> next() {
+    if (until_.empty()) co_return co_await box_->recv();
+    if (auto m = box_->try_recv()) co_return m;
+    const auto left = until_.begin()->first - Clock::now();
+    if (left <= 0ns) co_return std::nullopt;
+    auto m = co_await with_timeout(box_->recv(), left);
+    if (!m) co_return std::nullopt;
+    co_return std::move(*m);
+  }
+
+  /// Here and not in the workers: a job may still be in the queue, or in a function that does not come back.
+  void end_late_ones() {
+    while (!until_.empty() && until_.begin()->first <= Clock::now()) {
+      Job &job = jobs_.at(until_.begin()->second);
+      job.stop.request_stop();
+      end(job, unexpected(error(std::errc::timed_out)));
+    }
+  }
 
   void on(Ask<Submit, Status> &m) {
     auto &q = m.question;
@@ -124,12 +154,14 @@ private:
     }
     if (closed_) return m.reply(unexpected(error(std::errc::operation_canceled)));
     const uint64_t id = last_ + 1;
-    Job job{.status = {.id = id, .version = 1}, .key = q.key, .input = q.input, .stop = {}, .watchers = {}};
+    Job job{.status = {.id = id, .version = 1}, .key = q.key, .input = q.input, .until = Clock::now() + q.limit, .stop = {}, .watchers = {}};
     // Full: say so now, while the client can still do something else. Nothing has been stored.
-    if (!queue_->try_send(Work{id, q.input, Clock::now() + q.limit, job.stop.get_token()}))
+    if (!queue_->try_send(Work{id, q.input, job.until, job.stop.get_token()}))
       return m.reply(unexpected(error(std::errc::no_buffer_space)));
     last_ = id;
     if (!q.key.empty()) by_key_.emplace(q.key, id);
+    until_.emplace(job.until, id);
+    if (on_change_) on_change_(job.status, job.key, job.input);
     m.reply(job.status);
     jobs_.emplace(id, std::move(job));
   }
@@ -175,16 +207,17 @@ private:
     const auto it = jobs_.find(id);
     if (it == jobs_.end() || it->second.status.ended()) return; // too late, such as after Cancel
     f(it->second.status);
-    tell_watchers(it->second);
+    changed(it->second);
   }
 
   void end(Job &job, const Result<int64_t> &r) {
     Status &s = job.status;
     if (r) s.state = State::Done, s.result = *r, s.percent = 100;
     else s.state = r.error() == std::errc::operation_canceled ? State::Cancelled : State::Failed, s.error = r.error();
-    tell_watchers(job);
+    until_.erase({job.until, s.id});
+    changed(job);
     ended_.push_back(s.id);
-    while (ended_.size() > kKeep) { // the memory does not grow
+    while (ended_.size() > keep_) { // the memory does not grow
       const auto old = jobs_.find(ended_.front());
       by_key_.erase(old->second.key);
       jobs_.erase(old);
@@ -192,8 +225,9 @@ private:
     }
   }
 
-  static void tell_watchers(Job &job) {
+  void changed(Job &job) {
     ++job.status.version;
+    if (on_change_) on_change_(job.status, job.key, job.input);
     for (auto &w : job.watchers) w(job.status);
     job.watchers.clear();
   }
@@ -201,11 +235,14 @@ private:
   std::shared_ptr<JobsBox> box_;
   std::shared_ptr<WorkQueue> queue_;
   int workers_;
+  size_t keep_;
+  OnChange on_change_;
   bool closed_ = false;
   uint64_t last_ = 0;
   std::unordered_map<uint64_t, Job> jobs_;
   std::unordered_map<std::string, uint64_t> by_key_;
   std::deque<uint64_t> ended_;
+  std::set<std::pair<Clock::time_point, uint64_t>> until_; // of those that have not ended
 };
 
 // ---- The work, and who does it ----------------------------------------------------------------
@@ -220,7 +257,8 @@ Task<Result<int64_t>> calculate(OffloadPool &pool, uint64_t id, std::string inpu
   if (kind == "flaky" && flaky_calls.fetch_add(1) < 2) co_return unexpected(error(std::errc::connection_refused));
   if (kind == "broken") co_return unexpected(error(std::errc::argument_out_of_domain));
   if (kind == "throws") throw std::runtime_error("a bug");
-  const int steps = kind == "slow" ? 1000 : 4;
+  if (kind == "stuck") co_await pool.run([] { std::this_thread::sleep_for(300ms); }); // does not look at the clock
+  const int steps = kind == "slow" ? 1000 : kind == "quick" ? 0 : 4;
   for (int i = 1; i <= steps; ++i) {
     co_await pool.run([] { std::this_thread::sleep_for(2ms); }); // small steps: between them it can be stopped
     (void)to.tell(Progress{id, 100 * i / steps}, Priority::Low);     // may get lost: the next one says more
@@ -277,21 +315,22 @@ void refuse(Response &res, std::error_code e) {
   else res.status(503).header("Retry-After", "1").body("too much to do");       // for certain not done
 }
 
-uint64_t id_of(const Request &req) {
-  const std::string_view s = req.param("id");
-  uint64_t id = 0;
-  std::from_chars(s.data(), s.data() + s.size(), id);
-  return id;
+/// 0 if it is not a number.
+uint64_t number(std::string_view s) {
+  uint64_t n = 0;
+  const auto [end, e] = std::from_chars(s.data(), s.data() + s.size(), n);
+  return e == std::errc{} && end == s.data() + s.size() ? n : 0;
 }
+uint64_t id_of(const Request &req) { return number(req.param("id")); }
 
 void routes(App &app, Address<JobsBox> jobs) {
   app.post("/jobs", [jobs](const Request &req, Response &res) -> Task<void> {
-    if (req.body().empty()) {
-      res.status(400);
+    const uint64_t limit = req.header("X-Limit-Ms").empty() ? 30'000 : number(req.header("X-Limit-Ms"));
+    if (req.body().empty() || limit == 0 || limit > 3'600'000) {
+      res.status(400).body("a text, and a limit of 1 ms to 1 h");
       co_return;
     }
-    const auto limit = req.header("X-Limit-Ms").empty() ? 30'000ms : std::chrono::milliseconds(std::stoi(std::string(req.header("X-Limit-Ms"))));
-    const auto s = co_await ask<Status>(jobs, Submit{std::string(req.header("Idempotency-Key")), std::string(req.body()), limit}, 1s);
+    const auto s = co_await ask<Status>(jobs, Submit{std::string(req.header("Idempotency-Key")), std::string(req.body()), std::chrono::milliseconds(limit)}, 1s);
     if (!s) co_return refuse(res, s.error());
     res.status(202).header("Location", std::format("/jobs/{}", s->id)).header("Content-Type", "application/json").body(to_json(*s));
   });
@@ -341,11 +380,11 @@ struct Client {
   std::string base;
   FetchClient http{};
 
-  Task<Result<FetchResponse>> post(std::string input, std::string key = "", int limit = 0) {
+  Task<Result<FetchResponse>> post(std::string input, std::string key = "", std::string limit = "") {
     auto r = http.request(base + "/jobs");
     r.post().body(std::move(input));
     if (!key.empty()) r.header("Idempotency-Key", key);
-    if (limit > 0) r.header("X-Limit-Ms", std::to_string(limit));
+    if (!limit.empty()) r.header("X-Limit-Ms", limit);
     co_return co_await r.send();
   }
   /// The text of the last state.
@@ -358,7 +397,7 @@ struct Client {
     }
   }
   /// Submit it and wait for the end.
-  Task<std::string> whole(std::string input, int limit = 0) {
+  Task<std::string> whole(std::string input, std::string limit = "") {
     const auto r = co_await post(std::move(input), "", limit);
     if (!r || r->status() != 202) co_return "not accepted";
     co_return co_await wait(std::string(r->header("Location")));
@@ -383,14 +422,32 @@ Task<void> story(std::string base, std::shared_ptr<JobsBox> box, std::promise<vo
   check("wrong input, tried once: " + text, text.contains(R"("state":"failed")") && text.contains(R"("attempts":1)"));
   text = co_await c.whole("throws 5");
   check("a bug ends the job, not the worker: " + text, text.contains(R"("state":"failed")"));
-  text = co_await c.whole("slow 5", 60);
+  text = co_await c.whole("slow 5", "60");
   check("over its time: " + text, text.contains(R"("state":"failed")") && text.contains("imed out"));
+
+  const auto begun = Clock::now();
+  text = co_await c.whole("stuck 5", "60");
+  check("over its time in a function that does not come back: " + text, text.contains("imed out") && Clock::now() - begun < 250ms);
+  const auto odd = co_await c.post("square 5", "", "soon");
+  check("a limit that is no number: 400", odd && odd->status() == 400);
 
   const auto events = co_await c.post("square 6");
   const auto stream = co_await c.http.request(c.base + std::string(events->header("Location")) + "/events").send();
   check("events: until the end", stream && stream->body().contains("event: status") && stream->body().contains(R"("result":36)"));
   const auto nothing = co_await c.http.request(c.base + "/jobs/999").send();
   check("no such job: 404", nothing && nothing->status() == 404);
+
+  // Many more than are kept. Who is refused comes again.
+  int accepted = 0;
+  std::string last;
+  while (accepted < 300) {
+    const auto r = co_await c.post("quick 2");
+    if (r && r->status() == 202) ++accepted, last = r->header("Location");
+    else co_await sleep(1ms);
+  }
+  text = co_await c.wait(last);
+  const auto oldest = co_await c.http.request(c.base + "/jobs/1").send();
+  check("300 more: the last is done, the first forgotten", text.contains("done") && oldest && oldest->status() == 404);
 
   // Two workers, four places: the rest is refused at once, and all others still get their answers.
   std::vector<std::string> taken;
@@ -405,11 +462,22 @@ Task<void> story(std::string base, std::shared_ptr<JobsBox> box, std::promise<vo
   const auto look = co_await c.http.request(c.base + taken[0]).send();
   check("looking is quick meanwhile", look && look->status() == 200 && Clock::now() - begin < 500ms);
 
+  // Its time is over while it waits. No worker has seen it.
+  (void)co_await c.http.request(c.base + taken[0]).del().send();
+  (void)co_await c.wait(taken[0]);
+  auto hurry = co_await c.post("square 3", "", "40");
+  while (hurry && hurry->status() == 503) { // until a worker has taken the next one from the queue
+    co_await sleep(1ms);
+    hurry = co_await c.post("square 3", "", "40");
+  }
+  text = co_await c.wait(std::string(hurry->header("Location")));
+  check("over its time in the queue: " + text, text.contains("imed out") && text.contains(R"("attempts":0)"));
+
   // The last one still waits, the first one runs. Both can be given up.
   const auto waiting = co_await c.http.request(c.base + taken.back()).del().send();
   check("cancelled in the queue", waiting && waiting->body().contains("cancelled"));
-  (void)co_await c.http.request(c.base + taken[0]).del().send();
-  text = co_await c.wait(taken[0]);
+  (void)co_await c.http.request(c.base + taken[1]).del().send();
+  text = co_await c.wait(taken[1]);
   check("cancelled while it ran", text.contains("cancelled"));
 
   // The end: no new ones, a while for those that are there, and then they are stopped.
@@ -428,7 +496,16 @@ int main() {
   const auto queue = std::make_shared<WorkQueue>(4);
   OffloadPool pool(2);
   Dispatcher threads(3);
-  Jobs jobs(box, queue, 2);
+  // Here a program of yours writes to its log and its database. This one looks whether the changes are right.
+  std::unordered_map<uint64_t, Status> last_seen;
+  int accepted = 0, ended = 0, wrong = 0;
+  Jobs jobs(box, queue, 2, 100, [&](const Status &s, const std::string &, const std::string &) {
+    auto [it, is_new] = last_seen.try_emplace(s.id, s);
+    accepted += is_new ? 1 : 0;
+    ended += s.ended() ? 1 : 0;
+    wrong += !is_new && (it->second.ended() || s.version != it->second.version + 1) ? 1 : 0;
+    it->second = s;
+  });
   threads.spawn_on(0, jobs.run());
   threads.spawn_on(1, worker(queue, box, pool));
   threads.spawn_on(2, worker(queue, box, pool));
@@ -452,5 +529,6 @@ int main() {
   serving.join();
   check("no coroutine is left", threads.drain(2s) == 0);
   working.join();
+  check(std::format("on_change: {} accepted, {} ended, {} wrong", accepted, ended, wrong), accepted > 300 && accepted == ended && wrong == 0);
   return failed == 0 ? 0 : 1;
 }

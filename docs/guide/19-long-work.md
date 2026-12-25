@@ -25,8 +25,8 @@ sequenceDiagram
 | Part | Does | Never does |
 | :-- | :-- | :-- |
 | handler | makes a struct of the request, asks `Jobs`, makes JSON of the answer | the work |
-| `Jobs`, a module | knows the state of every job. The only one that changes it | wait for a worker or a browser |
-| workers, a fixed number | take one job after the other, try again, watch the time | touch the states: they report |
+| `Jobs`, a module | knows the state of every job, and when its time is over. The only one that changes it | wait for a worker or a browser |
+| workers, a fixed number | take one job after the other, try again | touch the states: they report |
 | `OffloadPool` | what blocks | |
 
 **Why only one changes the states:** cancelling, the end of the time and the result can come at the same moment. In a single queue one of them is first, and the others find a job that has ended. There is nothing to lock and no case in between.
@@ -59,7 +59,7 @@ If more comes in than can be done, a queue only hides it for a while: it grows, 
 | "began" and "ended" of the workers | the same | **wait**: these must not get lost. They have the high priority, so many questions do not hold them up |
 | "40 %" of the workers | the same | **leave out**: the next one says more |
 | who looks on | 64 for each job | the oldest is sent away, and may ask again |
-| jobs that have ended | 1000 | the oldest is forgotten |
+| jobs that have ended | as many as you say, 100 in the example | the oldest is forgotten |
 
 How large should the first one be? As long as somebody is willing to wait. With 2 workers and 10 s for each job, 4 places mean up to 20 s. 1000 places would mean that everybody waits for more than an hour, and most have gone by then.
 
@@ -90,11 +90,11 @@ while (sse.is_open()) {
 | an error that may pass: a connection was refused | up to 3 tries, with a longer pause each time | `running`, then `done`, 3 attempts |
 | an error that stays: wrong input | no second try | `failed`, 1 attempt |
 | an exception, so a bug | caught in the worker, which goes on with the next job | `failed` |
-| too late | stopped. The time in the queue counts, too | `failed`, timed out |
+| too late, also in the queue or in a function that does not come back | `Jobs` ends it, on time. The worker is asked to stop | `failed`, timed out |
 | given up by the client | in the queue: ended at once, and a worker passes over it later, which frees the place. Running: stopped between two steps | `cancelled` |
 | the browser goes away | the job goes on. The result can be asked for later | |
 | the program ends | see below | 503 for new ones |
-| the program crashes | see below | |
+| the program crashes | the jobs in memory are gone: see below | 404 |
 
 ### Time limits
 
@@ -106,6 +106,8 @@ const auto left = work.until - Clock::now();                    // what remains 
 if (left <= 0ns) co_return unexpected(error(std::errc::timed_out));   // perhaps already in the queue
 r = co_await with_timeout(with_stop(calculate(…), work.stop), left);
 ```
+
+So `Jobs` looks at the clock as well: the client hears of the end on time, even if the worker hangs.
 
 `with_timeout` ends the **waiting**. What a thread of the pool is doing at that moment cannot be interrupted. So divide long calculations into small steps, and look between them whether anybody still wants the result. A function of another library that may hang for ever belongs into [a process of its own](13-web-to-worker.md), which can be killed.
 
@@ -138,18 +140,22 @@ flowchart LR
 
 Those who still wait for an answer get an error at once, because their reply is destroyed. The time for this must be shorter than that of whoever starts and kills the program.
 
-## If it must survive a crash
+## Where your database and your log come in
 
-In this example all jobs are in memory: after a crash they are gone, and `GET /jobs/17` says 404. For a thumbnail that is fine. For an order it is not. Then a table in a database is the queue:
+All of this is in memory, on purpose: this library does not know your database. `Jobs` calls a function of yours for each new state, in the right order:
 
-1. `POST` writes a row, `queued`, with the key as a unique column, and **then** answers 202.
-2. A worker takes a row by setting `running`, its own name and "until when".
-3. It writes the result, and in the same transaction all that belongs to it.
-4. At the start, and every now and then: what is `running` and over its time belongs to a worker that has died. It becomes `queued` again.
+<!-- cpp: skip, an excerpt of jobs_example.cpp, which is compiled and run -->
+```cpp
+Jobs jobs(box, queue, 2, 100, [&](const Status &s, const std::string &key, const std::string &input) {
+  (void)storage.tell(Changed{s, key, input});   // a module of yours, which writes. Never write here: it would block
+});
+```
 
-By step 4 a job may be done twice. So its work has to bear that. And count the tries: a job that kills the program each time must not come back for ever.
+So the web part, the states and the limits stay as they are, whatever you store and wherever. The example counts these calls and checks that each job begins once, ends once, and leaves out no state.
 
-The rest of this chapter stays as it is: limits, states, keys, time. With [qbuem-db](15-together.md) the table can be in SQLite, PostgreSQL or MySQL. This part is a description, and not in the example.
+After a crash the memory is empty. What was stored and has not ended can be submitted again when the program starts, with its old key. Such a job may be done **twice**, so its work has to bear that. And count the tries: a job that kills the program each time must not come back for ever.
+
+There is a gap: a client may have its 202 before your database has the row. If not even one may get lost, write the row first, in the handler, and submit the job afterwards.
 
 ## Before you use it
 
