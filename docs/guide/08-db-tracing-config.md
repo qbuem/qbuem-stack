@@ -38,7 +38,7 @@ that you make of it are not.
 ## Databases
 
 This library has interfaces, a connection pool and a cache, but **no driver**. Those for PostgreSQL, MySQL,
-SQLite and Redis are in [qbuem-db](https://github.com/qbuem/qbuem-db).
+SQLite and Redis are in [qbuem-db](https://github.com/qbuem/qbuem-db): [how to use it here](15-together.md#databases).
 
 ```mermaid
 %% title: The interfaces that a driver implements

@@ -242,12 +242,12 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v3.0.0)
+    GIT_TAG        v4.0.0)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```
 
-`find_package(qbuem-stack 3)` works after `cmake --install`. There are
+`find_package(qbuem-stack 4)` works after `cmake --install`. There are
 [components](docs/guide/01-getting-started.md#use-it-in-a-project) if you need only a part.
 
 | CMake option | Default | |

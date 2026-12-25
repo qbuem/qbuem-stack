@@ -6,6 +6,7 @@ Start
   guide/00-architecture.md How it is built
   guide/14-concepts.md Concepts
   guide/13-web-to-worker.md From the web to the core
+  guide/15-together.md With JSON, databases, logins
 Main features
   guide/02-core-and-async.md Tasks and threads
   guide/03-pipeline.md Pipelines

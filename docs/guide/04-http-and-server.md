@@ -266,6 +266,7 @@ each time.
 
 There is no https in this library, because it depends on no other. `set_tls()` takes a function that connects with the TLS library of your
 choice, and all the rest works over it:
+There is one ready to use, with OpenSSL, in qbuem-auth and in qbuem-db: [https for clients](15-together.md#https-for-clients).
 
 <!-- cpp-top: Task<Result<std::unique_ptr<ITransport>>> connect_with_tls(std::string host, uint16_t port); -->
 <!-- cpp: FetchClient client; -->

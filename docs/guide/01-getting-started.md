@@ -14,14 +14,14 @@ Nothing is downloaded.
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v3.0.0)
+    GIT_TAG        v4.0.0)
 FetchContent_MakeAvailable(qbuem-stack)
 
 add_executable(app main.cpp)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```
 
-Or install it, and use `find_package(qbuem-stack 3 REQUIRED)`:
+Or install it, and use `find_package(qbuem-stack 4 REQUIRED)`:
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
