@@ -1819,7 +1819,8 @@ void App::Worker::accept_all() {
     }
     if (share && (next_thread = (next_thread + 1) % app.workers_.size()) != 0) {
       Worker *other = app.workers_[next_thread].get();
-      other->reactor->post([other, fd] { other->adopt(fd, {}); });
+      // Closed also if the thread ends before it gets there.
+      other->reactor->post([other, peer, owned = OwnedFd(fd)]() mutable { other->adopt(owned.release(), peer); });
       continue;
     }
     adopt(fd, peer);
@@ -2011,7 +2012,13 @@ Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   begin_run();
   std::vector<int> fds;
-  for (size_t i = 0; i < dispatcher_.thread_count(); ++i) {
+#ifdef __linux__
+  const size_t sockets = dispatcher_.thread_count();
+#else
+  // macOS gives all connections to one of the sockets of a port. So one thread accepts, and hands them out in turn.
+  const size_t sockets = 1;
+#endif
+  for (size_t i = 0; i < sockets; ++i) {
     const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6);
     if (!fd) {
       for (const int f : fds) ::close(f);
@@ -2021,7 +2028,7 @@ Result<void> App::listen(int port, bool ipv6) {
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
-  announce(std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(fds.size()) + " threads)");
+  announce(std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(workers_.size()) + " threads)");
   return serve(fds);
 }
 

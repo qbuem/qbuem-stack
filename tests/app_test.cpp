@@ -401,6 +401,25 @@ TEST(App, ThreadsShareAUnixSocket) {
   EXPECT_EQ(ids.size(), 3U);
 }
 
+// Whatever the system does with a port that several sockets have.
+TEST(App, ThreadsShareAPort) {
+  App app(3);
+  app.set_signal_handling(false);
+  std::mutex mutex;
+  std::vector<std::thread::id> ids;
+  app.get("/", [&](const Request &req, Response &res) {
+    const std::scoped_lock lock(mutex);
+    if (std::ranges::find(ids, std::this_thread::get_id()) == ids.end()) ids.push_back(std::this_thread::get_id());
+    res.body(req.remote_addr());
+  });
+  std::thread t([&] { EXPECT_TRUE(app.listen(0)); });
+  while (app.port() == 0) std::this_thread::sleep_for(1ms);
+  for (int i = 0; i < 100; ++i) EXPECT_EQ(body_of(ask(app.port(), "GET /")), "127.0.0.1") << "also in another thread";
+  app.stop();
+  t.join();
+  EXPECT_EQ(ids.size(), 3U);
+}
+
 // On Linux clients wait until there are descriptors again. Meanwhile the server neither spins nor fills the log.
 TEST_P(AppTest, WithoutDescriptors) {
   app.get("/", [](const Request &, Response &res) { res.body("ok"); });

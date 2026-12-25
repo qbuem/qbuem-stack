@@ -283,7 +283,7 @@ public:
    * });
    * @endcode
    *
-   * @note **Threading model.** App is multi-reactor (one per core, `SO_REUSEPORT`).
+   * @note **Threading model.** App is multi-reactor (one per core).
    *   Each WS connection is served on the reactor thread that accepted it, and
    *   each reactor owns its own `WsServer` instance for the route — so callbacks
    *   are race-free, but rooms/broadcast are **per-reactor**. For whole-server
@@ -447,7 +447,8 @@ public:
   /**
    * @brief Start listening on a port (blocks until stop() is called).
    *
-   * Every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections.
+   * Linux: every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections. Elsewhere one
+   * thread accepts, and gives them to all in turn.
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
