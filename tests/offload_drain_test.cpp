@@ -1,11 +1,11 @@
 // Tests for OffloadPool (blocking/CPU-bound offload) and Dispatcher graceful
 // drain (in-flight coroutine tracking + drain()).
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

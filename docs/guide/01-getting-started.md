@@ -4,10 +4,9 @@
 
 - Linux (x86-64 or ARM64) or macOS on Apple silicon. No Windows. Other POSIX systems are not tested.
 - GCC 13, Clang 18 or a current Xcode, and CMake 3.20.
-- Optional on Linux: `liburing`, for the io_uring reactor. Without it there is epoll.
 
-Nothing else: the library uses the C++23 standard library and the system. qbuem-json is only
-fetched for its own tests and examples.
+Nothing else, also not for the tests, benchmarks and examples: all of it uses the C++23 standard library and the system.
+Nothing is downloaded.
 
 ## Use it in a project
 
@@ -70,7 +69,7 @@ block: its thread serves other connections too. See [blocking work](02-core-and-
 | Option | Default | Meaning |
 | :-- | :-- | :-- |
 | `QBUEM_BUILD_TESTS`, `_EXAMPLES`, `_BENCH`, `QBUEM_INSTALL` | on, if this is the main project | |
-| `QBUEM_IOURING` | on | Linux: build the io_uring reactor if liburing is found |
+| `QBUEM_IOURING` | on | Linux: build the io_uring reactor, if the headers of the system are those of Linux 6.1 or later |
 | `BUILD_SHARED_LIBS` | off | |
 | `QBUEM_ENABLE_LTO` | off | link-time optimization |
 | `QBUEM_ENABLE_NATIVE_CRYPTO` | off | compile for the machine of the build. Rarely needed: AES, SHA-2 and base64 choose their instructions when the program runs |

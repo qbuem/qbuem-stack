@@ -1,5 +1,7 @@
 // Live pictures in several qualities: who gets which, how much of it, and across processes.
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -7,8 +9,6 @@
 #include <qbuem/video/live.hpp>
 #include <qbuem/video/shared_live.hpp>
 #include <qbuem/video/testing.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <csignal>

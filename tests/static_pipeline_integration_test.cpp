@@ -1,5 +1,6 @@
+#include "test.hpp"
+
 #include <qbuem/pipeline/pipeline.hpp>
-#include <gtest/gtest.h>
 #include <mutex>
 #include <system_error>
 

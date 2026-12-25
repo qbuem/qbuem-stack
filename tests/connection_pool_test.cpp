@@ -3,11 +3,11 @@
  * @brief ConnectionPool with waiting, failures, time limits and several threads.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/db/connection_pool.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

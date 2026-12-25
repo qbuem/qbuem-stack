@@ -60,6 +60,13 @@ set(programs
     12-saas/otlp_export/otlp_export_example.cpp
     12-saas/quota/quota_example.cpp
     12-saas/rs256_auth/rs256_auth_example.cpp
+    # with json.hpp
+    09-database/coro_json/coro_json.cpp
+    09-database/db_session/db_session_example.cpp
+    11-advanced-apps/game_server/game_server.cpp
+    11-advanced-apps/middleware/middleware_example.cpp
+    11-advanced-apps/trading_platform/trading_platform.cpp
+    12-saas/entity/entity_example.cpp
 )
 if(APPLE)
     list(APPEND programs 10-hardware/kqueue_sophistication/kqueue_sophistication.cpp)
@@ -68,20 +75,6 @@ foreach(source IN LISTS programs)
     get_filename_component(name ${source} NAME_WE)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem)
-endforeach()
-
-# These use qbuem-json too.
-foreach(source IN ITEMS
-    09-database/coro_json/coro_json.cpp
-    09-database/db_session/db_session_example.cpp
-    11-advanced-apps/game_server/game_server.cpp
-    11-advanced-apps/middleware/middleware_example.cpp
-    11-advanced-apps/trading_platform/trading_platform.cpp
-    12-saas/entity/entity_example.cpp
-)
-    get_filename_component(name ${source} NAME_WE)
-    add_executable(${name} ${source})
-    target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 endforeach()
 
 # With a neural network, on whatever there is.
@@ -101,13 +94,5 @@ add_executable(watch_station_example 11-advanced-apps/watch_station/watch_statio
 target_link_libraries(watch_station_example PRIVATE qbuem-stack::video-web qbuem-stack::accel)
 add_executable(detector_example 11-advanced-apps/detector/detector_example.cpp)
 target_link_libraries(detector_example PRIVATE qbuem-stack::video-detect)
-if(QBUEM_ONNX)
-    target_link_libraries(detector_example PRIVATE qbuem-stack::accel-onnx)
-    target_compile_definitions(detector_example PRIVATE WITH_ONNX)
-endif()
 add_executable(media_server_example 11-advanced-apps/media_server/media_server_example.cpp)
 target_link_libraries(media_server_example PRIVATE qbuem-stack::video-web)
-if(QBUEM_FFMPEG)
-    target_link_libraries(media_server_example PRIVATE qbuem-stack::video-ffmpeg)
-    target_compile_definitions(media_server_example PRIVATE WITH_FFMPEG)
-endif()

@@ -1,5 +1,7 @@
 // Pictures: memory, formats, filters, JPEG, files, streams, and those from another process. No camera is needed.
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
@@ -9,8 +11,6 @@
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
 #include <qbuem/video/v4l2.hpp>
-
-#include <gtest/gtest.h>
 
 #include <cmath>
 #include <csignal>

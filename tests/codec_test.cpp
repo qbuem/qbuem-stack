@@ -3,7 +3,8 @@
  * @brief Unit tests for LengthPrefixedCodec and LineCodec.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/codec/frame_codec.hpp>
 #include <qbuem/codec/length_prefix_codec.hpp>
 #include <qbuem/codec/line_codec.hpp>

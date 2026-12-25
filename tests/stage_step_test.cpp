@@ -1,8 +1,9 @@
 // Functions that finish at once do without a coroutine, and wait like before if they have to:
 // push() of pipelines, publish(), streams, sagas, idempotency, checkpoints, groups, scatter/gather.
 
+#include "test.hpp"
+
 #include "elsewhere.hpp"
-#include <gtest/gtest.h>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/offload_pool.hpp>

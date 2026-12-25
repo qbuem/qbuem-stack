@@ -1,13 +1,13 @@
 // The V4L2 source with a driver that is only made up, and misbehaves on purpose.
 
+#include "test.hpp"
+
 #include "../src/video/internal.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/video/testing.hpp>
 #include <qbuem/video/v4l2.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cerrno>

@@ -20,6 +20,8 @@
  * sends Close / closes the socket) before the server is destroyed.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
@@ -34,7 +36,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <future>
 #include <mutex>
 #include <random>

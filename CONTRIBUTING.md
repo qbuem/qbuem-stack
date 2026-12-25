@@ -165,7 +165,7 @@ Full rule tables: `CLAUDE.md` §Review Pass/Fail Criteria.
 - **C++23**: concepts, coroutines, `std::span`, `std::format`,
   `std::print`/`std::println`, `std::expected`, `std::unreachable()`,
   `std::jthread`, `std::to_underlying`.
-- No external dependencies in `include/` (OS syscalls only).
+- No dependencies anywhere, also not in tests and examples: the standard library and the system.
 - `alignas(64)` on all shared mutable data structures (Pillar H4).
 - `[[nodiscard]]` on all functions returning `std::expected`, `Task`, or error codes.
 - `[[likely]]` / `[[unlikely]]` on hot-path branches only — do not overuse.

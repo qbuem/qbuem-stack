@@ -9,6 +9,8 @@
  * callbacks fire and that normal HTTP still works on the same port.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 
 #include <qbuem/qbuem_stack.hpp>
@@ -18,7 +20,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>

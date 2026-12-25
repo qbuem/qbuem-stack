@@ -3,6 +3,8 @@
  * @brief SHMSender and SHMReceiver: every length, every place in the ring, processes that are killed.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/awaiters.hpp>
@@ -10,8 +12,6 @@
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>

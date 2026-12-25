@@ -25,7 +25,7 @@
  * every test terminates deterministically.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/io/write_buf.hpp>
 #include <qbuem/io/buffer_pool.hpp>

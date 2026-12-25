@@ -1,9 +1,10 @@
 // A coroutine is destroyed while it waits, for each thing one can wait for. What it waited for
 // happens afterwards, and must neither resume the coroutine nor be lost for the others.
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
-#include <gtest/gtest.h>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/db/connection_pool.hpp>

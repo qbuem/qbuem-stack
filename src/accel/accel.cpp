@@ -257,7 +257,7 @@ Result<std::shared_ptr<Model>> Device::load_file(const std::string &path, const 
   return loader ? loader(kind(), path, options) : read_file(path, options);
 }
 Result<std::shared_ptr<Model>> Device::read_file(const std::string & /*path*/, const FileOptions &options) {
-  if (options.why != nullptr) *options.why = "nothing here reads such files; for .onnx call use_onnx() first";
+  if (options.why != nullptr) *options.why = "nothing here reads such files; add_loader() can";
   return std::unexpected(std::make_error_code(std::errc::not_supported));
 }
 std::vector<std::shared_ptr<Device>> devices() {

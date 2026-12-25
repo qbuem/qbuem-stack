@@ -3,14 +3,14 @@
  * @brief SHMServer and SHMClient: every kind of handler, clients that give up, processes that are killed.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/shm/shm_call.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

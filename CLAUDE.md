@@ -5,9 +5,9 @@ C++23, Linux and macOS. What the library does: [README.md](README.md), [docs/gui
 ## Rules
 
 - **English** in code, comments, documentation and messages.
-- **No dependencies** in `include/` and `src/`. `liburing` is optional. TLS for clients needs OpenSSL, so it has a
-  directory and a target of its own: `tls/`, `qbuem-stack::tls`. qbuem-json is for tests and examples; only
-  `entity/entity_router.hpp` includes it, if it is there.
+- **No dependencies**, not even optional ones, anywhere in this repository: the C++ standard library and the operating system,
+  also for tests, benchmarks and examples. `tool/check_dependencies.py` checks it. What needs another library is an interface
+  here (`set_tls()`, `add_loader()`, `add_encoder()`, `add_opener()`, the format of `EntityRouter`) and is written elsewhere.
 - **No claims without a measurement.** Say with what and on which machine it was measured, and when something is *not*
   good. Words like "zero latency" or "maximum performance" do not belong here.
 - Errors are values: `Result<T>`. Exceptions of user code are caught where a task would otherwise be lost.

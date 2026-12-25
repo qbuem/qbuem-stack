@@ -2,6 +2,8 @@
 
 // A client for tests that speaks HTTP/2 in frames, and so can do everything wrong.
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
@@ -10,7 +12,6 @@
 
 #include <arpa/inet.h>
 #include <array>
-#include <gtest/gtest.h>
 #include <map>
 #include <netinet/in.h>
 #include <netinet/tcp.h>

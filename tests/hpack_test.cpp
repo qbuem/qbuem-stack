@@ -1,6 +1,6 @@
 // HPACK: the examples of RFC 7541 Appendix C, and everything that has to be refused.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/http/hpack.hpp>
 

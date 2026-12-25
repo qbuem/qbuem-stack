@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/pipeline/action.hpp>
 #include <qbuem/pipeline/context.hpp>

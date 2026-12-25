@@ -1,6 +1,7 @@
 // Unit tests for qbuem::inplace_function — the zero-allocation std::function
 // alternative for hot-path callbacks.
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/buf/inplace_function.hpp>
 
 #include <array>

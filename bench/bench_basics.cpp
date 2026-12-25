@@ -36,6 +36,7 @@
 #include <qbuem/tracing/otlp_exporter.hpp>
 #include <qbuem/url.hpp>
 
+#include <cstring>
 #include <string>
 
 struct BenchMonster {
@@ -43,7 +44,42 @@ struct BenchMonster {
   int hp = 0;
   std::vector<std::string> drops;
 };
-QBUEM_JSON_FIELDS(BenchMonster, id, hp, drops)
+/// Lengths before what is of any length: the time is that of the router and of the strings, not of a format.
+struct BenchFormat {
+  static void write(std::string &out, uint32_t v) { out.append(reinterpret_cast<const char *>(&v), sizeof v); }
+  static void write(std::string &out, const std::string &v) {
+    write(out, static_cast<uint32_t>(v.size()));
+    out += v;
+  }
+  static void write(std::string &out, const BenchMonster &m) {
+    write(out, m.id);
+    write(out, static_cast<uint32_t>(m.hp));
+    write(out, static_cast<uint32_t>(m.drops.size()));
+    for (const std::string &d : m.drops) write(out, d);
+  }
+  static bool take(std::string_view &in, uint32_t &v) {
+    if (in.size() < sizeof v) return false;
+    std::memcpy(&v, in.data(), sizeof v);
+    in.remove_prefix(sizeof v);
+    return true;
+  }
+  static bool take(std::string_view &in, std::string &v) {
+    uint32_t n = 0;
+    if (!take(in, n) || in.size() < n) return false;
+    v = in.substr(0, n);
+    in.remove_prefix(n);
+    return true;
+  }
+  static bool read(std::string_view in, BenchMonster &m) {
+    uint32_t hp = 0;
+    uint32_t n = 0;
+    if (!take(in, m.id) || !take(in, hp) || !take(in, n)) return false;
+    m.hp = static_cast<int>(hp);
+    for (; n > 0; --n)
+      if (!take(in, m.drops.emplace_back())) return false;
+    return in.empty();
+  }
+};
 
 using namespace qbuem;
 
@@ -152,7 +188,7 @@ void text() {
   });
   const std::string claims = R"({"sub":"user-42","iss":"https://id.example","aud":"api","exp":4102444800,"iat":1700000000})";
   each("json_member, the last of 5", [&](int) { bench::do_not_optimize(qbuem::detail::json_member(claims, "iat")); });
-  entity::EntityRouter router;
+  entity::EntityRouter<BenchFormat> router;
   int hp = 0;
   router.on<BenchMonster>("monster", [&](const BenchMonster &m) { hp += m.hp; });
   const BenchMonster monster{"goblin", 30, {"gold", "sword"}};

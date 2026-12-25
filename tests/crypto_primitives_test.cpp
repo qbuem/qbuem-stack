@@ -16,10 +16,10 @@
  * - CSPRNG              (random_fill, random_bytes<N>)
  */
 
+#include "test.hpp"
+
 #include <qbuem/crypto.hpp>
 #include <qbuem/crypto/crypto.hpp>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -852,7 +852,7 @@ TEST(AesGcm, HasAesNiReturnsBool) {
 }
 
 TEST(AesGcm128, SealOpenRoundTrip) {
-    if (!has_aes_ni()) GTEST_SKIP() << "AES-NI not available on this CPU";
+    if (!has_aes_ni()) SKIP_TEST() << "AES-NI not available on this CPU";
 
     std::array<uint8_t, 16> key{};
     for (uint8_t i = 0; i < 16; ++i) key[i] = i;
@@ -891,7 +891,7 @@ TEST(AesGcm128, SealOpenRoundTrip) {
 // tag — a round-trip test alone cannot detect a self-consistent but non-spec
 // GHASH, so this is what proves the x86 and ARM paths are interoperable/correct.
 TEST(AesGcm128, NistKnownAnswerVector) {
-    if (!has_aes_ni()) GTEST_SKIP() << "hardware AES not available";
+    if (!has_aes_ni()) SKIP_TEST() << "hardware AES not available";
 
     auto unhex = [](std::string_view s) {
         std::vector<uint8_t> v;
@@ -940,7 +940,7 @@ TEST(AesGcm128, NistKnownAnswerVector) {
 }
 
 TEST(AesGcm256, SealOpenRoundTrip) {
-    if (!has_aes_ni()) GTEST_SKIP() << "AES-NI not available on this CPU";
+    if (!has_aes_ni()) SKIP_TEST() << "AES-NI not available on this CPU";
 
     std::array<uint8_t, 32> key{};
     for (uint8_t i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(i * 2);
@@ -975,7 +975,7 @@ TEST(AesGcm256, SealOpenRoundTrip) {
 }
 
 TEST(AesGcm256, TamperedCiphertextFails) {
-    if (!has_aes_ni()) GTEST_SKIP() << "AES-NI not available";
+    if (!has_aes_ni()) SKIP_TEST() << "AES-NI not available";
 
     std::array<uint8_t, 32> key{};
     key.fill(0x42);

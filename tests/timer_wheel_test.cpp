@@ -3,11 +3,12 @@
  * @brief Unit tests for TimerWheel (schedule, cancel, tick, next_expiry_ms).
  */
 
+#include "test.hpp"
+
 #include <functional>
 #include <map>
 #include <random>
 #include <vector>
-#include <gtest/gtest.h>
 #include <qbuem/core/timer_wheel.hpp>
 
 #include <atomic>

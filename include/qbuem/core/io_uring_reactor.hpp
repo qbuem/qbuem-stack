@@ -22,7 +22,7 @@ namespace qbuem {
  * created with `IORING_SETUP_SINGLE_ISSUER` and `DEFER_TASKRUN` where the kernel has them: it
  * belongs to the thread that calls `poll()` first.
  *
- * Needs Linux 5.13 and liburing 2.2. The constructor throws `std::system_error` if io_uring is
+ * Needs Linux 5.13; the kernel is called directly, without liburing. The constructor throws `std::system_error` if io_uring is
  * switched off, as it is in Docker's default sandbox.
  *
  * @warning An fd must be unregistered before it is closed. A pending poll keeps the file open,
@@ -101,7 +101,7 @@ private:
   int run_finished() override;
   void wake() noexcept override;
 
-  struct Impl; // keeps <liburing.h> out of this header
+  struct Impl; // keeps the headers of the kernel out of this header
   std::unique_ptr<Impl> impl_;
 };
 

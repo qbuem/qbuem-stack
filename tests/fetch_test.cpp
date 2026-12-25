@@ -1,12 +1,14 @@
 // The HTTP client: URLs, the response parser, name lookup, and requests to a server that answers
 // whatever a test wants.
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
-#include <gtest/gtest.h>
 #include <qbuem/http/fetch.hpp>
 #include <qbuem/net/dns.hpp>
 #include <qbuem/net/tcp_listener.hpp>
+#include <qbuem/transport/plain_transport.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
 #include <atomic>
@@ -342,6 +344,51 @@ TEST_P(Fetch, NothingCanBeSmuggledIn) {
     EXPECT_EQ((co_await fetch(s.url()).method(Method::Unknown).send()).error(), std::errc::invalid_argument);
     EXPECT_EQ((co_await fetch("https://127.0.0.1/").send()).error(), std::errc::protocol_not_supported);
     EXPECT_EQ(s.connections, 0);
+  }());
+}
+
+/// In place of TLS: the bytes as they are, over a connection that it owns.
+struct Disguise final : PlainTransport {
+  explicit Disguise(TcpStream s) : PlainTransport(s.fd()), stream(std::move(s)) {}
+  Step<Result<void>> close() override {
+    stream = TcpStream{-1};
+    return Result<void>{};
+  }
+  void leave_reactor() noexcept override { stream.leave_reactor(); }
+  TcpStream stream;
+};
+
+TEST_P(Fetch, HttpsOverWhateverIsGiven) {
+  run([]() -> Task<void> {
+    Script s({ok("a"), ok(std::string(100'000, 'b')), "", ok("c"), moved(302, "https://127.0.0.1:" + std::to_string(1) + "/x")});
+    std::string asked;
+    int connected = 0;
+    FetchClient client;
+    client.set_tls([&](std::string host, uint16_t port) -> Task<Result<std::unique_ptr<ITransport>>> {
+      asked = host + ':' + std::to_string(port);
+      if (port != 443) co_return std::unexpected(std::make_error_code(std::errc::permission_denied));
+      ++connected;
+      auto to = co_await TcpStream::connect(*SocketAddr::from_ipv4("127.0.0.1", s.port));
+      if (!to) co_return std::unexpected(to.error());
+      co_return std::make_unique<Disguise>(std::move(*to));
+    });
+    const auto a = co_await client.request("https://api.example/x").send();
+    CO_ASSERT(a);
+    EXPECT_EQ(a->body(), "a");
+    EXPECT_EQ(asked, "api.example:443");
+    EXPECT_NE(s.requests[0].find("Host: api.example\r\n"), std::string::npos);
+    const auto b = co_await client.request("https://api.example/y").send();
+    CO_ASSERT(b);
+    EXPECT_EQ(b->body().size(), 100'000U);
+    EXPECT_EQ(connected, 1) << "the connection is kept";
+    // The server closes it instead of answering: once more, with a new one.
+    const auto c = co_await client.request("https://api.example/z").send();
+    CO_ASSERT(c);
+    EXPECT_EQ(c->body(), "c");
+    EXPECT_EQ(connected, 2);
+    // Why there is no connection comes from the function, also behind a redirect.
+    EXPECT_EQ((co_await client.request("https://api.example/r").send()).error(), std::errc::permission_denied);
+    EXPECT_EQ(asked, "127.0.0.1:1");
   }());
 }
 

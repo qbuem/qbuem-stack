@@ -14,7 +14,7 @@
 // All errors are std::expected (Result<T>) — value and error paths are tested.
 // Deterministic, single-process, no real network / no servers.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/config/config_manager.hpp>
 #include <qbuem/tracing/trace_context.hpp>

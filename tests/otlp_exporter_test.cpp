@@ -3,10 +3,11 @@
  * @brief Tests for the OTLP/JSON encoder and OtlpHttpExporter.
  */
 
+#include "test.hpp"
+
 #include <qbuem/tracing/otlp_exporter.hpp>
 
 #include <chrono>
-#include <gtest/gtest.h>
 #include <memory>
 #include <mutex>
 #include <string>

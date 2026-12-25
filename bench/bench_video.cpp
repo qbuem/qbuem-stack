@@ -8,9 +8,6 @@
 #include <qbuem/video/shared.hpp>
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
-#ifdef WITH_FFMPEG
-#include <qbuem/video/ffmpeg.hpp>
-#endif
 
 #include <qbuem/compat/print.hpp>
 
@@ -156,9 +153,6 @@ int main() {
     work("and back", n, [&] { (void)video::decode_jpeg(jpeg, out); });
     std::println("  {} KiB", jpeg.size() / 1024);
   }
-#ifdef WITH_FFMPEG
-  video::use_ffmpeg();
-#endif
   std::println("\nLive encoders, 30 pictures a second and each one different:");
   for (const auto codec : {video::Codec::H264, video::Codec::H265, video::Codec::Vp8, video::Codec::Vp9, video::Codec::Av1})
     for (const Format f : {Format{.width = 640, .height = 360, .pixels = Pixels::Nv12}, Format{.width = 1280, .height = 720, .pixels = Pixels::Nv12},

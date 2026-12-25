@@ -4,12 +4,12 @@ Link to `qbuem-stack::accel`. The same code runs on all of them; what there is o
 
 | Device | Where | Layers given as `Network` | Files |
 |--------|-------|---------------------------|-------|
-| CPU | everywhere | own loops | macOS: Core ML; ONNX |
-| GPU | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML; ONNX |
-| NPU | macOS 14 or later, Apple silicon | Core ML | Core ML; ONNX |
+| CPU | everywhere | own loops | macOS: Core ML |
+| GPU | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML |
+| NPU | macOS 14 or later, Apple silicon | Core ML | Core ML |
 
-`.mlmodel`, `.mlpackage` and `.mlmodelc` are read by macOS. `.onnx` needs [an option](#onnx). For the GPUs of Linux there is only
-ONNX Runtime with CUDA, which we have not tried, or [a device of your own](#another-device).
+`.mlmodel`, `.mlpackage` and `.mlmodelc` are read by macOS. On Linux there is only the CPU with layers given as `Network`: for files and GPUs
+bring [a library of your choice](#other-files) or [a device of your own](#another-device). This one depends on none.
 
 Core ML itself decides where it computes a layer, and gives small ones to the CPU although the NPU was asked for.
 `Model::placement()` says what it has planned.
@@ -62,7 +62,7 @@ Result<std::shared_ptr<accel::Model>> get(accel::Device &device) {
   are `accel::narrow()` and `accel::widen()`. Inputs that may be left out are left out.
 - **Any size?** Then say which: `.shapes = {{"input", {1, 3, 640, 640}}}`. If only the number of items is open, it is one.
 - **Outputs without a fixed size**, such as the boxes that were found, have `variable` and room for `most_rows`; the rest is 0. More is cut off.
-- **`labels()`** has the names of the classes, if the file has them: Core ML's classifiers, and `.onnx` files of Ultralytics.
+- **`labels()`** has the names of the classes, if the file has them: Core ML's classifiers.
 - **`cache`**: Core ML compiles a file before it can be used. With a directory it does so once for each file and version of the system.
 - The model is computed once while it is loaded. So the first real run is not the slow one, and a model that does not work here is
   refused here.
@@ -72,27 +72,10 @@ Sequences, dictionaries that are not the scores of classes, and models with a st
 `accel::measure("detector.mlpackage", accel::devices(), 10ms)` tells on which device this one is the fastest. It differs: see
 [the numbers](#numbers).
 
-### ONNX
+### Other files
 
-Link to `qbuem-stack::accel-onnx`, which is there with `-DQBUEM_ONNX=ON`. It needs [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases)
-1.24 or later; tell CMake with `-DOnnxRuntime_ROOT=DIRECTORY` where its archive has been unpacked.
-
-```cpp
-#include <qbuem/accel/onnx.hpp>
-
-int main() {
-  accel::use_onnx();                                                  // first of all, before there are threads
-  auto model = accel::find(accel::Kind::Cpu)->load_file("yolov8n.onnx", {.threads = 4});
-}
-```
-
-- **It sends nothing home.** The official builds of ONNX Runtime send data about their use to Microsoft unless they are told not to.
-  `use_onnx()` tells them, before anything of it runs, unless you have set `ORT_DISABLE_TELEMETRY` yourself.
-- On macOS `Kind::Gpu` and `Kind::Npu` compute through Core ML, and what that cannot do is done on the CPU. `placement()` says how
-  many operations are where.
-- Other hardware: `.provider = "CUDA"`, `"TensorRT"`, `"ROCM"`, `"OpenVINO"` and so on, if this ONNX Runtime has it. One that does not
-  work is an error; it does not become a slow model without a word. **None of these has been tried by us.**
-- `.spin = true` makes a run on the CPU 10 to 20 % faster, and took up to four times the processor time.
+`accel::add_loader(".xyz", ...)` teaches all devices to read another kind of file, with a library of your choice. This one has none, so that it
+depends on nothing: on Linux there are no models from files by itself.
 
 ### What is in the picture
 
@@ -126,11 +109,10 @@ For anything else there are the parts: `video::ToTensor` makes the input, and `a
 `boxes_of()` and `keep_best()`.
 
 [detector](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/detector/detector_example.cpp) is a complete program:
-`detector_example yolov8n.onnx dog.jpg out=seen.jpg`, or with `camera:`.
+`detector_example YOLOv3Tiny.mlmodel dog.jpg out=seen.jpg`, or with `camera:`.
 
-Models to begin with: [Apple's](https://developer.apple.com/machine-learning/models/), the
-[ONNX Model Zoo](https://huggingface.co/onnxmodelzoo), [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX/releases). Mind their licences:
-those of Ultralytics (YOLO 5, 8, 11) are under the AGPL.
+Models to begin with: [Apple's](https://developer.apple.com/machine-learning/models/). Mind the licences: models of Ultralytics
+(YOLO 5, 8, 11) are under the AGPL.
 
 ## In a pipeline: `Engine`
 
@@ -255,11 +237,9 @@ were using a core each meanwhile.
 | MobileNet v2, Core ML | 9.8 / 10.8 | 5.8 / 7.5 | 3.0 / 3.5 |
 | ResNet 50, Core ML | 14.3 / 14.9 | 9.6 / 13.0 | 4.3 / 5.0 |
 | YOLOv3 tiny, Core ML | 11.9 / 12.7 | 13.2 / 16.0 | 7.7 / 8.6 |
-| YOLOv8n, ONNX | 42.9 / 45.9 | 11.5 / 14.7 | 24.2 / 25.4 |
-| YOLOX nano, ONNX | 13.9 / 16.9 | 6.5 / 8.5 | 13.4 / 14.2 |
 
 One after the other without a pause most are faster, because the devices do not go to sleep: MobileNet on the NPU 1.4 ms, ResNet 50 2.7 ms.
-Core ML or ONNX Runtime called directly need the same, within 0.4 ms.
+Core ML called directly needs the same, within 0.4 ms.
 
 A complete program with a camera, motion sensors, two devices and models that change:
 [perception](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/perception/perception_example.cpp).

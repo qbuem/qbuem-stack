@@ -1,6 +1,6 @@
 #pragma once
 
-// Writes protocol buffers, which are the format of Core ML's files and of ONNX.
+// Writes protocol buffers, which are the format of Core ML's files.
 
 #include <bit>
 #include <cstdint>

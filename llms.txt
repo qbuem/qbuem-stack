@@ -1,7 +1,7 @@
 # qbuem-stack
 
 > C++23 coroutine library for Linux and macOS: HTTP/1.1, HTTP/2, WebSocket and gRPC server, HTTP client, pipelines,
-> channels, shared memory, sockets, files, cryptography. No dependencies. TLS only for clients (`qbuem-stack::tls`, needs OpenSSL), no HTTP/3, no Windows.
+> channels, shared memory, sockets, files, cryptography. No dependencies at all. No TLS, no HTTP/3, no Windows.
 
 Include `<qbuem/qbuem_stack.hpp>` and link `qbuem-stack::qbuem`. Everything is in the namespace `qbuem`;
 middlewares in `qbuem::middleware`, cryptography in `qbuem::crypto`, tracing in `qbuem::tracing`. Errors are values:

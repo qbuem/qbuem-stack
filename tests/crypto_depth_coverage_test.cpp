@@ -17,6 +17,8 @@
 // All vectors are published reference values. Errors are std::expected; both the
 // value path and the error path are exercised.
 
+#include "test.hpp"
+
 #include <qbuem/crypto/hkdf.hpp>
 #include <qbuem/crypto/pbkdf2.hpp>
 #include <qbuem/crypto/sha512.hpp>
@@ -25,8 +27,6 @@
 #include <qbuem/crypto/chacha20.hpp>
 #include <qbuem/crypto/secure_zero.hpp>
 #include <qbuem/crypto/random.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>

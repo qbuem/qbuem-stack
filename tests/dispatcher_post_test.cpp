@@ -1,9 +1,10 @@
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 
 #include <atomic>
 #include <chrono>
-#include <gtest/gtest.h>
 #include <thread>
 
 using namespace std::chrono_literals;

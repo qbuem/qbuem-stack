@@ -1,10 +1,10 @@
 // Contexts, deadlines, models that change while everything runs, and competition, with devices that behave badly on purpose.
 
+#include "test.hpp"
+
 #include <qbuem/accel/engine.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <mutex>

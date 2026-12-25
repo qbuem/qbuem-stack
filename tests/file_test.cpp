@@ -1,8 +1,9 @@
 // Files, file ends of pipelines, sending files to sockets, BufferedReader, socket options.
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
-#include <gtest/gtest.h>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/io/async_file.hpp>

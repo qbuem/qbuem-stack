@@ -1,8 +1,8 @@
+#include "test.hpp"
+
 #include <qbuem/common.hpp>
 #include <qbuem/core/arena.hpp>
 #include <qbuem/core/task.hpp>
-#include <gtest/gtest.h>
-
 TEST(InfraTest, BasicStructure) {
   // Verify common types are accessible
   qbuem::Result<int> res = 42;

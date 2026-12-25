@@ -3,14 +3,14 @@
  * @brief Pipeline ↔ MessageBus integration tests
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/message_bus.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

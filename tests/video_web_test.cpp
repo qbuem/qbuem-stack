@@ -1,10 +1,10 @@
 // Control and stream over HTTP.
 
+#include "test.hpp"
+
 #include <qbuem/video/testing.hpp>
 #include <qbuem/video/web.hpp>
 #include <qbuem/video/web_live.hpp>
-
-#include <gtest/gtest.h>
 
 #include <arpa/inet.h>
 #include <string>

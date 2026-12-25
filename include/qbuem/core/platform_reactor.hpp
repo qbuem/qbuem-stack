@@ -5,8 +5,8 @@
  * @brief Chooses the reactor.
  * @ingroup qbuem_core
  *
- * kqueue on macOS and the BSDs, epoll on Linux. io_uring is there if the library was built with
- * liburing, and has to be asked for: where it is allowed at all, it is not faster in general.
+ * kqueue on macOS and the BSDs, epoll on Linux. io_uring has to be asked for: where it is
+ * allowed at all, it is not faster in general.
  */
 
 #include <qbuem/core/reactor.hpp>

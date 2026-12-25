@@ -1,8 +1,9 @@
 // UDP, multicast and Unix domain sockets, with each reactor.
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
-#include <gtest/gtest.h>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
@@ -12,6 +13,7 @@
 
 #include <fstream>
 #include <ifaddrs.h>
+#include <iostream>
 #include <memory>
 #include <net/if.h>
 #include <string>
@@ -156,7 +158,7 @@ std::string interface_for_multicast() {
 
 TEST_P(Net, Multicast) {
   const std::string interface = interface_for_multicast();
-  if (interface.empty()) GTEST_SKIP() << "no interface that can do it";
+  if (interface.empty()) SKIP_TEST() << "no interface that can do it";
   run([](std::string lo) -> Task<void> {
     auto first = UdpSocket::multicast_receiver(*SocketAddr::from_ipv4("239.255.7.1", 0), lo);
     CO_ASSERT(first);
@@ -207,7 +209,7 @@ TEST_P(Net, Multicast) {
 
 TEST(UdpSocket, MulticastOptionsOfIpv6) {
   auto s = UdpSocket::bind(*SocketAddr::from_ipv6("::", 0));
-  if (!s) GTEST_SKIP() << "no IPv6 here";
+  if (!s) SKIP_TEST() << "no IPv6 here";
   EXPECT_TRUE(s->set_multicast_hops(3));
   EXPECT_TRUE(s->set_multicast_loopback(false));
   int hops = 0;
@@ -219,7 +221,7 @@ TEST(UdpSocket, MulticastOptionsOfIpv6) {
 // Such an address means nothing without its interface: an answer would not find the way.
 TEST_P(Net, LinkLocalPeersGetAnswers) {
 #ifndef __APPLE__
-  GTEST_SKIP() << "only macOS has such an address on the loopback interface";
+  SKIP_TEST() << "only macOS has such an address on the loopback interface";
 #endif
   run([]() -> Task<void> {
     auto a = UdpSocket::bind(*SocketAddr::from_ipv6("fe80::1%lo0", 0));
@@ -238,7 +240,7 @@ TEST_P(Net, LinkLocalPeersGetAnswers) {
 
 TEST(UdpSocket, GroupsOfIpv6) {
   auto s = UdpSocket::bind(*SocketAddr::from_ipv6("::", 0));
-  if (!s) GTEST_SKIP() << "no IPv6 here";
+  if (!s) SKIP_TEST() << "no IPv6 here";
   const unsigned lo = ::if_nametoindex(
 #ifdef __APPLE__
       "lo0"
@@ -247,7 +249,7 @@ TEST(UdpSocket, GroupsOfIpv6) {
 #endif
   );
   const auto group = *SocketAddr::from_ipv6(("ff02::7171%" + std::to_string(lo)).c_str(), 0);
-  if (auto r = s->join(group); !r) GTEST_SKIP() << "not on this interface: " << r.error().message();
+  if (auto r = s->join(group); !r) SKIP_TEST() << "not on this interface: " << r.error().message();
   EXPECT_EQ(s->join(group).error(), std::errc::address_in_use) << "already in it";
   EXPECT_TRUE(s->leave(group));
   EXPECT_FALSE(s->leave(group));

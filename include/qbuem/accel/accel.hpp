@@ -22,11 +22,11 @@
  *
  * | device | where | network | file |
  * |--------|-------|---------|------|
- * | CPU    | everywhere | yes | macOS: Core ML; ONNX |
- * | GPU    | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML; ONNX |
- * | NPU    | macOS 14, Apple silicon | Core ML | Core ML; ONNX |
+ * | CPU    | everywhere | yes | macOS: Core ML |
+ * | GPU    | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML |
+ * | NPU    | macOS 14, Apple silicon | Core ML | Core ML |
  *
- * ONNX with `qbuem-stack::accel-onnx`, see onnx.hpp. What the outputs of usual models mean: results.hpp.
+ * Other files with add_loader(). What the outputs of usual models mean: results.hpp.
  *
  * For another one implement Device, Model and Work, and call add_backend(). `Work::start()` is all that has to do with
  * waiting: begin, and call `done` from wherever the end becomes known.
@@ -230,11 +230,6 @@ struct FileOptions {
   std::size_t most_rows = 100; ///< Of an output that is Tensor::variable.
   /// A directory for what the system makes of the file, so that it need not do so each time. Empty: it does. Core ML.
   std::string cache{};
-  int threads = 0;             ///< For one run on the CPU. 0: as it likes. ONNX.
-  /// ONNX, on the CPU: threads that compute one run together do not sleep between its parts. 10 to 20 % faster, for up to four
-  /// times the processor time, which the rest of the program may need.
-  bool spin = false;
-  std::string provider{};      ///< ONNX: one of its execution providers, such as `TensorRT`. Empty: the usual one for the device.
   std::string *why = nullptr;  ///< If it fails, what the system says about it.
 };
 
@@ -251,7 +246,7 @@ public:
   /// Get ready to compute it, which can take from milliseconds to seconds, and blocks. The network is not needed after it.
   virtual Result<std::shared_ptr<Model>> load(const Network &network) = 0;
   /**
-   * @brief The same with a file: `.mlmodel`, `.mlpackage` or `.mlmodelc` on macOS, `.onnx` after use_onnx(), or as add_loader() says.
+   * @brief The same with a file: `.mlmodel`, `.mlpackage` or `.mlmodelc` on macOS, others as add_loader() says.
    *
    * The model is tried once, so that the first real run is not the slow one, and the sizes of all outputs are known.
    * `not_supported` if this device does not read such files, or the model has something that is no array.

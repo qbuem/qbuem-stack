@@ -11,15 +11,12 @@ give the same `video::Frame`; what comes after them does not know the difference
 | `clip.mp4`, `clip.mov` | macOS, which decodes them |
 | `shm:NAME` | another process on this machine |
 | `pattern:` | a test picture |
-| `rtsp://`, `http://`, `srt://` and others; `mkv`, `webm`, `ts`, `mp4` ... | with FFmpeg, see [Codecs](#codecs) |
+| `rtsp://`, `http://`, `srt://` and others; `mkv`, `webm`, `ts`, `mp4` ... | not by itself: with `add_opener()`, or a program that writes to a pipe |
 
 **What has been tried.** The V4L2 part is tested against a driver that is made up, which also misbehaves; no real camera on
 Linux has been connected yet. On macOS the built-in camera of a MacBook has been tried, with 640 x 480, 1280 x 720 and
 1920 x 1080 at 30 pictures a second. A picture was about 0.1 s old when it came, and as old with nothing but the functions of
 Apple: that is the camera. macOS asks for permission the first time, and `start()` waits for the answer.
-Reading with FFmpeg is tested with files and over HTTP. The same code opens `rtsp://`, but no RTSP camera has been tried.
-**What is missing.** Sound, recording, WebRTC and RTSP as outputs, encoders on GPUs of Linux (see [Codecs](#codecs)), V4L2 with
-several planes in separate memory, and colours by BT.709. `video::add_opener()` takes a source of your own.
 
 ## In a pipeline
 
@@ -182,24 +179,9 @@ connections and go on when it is back; this was tried with `kill -9`.
 
 ### Codecs
 
-`video::make_encoder()` has JPEG everywhere, and H.264 and H.265 on macOS with VideoToolbox. The rest comes with FFmpeg
-(5.1 or newer), in a module that you have to ask for: `-DQBUEM_FFMPEG=ON`, link to `qbuem-stack::video-ffmpeg`.
-
-```cpp
-#include <qbuem/video/ffmpeg.hpp>
-#include <qbuem/video/live.hpp>
-
-int main() {
-  video::use_ffmpeg(); // once: H.264, H.265, VP8, VP9, AV1, network cameras, and more files
-  auto camera = video::open("rtsp://10.0.0.7/stream");
-  auto profiles = video::usual_profiles(video::Codec::Av1);
-  profiles.push_back({.name = "gpu", .codec = video::Codec::H264, .encoder = "h264_nvenc"}); // by its name in FFmpeg: not tried yet
-  return camera ? 0 : 1;
-}
-```
-
-Mind the licence: FFmpeg with x264 or x265 is under the GPL, and then your program is as well. `video::add_encoder()` takes one of
-your own.
+`video::make_encoder()` has JPEG everywhere, and H.264 and H.265 on macOS with VideoToolbox. The library depends on nothing, so it has no
+others: on Linux that is JPEG only. `video::add_encoder()` takes one of your own, and `video::add_opener()` a source.
+Both only need a class with few functions.
 
 Middle of 90 pictures with some noise, each a little different, at 0.5, 2 and 4 Mbps for the three sizes (`bench_video`):
 
@@ -207,14 +189,6 @@ Middle of 90 pictures with some noise, each a little different, at 0.5, 2 and 4 
 |---|---|---|---|---|
 | H.264, VideoToolbox | 3.9 | 8.6 | 5.9 | macOS, M1 Pro |
 | H.265, VideoToolbox | 4.3 | 9.5 | 6.7 | |
-| H.264, x264 | 1.5 | 2.7 | 3.9 | Linux in a virtual machine on the same, |
-| H.265, x265 | 17 | 33 | 58 | 1, 2 and 4 threads |
-| VP8, libvpx | 1.9 | 4.5 | 9.1 | |
-| VP9, libvpx | 1.9 | 4.5 | 5.3 | |
-| AV1, libaom | 4.4 | 8.0 | 8.3 | |
-
-So H.265 without hardware is too slow for 30 pictures a second above 720 lines: pictures are left out then. These are the
-fastest settings of each, for little delay; this says nothing about which one looks best.
 
 ### What it takes
 

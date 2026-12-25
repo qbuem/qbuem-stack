@@ -1,10 +1,10 @@
 // Every device that is here has to give what a simple computation gives, and a job has to survive whatever its user does.
 
+#include "test.hpp"
+
 #include <qbuem/accel/accel.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <cmath>

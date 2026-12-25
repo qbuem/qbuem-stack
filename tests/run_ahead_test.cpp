@@ -3,6 +3,8 @@
  * @brief Whatever wraps something that seldom waits: at once and without memory if it does not have
  *        to wait, and right if it has to, also when it goes on in another thread, fails or throws.
  */
+#include "test.hpp"
+
 #include "elsewhere.hpp"
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -17,8 +19,6 @@
 #include <qbuem/pipeline/retry_policy.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 #include <qbuem/transport/plain_transport.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <cstdlib>

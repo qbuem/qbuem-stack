@@ -60,7 +60,7 @@ where the speed comes from: keep the data of a connection on its thread.
 | :-- | :-- | :-- |
 | macOS, BSD | kqueue | |
 | Linux | epoll | the default |
-| Linux with liburing | io_uring | `make_reactor(ReactorKind::IoUring)`, `App(threads, ReactorKind::IoUring)`. Used for readiness. Faster than epoll with many small requests at once in our tests, not with few. Containers often forbid it. |
+| Linux, on request | io_uring | `make_reactor(ReactorKind::IoUring)`, `App(threads, ReactorKind::IoUring)`. Used for readiness. Faster than epoll with many small requests at once in our tests, not with few. Containers often forbid it. |
 
 The same tests run on all of them.
 

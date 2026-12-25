@@ -1,6 +1,6 @@
 // ReadBuf, WriteBuf, IOVec and the slices: what io_buf_test and io_buffers_test leave out.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/io/io_slice.hpp>
 #include <qbuem/io/iovec.hpp>

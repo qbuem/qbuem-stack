@@ -101,15 +101,14 @@ struct EncoderOptions {
   double fps = 30;      ///< What to expect. Control `fps`. Not for Jpeg.
   double key_every = 4; ///< Seconds, at most.
   int quality = 75;     ///< Jpeg only.
-  /// Which one, if there are several: `videotoolbox`, or as FFmpeg calls it, such as `h264_nvenc`. Empty: the first that can do it.
+  /// Which one, if there are several: `videotoolbox`, or what yours in add_encoder() understands. Empty: the first that can do it.
   std::string name{};
   int threads = 0;      ///< Of an encoder that uses the CPU. 0: 1, 2 or 4, by the size.
 };
 /**
  * @brief An encoder for live pictures: little delay, none out of order.
  *
- * Built in: Jpeg everywhere, and H264 and H265 on macOS, by VideoToolbox. Link to `qbuem-stack::video-ffmpeg` and call
- * use_ffmpeg() for the others, or add_encoder(). `not_supported` if there is none.
+ * Built in: Jpeg everywhere, and H264 and H265 on macOS, by VideoToolbox. Others with add_encoder(). `not_supported` if there is none.
  */
 [[nodiscard]] Result<std::unique_ptr<Encoder>> make_encoder(Codec codec, const EncoderOptions &options = {});
 [[nodiscard]] bool can_encode(Codec codec);

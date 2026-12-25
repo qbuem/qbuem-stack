@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every C++ example in the documentation must compile, and every link to a file or heading must lead there.
 
-    CXX=g++-14 tool/check_docs.py [--json path/to/qbuem-json/include] [file.md ...]
+    CXX=g++-14 tool/check_docs.py [file.md ...]
 
 An example is a ```cpp block. It may be a whole file, declarations, or statements: with one
 of these it has to compile, with all of qbuem included and `using namespace qbuem`. What a block
@@ -27,15 +27,12 @@ BLOCK = re.compile(r"((?:<!-- cpp(?:-top)?:.*?-->\s*)*)^```cpp[^\n]*\n(.*?)^```"
 NOTE = re.compile(r"<!-- (cpp(?:-top)?):(.*?)-->", re.S)
 
 args = argparse.ArgumentParser()
-args.add_argument("--json", default=os.environ.get("QBUEM_JSON_INCLUDE"))
 args.add_argument("--jobs", type=int, default=os.cpu_count())
 args.add_argument("files", nargs="*")
 opt = args.parse_args()
 
 cxx = os.environ.get("CXX", "c++")
-flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include"), "-I", str(ROOT / "ffmpeg" / "include"), "-I", str(ROOT / "onnx" / "include")]
-if opt.json:
-    flags += ["-I", opt.json]
+flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include")]
 if "clang" in cxx or sys.platform == "darwin" and cxx == "c++":
     flags += ["-fexperimental-library"]
 flags += os.environ.get("CXXFLAGS", "").split()

@@ -23,7 +23,7 @@
  *
  * What it does not do:
  * - **https** by itself: that is `errc::protocol_not_supported`, until `set_tls()` was called with
- *   something that makes such connections. There is one in tls_transport.hpp, for OpenSSL.
+ *   something that makes such connections: an `ITransport` of yours with the TLS library of your choice.
  * - HTTP/2, compression, cookies, proxies.
  * - Bodies in parts: request and response are completely in memory, see `max_body()`.
  * @{
@@ -218,7 +218,7 @@ public:
   void set_timeout(std::chrono::milliseconds limit) noexcept { options_.timeout = limit; }
   void set_max_redirects(int n) noexcept { options_.max_redirects = n; }
 
-  /** @brief How to connect for https: `tls_connector()` of tls_transport.hpp, or one of your own. */
+  /** @brief How to connect for https. Check the certificate and the name of the server in it. */
   void set_tls(TlsConnector connect) { pool_->tls = std::move(connect); }
 
   /** @brief Connections to keep for a host and port. There can be more in use at the same time. */

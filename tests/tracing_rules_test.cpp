@@ -1,8 +1,8 @@
 // Tracing: headers from strangers, who is recorded, what arrives at exporters, and many threads at it.
+#include "test.hpp"
+
 #include <algorithm>
 #include <random>
-#include <gtest/gtest.h>
-
 #include <qbuem/core/json_object.hpp>
 #include <qbuem/http/backoff.hpp>
 #include <qbuem/http/parser.hpp>

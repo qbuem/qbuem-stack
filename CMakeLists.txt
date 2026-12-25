@@ -29,7 +29,6 @@ endif()
 
 include(CMakePackageConfigHelpers)
 include(CheckCXXCompilerFlag)
-include(FetchContent)
 include(GNUInstallDirs)
 
 # ── Options ──────────────────────────────────────────────────────────────────
@@ -45,8 +44,7 @@ option(QBUEM_BUILD_EXAMPLES "Build the examples"        ${QBUEM_TOP_LEVEL})
 option(QBUEM_BUILD_BENCH    "Build the benchmarks"      ${QBUEM_TOP_LEVEL})
 option(QBUEM_INSTALL        "Generate install rules"    ${QBUEM_TOP_LEVEL})
 option(QBUEM_WERROR         "Treat warnings as errors"  OFF)
-option(QBUEM_IOURING        "Linux: add the io_uring reactor if liburing is there" ON)
-set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests, examples and benchmarks only")
+option(QBUEM_IOURING        "Linux: add the io_uring reactor" ON)
 
 option(QBUEM_ENABLE_LTO "Link-time optimization of the libraries" OFF)
 if(QBUEM_ENABLE_LTO)
@@ -226,10 +224,12 @@ set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.
 set(QBUEM_HAS_IOURING OFF)
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
     list(APPEND _reactor src/core/epoll_reactor.cpp)
-    if(QBUEM_IOURING)
-        find_path(LIBURING_INCLUDE_DIR liburing.h)
-        find_library(LIBURING_LIB NAMES uring)
-        if(LIBURING_INCLUDE_DIR AND LIBURING_LIB)
+    if(QBUEM_IOURING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # By system calls, src/core/uring.hpp. The headers of the system have to know what it uses: those of Linux 6.1 do.
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("#include <linux/io_uring.h>
+            int main() { io_uring_buf_reg r{}; return r.bgid + IORING_REGISTER_PBUF_RING + IORING_SETUP_DEFER_TASKRUN; }" QBUEM_IOURING_HEADERS)
+        if(QBUEM_IOURING_HEADERS)
             set(QBUEM_HAS_IOURING ON)
             list(APPEND _reactor src/core/io_uring_reactor.cpp)
         endif()
@@ -241,9 +241,6 @@ endif()
 qbuem_module(reactor SOURCES ${_reactor} DEPS task arena crypto Threads::Threads)
 if(QBUEM_HAS_IOURING)
     target_compile_definitions(qbuem_reactor PUBLIC QBUEM_HAS_IOURING)
-    target_include_directories(qbuem_reactor PRIVATE ${LIBURING_INCLUDE_DIR})
-    # By name in the installed package: there the library may be somewhere else.
-    target_link_libraries(qbuem_reactor PUBLIC $<BUILD_INTERFACE:${LIBURING_LIB}> $<INSTALL_INTERFACE:uring>)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(qbuem_reactor PUBLIC rt) # shm_open() with glibc before 2.34
@@ -275,17 +272,6 @@ qbuem_module(http
 qbuem_module(qbuem
     SOURCES src/qbuem_stack.cpp src/http/server.cpp
     DEPS http server-base pipeline-graph resilience metrics)
-
-# ── TLS for clients: the only part that needs another library, so it is on its own ───────────────
-# OFF if OpenSSL is not there. Nothing else changes with it.
-find_package(OpenSSL 3.0 QUIET)
-option(QBUEM_TLS "Add qbuem-stack::tls, TLS for clients with OpenSSL" ${OPENSSL_FOUND})
-if(QBUEM_TLS)
-    find_package(OpenSSL 3.0 REQUIRED)
-    qbuem_module(tls DEPS net OpenSSL::SSL OpenSSL::Crypto)
-    target_include_directories(qbuem_tls INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tls/include>)
-endif()
-message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
 
 # ── Neural networks on CPU, GPU and NPU: on its own because of the frameworks of macOS ────────────
 set(_accel src/accel/accel.cpp src/accel/cpu.cpp src/accel/engine.cpp src/accel/mlmodel.cpp src/accel/results.cpp)
@@ -321,26 +307,6 @@ endif()
 # Things in pictures, with neural networks.
 qbuem_module(video-detect SOURCES src/video/detect.cpp DEPS video accel)
 
-# More codecs and network cameras. Only if asked for: it needs FFmpeg, and has its licence.
-option(QBUEM_FFMPEG "Add qbuem-stack::video-ffmpeg, more codecs and sources for video with FFmpeg" OFF)
-if(QBUEM_FFMPEG)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(QBUEM_AV REQUIRED IMPORTED_TARGET GLOBAL libavcodec>=59.37 libavformat libavutil libswscale)
-    qbuem_module(video-ffmpeg SOURCES ffmpeg/src/ffmpeg.cpp DEPS video)
-    target_include_directories(qbuem_video_ffmpeg PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/ffmpeg/include> PRIVATE src/video)
-    target_link_libraries(qbuem_video_ffmpeg PRIVATE PkgConfig::QBUEM_AV)
-endif()
-
-# Neural networks in .onnx files. Only if asked for: it needs ONNX Runtime, 1.24 or later.
-option(QBUEM_ONNX "Add qbuem-stack::accel-onnx, neural networks from .onnx files with ONNX Runtime" OFF)
-if(QBUEM_ONNX)
-    list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
-    find_package(OnnxRuntime 1.24 REQUIRED)
-    qbuem_module(accel-onnx SOURCES onnx/src/onnx.cpp DEPS accel)
-    target_include_directories(qbuem_accel_onnx PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/onnx/include> PRIVATE src/accel)
-    target_link_libraries(qbuem_accel_onnx PRIVATE OnnxRuntime::OnnxRuntime)
-endif()
-
 # What needs an App. All of it is in the headers.
 qbuem_module(video-web   DEPS video qbuem)
 qbuem_module(http-server DEPS qbuem)
@@ -360,16 +326,6 @@ if(QBUEM_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-    if(QBUEM_TLS)
-        install(DIRECTORY tls/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-    endif()
-    if(QBUEM_FFMPEG)
-        install(DIRECTORY ffmpeg/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-    endif()
-    if(QBUEM_ONNX)
-        install(DIRECTORY onnx/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-        install(FILES cmake/FindOnnxRuntime.cmake DESTINATION ${_package})
-    endif()
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-stack)
     install(EXPORT qbuem-stack-targets NAMESPACE qbuem-stack:: DESTINATION ${_package})
     configure_package_config_file(cmake/qbuem-stack-config.cmake.in
@@ -383,25 +339,8 @@ if(QBUEM_INSTALL)
 endif()
 
 # ── Tests, benchmarks, examples ──────────────────────────────────────────────
-if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES OR QBUEM_BUILD_BENCH) AND NOT TARGET qbuem_json::qbuem_json)
-    # Only its headers: its own CMakeLists.txt would add itself to our installation.
-    FetchContent_Declare(qbuem_json
-        GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git
-        GIT_TAG        ${QBUEM_JSON_TAG}
-        SOURCE_SUBDIR  include/headers-only)
-    FetchContent_MakeAvailable(qbuem_json)
-    add_library(qbuem_json::qbuem_json INTERFACE IMPORTED GLOBAL)
-    target_include_directories(qbuem_json::qbuem_json INTERFACE ${qbuem_json_SOURCE_DIR}/include)
-endif()
-
 if(QBUEM_BUILD_TESTS)
     enable_testing()
-    FetchContent_Declare(googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.14.0
-    )
-    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-    FetchContent_MakeAvailable(googletest)
     add_subdirectory(tests)
 endif()
 

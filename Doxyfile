@@ -89,7 +89,6 @@ MACRO_EXPANSION        = YES
 EXPAND_ONLY_PREDEF     = NO
 PREDEFINED             = __linux__ \
                          QBUEM_HAS_IOURING \
-                         QBUEM_HAS_QBUEM_JSON \
                          __cplusplus=202002L
 
 #---------------------------------------------------------------------------

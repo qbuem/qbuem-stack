@@ -3,7 +3,8 @@
  * @brief Unit tests for TraceId, SpanId, TraceContext (W3C Trace Context).
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/tracing/trace_context.hpp>
 
 #include <set>

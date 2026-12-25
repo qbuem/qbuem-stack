@@ -21,7 +21,7 @@
  * All deterministic, single-process. No sockets, servers, or wall-clock sleeps.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/codec/frame_codec.hpp>
 #include <qbuem/codec/http1_codec.hpp>

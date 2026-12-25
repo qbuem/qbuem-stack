@@ -1,7 +1,8 @@
 // How often each feature takes memory, once it is warm. These numbers do not depend on the machine:
 // one that grows is a step back, and is found here instead of in a profile some day.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -208,4 +209,6 @@ TEST(Allocations, ConnectionPool) {
 }
 
 } // namespace
+#else
+TEST(Allocations, AreCounted) { SKIP_TEST() << "the sanitizers have their own operator new"; }
 #endif

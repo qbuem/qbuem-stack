@@ -4,12 +4,12 @@
  *
  *     source ► detect (several at once, in order) ► draw ► what was seen, and the last picture as a file
  *
- *     detector_example yolov8n.onnx dog.jpg                 one picture
+ *     detector_example YOLOv3Tiny.mlmodel dog.jpg           one picture
  *     detector_example YOLOv3Tiny.mlmodel camera:           until Ctrl-C
- *     detector_example yolox_nano.onnx street.mjpeg yolox   YOLOX wants its colours in another way than the others
+ *     detector_example yolox.mlpackage street.mjpeg yolox   YOLOX wants its colours in another way than the others
  *     detector_example MobileNetV2.mlmodel dog.jpg stretch npu frames=100 out=/tmp/seen.jpg
  *
- * `.onnx` needs a build with -DQBUEM_ONNX=ON. Where models are to be had is in docs/guide/09-accelerators.md.
+ * Files are read on macOS, or with accel::add_loader(). Where models are to be had is in docs/guide/09-accelerators.md.
  */
 
 #include <qbuem/accel/accel.hpp>
@@ -21,9 +21,6 @@
 #include <qbuem/video/detect.hpp>
 #include <qbuem/video/source.hpp>
 #include <qbuem/video/stream.hpp>
-#ifdef WITH_ONNX
-#include <qbuem/accel/onnx.hpp>
-#endif
 
 #include <algorithm>
 #include <charconv>
@@ -87,9 +84,6 @@ void write(const std::string &path, const Frame &frame) {
 }
 
 int main(int argc, char **argv) {
-#ifdef WITH_ONNX
-  if (const auto r = accel::use_onnx(); !r) println("no .onnx: {}", r.error().message()); // before there are threads
-#endif
   Wishes w;
   for (const std::string_view a : std::span(argv, static_cast<std::size_t>(argc)).subspan(1)) {
     if (a == "cpu" || a == "gpu" || a == "npu") w.device = a;

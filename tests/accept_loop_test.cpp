@@ -1,5 +1,7 @@
 // AcceptLoop: a server for a protocol of one's own. And how tasks treat exceptions.
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 
 #include <qbuem/codec/length_prefix_codec.hpp>
@@ -10,7 +12,6 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
-#include <gtest/gtest.h>
 #include <random>
 #include <stdexcept>
 #include <string>

@@ -8,6 +8,8 @@
  * (no reactor needed — the mock read completes synchronously).
  */
 
+#include "test.hpp"
+
 #include <qbuem/crypto/jwt.hpp>
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/crypto/secretbox.hpp>
@@ -16,7 +18,6 @@
 
 #include <chrono>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <optional>
 #include <span>
 #include <string>

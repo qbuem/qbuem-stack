@@ -6,6 +6,8 @@
  * packet boundaries, header spelling and pipelining are under the test's control.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "elsewhere.hpp"
 #include "reactor_kinds.hpp"
@@ -18,7 +20,6 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
-#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <fcntl.h>
 #include <fstream>

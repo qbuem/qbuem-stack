@@ -12,11 +12,17 @@ pre-release internal iteration and is not tracked here.
 
 ## [Unreleased]
 
+- **Nothing depends on another library any more, not even optionally**, and nothing is downloaded, also not for tests and examples.
+  - io_uring is used by system calls, without liburing. The reactor is there whenever the headers of the system know it.
+  - **Breaking:** `qbuem-stack::tls`, TLS for clients with OpenSSL, is gone. `FetchClient::set_tls()` and `ITransport` stay, for a TLS library of
+    your choice. The code is in [3.0.0](https://github.com/qbuem/qbuem-stack/tree/v3.0.0/tls).
+  - **Breaking:** `EntityRouter<Format>` has a format of your choice, where it had the CBOR of qbuem-json.
+  - The tests have a small header of their own instead of GoogleTest, `tests/test.hpp`.
 - `qbuem-stack::accel`: neural networks on CPU, GPU (Metal) and NPU (Core ML), with an interface for other devices.
   `accel::Engine` adds contexts made in advance, deadlines, models that are replaced or compared while everything runs, and
   a limit for memory. See [the guide](docs/guide/09-accelerators.md).
 - Real models from files: Core ML with pictures as input, classifiers with names, outputs of any size, a cache for what is compiled, and the
-  reason if one is refused. `qbuem-stack::accel-onnx`, optional (`-DQBUEM_ONNX=ON`), reads `.onnx`, on Linux too.
+  reason if one is refused. `accel::add_loader()` is for other files.
 - `qbuem-stack::video-detect`: `video::Detector`, from a picture to boxes with names, for the usual detectors and classifiers.
   `accel/results.hpp` has the parts of it. `ToTensor` can keep the shape of the picture and write bytes.
 - `qbuem-stack::video`: pictures from cameras (V4L2, macOS), files, pipes and other processes as the source of a pipeline;
@@ -29,7 +35,6 @@ pre-release internal iteration and is not tracked here.
   program dies. `video::Mp4File`, `draw_text()`, `fill_rect()`.
 - `pipeline/join.hpp`: `Gather` makes one item of what several branches have made of it, `Beside` runs something slow that no item waits
   for. A stage in any pipeline can return `no_result()` when it has nothing to pass on.
-- `qbuem-stack::video-ffmpeg`, optional (`-DQBUEM_FFMPEG=ON`): H.264, H.265, VP8, VP9, AV1, network cameras and more files.
 - Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server`,
   `watch_station` and `detector`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.

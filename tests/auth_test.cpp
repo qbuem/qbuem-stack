@@ -3,6 +3,8 @@
  * @brief Who a request is from: JSON in tokens, their claims, key sets, and what handlers see.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/json_object.hpp>
 #include <qbuem/crypto/jwt.hpp>
 #include <qbuem/crypto/secretbox.hpp>
@@ -12,8 +14,6 @@
 #include <qbuem/middleware/quota.hpp>
 #include <qbuem/middleware/rs256_verifier.hpp>
 #include <qbuem/security/jwt_action.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <memory>

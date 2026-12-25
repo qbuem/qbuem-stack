@@ -1,10 +1,10 @@
 /**
  * @file examples/12-saas/entity/entity_example.cpp
  * @brief Reusable, extensible Entity framework — one pattern for game AND web
- *        entities, built on qbuem-json (`qbuem/entity/entity_router.hpp`).
+ *        entities (`qbuem/entity/entity_router.hpp`).
  *
- * The idea: an "entity" is any plain struct + `QBUEM_JSON_FIELDS` (so it already
- * has JSON + CBOR). `EntityRouter` adds the cross-project reuse layer — register
+ * The idea: an "entity" is any plain struct + `JSON_FIELDS` of json.hpp,
+ * or whatever another format needs. `EntityRouter` adds the cross-project reuse layer — register
  * your own types by name, encode them into a self-describing envelope, and
  * dispatch a heterogeneous stream by type tag. No base class, no vtable; each
  * project (game, web server) registers its own entities and extends freely.
@@ -13,6 +13,8 @@
  * you'd put it on a TcpStream, an SHMChannel (as a byte span), a save file, or a
  * DB blob, and `dispatch()` on the far side.
  */
+
+#include "../../json.hpp"
 
 #include <qbuem/entity/entity_router.hpp>
 
@@ -26,18 +28,27 @@ struct Stats     { int hp; int atk; int def; };
 struct Weapon    { std::string name; int damage; float range; bool two_handed; };
 struct Monster   { std::string id; Faction faction; Stats stats; std::vector<std::string> drops; };
 struct Character { std::string name; int level; Stats stats; std::vector<std::string> inventory; };
-QBUEM_JSON_FIELDS(Stats,     hp, atk, def)
-QBUEM_JSON_FIELDS(Weapon,    name, damage, range, two_handed)
-QBUEM_JSON_FIELDS(Monster,   id, faction, stats, drops)
-QBUEM_JSON_FIELDS(Character, name, level, stats, inventory)
+JSON_FIELDS(Stats,     hp, atk, def)
+JSON_FIELDS(Weapon,    name, damage, range, two_handed)
+JSON_FIELDS(Monster,   id, faction, stats, drops)
+JSON_FIELDS(Character, name, level, stats, inventory)
 
 // ── Web / SaaS entities — same mechanism, different domain ────────────────────
 struct User  { std::string id; std::string email; bool active; };
 struct Order { std::string id; std::string user_id; double total; std::vector<std::string> items; };
-QBUEM_JSON_FIELDS(User,  id, email, active)
-QBUEM_JSON_FIELDS(Order, id, user_id, total, items)
+JSON_FIELDS(User,  id, email, active)
+JSON_FIELDS(Order, id, user_id, total, items)
 
 namespace {
+/// How the router writes and reads them. Any other format will do.
+struct Json {
+  template <typename T> static void write(std::string& out, const T& v) { append_as_json(out, v); }
+  template <typename T> static bool read(std::string_view bytes, T& v) {
+    try { v = from_json<T>(bytes); } catch (const std::invalid_argument&) { return false; }
+    return true;
+  }
+};
+
 int passed = 0, failed = 0;
 void check(std::string_view what, bool ok) {
   std::println("  [{}] {}", ok ? "PASS" : "FAIL", what);
@@ -47,9 +58,9 @@ void check(std::string_view what, bool ok) {
 
 int main() {
   using namespace qbuem::entity;
-  std::println("=== Extensible Entity framework (game + web, on qbuem-json) ===\n");
+  std::println("=== Extensible Entity framework (game + web) ===\n");
 
-  EntityRouter r;
+  EntityRouter<Json> r;
   int weapons = 0, monsters = 0, chars = 0, users = 0, orders = 0;
   std::string last;
 
@@ -62,9 +73,9 @@ int main() {
   std::println("registered {} entity types\n", r.registered_count());
 
   // ── 1. JSON I/O for a single typed entity (config / SaaS API / save) ─────────
-  std::string wj = qbuem::write(Weapon{"Excalibur", 120, 2.5f, true});
+  std::string wj = to_json(Weapon{"Excalibur", 120, 2.5f, true});
   std::println("JSON: {}", wj);
-  Weapon wb = qbuem::read<Weapon>(wj);
+  Weapon wb = from_json<Weapon>(wj);
   check("JSON round-trip", wb.name == "Excalibur" && wb.two_handed);
 
   // ── 2. A heterogeneous entity stream (game replication / web event bus) ──────

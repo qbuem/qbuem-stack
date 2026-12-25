@@ -6,7 +6,7 @@
  * Edge cases of IntrusiveList and GenerationPool.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/buf/intrusive_list.hpp>
 #include <qbuem/buf/generation_pool.hpp>

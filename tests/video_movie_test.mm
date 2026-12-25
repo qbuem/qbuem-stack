@@ -1,13 +1,13 @@
 // Files that macOS decodes. The file is made here, so that nothing has to be shipped.
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/filter.hpp>
 #include <qbuem/video/live.hpp>
 #include <qbuem/video/record.hpp>
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
-
-#include <gtest/gtest.h>
 
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -187,7 +187,7 @@ TEST(VideoToolboxEncoder, WhatComesOutCanBeDecoded) {
       if (i == 45) EXPECT_TRUE((*e)->controls().set("kbps", 400));
       video::Packet p;
       const auto r = (*e)->encode(f, p);
-      if (!r && i == 0) GTEST_SKIP() << "no encoder here: " << r.error().message();
+      if (!r && i == 0) SKIP_TEST() << "no encoder here: " << r.error().message();
       ASSERT_TRUE(r) << r.error().message();
       EXPECT_EQ(p.key, i == 0 || i == 30) << i;
       if (p.key) EXPECT_TRUE(video::codec_text(codec, p.bytes).starts_with(codec == video::Codec::H264 ? "avc1.64" : "hev1.1.6.L")) << video::codec_text(codec, p.bytes);
@@ -207,7 +207,7 @@ TEST(VideoToolboxEncoder, WhatComesOutCanBeDecoded) {
 
 TEST(VideoMovie, EveryPictureInOrder) {
   const std::string path = (std::filesystem::temp_directory_path() / ("qbuem_movie_" + std::to_string(::getpid()) + ".mp4")).string();
-  if (!make_movie(path, 40, 320, 240)) GTEST_SKIP() << "no encoder here";
+  if (!make_movie(path, 40, 320, 240)) SKIP_TEST() << "no encoder here";
   for (const Pixels p : {Pixels::Nv12, Pixels::Bgra}) {
     const auto s = video::open(path, {.pixels = p, .real_time = false, .loop = true});
     ASSERT_TRUE(s) << s.error().message();

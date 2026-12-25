@@ -1,5 +1,7 @@
 // Branches that come together again, and slow work beside a pipeline.
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/offload_pool.hpp>
@@ -7,8 +9,6 @@
 #include <qbuem/pipeline/join.hpp>
 #include <qbuem/pipeline/pipeline_graph.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
-
-#include <gtest/gtest.h>
 
 #include <functional>
 #include <vector>

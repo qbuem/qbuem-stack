@@ -19,6 +19,8 @@
  * bounded by a wall-clock deadline via run_until().
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/http/request.hpp>
@@ -36,7 +38,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>

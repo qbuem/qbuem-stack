@@ -14,12 +14,13 @@
  *       already-encoded response is left unchanged; encoder failure leaves the
  *       original body intact.
  *
- * Style mirrors tests/http_middleware_test.cpp (gtest TEST() macros, the
+ * Style mirrors tests/http_middleware_test.cpp (TEST() macros, the
  * TestReq helper that owns a heap-stable receive buffer so the zero-copy
  * string_views inside Request stay valid).
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>

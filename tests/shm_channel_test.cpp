@@ -4,6 +4,8 @@
  *        memory that somebody else has written to.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
@@ -14,8 +16,6 @@
 #include <fcntl.h>
 #include <future>
 #include <sys/resource.h>
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -492,7 +492,7 @@ TEST(SHMChannel, WithoutAReactorTheThreadWaits) {
 
 namespace {
 
-// In the child: no gtest, no exit handlers.
+// In the child: no checks, no exit handlers.
 template <typename F>
 pid_t in_child(F f) {
   const pid_t p = ::fork();

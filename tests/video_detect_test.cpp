@@ -1,12 +1,12 @@
 // A network that is no network: it writes what the test wants, so that the right answer is known.
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/detect.hpp>
 #include <qbuem/video/testing.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>

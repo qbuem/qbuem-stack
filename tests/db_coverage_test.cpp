@@ -26,7 +26,8 @@
  * co_returns immediately, so a single .resume() drives each Task to done.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <chrono>
 
 #include <qbuem/db/value.hpp>

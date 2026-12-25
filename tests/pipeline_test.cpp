@@ -1,6 +1,6 @@
-#include <qbuem/pipeline/pipeline.hpp>
-#include <gtest/gtest.h>
+#include "test.hpp"
 
+#include <qbuem/pipeline/pipeline.hpp>
 using namespace qbuem;
 
 // ---------------------------------------------------------------------------

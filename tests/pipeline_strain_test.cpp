@@ -1,7 +1,7 @@
 // Pipelines under load, while they change, and when things go wrong: no item may get lost or
 // come twice, everything has to end, and nothing may be used after it is gone.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/pipeline/batch_action.hpp>

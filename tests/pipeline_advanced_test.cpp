@@ -3,7 +3,7 @@
  * @brief Unit tests for advanced pipeline features
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>

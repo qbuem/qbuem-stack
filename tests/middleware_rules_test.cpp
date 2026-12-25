@@ -3,6 +3,8 @@
  * @brief The middlewares with clients that do not play by the rules, and with many at a time.
  */
 
+#include "test.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/middleware/body_encoder.hpp>
 #include <qbuem/middleware/content_type.hpp>
@@ -12,8 +14,6 @@
 #include <qbuem/middleware/request_id.hpp>
 #include <qbuem/middleware/sse.hpp>
 #include <qbuem/middleware/static_files.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

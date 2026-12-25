@@ -182,18 +182,16 @@ Task<void> order(FetchClient &client) {
 It speaks HTTP/1.1. `FetchClient` keeps connections open; make one per thread. `fetch(url)` opens a connection
 each time.
 
-For https, link to `qbuem-stack::tls` as well. That target exists if CMake found OpenSSL 3:
+There is no https in this library, because it depends on no other. `set_tls()` takes a function that connects with the TLS library of your
+choice, and all the rest works over it:
 
-<!-- cpp: skip, needs OpenSSL; tests/tls_test.cpp has it -->
+<!-- cpp-top: Task<Result<std::unique_ptr<ITransport>>> connect_with_tls(std::string host, uint16_t port); -->
+<!-- cpp: FetchClient client; -->
 ```cpp
-#include <qbuem/transport/tls_transport.hpp>
-
-auto tls = TlsContext::client();        // reads the CA certificates: one for the program is enough
-client.set_tls(tls_connector(*tls));
+// Task<Result<std::unique_ptr<ITransport>>> connect_with_tls(std::string host, uint16_t port);
+client.set_tls(connect_with_tls);   // it does the handshake, and checks the certificate and the name of the server
 auto r = co_await client.request("https://api.example.com/orders").send();
 ```
-
-The certificate and the name of the server are checked; without a valid one there is no connection.
 
 ## Limits and the end
 

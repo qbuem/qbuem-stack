@@ -8,10 +8,11 @@
  * zero-dependency RS256 verifier); OpenSSL is not used at build/run time.
  */
 
+#include "test.hpp"
+
 #include <qbuem/crypto/base64.hpp>
 #include <qbuem/middleware/rs256_verifier.hpp>
 
-#include <gtest/gtest.h>
 #include <string>
 #include <string_view>
 

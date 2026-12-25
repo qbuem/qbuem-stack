@@ -16,7 +16,8 @@
  *   - Pointer / data integrity (no copy)
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/io/scattered_span.hpp>
 #include <qbuem/io/iovec.hpp>
 

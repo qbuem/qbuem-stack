@@ -37,9 +37,6 @@
 #include <qbuem/video/source.hpp>
 #include <qbuem/video/web.hpp>
 #include <qbuem/video/web_live.hpp>
-#ifdef WITH_FFMPEG
-#include <qbuem/video/ffmpeg.hpp>
-#endif
 
 #include <charconv>
 #include <span>
@@ -130,9 +127,6 @@ int relay(const Wishes &w) {
 }
 
 int main(int argc, char **argv) {
-#ifdef WITH_FFMPEG
-  video::use_ffmpeg(); // more codecs, and rtsp://
-#endif
   Wishes w;
   if (!understand(std::span(argv, static_cast<size_t>(argc)).subspan(1), w)) {
     println("media_server_example [SOURCE] [port=8080] [everybody] [most_mbps=N] [share=NAME] [\"name=... codec=... height=...\"]...\n"

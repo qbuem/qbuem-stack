@@ -119,22 +119,6 @@ How late `co_await sleep(1)` is:
 The third line is the virtual machine: a plain `clock_nanosleep()` is just as late there. On a machine of your own
 measure with `bench_io`; we had none with Linux.
 
-### TLS
-
-`bench/bench_tls`: `TlsTransport` and `FetchClient` against a server that is nothing but OpenSSL 3.0 in a thread, on the
-same CPU, Linux with epoll. Medians of three runs. TLS 1.3, a P-256 certificate. All times include the work of the server.
-
-| | p50 | p99 | Allocations of the client |
-| :-- | --: | --: | --: |
-| 64 bytes there and back | 5.7 µs | 10 µs | 6, of which 4 are OpenSSL's |
-| 4 KiB there and back | 9.3 µs | 13 µs | 6 |
-| 64 KiB there and back | 75 µs | 83 µs | 18 |
-| `FetchClient`, https, a kept connection | 7.3 µs | 8.6 µs | 9 |
-| connect, continue a session, 64 bytes, close | 406 µs | 484 µs | 684 |
-| the same with a new session (`resume = false`) | 611 µs | 756 µs | 1600 |
-
-A new connection costs a hundred times as much as a message: keep connections.
-
 HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 
 | Connections × streams | Requests/s |

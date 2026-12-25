@@ -10,12 +10,12 @@
  * prove that TraceContext is correctly propagated across co_await boundaries.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/pipeline.hpp>
 #include <qbuem/tracing/exporter.hpp>
 #include <qbuem/tracing/trace_context.hpp>
-#include <gtest/gtest.h>
-
 #include <string>
 
 using namespace qbuem;

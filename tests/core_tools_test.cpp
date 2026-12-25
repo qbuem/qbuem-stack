@@ -1,6 +1,7 @@
 // CPUs and NUMA nodes, performance counters, ticker, Slab, FreeList, UniqueFunction.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/free_list.hpp>
 #include <qbuem/core/striped.hpp>
 #include <qbuem/core/micro_ticker.hpp>

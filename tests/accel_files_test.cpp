@@ -1,13 +1,13 @@
 // Models from files: what each system reads by itself, and loaders of the program.
 // With QBUEM_TEST_MODELS=DIRECTORY also those real models that are there.
 
+#include "test.hpp"
+
 #include "protobuf.hpp"
 
 #include <qbuem/accel/accel.hpp>
 #include <qbuem/accel/engine.hpp>
 #include <qbuem/accel/results.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +24,7 @@ namespace {
 
 /// A directory of the test, gone after it.
 struct Place {
-  fs::path path = fs::temp_directory_path() / ("qbuem_files_" + std::to_string(::getpid()) + "_" + ::testing::UnitTest::GetInstance()->current_test_info()->name());
+  fs::path path = fs::temp_directory_path() / ("qbuem_files_" + std::to_string(::getpid()) + "_" + testing::current_test());
   Place() { fs::create_directories(path); }
   ~Place() { fs::remove_all(path); }
   Place(const Place &) = delete;
@@ -214,7 +214,7 @@ TEST(AccelFiles, ItSaysWhatIsWrong) {
 // The networks that Apple offers, with a real picture they know. See docs/guide/09-accelerators.md for where they are.
 TEST(AccelFiles, RealModels) {
   const char *directory = std::getenv("QBUEM_TEST_MODELS"); // NOLINT(concurrency-mt-unsafe)
-  if (directory == nullptr) GTEST_SKIP() << "QBUEM_TEST_MODELS is not set";
+  if (directory == nullptr) SKIP_TEST() << "QBUEM_TEST_MODELS is not set";
   int tried = 0;
   for (const auto &f : fs::directory_iterator(directory)) {
     const auto ending = f.path().extension();

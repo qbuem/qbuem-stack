@@ -1,12 +1,12 @@
 // MP4 files, and which pictures get into them.
 
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/filter.hpp>
 #include <qbuem/video/record.hpp>
 #include <qbuem/video/testing.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <csignal>

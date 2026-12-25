@@ -1,6 +1,7 @@
 // Task: the stack does not grow, wherever and whenever the awaited coroutine ends.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <unistd.h>
 
 #include <qbuem/core/awaiters.hpp>

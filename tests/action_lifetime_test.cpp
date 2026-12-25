@@ -10,6 +10,8 @@
  * State alive until the workers drain. ASan/TSan would flag a use-after-free
  * otherwise; reaching the end of each test clean is the assertion.
  */
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
@@ -17,8 +19,6 @@
 #include <qbuem/pipeline/batch_action.hpp>
 #include <qbuem/pipeline/event_actions.hpp>
 #include <qbuem/pipeline/windowed_action.hpp>
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <memory>

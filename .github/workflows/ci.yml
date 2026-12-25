@@ -21,12 +21,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: include/ and src/ use the standard library and the system only
-        run: |
-          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|absl/|google/|grpc|gtest|benchmark/|eigen|tbb/)' include/ src/; then
-            echo "::error::Third-party header in include/ or src/."
-            exit 1
-          fi
+      - name: Nothing but the standard library and the system, also in tests and examples
+        run: python3 tool/check_dependencies.py
       - name: No capturing coroutine lambda is started and dropped
         run: bash tool/check_coro_spawn.sh
       - name: No co_await behind && in the condition of a loop, which GCC gets wrong
@@ -57,14 +53,14 @@ jobs:
           xcode-version: latest-stable
       - name: Install packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} ninja-build
       - name: Install packages
         if: runner.os == 'macOS'
-        run: brew install -q ninja openssl@3
+        run: brew install -q ninja
       - name: Every header compiles on its own
         run: tool/check_headers.sh $CXXFLAGS
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON -DQBUEM_TLS=ON
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON
       # The largest translation units take 3 GB: more than two of them at once and the runner is out of memory.
       - name: Build libraries, tests, examples and benchmarks
         run: cmake --build build --parallel 2
@@ -74,51 +70,16 @@ jobs:
       # How exact timers are cannot be measured that way.
       - name: Test again, five times and overloaded
         env:
-          GTEST_FILTER: "-*TimersAreExact*"
+          TEST_FILTER: "-*TimersAreExact*"
         run: ctest --test-dir build --output-on-failure --timeout 300 -j12 --repeat until-fail:5
       - name: The programs in examples/ do what they should, and the servers answer
         run: python3 tool/run_examples.py build/examples --jobs 2
       - name: The examples in the documentation compile
-        run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
+        run: python3 tool/check_docs.py --jobs 2
       - name: Install it and use it, static and shared
         run: |
           tool/test_package.sh -G Ninja
           tool/test_package.sh -G Ninja -DBUILD_SHARED_LIBS=ON
-
-  # ── With FFmpeg, which is optional ─────────────────────────────────────────
-  ffmpeg:
-    name: FFmpeg
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CXX: g++-14
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
-      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_WERROR=ON -DQBUEM_FFMPEG=ON -DQBUEM_SANITIZE=asan -DQBUEM_BUILD_BENCH=OFF
-      - run: cmake --build build --parallel 2 --target qbuem_video_ffmpeg_tests media_server_example
-      - run: ctest --test-dir build --output-on-failure --timeout 300 -R ffmpeg
-      - run: tool/test_package.sh -G Ninja -DQBUEM_FFMPEG=ON
-
-  # ── With ONNX Runtime, which is optional ───────────────────────────────────
-  onnx:
-    name: ONNX Runtime
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CXX: g++-14
-      ORT_DISABLE_TELEMETRY: 1
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
-      - run: |
-          curl -sSfL -o ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
-          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  ort.tgz" | sha256sum -c
-          mkdir "$RUNNER_TEMP/ort" && tar xzf ort.tgz -C "$RUNNER_TEMP/ort" --strip-components 1
-      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_WERROR=ON -DQBUEM_ONNX=ON -DOnnxRuntime_ROOT="$RUNNER_TEMP/ort" -DQBUEM_SANITIZE=asan -DQBUEM_BUILD_BENCH=OFF
-      - run: cmake --build build --parallel 2 --target qbuem_accel_onnx_tests qbuem_video_detect_tests detector_example
-      - run: ctest --test-dir build --output-on-failure --timeout 300 -R 'onnx|detect'
-      - run: tool/test_package.sh -G Ninja -DQBUEM_ONNX=ON -DOnnxRuntime_ROOT="$RUNNER_TEMP/ort"
 
   # ── Tests with sanitizers ──────────────────────────────────────────────────
   sanitizers:
@@ -138,7 +99,7 @@ jobs:
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build
       - name: TSan needs its shadow memory at a fixed place
         run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_BENCH=OFF
@@ -155,7 +116,7 @@ jobs:
       CXX: g++-14
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build nghttp2-client
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build nghttp2-client
       - run: |
           curl -sSfL -o h2spec.tar.gz https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
           echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  h2spec.tar.gz" | sha256sum -c
@@ -174,7 +135,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18
       - run: CXX=clang++-18 TIME=30 JOBS=4 bash fuzz/run_fuzz.sh
       - uses: actions/upload-artifact@v4 # what a target has stumbled over
         if: failure()
@@ -188,7 +149,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18
       - run: cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
       - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
 
@@ -203,7 +164,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF
       - run: cmake --build build --parallel 2
       - name: Run

@@ -7,13 +7,14 @@
  * logic is tested deterministically with no threads or real sleeps.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/tick_loop.hpp>
 #include <qbuem/core/tick_scheduler.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <gtest/gtest.h>
 #include <string>
 #include <thread>
 #include <vector>

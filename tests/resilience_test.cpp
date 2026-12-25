@@ -1,9 +1,10 @@
+#include "test.hpp"
+
 #include <qbuem/pipeline/retry_policy.hpp>
 #include <qbuem/pipeline/circuit_breaker.hpp>
 #include <qbuem/pipeline/dead_letter.hpp>
 #include <qbuem/pipeline/priority_channel.hpp>
 #include <qbuem/pipeline/spsc_channel.hpp>
-#include <gtest/gtest.h>
 using namespace qbuem;
 using namespace std::chrono_literals;
 

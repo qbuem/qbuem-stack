@@ -1,6 +1,8 @@
 // One set of expectations for every reactor of the platform: kqueue, or epoll and io_uring.
 // A program must not be able to tell which one it runs on.
 
+#include "test.hpp"
+
 #include <limits>
 #include <qbuem/core/exact_sleep.hpp>
 #include <qbuem/core/awaiters.hpp>
@@ -8,8 +10,6 @@
 #include <qbuem/core/platform_reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/tcp_stream.hpp>
-
-#include <gtest/gtest.h>
 
 #include <array>
 #include <atomic>
@@ -92,7 +92,7 @@ protected:
   void SetUp() override {
     r = make_reactor(kind());
     if (kind() == ReactorKind::IoUring && r->name() != "io_uring")
-      GTEST_SKIP() << "io_uring is not available here";
+      SKIP_TEST() << "io_uring is not available here";
     r->set_busy_poll(GetParam().busy);
     Reactor::set_current(r.get());
   }
@@ -209,7 +209,7 @@ TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
     EXPECT_LT(least, 400us) << "after " << delay.count() << " us";
   }
   RecordProperty("judged", judged);
-  if (judged == 0) GTEST_SKIP() << "this system cannot sleep exactly";
+  if (judged == 0) SKIP_TEST() << "this system cannot sleep exactly";
 }
 
 // What the kernel was told about the first timer has to follow.
@@ -565,7 +565,7 @@ TEST_P(ReactorTest, FdClosedAndReusedWithinOneRound) {
 TEST_P(ReactorTest, FiveThousandSockets) {
   allow_many_files();
   std::vector<Pair> pairs(5000);
-  if (pairs.back().b < 0) GTEST_SKIP() << "not enough file descriptors";
+  if (pairs.back().b < 0) SKIP_TEST() << "not enough file descriptors";
   size_t got = 0;
   r->post([&] { // all in one round
     for (auto &p : pairs)

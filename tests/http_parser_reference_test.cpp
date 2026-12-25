@@ -1,7 +1,8 @@
 // The parser of the header looks at each byte once. Here is one that takes it apart line by line, the
 // way the RFC is written: both must say the same about everything.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/response.hpp>
 

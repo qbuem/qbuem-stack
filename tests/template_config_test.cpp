@@ -1,5 +1,5 @@
 // Templates, settings, secrets and tagged entities: the rules, the mistakes they report, and ownership.
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/config/config_manager.hpp>
 #include <qbuem/entity/entity_router.hpp>
@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -312,7 +313,6 @@ TEST(Config, SecretsAreOverwritten) {
 
 // ── Entities ────────────────────────────────────────────────────────────────
 
-#if __has_include(<qbuem_json/qbuem_json.hpp>)
 namespace entities {
 struct Weapon {
   std::string name;
@@ -322,12 +322,49 @@ struct Monster {
   std::string id;
   std::vector<int> drops;
 };
-QBUEM_JSON_FIELDS(Weapon, name, damage)
-QBUEM_JSON_FIELDS(Monster, id, drops)
+
+/// Lengths and numbers in 4 bytes as they are in memory.
+struct Plain {
+  static void write(std::string &out, int v) { out.append(reinterpret_cast<const char *>(&v), sizeof v); }
+  static void write(std::string &out, const std::string &v) {
+    write(out, static_cast<int>(v.size()));
+    out += v;
+  }
+  static void write(std::string &out, const Weapon &w) {
+    write(out, w.name);
+    write(out, w.damage);
+  }
+  static void write(std::string &out, const Monster &m) {
+    write(out, m.id);
+    write(out, static_cast<int>(m.drops.size()));
+    for (const int d : m.drops) write(out, d);
+  }
+  static bool read(std::string_view in, Weapon &w) { return take(in, w.name) && take(in, w.damage) && in.empty(); }
+  static bool read(std::string_view in, Monster &m) {
+    int n = 0;
+    if (!take(in, m.id) || !take(in, n)) return false;
+    for (; n > 0; --n)
+      if (!take(in, m.drops.emplace_back())) return false;
+    return in.empty();
+  }
+  static bool take(std::string_view &in, int &v) {
+    if (in.size() < sizeof v) return false;
+    std::memcpy(&v, in.data(), sizeof v);
+    in.remove_prefix(sizeof v);
+    return true;
+  }
+  static bool take(std::string_view &in, std::string &v) {
+    int n = 0;
+    if (!take(in, n) || n < 0 || in.size() < static_cast<size_t>(n)) return false;
+    v = in.substr(0, static_cast<size_t>(n));
+    in.remove_prefix(static_cast<size_t>(n));
+    return true;
+  }
+};
 } // namespace entities
 
 TEST(Entity, RoutesByName) {
-  entity::EntityRouter r;
+  entity::EntityRouter<entities::Plain> r;
   std::string seen;
   r.on<entities::Weapon>("weapon", [&](const entities::Weapon &w) { seen += w.name + std::to_string(w.damage); });
   r.on<entities::Monster>("monster", [&](const entities::Monster &m) { seen += m.id + std::to_string(m.drops.size()); });
@@ -337,7 +374,7 @@ TEST(Entity, RoutesByName) {
 }
 
 TEST(Entity, DamagedBytesAreRefused) {
-  entity::EntityRouter r;
+  entity::EntityRouter<entities::Plain> r;
   r.on<entities::Monster>("m", [](const entities::Monster &) {});
   const std::string good = r.encode(entities::Monster{"orc", {1, 2, 300}});
   for (size_t n = 0; n < good.size(); ++n) EXPECT_FALSE(r.dispatch(good.substr(0, n))) << n;
@@ -346,13 +383,13 @@ TEST(Entity, DamagedBytesAreRefused) {
 }
 
 TEST(Entity, WhatHandlersThrowIsNotADamagedMessage) {
-  entity::EntityRouter r;
+  entity::EntityRouter<entities::Plain> r;
   r.on<entities::Weapon>("w", [](const entities::Weapon &) { throw std::runtime_error("handler"); });
   EXPECT_THROW(r.dispatch(r.encode(entities::Weapon{})), std::runtime_error);
 }
 
 TEST(Entity, ANameHasOneType) {
-  entity::EntityRouter r;
+  entity::EntityRouter<entities::Plain> r;
   int weapons = 0;
   r.on<entities::Weapon>("old", [&](const entities::Weapon &) { ++weapons; });
   const std::string stored = r.encode(entities::Weapon{"axe", 1});
@@ -364,4 +401,3 @@ TEST(Entity, ANameHasOneType) {
   EXPECT_EQ(r.encode(entities::Weapon{}), ""); // would arrive as a Monster
   EXPECT_THROW(r.on<entities::Weapon>(std::string(70'000, 'n'), [](const entities::Weapon &) {}), std::length_error);
 }
-#endif

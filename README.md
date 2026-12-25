@@ -45,8 +45,8 @@ int main() {
 
 **Choose something else if you need**
 
-- **a server with TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client can do
-  https if you link to `qbuem-stack::tls`, which needs OpenSSL
+- **a server with TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client
+  does https only with a TLS library that you bring
 - a framework that many others have run for years. This one is young, few people use it, and nobody outside the
   project has audited it
 - Windows
@@ -140,7 +140,7 @@ With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an 
 | :-- | :-- | :-- | :-- |
 | `accel::Device`, `Model`, `Job` | computing a network, without holding up the thread | to start a run on the GPU holds the thread for 3 µs (p99 10) | a round trip to the GPU takes about 0.5 ms however small the network: `accel::measure()` tells what is faster |
 | `accel::Engine` | models in a pipeline: limits of time and memory, models replaced and compared while it runs | adds about 0.1 µs to a run, also while models are replaced | a deadline ends the waiting, not the work of the device |
-| `Device::load_file()` | models from files: Core ML on macOS, ONNX everywhere with `qbuem-stack::accel-onnx` | as fast as calling Core ML or ONNX Runtime directly, within 0.4 ms | CUDA and other GPUs of Linux only through ONNX Runtime, and not tried |
+| `Device::load_file()` | models from files: Core ML on macOS, others with `add_loader()` | as fast as calling Core ML directly, within 0.4 ms | nothing for Linux by itself |
 | `video::Detector` | from a picture to boxes with names, for YOLO, SSD and classifiers | the network takes most of it: see the guide | the colours that a network wants you have to tell it |
 | `accel::race()` | a second device if the first one is slow | | both compute |
 
@@ -150,13 +150,12 @@ With `qbuem-stack::video`. Tested with files, between processes, with the camera
 
 | | Use it for | Measured (1920 x 1080, one thread) | Mind |
 | :-- | :-- | :-- | :-- |
-| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | MP4 only on macOS or with FFmpeg; no RTSP camera tried yet |
+| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | MP4 only on macOS; no RTSP, but pipes from a program that can do it |
 | `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
 | `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
-| `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, else with FFmpeg; browsers want HTTPS for them |
+| `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, elsewhere JPEG or an encoder of yours; browsers want HTTPS for them |
 | `video::Recorder` | MP4 files, all the time or around an event, with the seconds before it | 1.6 µs for a picture of 8 KB, nothing is compressed twice | no sound |
 | `video::SharedLive` | those viewers in other processes, which may crash | compressed only once | same machine |
-| `use_ffmpeg()` | VP8, VP9, AV1 and network sources | 1080 lines: 4 to 9 ms, H.265 58 ms | optional module; mind the licence of FFmpeg |
 | `video::Panel`, `serve()` | changing everything from a console or browser | | no login of its own |
 | `video::SharedOutput` | pictures for another process | p50 48 µs, 3.5 µs with busy polling | one receiver |
 
@@ -192,7 +191,7 @@ Nobody outside the project has audited the cryptography. Where that is demanded,
 | `make_trace_middleware()`, OTLP | following a request through several services | a request takes 0.1–0.5 µs longer | record a sample, not everything |
 | Prometheus metrics, health checks | alarms, and what an orchestrator asks | observe a value: 2.5 ns | do not expose them |
 | `ConnectionPool` | databases, with a driver from qbuem-db | get one and give it back: 123 ns, 0 alloc. | there is no driver in this library |
-| `EntityRouter` | JSON messages with a type, needs qbuem-json | read and call: 94 ns, 1 alloc. | |
+| `EntityRouter` | messages of many types in one stream, in a format of your choice | read and call: 94 ns, 2 alloc., with a simple binary format | |
 
 ## Compared with version 2.1
 
@@ -247,7 +246,7 @@ target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 | CMake option | Default | |
 | :-- | :-- | :-- |
 | `QBUEM_BUILD_TESTS`, `QBUEM_BUILD_EXAMPLES`, `QBUEM_BUILD_BENCH`, `QBUEM_INSTALL` | on if built by itself | |
-| `QBUEM_IOURING` | on | the io_uring reactor, if `liburing` is found. Epoll stays the default |
+| `QBUEM_IOURING` | on | the io_uring reactor, by system calls. Epoll stays the default |
 | `QBUEM_ENABLE_LTO` | off | link-time optimization |
 | `QBUEM_ENABLE_NATIVE_CRYPTO` | off | SHA-2 and AES instructions fixed at compile time, for this machine only. Without it they are found at run time |
 

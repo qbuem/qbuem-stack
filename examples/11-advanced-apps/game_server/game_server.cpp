@@ -86,6 +86,8 @@
 
 // ─── Includes ─────────────────────────────────────────────────────────────────
 
+#include "../../json.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -108,7 +110,6 @@
 #include <qbuem/pipeline/slo.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/qbuem_stack.hpp>
-#include <qbuem_json/qbuem_json.hpp>
 
 #include <array>
 #include <atomic>
@@ -140,6 +141,13 @@ enum class ActionType : uint8_t {
     Special = 2,   ///< special — damage = power × 7, 3-turn cooldown
 };
 
+/// The body of the request: {"action": "attack|defend|special", "power": 1..10}
+struct GameActionBody {
+    int         power = 5;
+    std::string action;
+};
+JSON_FIELDS(GameActionBody, power, action)
+
 /// Game action parsed from HTTP body (Pipeline input type).
 struct GameAction {
     uint64_t    req_id    = 0;       ///< unique request ID (propagated via Context)
@@ -152,7 +160,11 @@ struct GameAction {
                                                std::string_view player,
                                                std::string_view room) {
         try {
-            auto g = qbuem::fuse<GameAction>(std::string(body));
+            const auto b = ::from_json<GameActionBody>(body);
+            GameAction g;
+            g.power = b.power;
+            g.type  = b.action == "defend"  ? ActionType::Defend
+                    : b.action == "special" ? ActionType::Special : ActionType::Attack;
             g.player_id = player;
             g.room_id   = room;
             if (g.power < 1 || g.power > 10) g.power = 5;
@@ -160,33 +172,6 @@ struct GameAction {
         } catch (...) { return std::nullopt; }
     }
 };
-
-/// Compile-time FNV-1a (64-bit) hash of a JSON key, for switch-case dispatch.
-/// Self-contained so this example does not depend on any qbuem-json internal
-/// (its `detail::` helpers are not a stable public API).
-constexpr std::uint64_t json_key_hash(std::string_view s) noexcept {
-    std::uint64_t h = 1469598103934665603ULL;            // FNV-1a 64-bit offset basis
-    for (char c : s) { h ^= static_cast<std::uint8_t>(c); h *= 1099511628211ULL; } // FNV prime
-    return h;
-}
-
-/// Nexus Fusion ADL hook — converts "action" string → ActionType.
-/// Used when calling qbuem::fuse<GameAction>() (zero-tape direct parsing).
-inline void nexus_pulse(std::string_view key, const char*& p, const char* end,
-                        GameAction& g) {
-    using namespace qbuem::json::detail;  // from_json_direct / skip_direct
-    switch (json_key_hash(key)) {
-        case json_key_hash("power"):   from_json_direct(p, end, g.power);   break;
-        case json_key_hash("action"): {
-            std::string s; from_json_direct(p, end, s);
-            if      (s == "defend")  g.type = ActionType::Defend;
-            else if (s == "special") g.type = ActionType::Special;
-            else                     g.type = ActionType::Attack;
-            break;
-        }
-        default: skip_direct(p, end); break;
-    }
-}
 
 /// [Static Stage 1] Validation result.
 struct ValidatedAction {
@@ -225,29 +210,30 @@ struct GameEvent {
     bool        success     = true;
     std::string message;
 };
-QBUEM_JSON_FIELDS(GameEvent, event_id, room_id, attacker, defender, action,
+JSON_FIELDS(GameEvent, event_id, room_id, attacker, defender, action,
                   power, damage, attacker_hp, defender_hp,
                   game_over, winner, timestamp, success, message)
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §2. HTTP DTO (qbuem-json Nexus engine serialization/deserialization)
+// §2. HTTP DTO
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// POST /api/v1/rooms request.
 struct CreateRoomRequest {
     std::string room_name;
 
-    static std::optional<CreateRoomRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<CreateRoomRequest>(std::string(body));
-            if (r.room_name.empty()) r.room_name = "untitled";
-            return r;
-        } catch (...) {
-            return CreateRoomRequest{"untitled"};
-        }
-    }
+    static std::optional<CreateRoomRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(CreateRoomRequest, room_name)
+JSON_FIELDS(CreateRoomRequest, room_name)
+inline std::optional<CreateRoomRequest> CreateRoomRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<CreateRoomRequest>(body);
+        if (r.room_name.empty()) r.room_name = "untitled";
+        return r;
+    } catch (...) {
+        return CreateRoomRequest{"untitled"};
+    }
+}
 
 /// GET /api/v1/rooms response — room info.
 struct RoomInfo {
@@ -258,7 +244,7 @@ struct RoomInfo {
     std::string              current_turn; ///< current turn player ID
     std::string              winner;
 };
-QBUEM_JSON_FIELDS(RoomInfo, room_id, room_name, players, phase, current_turn, winner)
+JSON_FIELDS(RoomInfo, room_id, room_name, players, phase, current_turn, winner)
 
 /// GET /api/v1/leaderboard response entry.
 struct PlayerScore {
@@ -268,45 +254,47 @@ struct PlayerScore {
     int         total_damage = 0;
     double      win_rate     = 0.0;
 };
-QBUEM_JSON_FIELDS(PlayerScore, player_id, wins, losses, total_damage, win_rate)
+JSON_FIELDS(PlayerScore, player_id, wins, losses, total_damage, win_rate)
 
 /// POST /api/v1/admin/scale request.
 struct ScaleRequest {
     std::string stage;
     int         workers = 0;
 
-    static std::optional<ScaleRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<ScaleRequest>(std::string(body));
-            if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
-            return r;
-        } catch (...) { return std::nullopt; }
-    }
+    static std::optional<ScaleRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(ScaleRequest, stage, workers)
+JSON_FIELDS(ScaleRequest, stage, workers)
+inline std::optional<ScaleRequest> ScaleRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<ScaleRequest>(body);
+        if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
+        return r;
+    } catch (...) { return std::nullopt; }
+}
 
 /// POST /api/v1/admin/toggle request.
 struct ToggleRequest {
     std::string stage;
     bool        enabled = true;
 
-    static std::optional<ToggleRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<ToggleRequest>(std::string(body));
-            if (r.stage.empty()) return std::nullopt;
-            return r;
-        } catch (...) { return std::nullopt; }
-    }
+    static std::optional<ToggleRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(ToggleRequest, stage, enabled)
+JSON_FIELDS(ToggleRequest, stage, enabled)
+inline std::optional<ToggleRequest> ToggleRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<ToggleRequest>(body);
+        if (r.stage.empty()) return std::nullopt;
+        return r;
+    } catch (...) { return std::nullopt; }
+}
 
 /// Error response.
 struct ErrorResponse { std::string error; };
-QBUEM_JSON_FIELDS(ErrorResponse, error)
+JSON_FIELDS(ErrorResponse, error)
 
 /// Success message response.
 struct OkResponse { std::string message; };
-QBUEM_JSON_FIELDS(OkResponse, message)
+JSON_FIELDS(OkResponse, message)
 
 /// GET /api/v1/stats response.
 struct StatsResponse {
@@ -319,19 +307,19 @@ struct StatsResponse {
     int         dyn_stages     = 0;
     bool        auto_scale     = false;
 };
-QBUEM_JSON_FIELDS(StatsResponse, total_actions, total_games, active_rooms,
+JSON_FIELDS(StatsResponse, total_actions, total_games, active_rooms,
                   finished_rooms, validate_empty, apply_empty, dyn_stages, auto_scale)
 
 /// SSE connection confirmation event.
 struct SseConnectedEvent { std::string message; std::string topic; };
-QBUEM_JSON_FIELDS(SseConnectedEvent, message, topic)
+JSON_FIELDS(SseConnectedEvent, message, topic)
 
 /// Scale/Toggle response.
 struct ScaleResponse { std::string stage; int workers = 0; std::string message; };
-QBUEM_JSON_FIELDS(ScaleResponse, stage, workers, message)
+JSON_FIELDS(ScaleResponse, stage, workers, message)
 
 struct ToggleResponse { std::string stage; bool enabled = false; bool success = false; };
-QBUEM_JSON_FIELDS(ToggleResponse, stage, enabled, success)
+JSON_FIELDS(ToggleResponse, stage, enabled, success)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // §3. Context Tags
@@ -941,7 +929,7 @@ static Handler make_post_room(GameServer& s) {
         }
         res.status(201)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(info));
+           .body(to_json(info));
     };
 }
 
@@ -951,7 +939,7 @@ static Handler make_get_rooms(GameServer& s) {
         auto rooms = s.reg->list_rooms();
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(rooms));
+           .body(to_json(rooms));
     };
 }
 
@@ -960,11 +948,11 @@ static Handler make_get_room(GameServer& s) {
     return [&s](const Request& req, Response& res) {
         uint64_t id = 0;
         try { id = std::stoull(std::string(req.param("id"))); } catch (...) {
-            res.status(400).body(qbuem::write(ErrorResponse{"invalid room id"})); return;
+            res.status(400).body(to_json(ErrorResponse{"invalid room id"})); return;
         }
         auto info = s.reg->get_room(id);
-        if (!info) { res.status(404).body(qbuem::write(ErrorResponse{"room not found"})); return; }
-        res.status(200).header("Content-Type", "application/json").body(qbuem::write(*info));
+        if (!info) { res.status(404).body(to_json(ErrorResponse{"room not found"})); return; }
+        res.status(200).header("Content-Type", "application/json").body(to_json(*info));
     };
 }
 
@@ -973,19 +961,19 @@ static Handler make_post_join(GameServer& s) {
     return [&s](const Request& req, Response& res) {
         uint64_t id = 0;
         try { id = std::stoull(std::string(req.param("id"))); } catch (...) {
-            res.status(400).body(qbuem::write(ErrorResponse{"invalid room id"})); return;
+            res.status(400).body(to_json(ErrorResponse{"invalid room id"})); return;
         }
         auto player = req.attribute("X-Auth-Sub");
         if (player.empty()) {
-            res.status(401).body(qbuem::write(ErrorResponse{"authentication required"})); return;
+            res.status(401).body(to_json(ErrorResponse{"authentication required"})); return;
         }
         auto info = s.reg->join_room(id, std::string(player));
         if (!info) {
-            res.status(409).body(qbuem::write(ErrorResponse{"room full or finished"})); return;
+            res.status(409).body(to_json(ErrorResponse{"room full or finished"})); return;
         }
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(*info));
+           .body(to_json(*info));
     };
 }
 
@@ -995,14 +983,14 @@ static AsyncHandler make_post_action(GameServer& s) {
         uint64_t room_id = 0;
         try { room_id = std::stoull(std::string(req.param("id"))); } catch (...) {
             res.status(400).header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"invalid room id"}));
+               .body(to_json(ErrorResponse{"invalid room id"}));
             co_return;
         }
 
         auto player = req.attribute("X-Auth-Sub");
         if (player.empty()) {
             res.status(401).header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"authentication required"}));
+               .body(to_json(ErrorResponse{"authentication required"}));
             co_return;
         }
 
@@ -1010,7 +998,7 @@ static AsyncHandler make_post_action(GameServer& s) {
                                             std::to_string(room_id));
         if (!action) {
             res.status(400).header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{
+               .body(to_json(ErrorResponse{
                    "body required: {\"action\":\"attack|defend|special\",\"power\":1-10}"}));
             co_return;
         }
@@ -1022,20 +1010,20 @@ static AsyncHandler make_post_action(GameServer& s) {
         auto resp_ch = s.submit_action(*action, ctx);
         if (!resp_ch) {
             res.status(503).header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"server overloaded, retry later"}));
+               .body(to_json(ErrorResponse{"server overloaded, retry later"}));
             co_return;
         }
 
         auto ev = co_await resp_ch->recv();
         if (!ev) {
             res.status(500).header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"internal error"}));
+               .body(to_json(ErrorResponse{"internal error"}));
             co_return;
         }
 
         res.status(ev->success ? 200 : 422)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(*ev));
+           .body(to_json(*ev));
     };
 }
 
@@ -1049,7 +1037,7 @@ static AsyncHandler make_sse_room_events(GameServer& s, App& app) {
         auto stream = s.bus->subscribe_stream<GameEvent>(topic, 64);
 
         SseStream sse(res);
-        co_await sse.send_async(qbuem::write(SseConnectedEvent{"connected", topic}), "connected");
+        co_await sse.send_async(to_json(SseConnectedEvent{"connected", topic}), "connected");
 
         // until the game is over or the player has gone
         while (sse.is_open()) {
@@ -1057,7 +1045,7 @@ static AsyncHandler make_sse_room_events(GameServer& s, App& app) {
             if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
             if (!ev) { co_await sse.heartbeat_async(); continue; } // nothing happened: is anybody there?
             if (!*ev) break;                                       // the bus has been closed
-            co_await sse.send_async(qbuem::write(**ev), (*ev)->game_over ? "game_over" : "action");
+            co_await sse.send_async(to_json(**ev), (*ev)->game_over ? "game_over" : "action");
             if ((*ev)->game_over) break;
         }
     };
@@ -1072,21 +1060,21 @@ static AsyncHandler make_get_leaderboard(GameServer& s, App& app) {
             auto scores = s.reg->leaderboard(20);
             res.status(200)
                .header("Content-Type", "application/json")
-               .body(qbuem::write(scores));
+               .body(to_json(scores));
             co_return;
         }
 
         // SSE mode: push leaderboard update on each game-over event
         auto stream = s.bus->subscribe_stream<GameEvent>("leaderboard", 16);
         SseStream sse(res);
-        co_await sse.send_async(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
+        co_await sse.send_async(to_json(s.reg->leaderboard(20)), "leaderboard");
 
         while (sse.is_open()) {
             auto ev = co_await qbuem::with_stop(qbuem::with_timeout(stream->recv(), 15s), app.stopping());
             if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
             if (!ev) { co_await sse.heartbeat_async(); continue; }
             if (!*ev) break;
-            co_await sse.send_async(qbuem::write(s.reg->leaderboard(20)), "leaderboard");
+            co_await sse.send_async(to_json(s.reg->leaderboard(20)), "leaderboard");
         }
     };
 }
@@ -1105,14 +1093,14 @@ static Handler make_get_stats(GameServer& s) {
         st.auto_scale     = s.auto_scale_on.load();
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(st));
+           .body(to_json(st));
     };
 }
 
 /// The one who asks is known from the middleware. Answers 403 to all others.
 static bool is_admin(const Request& req, Response& res) {
     if (req.attribute("X-Auth-Sub") == "admin") return true;
-    res.status(403).body(qbuem::write(ErrorResponse{"for administrators only"}));
+    res.status(403).body(to_json(ErrorResponse{"for administrators only"}));
     return false;
 }
 
@@ -1122,7 +1110,7 @@ static Handler make_post_scale(GameServer& s) {
         if (!is_admin(req, res)) return;
         auto dto = ScaleRequest::from_json(req.body());
         if (!dto) {
-            res.status(400).body(qbuem::write(ErrorResponse{"required: stage, workers"})); return;
+            res.status(400).body(to_json(ErrorResponse{"required: stage, workers"})); return;
         }
         if (dto->stage == "validate") {
             s.validate_act->scale_to(static_cast<size_t>(dto->workers), *s.disp);
@@ -1131,10 +1119,10 @@ static Handler make_post_scale(GameServer& s) {
         } else if (dto->stage == "finalize") {
             s.finalize_act->scale_to(static_cast<size_t>(dto->workers), *s.disp);
         } else {
-            res.status(400).body(qbuem::write(ErrorResponse{"stage: validate|apply|finalize"})); return;
+            res.status(400).body(to_json(ErrorResponse{"stage: validate|apply|finalize"})); return;
         }
         res.status(200).header("Content-Type", "application/json")
-           .body(qbuem::write(ScaleResponse{dto->stage, dto->workers, "scale applied"}));
+           .body(to_json(ScaleResponse{dto->stage, dto->workers, "scale applied"}));
     };
 }
 
@@ -1144,12 +1132,12 @@ static Handler make_post_toggle(GameServer& s) {
         if (!is_admin(req, res)) return;
         auto dto = ToggleRequest::from_json(req.body());
         if (!dto) {
-            res.status(400).body(qbuem::write(ErrorResponse{"required: stage, enabled"})); return;
+            res.status(400).body(to_json(ErrorResponse{"required: stage, enabled"})); return;
         }
         bool ok = s.dyn_pipe->set_enabled(dto->stage, dto->enabled);
         std::println("[toggle] stage={} enabled={}", dto->stage, dto->enabled ? "true" : "false");
         res.status(ok ? 200 : 404).header("Content-Type", "application/json")
-           .body(qbuem::write(ToggleResponse{dto->stage, dto->enabled, ok}));
+           .body(to_json(ToggleResponse{dto->stage, dto->enabled, ok}));
     };
 }
 
@@ -1347,7 +1335,7 @@ int main() {
         std::print(stderr, "[error] {}: {}\n", std::string(req.path()), msg);
         res.status(500)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(ErrorResponse{msg}));
+           .body(to_json(ErrorResponse{msg}));
     });
 
     // ── Run demo simulation then start HTTP server ────────────────────────

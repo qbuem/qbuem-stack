@@ -480,7 +480,7 @@ Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind, 
       }
       NSURL *source = [NSURL fileURLWithPath:name];
       if (![@[ @"mlmodel", @"mlpackage", @"mlmodelc" ] containsObject:source.pathExtension]) {
-        say(options, nil, "no file for Core ML; for .onnx call use_onnx() first");
+        say(options, nil, "no file for Core ML; add_loader() is for others");
         return failed(std::errc::not_supported);
       }
       const auto load = [&](NSURL *compiled, bool temporary, const FileOptions &o) -> Result<std::shared_ptr<Model>> {

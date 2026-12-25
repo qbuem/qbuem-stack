@@ -4,6 +4,8 @@
  *        one, or looking for itself because the reactor polls. And that it can be destroyed in each of them.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/awaiters.hpp>
@@ -11,8 +13,6 @@
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/priority_channel.hpp>
 #include <qbuem/pipeline/spsc_channel.hpp>
-
-#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
