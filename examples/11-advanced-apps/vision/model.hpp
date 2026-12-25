@@ -50,8 +50,9 @@ public:
   virtual ~Model() = default;
 
   [[nodiscard]] virtual std::string_view name() const = 0;
-  /// Of the frame in this slot. The thread does something else meanwhile. Several slots at the same time are possible.
-  virtual qbuem::Task<qbuem::Result<void>> infer(uint32_t slot) = 0;
+  /// Of the frame in this slot. A Step is a result that is there already, or a task that will give it: then
+  /// the thread does something else meanwhile. Several slots at the same time are possible.
+  virtual qbuem::Step<qbuem::Result<void>> infer(uint32_t slot) = 0;
   /// The outputs, after infer() and until the next one of the slot.
   [[nodiscard]] virtual std::span<const float, kQuarters> quarters(uint32_t slot) const = 0;
   [[nodiscard]] virtual std::span<const float, kPlace> place(uint32_t slot) const = 0;
@@ -59,7 +60,7 @@ public:
 
 /// `frames` begins at a page, and slot `i` at `i * stride` bytes, also a whole number of pages.
 std::unique_ptr<Model> make_cpu_model(std::span<std::byte> frames, size_t stride);
-/// The GPU where there is one that the program knows to use, else the CPU.
-std::unique_ptr<Model> make_model(std::span<std::byte> frames, size_t stride);
+/// Null if there is no GPU that the program knows to use.
+std::unique_ptr<Model> make_gpu_model(std::span<std::byte> frames, size_t stride);
 
 } // namespace vision

@@ -2,6 +2,10 @@
 //
 // The GPU reads the frames where the camera process has put them: on Apple silicon it uses the same memory
 // as the CPU, and newBufferWithBytesNoCopy only says where that is.
+//
+// Giving work to the GPU and getting to know that it is done takes about 0.5 ms with pauses in between, on an M1 Pro,
+// however little work it is: 0.02 ms of them are for this network. A network of dense layers is faster there from
+// about 2 to 6 million multiplications on. This one has 0.07.
 
 #include "model.hpp"
 
@@ -45,7 +49,8 @@ public:
   }
 
   [[nodiscard]] std::string_view name() const override { return name_; }
-  qbuem::Task<qbuem::Result<void>> infer(uint32_t slot) override {
+  qbuem::Step<qbuem::Result<void>> infer(uint32_t slot) override { return on_gpu(slot); }
+  qbuem::Task<qbuem::Result<void>> on_gpu(uint32_t slot) {
     if (!co_await OnGpu{.model = *this, .slot = slots_[slot]}) co_return std::unexpected(std::make_error_code(std::errc::io_error));
     co_return qbuem::Result<void>{};
   }
@@ -139,9 +144,6 @@ private:
 
 } // namespace
 
-std::unique_ptr<Model> make_model(std::span<std::byte> frames, size_t stride) {
-  if (auto m = MetalModel::make(frames, stride)) return m;
-  return make_cpu_model(frames, stride);
-}
+std::unique_ptr<Model> make_gpu_model(std::span<std::byte> frames, size_t stride) { return MetalModel::make(frames, stride); }
 
 } // namespace vision

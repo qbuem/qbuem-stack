@@ -23,6 +23,19 @@
  * and in which cell it is. The display knows where the camera has put it, and counts wrong answers.
  *
  * With a real network only the model_*.* files change. With a real camera its driver writes into the slot.
+ *
+ *     vision_example [cpu|gpu] [busy]
+ *
+ * Without `cpu` or `gpu` it tries both and takes the faster one. For a network as small as this that is the CPU.
+ * With `busy` the threads do not sleep: much faster, and it keeps three or four CPUs busy.
+ *
+ * From the camera to the display, all of it, on an M1 Pro with 500 frames a second (p50 / p99, the middle one of three
+ * runs; the p99 without `busy` changes much from run to run):
+ *
+ * |     | threads that sleep | `busy` |
+ * |-----|--------------------|--------|
+ * | CPU | 58 / 899 us        | 7 / 70 us |
+ * | GPU | 632 / 1835 us      | 342 / 1001 us |
  */
 
 #include "model.hpp"
@@ -44,6 +57,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <memory>
 #include <random>
 #include <span>
 #include <string>
@@ -62,6 +76,16 @@ constexpr uint32_t kFrames = 500;
 constexpr uint32_t kSlots = 8;
 constexpr auto kPeriod = 2ms;
 constexpr size_t kAtOnce = 3; ///< Frames that the GPU has to do at the same time.
+
+struct Options {
+  bool cpu = false;
+  bool gpu = false;
+  bool busy = false;
+};
+/// Longer than the pause between two frames, so that a thread that waits for one does not go to sleep.
+void prepare(Dispatcher &d, const Options &o) {
+  if (o.busy) d.set_busy_poll(5 * kPeriod);
+}
 
 // ─── What the processes tell each other ───────────────────────────────────────
 
@@ -138,8 +162,9 @@ Task<void> film(Frames &frames, Free &free, std::byte *pixels, Dispatcher &d) {
   d.stop();
 }
 
-int camera(const Names &names) {
+int camera(const Names &names, const Options &options) {
   Dispatcher d(1);
+  prepare(d, options);
   const auto frames = Frames::open(names.frames);
   const auto free = Free::open(names.free);
   const auto pixels = shm::SHMSegment::open(names.pixels);
@@ -178,8 +203,9 @@ Task<void> show(Reports &reports, bool &ok, Dispatcher &d) {
   d.stop();
 }
 
-int display(const Names &names) {
+int display(const Names &names, const Options &options) {
   Dispatcher d(1);
+  prepare(d, options);
   const auto reports = Reports::open(names.reports);
   if (!reports) return 1;
   bool ok = false;
@@ -199,7 +225,7 @@ struct Frame {
   float y = 0;
   int parts = 0;
   bool complete = false;
-  std::string_view text; ///< In the arena of the slot.
+  std::string_view text{}; ///< In the arena of the slot.
   std::atomic<int> users{1};
 };
 using Handle = GenerationHandle;
@@ -261,12 +287,16 @@ private:
     while (co_await graph_.output()->recv()) {}
   }
 
-  Task<Result<Handle>> infer(Handle h) {
-    if (const auto done = co_await model_.infer(frame(h).info.slot); !done) {
-      co_await let_go(h);
-      co_return std::unexpected(done.error());
-    }
-    co_return h;
+  Step<Result<Handle>> infer(Handle h) {
+    Step<Result<void>> work = model_.infer(frame(h).info.slot);
+    if (work.await_ready()) return inferred(h, work.await_resume()); // no coroutine if there is nothing to wait for
+    return wait_for(h, std::move(work));
+  }
+  Task<Result<Handle>> wait_for(Handle h, Step<Result<void>> work) { co_return inferred(h, co_await std::move(work)); }
+  Result<Handle> inferred(Handle h, const Result<void> &done) {
+    if (done) return h;
+    let_go(h);
+    return std::unexpected(done.error());
   }
   Result<Handle> quarter(Handle h) {
     Frame &f = frame(h);
@@ -299,27 +329,38 @@ private:
     f.text = {text, std::min(static_cast<size_t>(end.size), kMost)};
     return h;
   }
-  Task<Result<Handle>> publish(Handle h) {
-    const Frame &f = frame(h);
-    Report r{.number = f.info.number, .size = static_cast<uint32_t>(f.text.size()), .taken = f.info.taken, .text = {}};
+  static void write(Report &r, const Frame &f) {
+    r.number = f.info.number;
+    r.size = static_cast<uint32_t>(f.text.size());
+    r.taken = f.info.taken;
     std::ranges::copy(f.text, r.text.begin());
+  }
+  Step<Result<Handle>> publish(Handle h) {
+    // Nearly always there is room: then the report is written where the display reads it.
+    if (!reports_.try_send_with([&](Report &r) { write(r, frame(h)); })) return publish_later(h);
+    let_go(h);
+    return Result<Handle>(h);
+  }
+  Task<Result<Handle>> publish_later(Handle h) {
+    Report r;
+    write(r, frame(h));
     const auto sent = co_await reports_.send(r);
-    co_await let_go(h);
+    let_go(h);
     if (!sent) co_return std::unexpected(sent.error());
     co_return h;
   }
-  Task<Result<Handle>> alarm(Handle h) {
+  Result<Handle> alarm(Handle h) {
     if (++alarms_ == 1) println("alarm: something at the left edge in frame {} (more are only counted)", frame(h).info.number);
-    co_await let_go(h);
-    co_return h;
+    let_go(h);
+    return h;
   }
   /// The last one gives the slot back to the camera.
-  Task<void> let_go(Handle h) {
+  void let_go(Handle h) {
     Frame &f = frame(h);
-    if (f.users.fetch_sub(1, std::memory_order_acq_rel) != 1) co_return;
+    if (f.users.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     const uint32_t slot = f.info.slot;
     pool_.release(h); // first: there must be a Frame for every slot that the camera can fill
-    (void)co_await free_.send(slot);
+    (void)free_.try_send(slot); // it has room for all slots
   }
 
   vision::Model &model_;
@@ -333,7 +374,52 @@ private:
   PipelineGraph<Handle> graph_{kSlots};
 };
 
-int main() {
+/// The median time of an inference, with pauses as between frames: without them the GPU looks better than it will be.
+Task<void> time(vision::Model &model, double &us, Dispatcher &d) {
+  std::vector<double> all;
+  for (int i = 0; i < 41; ++i) {
+    const auto begin = Clock::now();
+    if (co_await model.infer(0)) all.push_back(std::chrono::duration<double, std::micro>(Clock::now() - begin).count());
+    co_await sleep(kPeriod);
+  }
+  std::ranges::sort(all);
+  us = all.empty() ? 1e9 : all[all.size() / 2];
+  d.stop();
+}
+
+std::unique_ptr<vision::Model> choose(std::span<std::byte> pixels, const Options &options) {
+  std::vector<std::unique_ptr<vision::Model>> models;
+  if (!options.cpu) models.push_back(vision::make_gpu_model(pixels, stride()));
+  if (!options.gpu || !models.back()) models.push_back(vision::make_cpu_model(pixels, stride()));
+  std::unique_ptr<vision::Model> best;
+  double best_us = 0;
+  for (auto &m : models) {
+    if (!m) continue;
+    double us = 0;
+    Dispatcher d(1);
+    prepare(d, options);
+    d.spawn(time(*m, us, d));
+    d.run();
+    println("inference: {:.0f} us with {}", us, m->name());
+    if (best && us >= best_us) continue;
+    best = std::move(m);
+    best_us = us;
+  }
+  println("taken: {}", best->name());
+  return best;
+}
+
+int main(int argc, char **argv) {
+  Options options;
+  for (const std::string_view a : std::span(argv, static_cast<size_t>(argc)).subspan(1)) {
+    if (a == "cpu") options.cpu = true;
+    else if (a == "gpu") options.gpu = true;
+    else if (a == "busy") options.busy = true;
+    else {
+      println("vision_example [cpu|gpu] [busy]");
+      return 2;
+    }
+  }
   const Names names;
   names.unlink();
   auto pixels = shm::SHMSegment::create(names.pixels, stride() * kSlots);
@@ -349,16 +435,17 @@ int main() {
   // Before there are threads, and before anything has to do with the GPU: neither goes along into a child.
   std::fflush(stdout);
   const pid_t camera_process = ::fork();
-  if (camera_process == 0) ::_exit(camera(names));
+  if (camera_process == 0) ::_exit(camera(names, options));
   const pid_t display_process = ::fork();
-  if (display_process == 0) ::_exit(display(names));
+  if (display_process == 0) ::_exit(display(names, options));
 
   int alarms = 0;
   int failed = 0;
   {
-    const auto model = vision::make_model({static_cast<std::byte *>(pixels->base()), stride() * kSlots}, stride());
-    println("inference: {}", model->name());
-    Dispatcher d(2);
+    const auto model = choose({static_cast<std::byte *>(pixels->base()), stride() * kSlots}, options);
+    // One thread: all the stages together take a few microseconds, less than waking another one.
+    Dispatcher d(1);
+    prepare(d, options);
     Inference inference(*model, **frames, **free, **reports);
     // Everything is ready. With the first free slot the camera begins.
     for (uint32_t slot = 0; slot < kSlots; ++slot) (void)(*free)->try_send(slot);
