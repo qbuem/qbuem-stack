@@ -10,6 +10,13 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+- `qbuem-stack::accel`: neural networks on CPU, GPU (Metal) and NPU (Core ML), with an interface for other devices.
+  `accel::Engine` adds contexts made in advance, deadlines, models that are replaced or compared while everything runs, and
+  a limit for memory. See [the guide](docs/guide/09-accelerators.md).
+- Examples: `async_sensors`, `fusion_station`, `vision` and `perception`.
+
 ## [3.0.0] — Correct first, then fast
 
 Nearly every module was checked against what its documentation promised, and much of it was wrong: data races, lost

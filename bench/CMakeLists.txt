@@ -6,6 +6,9 @@ foreach(name IN ITEMS http_parser router arena channel pipeline grid callback ba
     list(APPEND programs bench_${name})
 endforeach()
 target_link_libraries(bench_basics PRIVATE qbuem_json::qbuem_json) # for EntityRouter
+add_executable(bench_accel bench_accel.cpp)
+target_link_libraries(bench_accel PRIVATE qbuem-stack::qbuem qbuem-stack::accel)
+list(APPEND programs bench_accel)
 if(TARGET qbuem-stack::tls)
     add_executable(bench_tls bench_tls.cpp)
     target_link_libraries(bench_tls PRIVATE qbuem-stack::qbuem qbuem-stack::tls)

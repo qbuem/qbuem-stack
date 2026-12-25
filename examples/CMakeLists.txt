@@ -84,15 +84,12 @@ foreach(source IN ITEMS
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
 endforeach()
 
-# The same program with the GPU of a Mac, or without.
-set(vision 11-advanced-apps/vision)
-add_executable(vision_example ${vision}/vision_example.cpp ${vision}/model_cpu.cpp)
-target_link_libraries(vision_example PRIVATE qbuem-stack::qbuem)
-if(APPLE)
-    enable_language(OBJCXX)
-    target_sources(vision_example PRIVATE ${vision}/model_metal.mm)
-    set_target_properties(vision_example PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
-    set_source_files_properties(${vision}/model_metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
-    target_link_libraries(vision_example PRIVATE "-framework Foundation" "-framework Metal"
-        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph")
-endif()
+# With a neural network, on whatever there is.
+foreach(source IN ITEMS
+    11-advanced-apps/perception/perception_example.cpp
+    11-advanced-apps/vision/vision_example.cpp
+)
+    get_filename_component(name ${source} NAME_WE)
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem-stack::accel)
+endforeach()

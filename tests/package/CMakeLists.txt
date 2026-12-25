@@ -42,6 +42,7 @@ use(http-server    "App a(1); a.get(\"/\", ${handler}); return a.port();" qbuem_
 use(ws             "App a(1); a.ws(\"/\", {}); return 0;" qbuem_stack.hpp)
 use(http2          "App a(1); a.set_http2(true); return 0;" qbuem_stack.hpp)
 use(grpc           "App a(1); grpc::Service s(a, \"p.S\"); return 0;" grpc/grpc.hpp)
+use(accel          "return accel::devices().empty();" accel/accel.hpp accel/engine.hpp)
 use(core           "Dispatcher d(1); return 0;" core/dispatcher.hpp)
 use(stack          "App a(1); return 0;" qbuem_stack.hpp)
 use(qbuem          "App a(1); return 0;" qbuem_stack.hpp)

@@ -12,6 +12,7 @@ each function are in the comments of its header.
 6. [Network, files, shared memory](06-net-io-shm.md)
 7. [Memory, containers, codecs](07-buffers-codecs-middleware.md)
 8. [Settings, databases, tracing](08-db-tracing-config.md)
+9. [Neural networks on CPU, GPU and NPU](09-accelerators.md)
 
 And: [Performance](../performance.md), measured and with the cases where it is not good.
 [Before production](../production-checklist.md).

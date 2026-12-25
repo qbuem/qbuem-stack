@@ -17,16 +17,17 @@
  * | what belongs to a frame on its way | `GenerationPool`; the graph passes on handles of 8 bytes |
  * | text while it is put together | an `Arena` for each slot, reused without giving memory back |
  * | several outputs, apart and together again | `PipelineGraph` with a join, and an edge with a condition |
- * | waiting for the GPU | a coroutine: model_metal.mm. On Linux threads of the CPU: model_cpu.cpp |
+ * | the network, on CPU, GPU or NPU | `accel::Job`, one for each slot: it computes where the pixels are |
  *
  * A frame is a dark, noisy picture with one bright square. The network says in which quarter of the picture
  * and in which cell it is. The display knows where the camera has put it, and counts wrong answers.
  *
- * With a real network only the model_*.* files change. With a real camera its driver writes into the slot.
+ * With a real network network() goes, for `accel::Device::load_file()`. With a real camera its driver writes into the slot.
+ * For a limit of time, or models that change while it runs, see ../perception.
  *
  *     vision_example [cpu|gpu] [busy]
  *
- * Without `cpu` or `gpu` it tries both and takes the faster one. For a network as small as this that is the CPU.
+ * Without `cpu` or `gpu` it tries all there are and takes the fastest one. For a network as small as this that is the CPU.
  * With `busy` the threads do not sleep: much faster, and it keeps three or four CPUs busy.
  *
  * From the camera to the display, all of it, on an M1 Pro with 500 frames a second (p50 / p99, the middle one of three
@@ -34,12 +35,11 @@
  *
  * |     | threads that sleep | `busy` |
  * |-----|--------------------|--------|
- * | CPU | 58 / 899 us        | 7 / 70 us |
- * | GPU | 632 / 1835 us      | 342 / 1001 us |
+ * | CPU | 74 / 1461 us       | 10 / 150 us |
+ * | GPU | 626 / 2345 us      | 315 / 996 us |
  */
 
-#include "model.hpp"
-
+#include <qbuem/accel/accel.hpp>
 #include <qbuem/buf/generation_pool.hpp>
 #include <qbuem/compat/print.hpp>
 #include <qbuem/core/arena.hpp>
@@ -58,6 +58,7 @@
 #include <deque>
 #include <format>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -85,6 +86,32 @@ struct Options {
 /// Longer than the pause between two frames, so that a thread that waits for one does not go to sleep.
 void prepare(Dispatcher &d, const Options &o) {
   if (o.busy) d.set_busy_poll(5 * kPeriod);
+}
+
+// ─── The network ──────────────────────────────────────────────────────────────
+
+constexpr size_t kWidth = 32; ///< Pixels, one float each. The height too.
+constexpr size_t kPixels = kWidth * kWidth;
+constexpr size_t kCells = 8; ///< The hidden layer: 8 x 8 cells of 4 x 4 pixels.
+constexpr size_t kQuarters = 4;
+constexpr size_t kPlace = 3; ///< Brightness, and it times x and times y.
+constexpr size_t kOutputs = kQuarters + kPlace;
+
+/// The weights are made by hand, so that the right answer is known; one would load them otherwise.
+accel::Network network() {
+  constexpr size_t kHidden = kCells * kCells;
+  accel::Layer cells{.outputs = kHidden, .weights = std::vector<float>(kHidden * kPixels), .bias = std::vector<float>(kHidden, -0.1F), .relu = true};
+  for (size_t p = 0; p < kPixels; ++p) cells.weights[(p / kWidth / 4 * kCells + p % kWidth / 4) * kPixels + p] = 1.F / 16;
+  accel::Layer last{.outputs = kOutputs, .weights = std::vector<float>(kOutputs * kHidden)};
+  for (size_t h = 0; h < kHidden; ++h) {
+    const size_t x = h % kCells;
+    const size_t y = h / kCells;
+    last.weights[(y / 4 * 2 + x / 4) * kHidden + h] = 1;
+    last.weights[kQuarters * kHidden + h] = 1;
+    last.weights[(kQuarters + 1) * kHidden + h] = static_cast<float>(x);
+    last.weights[(kQuarters + 2) * kHidden + h] = static_cast<float>(y);
+  }
+  return {.inputs = kPixels, .layers = {std::move(cells), std::move(last)}};
 }
 
 // ─── What the processes tell each other ───────────────────────────────────────
@@ -122,7 +149,7 @@ struct Names {
 
 size_t stride() {
   const auto page = static_cast<size_t>(::getpagesize());
-  return (vision::kPixels * sizeof(float) + page - 1) / page * page;
+  return (kPixels * sizeof(float) + page - 1) / page * page;
 }
 
 struct Cell {
@@ -148,9 +175,9 @@ Task<void> film(Frames &frames, Free &free, std::byte *pixels, Dispatcher &d) {
 
     auto *p = reinterpret_cast<float *>(pixels + slot * stride());
     const Cell c = cell_of(number);
-    for (size_t i = 0; i < vision::kPixels; ++i) {
-      const size_t x = i % vision::kWidth / 4;
-      const size_t y = i / vision::kWidth / 4;
+    for (size_t i = 0; i < kPixels; ++i) {
+      const size_t x = i % kWidth / 4;
+      const size_t y = i / kWidth / 4;
       const bool bright = x - c.x < 2 && y - c.y < 2;
       p[i] = (bright ? 0.9F : 0.F) + static_cast<float>(random() % 100) * 0.0005F;
     }
@@ -232,9 +259,14 @@ using Handle = GenerationHandle;
 
 class Inference {
 public:
-  Inference(vision::Model &model, Frames &frames, Free &free, Reports &reports)
-      : model_(model), frames_(frames), free_(free), reports_(reports) {
-    for (uint32_t i = 0; i < kSlots; ++i) arenas_.emplace_back(1024);
+  Inference(const accel::Measured &on, std::byte *pixels, Frames &frames, Free &free, Reports &reports)
+      : device_(on.device->name()), frames_(frames), free_(free), reports_(reports) {
+    for (uint32_t i = 0; i < kSlots && on.model; ++i) {
+      arenas_.emplace_back(1024);
+      const auto &answer = answers_.emplace_back(kOutputs * sizeof(float));
+      auto job = on.model->bind({pixels + i * stride(), kPixels * sizeof(float)}, answer.bytes().first(kOutputs * sizeof(float)));
+      if (job) jobs_.push_back(std::move(*job));
+    }
 
     graph_.node("infer", [this](Handle h) { return infer(h); }, kAtOnce)
         .node("quarter", [this](Handle h) { return quarter(h); })
@@ -259,7 +291,7 @@ public:
   }
 
   [[nodiscard]] bool start(Dispatcher &d) {
-    if (!graph_.start(d)) return false;
+    if (jobs_.size() != kSlots || !graph_.start(d)) return false;
     d.spawn(count());
     d.spawn(receive(d));
     return true;
@@ -288,7 +320,7 @@ private:
   }
 
   Step<Result<Handle>> infer(Handle h) {
-    Step<Result<void>> work = model_.infer(frame(h).info.slot);
+    Step<Result<void>> work = jobs_[frame(h).info.slot].run();
     if (work.await_ready()) return inferred(h, work.await_resume()); // no coroutine if there is nothing to wait for
     return wait_for(h, std::move(work));
   }
@@ -300,13 +332,13 @@ private:
   }
   Result<Handle> quarter(Handle h) {
     Frame &f = frame(h);
-    const auto out = model_.quarters(f.info.slot);
+    const auto out = answers_[f.info.slot].as<float>().first(kQuarters);
     f.quarter = static_cast<uint32_t>(std::ranges::max_element(out) - out.begin());
     return h;
   }
   Result<Handle> place(Handle h) {
     Frame &f = frame(h);
-    const auto out = model_.place(f.info.slot);
+    const auto out = answers_[f.info.slot].as<float>().subspan(kQuarters, kPlace);
     const float brightness = std::max(out[0], 1e-6F);
     f.x = out[1] / brightness;
     f.y = out[2] / brightness;
@@ -325,7 +357,7 @@ private:
     constexpr size_t kMost = sizeof(Report::text);
     auto *text = static_cast<char *>(arena.allocate(kMost, 1));
     const auto end = std::format_to_n(text, kMost, R"({{"frame":{},"quarter":{},"x":{:.1f},"y":{:.1f},"by":"{}"}})",
-                                      f.info.number, f.quarter, f.x, f.y, model_.name());
+                                      f.info.number, f.quarter, f.x, f.y, device_);
     f.text = {text, std::min(static_cast<size_t>(end.size), kMost)};
     return h;
   }
@@ -363,7 +395,9 @@ private:
     (void)free_.try_send(slot); // it has room for all slots
   }
 
-  vision::Model &model_;
+  std::string_view device_;
+  std::vector<accel::Pages> answers_; ///< For each slot, like the jobs.
+  std::vector<accel::Job> jobs_;
   Frames &frames_;
   Free &free_;
   Reports &reports_;
@@ -374,39 +408,19 @@ private:
   PipelineGraph<Handle> graph_{kSlots};
 };
 
-/// The median time of an inference, with pauses as between frames: without them the GPU looks better than it will be.
-Task<void> time(vision::Model &model, double &us, Dispatcher &d) {
-  std::vector<double> all;
-  for (int i = 0; i < 41; ++i) {
-    const auto begin = Clock::now();
-    if (co_await model.infer(0)) all.push_back(std::chrono::duration<double, std::micro>(Clock::now() - begin).count());
-    co_await sleep(kPeriod);
-  }
-  std::ranges::sort(all);
-  us = all.empty() ? 1e9 : all[all.size() / 2];
-  d.stop();
-}
-
-std::unique_ptr<vision::Model> choose(std::span<std::byte> pixels, const Options &options) {
-  std::vector<std::unique_ptr<vision::Model>> models;
-  if (!options.cpu) models.push_back(vision::make_gpu_model(pixels, stride()));
-  if (!options.gpu || !models.back()) models.push_back(vision::make_cpu_model(pixels, stride()));
-  std::unique_ptr<vision::Model> best;
-  double best_us = 0;
-  for (auto &m : models) {
-    if (!m) continue;
-    double us = 0;
-    Dispatcher d(1);
-    prepare(d, options);
-    d.spawn(time(*m, us, d));
-    d.run();
-    println("inference: {:.0f} us with {}", us, m->name());
-    if (best && us >= best_us) continue;
-    best = std::move(m);
-    best_us = us;
-  }
-  println("taken: {}", best->name());
-  return best;
+/// The fastest one with pauses as between frames: without them the GPU looks better than it will be.
+std::optional<accel::Measured> choose(const Options &options) {
+  auto devices = accel::devices();
+  std::erase_if(devices, [&](const auto &d) {
+    return (options.cpu && d->kind() != accel::Kind::Cpu) || (options.gpu && d->kind() != accel::Kind::Gpu);
+  });
+  if (devices.empty()) devices.push_back(accel::find(accel::Kind::Cpu));
+  const auto measured = accel::measure(network(), devices, kPeriod);
+  for (const auto &m : measured)
+    println("inference: {:.0f} us with {} ({})", static_cast<double>(m.typical.count()) / 1000, m.device->name(), m.model->placement());
+  if (measured.empty()) return std::nullopt;
+  println("taken: {}", measured[0].device->name());
+  return measured[0];
 }
 
 int main(int argc, char **argv) {
@@ -442,14 +456,21 @@ int main(int argc, char **argv) {
   int alarms = 0;
   int failed = 0;
   {
-    const auto model = choose({static_cast<std::byte *>(pixels->base()), stride() * kSlots}, options);
+    const auto fastest = choose(options);
+    if (!fastest) println("no device can compute it");
     // One thread: all the stages together take a few microseconds, less than waking another one.
     Dispatcher d(1);
     prepare(d, options);
-    Inference inference(*model, **frames, **free, **reports);
+    Inference inference(fastest.value_or(accel::Measured{.device = accel::find(accel::Kind::Cpu)}),
+                        static_cast<std::byte *>(pixels->base()), **frames, **free, **reports);
     // Everything is ready. With the first free slot the camera begins.
     for (uint32_t slot = 0; slot < kSlots; ++slot) (void)(*free)->try_send(slot);
-    if (inference.start(d)) d.run();
+    if (inference.start(d)) {
+      d.run();
+    } else { // the others end when there is nothing to come
+      (*free)->close();
+      (*reports)->close();
+    }
     alarms = inference.alarms();
     failed = inference.failed();
   }

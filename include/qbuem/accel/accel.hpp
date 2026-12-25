@@ -1,0 +1,255 @@
+#pragma once
+
+/**
+ * @file qbuem/accel/accel.hpp
+ * @brief Neural networks on a CPU, GPU or NPU, with the same code for all of them.
+ * @defgroup qbuem_accel Accelerators
+ *
+ * Link to `qbuem-stack::accel`.
+ *
+ * @code
+ * auto device = accel::find(accel::Kind::Gpu);          // or Npu, or Cpu, which is always there
+ * auto model = device->load(network);                   // or load_file("detector.mlpackage")
+ *
+ * accel::Pages in(4096), out(4096);                     // or memory shared with another process
+ * auto job = (*model)->bind(in.bytes().first(...), out.bytes().first(...));
+ *
+ * Task<void> stage() {
+ *   auto done = co_await job->run();                    // the thread does something else meanwhile
+ *   use(out.as<float>());
+ * }
+ * @endcode
+ *
+ * | device | where | network | file |
+ * |--------|-------|---------|------|
+ * | CPU    | everywhere | yes | macOS: Core ML |
+ * | GPU    | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML |
+ * | NPU    | macOS 14, Apple silicon | Core ML | Core ML |
+ *
+ * For another one implement Device, Model and Work, and call add_backend(). `Work::start()` is all that has to do with
+ * waiting: begin, and call `done` from wherever the end becomes known.
+ *
+ * To give something to a GPU or an NPU and get it back takes long compared with a small network. measure() tells what is
+ * the fastest here.
+ */
+
+#include <qbuem/common.hpp>
+#include <qbuem/core/task.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace qbuem::accel {
+
+enum class Kind : uint8_t { Cpu, Gpu, Npu };
+[[nodiscard]] std::string_view name_of(Kind kind) noexcept;
+
+// ─── What is computed ─────────────────────────────────────────────────────────
+
+/// `result = weights * input + bias`, and with `relu` nothing below 0.
+struct Layer {
+  std::size_t outputs = 0;
+  std::vector<float> weights{}; ///< A row of all inputs for each output, one after the other.
+  std::vector<float> bias{};    ///< One for each output, or empty.
+  bool relu = false;
+};
+
+/// Layers one after the other: what every device can do. Others come from a file.
+struct Network {
+  std::size_t inputs = 0;
+  std::vector<Layer> layers{};
+
+  [[nodiscard]] std::size_t outputs() const noexcept { return layers.empty() ? 0 : layers.back().outputs; }
+  /// Of all weights.
+  [[nodiscard]] std::size_t bytes() const noexcept;
+  /// Whether the sizes fit together.
+  [[nodiscard]] bool valid() const noexcept;
+};
+
+enum class Type : uint8_t { Float32, Float16, Int32 };
+
+/// An input or output of a model.
+struct Tensor {
+  std::string name{};
+  std::vector<std::size_t> shape{};
+  Type type = Type::Float32;
+
+  [[nodiscard]] std::size_t bytes() const noexcept;
+};
+
+// ─── Memory ───────────────────────────────────────────────────────────────────
+
+[[nodiscard]] std::size_t page_size() noexcept;
+
+/// Whole pages, set to 0. Memory that begins at a page need not be copied for a GPU that shares it with the CPU.
+class Pages {
+public:
+  /// @throws std::bad_alloc
+  explicit Pages(std::size_t bytes);
+
+  [[nodiscard]] std::span<std::byte> bytes() const noexcept { return {data_.get(), size_}; }
+  template <typename T>
+  [[nodiscard]] std::span<T> as() const noexcept {
+    return {reinterpret_cast<T *>(data_.get()), size_ / sizeof(T)};
+  }
+
+private:
+  struct Free {
+    void operator()(std::byte *p) const noexcept;
+  };
+  std::unique_ptr<std::byte, Free> data_;
+  std::size_t size_;
+};
+
+// ─── For devices ──────────────────────────────────────────────────────────────
+
+namespace detail {
+struct RunState;
+}
+
+/// Tells that the work is over. To be called once for each start, from any thread, also from within start().
+class Done {
+public:
+  void operator()(std::error_code error = {}) const noexcept;
+
+private:
+  friend class Job;
+  explicit Done(std::shared_ptr<detail::RunState> state) noexcept : state_(std::move(state)) {}
+  std::shared_ptr<detail::RunState> state_;
+};
+
+/// What a device has to know to compute a model with certain memory. Made once, started often, never twice at a time.
+/// It is not destroyed between start() and `done`.
+class Work {
+public:
+  Work() = default;
+  Work(const Work &) = delete;
+  Work &operator=(const Work &) = delete;
+  virtual ~Work() = default;
+  /// Must not block for long.
+  virtual void start(Done done) noexcept = 0;
+};
+
+// ─── For everybody ────────────────────────────────────────────────────────────
+
+/**
+ * @brief A model together with the memory that it reads and writes. For one user at a time.
+ *
+ * All that can be prepared is done by Model::bind(). For several inputs at the same time make several jobs.
+ */
+class [[nodiscard]] Job {
+public:
+  Job(std::shared_ptr<const void> keep, std::unique_ptr<Work> work);
+  Job(Job &&) noexcept = default;
+  Job &operator=(Job &&other) noexcept;
+  Job(const Job &) = delete;
+  Job &operator=(const Job &) = delete;
+  /// Waits until the device does not use the memory any more.
+  ~Job();
+
+  /**
+   * @brief Compute. The result is in the outputs when this gives one.
+   *
+   * It has begun when this returns. The coroutine goes on in the reactor where it was, or in some thread of the device if
+   * there was none. It may be destroyed while it waits: the device goes on, and until it is done the job is busy.
+   *
+   * `device_or_resource_busy` if the last one is not over, or its result has not been awaited.
+   */
+  Step<Result<void>> run();
+  /// The same for a thread that may wait. Not in a reactor.
+  Result<void> run_blocking();
+  /// Whether run() would say that it is busy.
+  [[nodiscard]] bool busy() const noexcept;
+
+private:
+  void wait() const noexcept;
+  bool begin();
+
+  std::shared_ptr<const void> keep_;
+  std::unique_ptr<Work> work_;
+  std::shared_ptr<detail::RunState> state_;
+};
+
+/// Something a device is ready to compute. May be used by several threads.
+class Model : public std::enable_shared_from_this<Model> {
+public:
+  Model() = default;
+  Model(const Model &) = delete;
+  Model &operator=(const Model &) = delete;
+  virtual ~Model() = default;
+
+  [[nodiscard]] const std::vector<Tensor> &inputs() const noexcept { return inputs_; }
+  [[nodiscard]] const std::vector<Tensor> &outputs() const noexcept { return outputs_; }
+  /// Where it will really be computed, as far as that is known: a system may give an NPU's work to the CPU.
+  [[nodiscard]] virtual std::string placement() const = 0;
+  /// Bytes that it takes, about: those of its weights. A device may need more.
+  [[nodiscard]] std::size_t memory() const noexcept { return memory_; }
+
+  /**
+   * @brief Prepare to compute with this memory: one piece for each input and output, of exactly Tensor::bytes().
+   *
+   * The memory must stay until the job is gone. It is not copied if the device can use it where it is; for that it should
+   * begin at a page. `invalid_argument` if the sizes are wrong.
+   */
+  Result<Job> bind(std::span<const std::span<std::byte>> inputs, std::span<const std::span<std::byte>> outputs);
+  /// For one input and one output.
+  Result<Job> bind(std::span<std::byte> input, std::span<std::byte> output) { return bind({&input, 1}, {&output, 1}); }
+
+protected:
+  virtual Result<std::unique_ptr<Work>> make_work(std::span<const std::span<std::byte>> inputs,
+                                                  std::span<const std::span<std::byte>> outputs) = 0;
+  std::vector<Tensor> inputs_;
+  std::vector<Tensor> outputs_;
+  std::size_t memory_ = 0;
+};
+
+class Device {
+public:
+  Device() = default;
+  Device(const Device &) = delete;
+  Device &operator=(const Device &) = delete;
+  virtual ~Device() = default;
+
+  [[nodiscard]] virtual Kind kind() const noexcept = 0;
+  [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+
+  /// Get ready to compute it, which can take from milliseconds to seconds, and blocks. The network is not needed after it.
+  virtual Result<std::shared_ptr<Model>> load(const Network &network) = 0;
+  /// The same with a file in the format of the device: `.mlmodel`, `.mlpackage` or `.mlmodelc` for those of macOS.
+  virtual Result<std::shared_ptr<Model>> load_file(const std::string &path);
+};
+
+/// Gives the devices it finds.
+using Backend = std::function<std::vector<std::shared_ptr<Device>>()>;
+/// For devices that this library does not know. They come before its own.
+void add_backend(Backend backend);
+/// All there are. The last one is the CPU.
+[[nodiscard]] std::vector<std::shared_ptr<Device>> devices();
+/// The first one of that kind, or null.
+[[nodiscard]] std::shared_ptr<Device> find(Kind kind);
+
+struct Measured {
+  std::shared_ptr<Device> device;
+  std::shared_ptr<Model> model;
+  std::chrono::nanoseconds typical{}; ///< Half of the runs were faster.
+};
+/**
+ * @brief Load it on each of the devices and try. The fastest is first; those that cannot do it are not there.
+ *
+ * @param pause Between two runs: as in the program later, because a GPU or NPU that has nothing to do goes to sleep, and is
+ *              slower then.
+ *
+ * Blocks for `devices * runs * pause` and longer.
+ */
+[[nodiscard]] std::vector<Measured> measure(const Network &network, std::span<const std::shared_ptr<Device>> devices,
+                                            std::chrono::nanoseconds pause, int runs = 40);
+
+} // namespace qbuem::accel

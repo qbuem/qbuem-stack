@@ -93,6 +93,14 @@ if(TARGET qbuem-stack::tls)
     add_test(NAME qbuem_tls_tests COMMAND qbuem_tls_tests)
 endif()
 
+add_executable(qbuem_accel_tests accel_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_accel_tests PRIVATE qbuem-stack::qbuem qbuem-stack::accel GTest::gtest_main)
+add_test(NAME qbuem_accel_tests COMMAND qbuem_accel_tests)
+
+add_executable(qbuem_accel_engine_tests accel_engine_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_accel_engine_tests PRIVATE qbuem-stack::qbuem qbuem-stack::accel GTest::gtest_main)
+add_test(NAME qbuem_accel_engine_tests COMMAND qbuem_accel_engine_tests)
+
 add_executable(qbuem_logger_tests logger_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_logger_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_logger_tests COMMAND qbuem_logger_tests)

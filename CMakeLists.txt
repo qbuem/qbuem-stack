@@ -287,6 +287,20 @@ if(QBUEM_TLS)
 endif()
 message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
 
+# ── Neural networks on CPU, GPU and NPU: on its own because of the frameworks of macOS ────────────
+set(_accel src/accel/accel.cpp src/accel/cpu.cpp src/accel/engine.cpp src/accel/mlmodel.cpp)
+if(APPLE)
+    enable_language(OBJCXX)
+    list(APPEND _accel src/accel/metal.mm src/accel/coreml.mm)
+    set_source_files_properties(src/accel/metal.mm src/accel/coreml.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+qbuem_module(accel SOURCES ${_accel} DEPS reactor)
+if(APPLE)
+    set_target_properties(qbuem_accel PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    target_link_libraries(qbuem_accel PRIVATE "-framework Foundation" "-framework Metal"
+        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph" "-framework CoreML")
+endif()
+
 # What needs an App. All of it is in the headers.
 qbuem_module(http-server DEPS qbuem)
 qbuem_module(ws          DEPS qbuem)

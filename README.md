@@ -131,6 +131,16 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `IOVec`, `scattered_span` | sending pieces without joining them | 0.3–1.4 ns | |
 | `BufferedReader`, codecs | protocols of lines or frames | a line: 11 ns; a frame: 0.7–8 ns | |
 
+### Neural networks on CPU, GPU and NPU · [Guide](docs/guide/09-accelerators.md)
+
+With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an interface that you implement.
+
+| | Use it for | Measured | Mind |
+| :-- | :-- | :-- | :-- |
+| `accel::Device`, `Model`, `Job` | computing a network, without holding up the thread | to start a run on the GPU holds the thread for 3 µs (p99 10) | a round trip to the GPU takes about 0.5 ms however small the network: `accel::measure()` tells what is faster |
+| `accel::Engine` | models in a pipeline: limits of time and memory, models replaced and compared while it runs | adds about 0.1 µs to a run, also while models are replaced | a deadline ends the waiting, not the work of the device |
+| `accel::race()` | a second device if the first one is slow | | both compute |
+
 ### Security · [Guide](docs/guide/05-crypto-and-security.md)
 
 | | Use it for | Measured | Mind |
