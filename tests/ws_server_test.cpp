@@ -370,7 +370,8 @@ TEST(WsServer, SendsToSomebodyWhoStopsReading) {
     ::shutdown(sv[1], SHUT_RD);
     std::array<char, 65536> rest{}; // some systems tell the other end only when there is room again
     while (blocking_read(sv[1], rest.data(), rest.size()) > 0) {}
-    for (int i = 0; i < 5000 && !closed; ++i) std::this_thread::sleep_for(1ms);
+    const auto end = std::chrono::steady_clock::now() + 1s; // and macOS only when the other end is closed
+    while (!closed && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
     ::close(sv[1]);
   });
   EXPECT_TRUE(run_until(disp, closed, 10s));

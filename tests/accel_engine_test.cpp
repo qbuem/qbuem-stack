@@ -264,6 +264,7 @@ TEST(AccelEngine, ModelsChangeWhileItRuns) {
           ++runs;
         }
       });
+    while (runs < kThreads) std::this_thread::yield(); // or all may be over before a thread begins
     std::weak_ptr<accel::Model> old = e->model();
     for (int i = 0; i < 200; ++i) {
       ASSERT_TRUE(e->inject(std::make_shared<Fake>(static_cast<float>(i % 7 + 1))));
@@ -273,7 +274,6 @@ TEST(AccelEngine, ModelsChangeWhileItRuns) {
     stop = true;
     threads.clear();
     EXPECT_EQ(wrong, 0);
-    EXPECT_GT(runs, 0);
     EXPECT_EQ(e->stats().injected, 200U);
     EXPECT_EQ(e->stats().in_use, 0U);
   }
