@@ -9,7 +9,9 @@
  * - stream_zip() would be wrong here: it pairs the first with the first, the second with the second.
  *   fuse() keeps the latest value of each sensor instead, and gives a pose for each sample of the IMU.
  * - Every sample has the time at which it was taken. So fuse() knows how old the position is, and says so
- *   when the GPS is silent for too long. In this program it is, for half a second.
+ *   when the GPS is silent for too long. In this program it is, for half a second. SignalWatch notices.
+ * - If you need the values of all sensors at the same moment instead of the latest: stream_align(), see
+ *   record_replay_example.cpp.
  * - Both ends of tee() get everything, so the slower one would hold up the other. The one for the screen
  *   therefore passes on with try_send(), which never waits, and counts what the screen misses.
  *
@@ -20,6 +22,7 @@
 #include <qbuem/compat/print.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/pipeline/signals.hpp>
 #include <qbuem/pipeline/stream.hpp>
 
 #include <algorithm>
@@ -96,9 +99,12 @@ Task<void> fuse(Stream<Sample> samples, std::shared_ptr<AsyncChannel<Pose>> pose
   std::array<int, kKinds> expected{};
   double position = 0;
   double ahead = 0;
-  auto gps_taken = Clock::now();
-  auto moved_until = gps_taken;
-  bool fresh = true;
+  auto moved_until = Clock::now();
+  SignalWatch gps({kGpsTimeout}, [&](const SignalWatch::Change &c) {
+    ++(c.lost ? counts.gps_lost : counts.gps_back);
+    if (c.lost) println("nothing from the GPS for {} ms: going on without it", kGpsTimeout.count());
+    else println("the GPS is back");
+  });
 
   while (auto s = co_await samples.next()) {
     ++counts.received[s->kind];
@@ -107,11 +113,8 @@ Task<void> fuse(Stream<Sample> samples, std::shared_ptr<AsyncChannel<Pose>> pose
     switch (s->kind) {
     case kGps:
       position = s->value;
-      gps_taken = moved_until = s->taken;
-      if (!std::exchange(fresh, true)) {
-        ++counts.gps_back;
-        println("the GPS is back");
-      }
+      moved_until = s->taken;
+      gps.seen(0, s->taken);
       break;
     case kCamera: ahead = s->value; break;
     default:
@@ -120,12 +123,8 @@ Task<void> fuse(Stream<Sample> samples, std::shared_ptr<AsyncChannel<Pose>> pose
         position += s->value * std::chrono::duration<double>(s->taken - moved_until).count();
         moved_until = s->taken;
       }
-      if (fresh && s->taken - gps_taken > kGpsTimeout) {
-        fresh = false;
-        ++counts.gps_lost;
-        println("nothing from the GPS for {} ms: going on without it", kGpsTimeout.count());
-      }
-      if (!co_await poses->send({s->number, s->taken, position, ahead, fresh})) co_return;
+      gps.look(s->taken);
+      if (!co_await poses->send({s->number, s->taken, position, ahead, !gps.is_lost(0)})) co_return;
     }
   }
   poses->close();

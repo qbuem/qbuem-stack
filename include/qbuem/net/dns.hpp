@@ -213,7 +213,9 @@ private:
                                       std::chrono::milliseconds patience) {
       std::error_code first;
       while (true) {
-        auto s = i + 1 < all.size() ? co_await with_timeout(std::move(attempt), patience) : co_await attempt;
+        Result<TcpStream> s = std::unexpected(std::error_code{});
+        if (i + 1 < all.size()) s = co_await with_timeout(std::move(attempt), patience);
+        else s = co_await attempt;
         if (s) co_return std::move(*s);
         if (!first) first = s.error();
         if (++i == all.size()) co_return std::unexpected(first);

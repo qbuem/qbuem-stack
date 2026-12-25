@@ -65,6 +65,24 @@ Task<Result<size_t>> head(std::string path) {
 Up to 256 KB that the system has in memory are read at once, in about a microsecond. For everything else, and
 for writing, another thread waits for the disk, which costs 5 to 25 µs more: read and write in large pieces.
 
+## Serial lines
+
+Sensors, GPS receivers and microcontrollers. No thread is needed for a line, it is waited for like a socket:
+
+```cpp
+Task<Result<void>> listen_to(std::string path) { // /dev/ttyUSB0, on macOS /dev/cu.usbserial-110
+  auto port = SerialPort::open(path, {.baud = 115200});
+  if (!port) co_return unexpected(port.error());
+  std::array<std::byte, 256> buffer;
+  for (;;) {
+    const auto n = co_await port->read(buffer); // what is there: a part of a line, or several
+    if (!n || *n == 0) co_return n ? Result<void>{} : unexpected(n.error()); // it was pulled out
+  }
+}
+```
+
+It was tested with the terminals of macOS and Linux that stand for a line, not with a real one yet.
+
 ## Shared memory
 
 ```cpp

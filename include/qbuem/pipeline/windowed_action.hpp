@@ -102,6 +102,12 @@ struct WindowedActionConfig {
   std::function<Out(Key, Acc, system_clock::time_point)> emit_fn; ///< The result; the time is the window's start.
   Acc init_acc{};
   size_t channel_cap = 256;
+  /**
+   * @brief For tests, see ManualClock. Null: the real time.
+   *
+   * Items without an event time belong to its time then, counted from its own beginning and not from 1970.
+   */
+  std::shared_ptr<TimeSource> time{};
 };
 
 template <typename T, typename Key, typename Acc, typename Out>
@@ -212,21 +218,26 @@ private:
   }
 
   static Task<void> run(std::shared_ptr<State> st) {
-    using Clock = std::chrono::steady_clock;
     const Config &cfg = st->cfg;
+    const auto clock = [&cfg] { return cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(); };
+    const auto today = [&cfg] {
+      return cfg.time ? Time(std::chrono::duration_cast<Time::duration>(cfg.time->now().time_since_epoch())) : system_clock::now();
+    };
     const milliseconds interval = cfg.type == WindowType::Tumbling  ? cfg.size
                                   : cfg.type == WindowType::Sliding ? cfg.step
                                                                     : SessionWindow{cfg.gap}.tick_interval();
     Windows windows(cfg);
     Time watermark = Time::min();
     bool by_clock = false; // the last item had no event time
-    auto next_look = Clock::now() + interval;
+    auto next_look = clock() + interval;
     for (;;) {
       auto item = st->in->try_recv();
       if (!item) {
         if (windows.empty()) {
           item = co_await st->in->recv();
-          next_look = std::max(next_look, Clock::now()); // an item may have waited for nothing long
+          next_look = std::max(next_look, clock()); // an item may have waited for nothing long
+        } else if (cfg.time) {
+          item = co_await detail::recv_until(*st->in, *cfg.time, next_look);
         } else {
           item = co_await st->in->recv_until(next_look);
         }
@@ -239,13 +250,13 @@ private:
       if (item) {
         const auto *event = item->ctx.template get_ptr<EventTime>();
         by_clock = event == nullptr;
-        const Time at = by_clock ? system_clock::now() : event->at;
+        const Time at = by_clock ? today() : event->at;
         windows.add(item->value, at);
         watermark = std::max(watermark, at);
       }
-      if (Clock::now() < next_look) continue;
-      next_look = Clock::now() + interval;
-      if (by_clock) watermark = std::max(watermark, system_clock::now());
+      if (clock() < next_look) continue;
+      next_look = clock() + interval;
+      if (by_clock) watermark = std::max(watermark, today());
       watermark = std::max(watermark, Time(Time::duration(st->watermark.load(std::memory_order_relaxed))));
       if (auto done = windows.take_until(watermark); !done.empty()) co_await emit(*st, std::move(done));
     }

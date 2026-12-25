@@ -125,7 +125,9 @@ TEST_P(File, WhatIsInMemoryIsReadAtOnceWhateverHappensToTheFile) {
         const bool now = op.await_ready();
         at_once += now ? 1 : 0;
         if (size > 262'144) EXPECT_FALSE(now) << "too much to do it here";
-        auto n = now ? op.await_resume() : co_await read(size, at);
+        Result<size_t> n = 0;
+        if (now) n = op.await_resume();
+        else n = co_await read(size, at);
         const auto right = std::string_view(data).substr(std::min<size_t>(static_cast<size_t>(at), data.size()), size);
         CO_ASSERT(n);
         EXPECT_EQ(*n, right.size()) << size << " at " << at;

@@ -284,6 +284,14 @@ add_executable(qbuem_pipeline_join_tests pipeline_join_test.cpp ${QBUEM_TLS_FIX}
 target_link_libraries(qbuem_pipeline_join_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
 add_test(NAME qbuem_pipeline_join_tests COMMAND qbuem_pipeline_join_tests)
 
+add_executable(qbuem_signals_tests signals_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_signals_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_signals_tests COMMAND qbuem_signals_tests)
+
+add_executable(qbuem_devices_tests devices_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_devices_tests PRIVATE qbuem-stack::qbuem qbuem_test_main ${CMAKE_DL_LIBS})
+add_test(NAME qbuem_devices_tests COMMAND qbuem_devices_tests)
+
 # ── AcceptLoop and Task ───────────────────────────────────────────────────────
 add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_accept_loop_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)

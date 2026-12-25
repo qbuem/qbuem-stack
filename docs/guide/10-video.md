@@ -286,7 +286,7 @@ Task<bool> test() {
 |---|---|
 | a camera | `FakeSource`, or `pattern:` |
 | the kernel of Linux below the V4L2 source | a `Kernel` of your own, which answers to `ioctl()` |
-| waiting | `ManualClock`, in `Options::time` and `ReconnectOptions::time` |
+| waiting | `ManualClock` from `core/time_source.hpp`, in `Options::time` and `ReconnectOptions::time` |
 | a browser | `Broadcast::subscribe()` |
 
 ## What it costs

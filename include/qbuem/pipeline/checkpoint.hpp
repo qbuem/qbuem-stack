@@ -263,7 +263,7 @@ public:
    * @brief Submit an item to the pipeline and increment the processing counter.
    *
    * If checkpointing is enabled and either the item count or time condition is met,
-   * `save_checkpoint()` is called automatically.
+   * `save_checkpoint()` is called automatically, and waited for: with a store on a disk that takes milliseconds.
    *
    * @param item          Item to submit.
    * @param ctx           Item context (default: empty Context).

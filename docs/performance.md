@@ -152,6 +152,15 @@ There and back, between two reactors in threads of their own, on Linux on two CP
 | `SHMChannel`, after 2 ms without a message | 110 / 560 µs | 0.6 / 5.8 µs | 81 / 1100 µs | 2.0 / 17 µs |
 | `SHMChannel` with `set_spin(50 µs)` | | 0.17 / 0.21 µs | | 0.46 / 0.83 µs |
 
+The same on a Mac whose 10 CPUs are all kept busy by other threads, `bench/bench_signals`, 1,500 times with 1 ms in between:
+
+| `AsyncChannel`, there and back | p50 | p99 | p99.9 | Longest |
+| :-- | --: | --: | --: | --: |
+| nothing else to do | 5.0 µs | 38 µs | 55 µs | 64 µs |
+| nothing else to do, `set_realtime()` | 4.9 µs | 12 µs | 16 µs | 35 µs |
+| all CPUs busy | 12 µs | 1,300 µs | 11,500 µs | 13,800 µs |
+| all CPUs busy, `set_realtime()` | 6.6 µs | 14 µs | 18 µs | 20 µs |
+
 One item through a `StaticPipeline` that is empty, Linux:
 
 | | p50 | p99 | Allocations |

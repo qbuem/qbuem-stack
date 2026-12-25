@@ -67,6 +67,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `Task`, `Dispatcher` | many things that wait: a thread per CPU instead of one per connection | `spawn()` and run: 56 ns, 1 alloc. | a handler that computes for long delays everything on its thread |
 | epoll, io_uring, kqueue | chosen by the platform | HTTP/1 p50: epoll 3.1, io_uring 3.4 µs | io_uring pays off for HTTP/2 with many streams only |
 | `set_busy_poll()` | answers between threads in about 1 µs | two threads there and back: 20 → 0.8–1.3 µs | occupies a CPU for each such thread; leave it off for ordinary services |
+| `set_realtime()` | answers between threads although other programs keep all CPUs busy | two threads there and back: p99 1300 → 14 µs (macOS) | for threads that sleep most of the time. Linux allows it with `CAP_SYS_NICE` only |
 | `OffloadPool` | files, password hashes, libraries that block | there and back: p50 3.5, p99 26 µs | too much for work below some microseconds |
 | `with_timeout()`, `with_stop()` | giving up on anything that waits | 30–80 ns more | |
 | `sleep()`, `yield()`, `TimerWheel` | timeouts, delays; any number of them | set and cancel: 14 ns, 0 alloc. | `sleep(1)` is late by 30 µs on macOS, and by 1.3 µs with busy polling. In our virtual machine it is 2 ms |
@@ -83,6 +84,9 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `DynamicPipeline` | exchanging steps while it runs | 4 stages: 0.58 µs, 4 alloc. | |
 | `PipelineGraph` | branches and joins | three nodes: 89 ns per item, 0 alloc. | |
 | `Gather`, `Beside` | one item again of what branches have made; slow work that nobody waits for | `Gather`: 20 ns per part with 8 open | one worker |
+| `stream_align()`, `Align` | values of signals with different rates that belong to the same moment | 4 signals: 8–10 ns per value, 0 alloc. (macOS) | the values must carry the time at which they were measured |
+| `SignalWatch` | noticing that a signal is silent, and that it is back | 7 ns per value (macOS) | |
+| `Replay` | giving a recording to a pipeline once more, at its pace or faster | an item each ms: p50 37, p99 66 µs late (macOS) | |
 | `AsyncChannel` | passing values between coroutines and threads, with back-pressure | send and receive: 7 ns | |
 | `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
@@ -91,6 +95,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `ScatterGatherAction` | asking several services at once | 4 parts: 137 ns, 2 alloc. | it waits for several at a time, it does not compute on several threads |
 | `RetryAction`, `CircuitBreakerAction`, `DlqAction` | calls that can fail | 8–9 ns if all is well, 0 alloc. | |
 | `SagaOrchestrator`, `IdempotencyFilter`, `InMemoryCheckpointStore` | undoing steps, orders that arrive twice, continuing after a stop | 61, 80 and 72 ns | they remember in memory. After a crash you need stores of your own |
+| `FileCheckpointStore` | continuing after a crash or a power failure | on the disk: 9.6 ms; 0.17 ms without waiting for the disk (macOS) | for one process |
 | `CanaryRouter`, `DynamicRouter`, `ErrorBudgetTracker` | trying a new version on a part of the items, routing by content, service levels | 63, 30 and 5 ns | |
 | `TaskGroup` | several tasks, and wait for all | 33 ns per task, 0.1 alloc.; with values 56 ns, 0.5 | |
 
@@ -126,6 +131,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `RudpSocket` | games: UDP that sends again | 3.7 µs, 0 alloc. with `recv(message)` | a protocol of our own, both ends need it |
 | `UnixSocket::send_fds()` | giving an open file or connection to another process | 0.7 µs, 0 alloc. | |
 | `AsyncFile` | files without holding up the thread | 4 KB from the cache of the system: 0.58 µs; written: 2.5 µs | what is not in the cache takes as long as the disk |
+| `SerialPort` | sensors and other devices at a serial line | | tested with the terminals of the system, not with a real line |
 | `zero_copy::sendfile()`, `splice()` | large contents from files or sockets into sockets | 64 KB between sockets: 5.5 µs instead of 8.4 with `read()` and `write()` | below some KB `read()` and `write()` are faster. `splice()` is for Linux |
 | `zero_copy::send_zerocopy()` | large pieces from memory over a network card | loopback: 91 µs for 1 MiB, **slower** than `write_all()` with 40 | we could not measure it with a network card |
 | `DnsResolver` | names without holding up the thread | an address 0.1 µs, `localhost` 0.3 µs, 1–2 alloc. | a real name takes as long as your DNS server |

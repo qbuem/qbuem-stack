@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -22,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <termios.h>
 #include <unistd.h>
 #include <vector>
 #ifdef __linux__
@@ -159,6 +161,9 @@ void operator delete[](void *p, std::size_t /*n*/) noexcept { std::free(p); }
 #endif
 
 QBUEM_FAILING(int, mkfifo, (const char *path, mode_t mode) QBUEM_NOTHROW, (path, mode))
+QBUEM_FAILING(int, rename, (const char *from, const char *to) QBUEM_NOTHROW, (from, to))
+QBUEM_FAILING(int, fsync, (int fd), (fd))
+QBUEM_FAILING(int, tcflush, (int fd, int what) QBUEM_NOTHROW, (fd, what))
 QBUEM_FAILING(int, listen, (int fd, int n) QBUEM_NOTHROW, (fd, n))
 
 /// The real one is done all the same: "connect-now" waits until it has ended, "connect-later" says that it has not.

@@ -582,3 +582,10 @@ TEST_P(AppTest, StopHasALimit) {
     ::close(fd);
   }
 }
+
+// Whether the system allows it or not.
+TEST_P(AppTest, WithThreadsThatGoFirst) {
+  app.set_realtime({});
+  app.get("/", [](const Request &, Response &res) { res.body("here"); });
+  EXPECT_EQ(body_of(ask(run(), "GET /")), "here");
+}

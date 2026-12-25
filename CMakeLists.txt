@@ -223,7 +223,7 @@ qbuem_module(buf    DEPS result)
 # The reactors: kqueue, or epoll and maybe io_uring
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
-set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp)
+set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/thread.cpp)
 set(QBUEM_HAS_IOURING OFF)
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
     list(APPEND _reactor src/core/epoll_reactor.cpp)

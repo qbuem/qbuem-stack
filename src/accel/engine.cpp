@@ -137,6 +137,13 @@ void Engine::release(Slot &slot) noexcept {
   else slot.user.store(nullptr);
 }
 
+/// Free it if it was given back late and the device is done by now. Who comes next does that as well, but somebody may ask before.
+void Engine::reclaim(Slot &slot) noexcept {
+  if (!slot.late.load(std::memory_order_relaxed) || !slot.late.exchange(false)) return;
+  if (slot.user.load()->busy()) slot.late.store(true); // now it was ours, to look
+  else slot.user.store(nullptr);
+}
+
 // ─── Engine ───────────────────────────────────────────────────────────────────
 
 struct Engine::Sample {
@@ -242,11 +249,7 @@ Result<void> Engine::inject(std::shared_ptr<Model> model) {
   for (std::size_t i = 0; i < slots_.size(); ++i) {
     Slot &s = *slots_[i];
     while (s.user.load() == before[i].get()) {
-      // After a deadline nobody may come for it any more.
-      if (s.late.exchange(false)) {
-        if (s.user.load()->busy()) s.late.store(true);
-        else s.user.store(nullptr);
-      }
+      reclaim(s); // after a deadline nobody may come for it any more
       std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
   }
@@ -373,7 +376,10 @@ EngineStats Engine::stats() const noexcept {
   };
   s.p50 = at(s.runs / 2);
   s.p99 = at(s.runs * 99 / 100);
-  for (const auto &slot : slots_) s.in_use += slot->user.load(std::memory_order_relaxed) != nullptr ? 1 : 0;
+  for (const auto &slot : slots_) {
+    reclaim(*slot);
+    s.in_use += slot->user.load(std::memory_order_relaxed) != nullptr ? 1 : 0;
+  }
   const std::scoped_lock lock(model_mutex_);
   s.bytes = context_bytes_ + model_bytes_;
   return s;

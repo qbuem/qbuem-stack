@@ -23,6 +23,7 @@
 #include <chrono>
 #include <stop_token>   // std::stop_token / std::stop_source — present on Apple libc++ (only jthread is not)
 #include <thread>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -32,6 +33,19 @@
 #endif
 
 namespace qbuem {
+
+/**
+ * @brief What a thread needs that must run at once when something happens, whatever else the machine does.
+ *
+ * macOS goes by the times: a thread that computes for longer than `work` in a `period` loses its privilege. Linux goes by the
+ * priority alone (`SCHED_FIFO`), and only allows it with CAP_SYS_NICE or a limit for `rtprio`.
+ */
+struct RealTime {
+    std::chrono::nanoseconds period = std::chrono::milliseconds(1);   ///< Something is to be done about so often.
+    std::chrono::nanoseconds work   = std::chrono::microseconds(200); ///< It takes so long at most. macOS: at least 50 µs, at most 50 ms.
+    std::chrono::nanoseconds within = std::chrono::milliseconds(1);   ///< And has to be finished so long after its beginning.
+    int priority = 10;                                                ///< Linux: 1 to 99.
+};
 
 class Thread {
 public:
@@ -113,6 +127,18 @@ public:
         ::prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(slack.count() > 0 ? slack.count() : 1), 0UL, 0UL, 0UL);
 #endif
     }
+
+    /**
+     * @brief Let the CALLING thread run as soon as it has something to do, before all ordinary ones.
+     *
+     * For threads that are asleep most of the time. One that never sleeps, as with `set_busy_poll()`, takes a CPU
+     * from everybody else on Linux, and loses the privilege on macOS.
+     *
+     * Threads that it starts do not get it from here.
+     *
+     * @returns An error if the system does not allow it. The thread then goes on as before.
+     */
+    static std::error_code set_current_realtime(const RealTime& need) noexcept;
 
     // NOTE: CPU pinning (pin_current_to_cpu) is deferred to the core-sharding
     // work (P1) — it needs _GNU_SOURCE/CPU_SET on Linux and is a no-op on macOS,

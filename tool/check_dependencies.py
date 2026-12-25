@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Headers with a / or .h that belong to the C library, the kernel, the compiler or macOS. Those without either are C++'s.
 SYSTEM = re.compile(r"""^(
     (arpa|linux|mach|net|netinet|objc|sys)/[\w/]+\.h |
-    (crt_externs|dlfcn|fcntl|ifaddrs|locale|netdb|poll|pthread|sched|signal|string|unistd|xlocale)\.h |
+    (crt_externs|dlfcn|fcntl|ifaddrs|locale|netdb|poll|pthread|sched|signal|string|termios|unistd|xlocale)\.h |
     (arm_neon|cpuid|emmintrin|immintrin|x86intrin)\.h | sanitizer/\w+\.h
 )$""", re.X)
 FRAMEWORKS = {"AVFoundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreML", "CoreVideo", "Foundation", "Metal",

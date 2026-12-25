@@ -219,7 +219,8 @@ TEST(TaskStart, EndsInAnotherThreadAtAnyTime) {
           asm volatile("" : : "r"(spin)); // or the loop is optimized away
         }
         try {
-          sum += finished ? t.await_resume() : co_await t;
+          if (finished) sum += t.await_resume();
+          else sum += co_await t;
         } catch (const std::runtime_error &) {
           ++caught;
         }

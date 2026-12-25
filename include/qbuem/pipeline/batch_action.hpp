@@ -29,6 +29,7 @@ struct BatchActionConfig {
   size_t channel_cap = 1024;           ///< Input, and output if start() gets none.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
   ItemErrorFn on_error;                ///< The function failed; the whole batch is lost.
+  std::shared_ptr<TimeSource> time{};  ///< For tests, see ManualClock. Null: the real time.
 };
 
 template <typename In, typename Out>
@@ -73,14 +74,17 @@ private:
     const detail::OwnStop stop(st->stop.get_token());
     while (auto item = co_await st->in->recv()) {
       if (st->stop.stop_requested()) break;
-      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg.max_wait_ms);
+      const auto until = (cfg.time ? cfg.time->now() : std::chrono::steady_clock::now()) + std::chrono::milliseconds(cfg.max_wait_ms);
       Context ctx = std::move(item->ctx);
       std::vector<In> batch;
       batch.reserve(cfg.max_batch_size);
       batch.push_back(std::move(item->value));
       while (batch.size() < cfg.max_batch_size) {
         item = st->in->try_recv();
-        if (!item) item = co_await st->in->recv_until(until);
+        if (!item) {
+          if (cfg.time) item = co_await detail::recv_until(*st->in, *cfg.time, until);
+          else item = co_await st->in->recv_until(until);
+        }
         if (!item) break;
         batch.push_back(std::move(item->value));
       }

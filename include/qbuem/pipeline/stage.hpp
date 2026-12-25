@@ -7,9 +7,11 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/ticks.hpp>
+#include <qbuem/core/time_source.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
@@ -23,6 +25,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -58,6 +61,16 @@ namespace detail {
 
 template <typename T>
 using ItemChannel = AsyncChannel<ContextualItem<T>>;
+
+/// AsyncChannel::recv_until() by a clock that a test moves. It looks once per millisecond.
+template <typename Channel>
+Task<std::optional<typename Channel::value_type>> recv_until(Channel &from, TimeSource &time, TimeSource::TimePoint until) {
+  for (;;) {
+    const bool is_last = from.is_closed() || time.now() >= until;
+    if (auto item = from.try_recv(); item || is_last) co_return item;
+    (void)co_await with_timeout(time.sleep_until(until), std::chrono::milliseconds(1));
+  }
+}
 
 /// Asks to stop when another does. Workers copy their token for every item; with one of its own
 /// each they do not fight for a single reference count.

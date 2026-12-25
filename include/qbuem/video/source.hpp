@@ -35,6 +35,7 @@
 
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/time_source.hpp>
 #include <qbuem/video/control.hpp>
 #include <qbuem/video/frame.hpp>
 
@@ -49,18 +50,8 @@
 
 namespace qbuem::video {
 
-/// Tells the time, and waits. For tests there is one that is moved by hand: ManualClock in testing.hpp.
-class TimeSource {
-public:
-  using TimePoint = std::chrono::steady_clock::time_point;
-  TimeSource() = default;
-  TimeSource(const TimeSource &) = delete;
-  TimeSource &operator=(const TimeSource &) = delete;
-  virtual ~TimeSource() = default;
-  [[nodiscard]] virtual TimePoint now() const = 0;
-  virtual Step<void> sleep_until(TimePoint t) = 0;
-};
-[[nodiscard]] std::shared_ptr<TimeSource> system_time();
+using qbuem::system_time;
+using qbuem::TimeSource;
 
 struct Options {
   /// What you would like. A camera takes the nearest that it can do, and a file has its own: see Source::format().

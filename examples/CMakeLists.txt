@@ -25,6 +25,7 @@ set(programs
     04-codec-security/transport_codec/transport_codec_example.cpp
     04-codec-security/transport_plain/transport_plain_example.cpp
     05-pipeline/async_sensors/async_sensors_example.cpp
+    05-pipeline/record_replay/record_replay_example.cpp
     05-pipeline/backpressure_monitor/backpressure_monitor_example.cpp
     05-pipeline/dynamic_hotswap/pipeline_dynamic_hotswap.cpp
     05-pipeline/dynamic_router/dynamic_router_example.cpp

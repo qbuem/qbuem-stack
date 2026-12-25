@@ -197,6 +197,7 @@ private:
 
   bool lease(detail::Slot &slot) noexcept;
   static void release(detail::Slot &slot) noexcept;
+  static void reclaim(detail::Slot &slot) noexcept;
   void account(const detail::Slot &slot, const Result<void> &result, std::chrono::nanoseconds took) noexcept;
   void sample(const detail::Slot &slot) noexcept;
   static Task<Result<void>> finish(std::shared_ptr<Engine> self, detail::Slot &slot, Step<Result<void>> step,

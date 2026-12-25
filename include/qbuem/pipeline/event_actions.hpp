@@ -28,6 +28,7 @@ namespace qbuem {
 struct DebounceConfig {
   std::chrono::milliseconds gap{100};
   size_t channel_cap = 256;
+  std::shared_ptr<TimeSource> time{}; ///< For tests, see ManualClock. Null: the real time.
 };
 
 /// Passes on an item when none has followed for `gap`; those that were followed are dropped.
@@ -53,7 +54,9 @@ private:
   static Task<void> run(std::shared_ptr<State> st, Config cfg) {
     while (auto item = co_await st->in->recv()) {
       for (;;) {
-        auto next = co_await st->in->recv_until(std::chrono::steady_clock::now() + cfg.gap);
+        std::optional<ContextualItem<T>> next;
+        if (cfg.time) next = co_await detail::recv_until(*st->in, *cfg.time, cfg.time->now() + cfg.gap);
+        else next = co_await st->in->recv_until(std::chrono::steady_clock::now() + cfg.gap);
         if (!next) break; // the time is over, or it was the last
         item = std::move(next);
       }
@@ -70,6 +73,7 @@ struct ThrottleConfig {
   size_t rate_per_sec = 1000;
   size_t burst = 100; ///< So many may pass at once after a pause.
   size_t channel_cap = 1024;
+  std::shared_ptr<TimeSource> time{}; ///< For tests, see ManualClock. Null: the real time.
 };
 
 /// Lets at most `rate_per_sec` items pass in the long run. The others wait; none is dropped.
@@ -95,23 +99,25 @@ public:
 
 private:
   static Task<void> run(std::shared_ptr<State> st, Config cfg) {
-    using Clock = std::chrono::steady_clock;
+    const auto clock = [&cfg] { return cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(); };
     const auto per_item = std::chrono::nanoseconds(1'000'000'000 / cfg.rate_per_sec);
     const auto saved = per_item * static_cast<int64_t>(cfg.burst - 1);
     // An item is due `per_item` after the one before. After a pause up to `burst` are due at once.
-    auto due = Clock::now() - saved;
+    auto due = clock() - saved;
     for (;;) {
       auto item = st->in->try_recv();
       // As long as items are waiting, what a timer was late is made up for by those that follow.
       const auto credit = item ? std::max<std::chrono::nanoseconds>(saved, std::chrono::milliseconds(2)) : saved;
       if (!item) item = co_await st->in->recv();
       if (!item) break;
-      auto now = Clock::now();
+      auto now = clock();
       due = std::max(due, now - credit);
       while (now < due && !st->stop.stop_requested()) {
         const auto ms = std::chrono::ceil<std::chrono::milliseconds>(due - now).count();
-        co_await sleep(static_cast<int>(std::min<int64_t>(ms, 100))); // look at stop() meanwhile
-        now = Clock::now();
+        // Look at stop() meanwhile.
+        if (cfg.time) (void)co_await with_timeout(cfg.time->sleep_until(due), std::chrono::milliseconds(100));
+        else co_await sleep(static_cast<int>(std::min<int64_t>(ms, 100)));
+        now = clock();
       }
       if (st->stop.stop_requested()) break;
       due += per_item;

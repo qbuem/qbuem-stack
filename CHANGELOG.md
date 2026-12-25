@@ -35,12 +35,20 @@ pre-release internal iteration and is not tracked here.
   program dies. `video::Mp4File`, `draw_text()`, `fill_rect()`.
 - `pipeline/join.hpp`: `Gather` makes one item of what several branches have made of it, `Beside` runs something slow that no item waits
   for. A stage in any pipeline can return `no_result()` when it has nothing to pass on.
-- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server`,
+- `pipeline/signals.hpp`, for signals with rates of their own: `stream_align()` and `Align` find the values that belong to the same moment,
+  `SignalWatch` tells when a signal falls silent and when it is back, `Replay` gives a recording to a pipeline at its pace or faster.
+- `set_realtime()` of `Dispatcher` and `App`, and `Thread::set_current_realtime()`: threads that run at once although others keep all CPUs busy.
+- `core/time_source.hpp`: `TimeSource` and `ManualClock`, which were part of `video`. Also for `DebounceAction`, `ThrottleAction`, `BatchAction` and
+  `WindowedAction`: their `time` lets a test pass an hour at once.
+- `FileCheckpointStore`: checkpoints that are still there after a crash or a power failure.
+- `SerialPort`: devices at a serial line. Not tried with a real one yet.
+- Examples: `record_replay`, `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server`,
   `watch_station` and `detector`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 - Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
   stream the whole program ended.
+- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
 - `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new
   tests let system calls and memory allocations fail on purpose.
 - Fixed, found that way, all of it in the parts that are new here: `SharedLiveOutput` silenced the one that had taken its place;

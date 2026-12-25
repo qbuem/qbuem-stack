@@ -24,19 +24,6 @@ using namespace std::chrono_literals;
 
 namespace {
 
-class SystemTime final : public TimeSource {
-public:
-  [[nodiscard]] TimePoint now() const override { return std::chrono::steady_clock::now(); }
-  Step<void> sleep_until(TimePoint t) override {
-    const auto left = t - now();
-    if (left <= 0ns) return {};
-    return wait(left);
-  }
-
-private:
-  static Task<void> wait(std::chrono::nanoseconds d) { co_await sleep(d); }
-};
-
 /// Pictures of a Reader at the right time.
 class Player final : public detail::Base {
   /// What the thread uses that reads. It may still do so when the coroutine is gone.
@@ -388,11 +375,6 @@ private:
 };
 
 } // namespace
-
-std::shared_ptr<TimeSource> system_time() {
-  static const auto time = std::make_shared<SystemTime>();
-  return time;
-}
 
 Result<std::unique_ptr<Reader>> read_y4m(int fd, uint32_t buffers) {
   auto r = std::make_unique<Y4mReader>(fd);

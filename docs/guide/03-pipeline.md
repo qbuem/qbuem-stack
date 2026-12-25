@@ -165,9 +165,92 @@ Task<Result<Order>> buy(Order o) {
 
 ## Time
 
-`WindowedAction` groups items by key and time (tumbling, sliding, session). It goes by the time in the items;
-items that come later than allowed are counted and dropped. `BatchAction` gives a function several
-items at once, for bulk inserts. `DebounceAction` and `ThrottleAction` limit how often something happens.
+`WindowedAction` groups items by key and time (tumbling, sliding, session). It goes by the time in the items, if they have
+an `EventTime`; one that comes after its window was given out opens it again, which gives a second result. `BatchAction` gives a
+function several items at once, for bulk inserts. `DebounceAction` and `ThrottleAction` limit how often something happens.
+
+All of them have `time` in their configuration. Put a `ManualClock` there in a test, and an hour passes when you call `advance(1h)`.
+
+## Signals with rates of their own
+
+`pipeline/signals.hpp` is for values that carry the time at which they were measured, `Timed<T>`.
+
+**What belongs to the same moment.** A camera gives 30 pictures per second and the speed comes 100 times. For each picture you want
+the speed at that time, not the latest one:
+
+<!-- cpp-top: struct Picture {}; void use(const Picture &, double, double); -->
+```cpp
+Task<void> together(Stream<Timed<Picture>> pictures, Stream<Timed<double>> speed, Stream<Timed<double>> distance) {
+  auto moments = stream_align({.pick = Pick::Between, .most_apart = 20ms, .most_wait = 100ms},
+                              std::move(pictures), std::move(speed), std::move(distance));
+  while (auto m = co_await moments.next()) {
+    if (!m->is_complete()) continue; // nothing within 20 ms from one of them
+    use(m->lead, m->other<0>()->value, m->other<1>()->value);
+  }
+}
+```
+
+| `pick` | gives |
+| :-- | :-- |
+| `Pick::Nearest` | the value closest in time |
+| `Pick::Before` | the last one that was known then: for switches and modes |
+| `Pick::Between` | a value computed from the one before and the one after; types of your own need `interpolate(a, b, part)` |
+
+A picture waits until the other signals have got as far as that, so it is given when the next value of the slowest one has come. If
+one falls silent it is not waited for longer than `most_wait`. Set `out_of_order` if the values of *one* signal may overtake each other,
+for instance over UDP. `Align` is the same without streams, for a stage with one worker.
+
+**What has fallen silent.** `SignalWatch` tells once when a signal is lost and once when it is back:
+
+<!-- cpp-top: void tell(std::size_t signal, bool lost); -->
+```cpp
+Task<void> watch_them(Dispatcher &threads, std::stop_token stop) {
+  static SignalWatch watch({20ms, 200ms}, [](const SignalWatch::Change &c) { // how long each may be silent
+    tell(c.signal, c.lost);
+  });
+  threads.spawn(watch.run(stop)); // sleeps until a limit may be over
+  watch.seen(0);                  // for each value, from any thread
+  co_return;
+}
+```
+
+**The same once more.** Record what comes in with a `FileSink`, and give it to the same pipeline later, at the pace at which it came,
+faster, or without waiting:
+
+<!-- cpp-top: Result<Timed<double>> judge(Timed<double> v); -->
+```cpp
+auto again(std::string file) {
+  return PipelineBuilder<Timed<double>>{}
+      .with_source(Replay(FileSource<Timed<double>>(file), [](const Timed<double> &v) { return v.at; }, {.speed = 10}))
+      .add<Timed<double>>(judge)
+      .build();
+}
+```
+
+`Align` never looks at a clock, and `SignalWatch` does not if you call `look()` with the time of the values instead of `run()`. So
+the same values in the same order lead to the same decisions, to the last digit:
+[`record_replay`](https://github.com/qbuem/qbuem-stack/blob/main/examples/05-pipeline/record_replay/record_replay_example.cpp) shows that.
+Record the values of all signals in one file, because their order among each other counts.
+
+## After a restart
+
+`CheckpointedPipeline` counts what it has accepted and saves the number now and then. With `FileCheckpointStore` it is still there after a
+crash of the program or of the machine:
+
+```cpp
+Task<void> go_on(Dispatcher &threads) {
+  CheckpointedPipeline<int> numbers("numbers", std::make_shared<FileCheckpointStore>("/var/lib/station"));
+  numbers.pipeline().add_stage("charge", charge);
+  numbers.enable_checkpoint(5s, 10'000); // whichever comes first
+  (void)co_await numbers.resume_from_checkpoint(); // fails if there is none yet
+  numbers.pipeline().start(threads);
+  for (uint64_t i = numbers.items_processed(); i < 1'000'000; ++i) (void)co_await numbers.push_counted(static_cast<int>(i));
+}
+```
+
+`push_counted()` waits for the disk when a checkpoint is due: about 10 ms on our Mac, 0.2 ms with `FileCheckpointStore(directory, false)`, which
+survives a crash of the program only. What was accepted and not finished is not repeated; drain the pipeline first if that
+matters.
 
 ## Look inside
 

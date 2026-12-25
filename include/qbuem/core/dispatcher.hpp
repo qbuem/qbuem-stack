@@ -16,12 +16,15 @@
 #include <qbuem/core/platform_reactor.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/thread.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -106,6 +109,18 @@ public:
   /// `Reactor::set_busy_poll()` for all threads.
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept {
     for (auto &r : reactors_) r->set_busy_poll(limit);
+  }
+
+  /**
+   * @brief Before `run()`: its threads run at once when they have something to do, before those of other programs.
+   *
+   * For low latency on a machine that is busy otherwise. Do not combine it with `set_busy_poll()`; see `RealTime` and
+   * `Thread::set_current_realtime()`. If the system refuses, the threads run as usual, and `realtime_error()` says why.
+   */
+  void set_realtime(const RealTime &need) noexcept { realtime_ = need; }
+  /** @brief Why the last `run()` could not do what `set_realtime()` asks for. No error if it could, or has not begun. */
+  [[nodiscard]] std::error_code realtime_error() const noexcept {
+    return {realtime_error_.load(std::memory_order_acquire), std::system_category()};
   }
 
   /**
@@ -251,6 +266,8 @@ private:
 
   /** @brief Set by `stop()`, also before `run()`, which then returns at once. */
   std::atomic<bool> stopped_{false};
+  std::optional<RealTime> realtime_;
+  std::atomic<int> realtime_error_{0};
 
   /** @brief Round-robin counter for `post()`. */
   std::atomic<size_t> next_post_idx_{0};

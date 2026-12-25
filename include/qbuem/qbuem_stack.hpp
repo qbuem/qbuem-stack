@@ -507,6 +507,8 @@ public:
 
   /// `Reactor::set_busy_poll()` for all threads: lower latency for CPUs that are always busy.
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept { dispatcher_.set_busy_poll(limit); }
+  /// `Dispatcher::set_realtime()` for its threads, before `listen()`: low latency also on a machine that is busy otherwise.
+  void set_realtime(const RealTime &need) noexcept { dispatcher_.set_realtime(need); }
 
   // ── Internal atomic counters (updated by reactor threads) ────────────────
   // Placed on separate 64-byte cache lines to prevent false sharing across cores.

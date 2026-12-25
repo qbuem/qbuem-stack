@@ -440,7 +440,9 @@ TEST_F(RunAhead, BufferedReaderFindsEverything) {
       in.text += "rest";
       BufferedReader reader(in, 1 + rng() % 64);
       for (const auto &[line, s] : parts) {
-        const auto got = line ? co_await reader.read_line() : co_await reader.read_exact(s.size());
+        Result<std::string_view> got;
+        if (line) got = co_await reader.read_line();
+        else got = co_await reader.read_exact(s.size());
         EXPECT_TRUE(got);
         if (!got) co_return;
         EXPECT_EQ(*got, s);

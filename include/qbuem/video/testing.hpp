@@ -55,32 +55,7 @@ inline Frame picture(const Format &format, uint8_t value = 128, uint64_t number 
   return f;
 }
 
-/// Time that passes only when advance() is called. From any thread.
-class ManualClock final : public TimeSource {
-public:
-  [[nodiscard]] TimePoint now() const override { return TimePoint(std::chrono::nanoseconds(now_.load())); }
-  Step<void> sleep_until(TimePoint t) override {
-    if (t <= now()) return {};
-    return wait(t);
-  }
-  void advance(std::chrono::nanoseconds d) noexcept { now_.fetch_add(d.count()); }
-  /// How many coroutines wait, so that a test knows when to go on.
-  [[nodiscard]] int sleepers() const noexcept { return sleepers_.load(); }
-
-private:
-  Task<void> wait(TimePoint t) {
-    struct Counted {
-      std::atomic<int> &n;
-      explicit Counted(std::atomic<int> &a) : n(a) { ++n; }
-      Counted(const Counted &) = delete;
-      Counted &operator=(const Counted &) = delete;
-      ~Counted() { --n; }
-    } const counted(sleepers_);
-    while (now() < t) co_await sleep(std::chrono::microseconds(100));
-  }
-  std::atomic<int64_t> now_{std::chrono::nanoseconds(std::chrono::hours(1)).count()};
-  std::atomic<int> sleepers_{0};
-};
+using qbuem::ManualClock;
 
 /// A source whose pictures come from the test. push(), end() and fail() from any thread.
 class FakeSource final : public Source {
