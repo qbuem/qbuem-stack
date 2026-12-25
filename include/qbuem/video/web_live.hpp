@@ -157,7 +157,7 @@ function connect() {
   socket.onopen = () => { wait = 500; socket.send(`join profile=${choice.value} height=${Math.round(innerHeight * devicePixelRatio)} codecs=${codecs}`); };
   socket.onmessage = async e => {
     if (typeof e.data === 'string') { if (e.data.startsWith('profile ')) [, profile, codec] = e.data.split(' '); else now.textContent = e.data; return; }
-    const head = new DataView(e.data), taken = Number(head.getBigUint64(16, true)), data = new Uint8Array(e.data, 24);
+    const head = new DataView(e.data), taken = Number(head.getBigUint64(16, true)), data = new Uint8Array(e.data, 28);
     newest = head.getBigUint64(8, true); // the last one must be answered as well, or it seems to be under way for ever
     if (!answering) { const s = socket; answering = setTimeout(() => { answering = 0; if (s.readyState === 1) s.send('ack ' + newest); }, 50); }
     bytes += e.data.byteLength; delay = Date.now() - taken / 1000;

@@ -45,6 +45,18 @@ Result<void> convert(const Frame &in, Frame &out);
 Result<void> resize(const Frame &in, Frame &out);
 /// A frame around something. Clipped where it leaves the picture. Changes the picture, so it must be unique(). Not for Yuyv.
 Result<void> draw_rect(Frame &frame, Rect r, std::array<uint8_t, 3> rgb, uint32_t thick = 2);
+/// The same rectangle, filled.
+Result<void> fill_rect(Frame &frame, Rect r, std::array<uint8_t, 3> rgb);
+/// How letters look: 5 x 7 dots of `size` x `size` pixels each.
+struct TextStyle {
+  uint32_t size = 2;
+  std::array<uint8_t, 3> rgb{255, 255, 255};
+  std::optional<std::array<uint8_t, 3>> behind = std::array<uint8_t, 3>{0, 0, 0}; ///< Nothing: the picture is behind them.
+};
+/// ASCII; anything else is a box. `\n` begins a line. As for draw_rect(): clipped, for a picture that is unique().
+Result<void> draw_text(Frame &frame, uint32_t x, uint32_t y, std::string_view text, const TextStyle &style = {});
+/// What it covers: width and height.
+[[nodiscard]] std::array<uint32_t, 2> text_size(std::string_view text, uint32_t size = 2) noexcept;
 
 // ─── Filters ──────────────────────────────────────────────────────────────────
 

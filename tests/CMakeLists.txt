@@ -101,7 +101,7 @@ add_executable(qbuem_accel_engine_tests accel_engine_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_accel_engine_tests PRIVATE qbuem-stack::qbuem qbuem-stack::accel GTest::gtest_main)
 add_test(NAME qbuem_accel_engine_tests COMMAND qbuem_accel_engine_tests)
 
-add_executable(qbuem_video_tests video_live_test.cpp video_test.cpp video_web_test.cpp ${QBUEM_TLS_FIX})
+add_executable(qbuem_video_tests video_live_test.cpp video_record_test.cpp video_test.cpp video_web_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_video_tests PRIVATE qbuem-stack::video-web GTest::gtest_main)
 add_test(NAME qbuem_video_tests COMMAND qbuem_video_tests)
 if(QBUEM_FFMPEG)
@@ -255,6 +255,10 @@ add_test(NAME qbuem_hpack_tests COMMAND qbuem_hpack_tests)
 add_executable(qbuem_pipeline_strain_tests pipeline_strain_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_pipeline_strain_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
 add_test(NAME qbuem_pipeline_strain_tests COMMAND qbuem_pipeline_strain_tests)
+
+add_executable(qbuem_pipeline_join_tests pipeline_join_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_pipeline_join_tests PRIVATE qbuem-stack::qbuem GTest::gtest_main)
+add_test(NAME qbuem_pipeline_join_tests COMMAND qbuem_pipeline_join_tests)
 
 # ── AcceptLoop and Task ───────────────────────────────────────────────────────
 add_executable(qbuem_accept_loop_tests accept_loop_test.cpp ${QBUEM_TLS_FIX})

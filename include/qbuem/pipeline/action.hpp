@@ -183,17 +183,17 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     if (timed) {
       const auto took = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began);
       if (cfg.observer) {
-        if (*result) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
+        if (*result || is_no_result(result->error())) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
         else cfg.observer->on_error(cfg.name, result->error());
       }
       if (st->slo) {
-        if (*result) st->slo->record_success(took);
+        if (*result || is_no_result(result->error())) st->slo->record_success(took);
         else st->slo->record_error();
         if (id % 1024 == 1023) st->slo->check_slo();
       }
     }
     if (!*result) {
-      if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+      tell(cfg.on_error, result->error(), env.ctx);
     } else if (st->out && (!waiting.empty() || !results.empty())) {
       results.push(ContextualItem<Out>{std::move(**result), std::move(env.ctx)});
     } else if (st->out) {

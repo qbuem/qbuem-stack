@@ -17,7 +17,8 @@
  *
  * A node's result goes to every successor whose condition holds, as a copy, and to output() if
  * the node is a sink. A node with several predecessors gets the items of all of them; its input
- * ends when all of them have ended. A result that no edge takes is dropped.
+ * ends when all of them have ended. A result that no edge takes is dropped. To make one item of what the branches have made
+ * of the same one see Gather in join.hpp.
  *
  * The dispatcher has to outlive the graph: declare it first.
  * @{
@@ -284,7 +285,7 @@ private:
           result.emplace(unexpected(detail::error_of(std::current_exception())));
         }
         if (!*result) {
-          if (sh->on_error) sh->on_error(result->error(), env.ctx);
+          detail::tell(sh->on_error, result->error(), env.ctx);
           continue;
         }
         T &value = **result;

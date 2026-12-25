@@ -103,6 +103,29 @@ Task<void> branches(Dispatcher &threads) {
 }
 ```
 
+To make one item again of what several branches have made of it, there is `Gather` in `pipeline/join.hpp`:
+
+```cpp
+Task<void> together(Dispatcher &threads) {
+  auto gather = make_gather<Order>(2, [](const Order &o) { return o.id; },           // what belongs together
+                                   [](Order &all, const Order &part) { all.qty += part.qty; });
+  PipelineGraph<Order> g;
+  g.node("split", check_order).node("a", check_order, 4).node("b", check_order).node("gather", std::ref(gather))
+      .edge("split", "a").edge("split", "b").edge("a", "gather").edge("b", "gather")
+      .source("split").sink("gather");
+  if (!g.start(threads)) co_return;
+  co_await g.push(Order{.id = 1, .qty = 5});
+  co_await g.drain();
+}
+```
+
+The branches may be out of order. If a part never comes, the item is given up when `most_open` younger ones wait. If something fast
+must not wait for something slow at all, such as pictures for a neural network, use `Beside`: the slow function works on the newest
+item, and the pipeline goes on with its latest result.
+
+A stage that has nothing to pass on returns `no_result()`. The item ends there, in any kind of pipeline, and `on_error` does
+not hear of it. So a filter is `if (!interesting(x)) return no_result();`.
+
 `MessageBus` distributes by topic, `DynamicRouter` by conditions or in turn. After `Subscription::cancel()`, called in the
 thread of the subscriber, its handler is not called again.
 

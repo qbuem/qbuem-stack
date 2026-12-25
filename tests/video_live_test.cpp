@@ -50,6 +50,8 @@ void put(Live &live, std::size_t profile, bool key, uint8_t value = 7, std::size
   p->bytes.assign(size, value);
   p->key = key;
   p->taken = Frame::Clock::now();
+  p->width = 1920;
+  p->height = 1080;
   live.publish(profile, p);
 }
 std::string name_of(const Live &live, const Live::Viewer &v) { return live.profiles().at(v.profile()).name; }
@@ -216,7 +218,10 @@ TEST(VideoLive, MessagesTellWhatThePlayerNeeds) {
     EXPECT_EQ(m->codec(), Codec::H264);
     EXPECT_EQ(m->number(), 2U);
     const auto b = m->bytes();
-    EXPECT_EQ(b.size(), 124U);
+    EXPECT_EQ(b.size(), 128U);
+    EXPECT_EQ(m->width(), 1920U);
+    EXPECT_EQ(m->height(), 1080U);
+    EXPECT_EQ((std::vector<uint8_t>(b.begin() + 24, b.begin() + 28)), (std::vector<uint8_t>{0x80, 0x07, 0x38, 0x04}));
     EXPECT_EQ((std::vector<uint8_t>(b.begin(), b.begin() + 16)), (std::vector<uint8_t>{'Q', 'V', 1, 1, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0}));
     uint64_t taken = 0;
     for (int i = 7; i >= 0; --i) taken = taken << 8 | b[16 + static_cast<std::size_t>(i)];

@@ -97,7 +97,7 @@ private:
         result.emplace(unexpected(detail::error_of(std::current_exception())));
       }
       if (!*result) {
-        if (cfg.on_error) cfg.on_error(result->error(), ctx);
+        detail::tell(cfg.on_error, result->error(), ctx);
         continue;
       }
       for (Out &o : **result) {

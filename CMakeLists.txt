@@ -303,7 +303,7 @@ endif()
 
 # ── Pictures from cameras, files and other processes ─────────────────────────────────────────────
 set(_video src/video/codec.cpp src/video/control.cpp src/video/file.cpp src/video/filter.cpp src/video/frame.cpp src/video/jpeg.cpp src/video/live.cpp
-           src/video/open.cpp src/video/shared.cpp src/video/shared_live.cpp src/video/stream.cpp src/video/v4l2.cpp)
+           src/video/mp4.cpp src/video/open.cpp src/video/record.cpp src/video/shared.cpp src/video/shared_live.cpp src/video/stream.cpp src/video/v4l2.cpp)
 if(APPLE)
     list(APPEND _video src/video/camera.mm src/video/toolbox.mm src/video/movie.mm)
     set_source_files_properties(src/video/camera.mm src/video/toolbox.mm src/video/movie.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)

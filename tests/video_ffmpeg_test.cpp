@@ -4,6 +4,7 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/ffmpeg.hpp>
 #include <qbuem/video/live.hpp>
+#include <qbuem/video/record.hpp>
 #include <qbuem/video/testing.hpp>
 
 #include <gtest/gtest.h>
@@ -142,6 +143,47 @@ TEST_P(VideoFfmpeg, ThereAndBack) {
   }
 }
 
+// What a Recorder writes, read by FFmpeg: complete, and as it is when the program dies.
+TEST_P(VideoFfmpeg, InAnMp4File) {
+  auto e = *video::ffmpeg_encoder(GetParam(), {.kbps = 2000, .key_every = 1});
+  const Folder folder;
+  for (const bool complete : {true, false}) {
+    std::string path = (folder.path / (complete ? "a.mp4" : "b.mp4")).string();
+    auto file = video::Mp4File::create(path, GetParam(), 320, 240);
+    ASSERT_TRUE(file);
+    e->want_key();
+    for (uint64_t i = 0; i < 90; ++i) {
+      const auto p = std::make_shared<video::Packet>();
+      ASSERT_TRUE(e->encode(drawn(i), *p));
+      const auto r = (*file)->write(p->bytes, std::chrono::microseconds(33'333) * i, p->key, p);
+      ASSERT_TRUE(r) << i << r.error().message();
+    }
+    if (complete) {
+      ASSERT_TRUE((*file)->finish());
+    } else {
+      const std::string cut = (folder.path / "c.mp4").string();
+      std::filesystem::copy_file(path, cut);
+      path = cut;
+    }
+    auto source = video::open(path, {.real_time = false});
+    ASSERT_TRUE(source) << complete << source.error().message();
+    EXPECT_EQ((*source)->format(), (video::Format{.width = 320, .height = 240, .pixels = Pixels::Nv12}));
+    in_reactor([&]() -> Task<void> {
+      std::size_t n = 0;
+      while (true) {
+        auto next = (*source)->next();
+        const auto f = co_await next;
+        if (!f) break;
+        EXPECT_LT(difference(*f, drawn(n)), 4) << n;
+        ++n;
+      }
+      if (complete) EXPECT_EQ(n, 90U);
+      else EXPECT_GE(n, 60U);
+      EXPECT_FALSE((*source)->error());
+    });
+  }
+}
+
 TEST_P(VideoFfmpeg, KeepsToTheBitrate) {
   auto e = *video::ffmpeg_encoder(GetParam(), {.kbps = 3000});
   std::minstd_rand random(1);
@@ -197,9 +239,13 @@ TEST_P(VideoFfmpeg, Live) {
   auto v = *live.join({.codecs = {GetParam()}});
   in_reactor([&]() -> Task<void> {
     for (uint64_t i = 0; i < 10; ++i) {
-      encoder(drawn(i));
-      auto next = v.next();
-      const auto m = co_await next;
+      // The picture before has come, but its thread may need a moment more until it takes another one.
+      std::optional<video::LiveMessage> m;
+      for (int attempt = 0; !m && attempt < 50; ++attempt) {
+        encoder(drawn(i));
+        auto next = v.next_for(200ms);
+        m = co_await next;
+      }
       EXPECT_TRUE(m);
       if (!m) break;
       EXPECT_EQ(m->codec(), GetParam());

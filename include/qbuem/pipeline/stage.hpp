@@ -25,6 +25,7 @@
 #include <new>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -32,6 +33,26 @@ namespace qbuem {
 
 /// Called when a stage's function failed and the item is lost.
 using ItemErrorFn = std::function<void(std::error_code, const Context &)>;
+
+namespace detail {
+class NoResult final : public std::error_category {
+public:
+  [[nodiscard]] const char *name() const noexcept override { return "qbuem.no_result"; }
+  [[nodiscard]] std::string message(int /*value*/) const override { return "nothing to pass on"; }
+};
+} // namespace detail
+
+/**
+ * @brief What a stage gives when it has nothing to pass on for this item: `return no_result();`
+ *
+ * The item ends here. That is not a failure, so `on_error` does not hear of it. For a function that gives a `Result`, or a
+ * `Task` of one, in any kind of pipeline.
+ */
+[[nodiscard]] inline std::unexpected<std::error_code> no_result() noexcept {
+  static const detail::NoResult kind;
+  return std::unexpected(std::error_code(1, kind));
+}
+[[nodiscard]] inline bool is_no_result(const std::error_code &e) noexcept { return e.value() == 1 && e.category() == no_result().error().category(); }
 
 namespace detail {
 
@@ -112,6 +133,10 @@ private:
   size_t first_ = 0;
   size_t last_ = 0;
 };
+inline void tell(const ItemErrorFn &on_error, const std::error_code &error, const Context &ctx) {
+  if (on_error && !is_no_result(error)) on_error(error, ctx);
+}
+
 /// The largest group of such items: they lie in the frame of the worker.
 template <typename T>
 inline constexpr size_t kGroup = std::clamp<size_t>(1024 / sizeof(T), 1, 16);

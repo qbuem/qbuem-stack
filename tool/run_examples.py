@@ -44,6 +44,7 @@ PRINTS = {
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
     "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],
     "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
+    "watch_station_example": [r"[1-9]\d* with an answer", r" 0 wrong, 0 out of order", r"all is well"],
     "windowed_action_example": [r"SlidingWindow result count: 3", r"SessionWindow result count: 2",
                                 r"\[Session\] user=bob count=3"],
 }
@@ -305,6 +306,16 @@ def media(_):
     curl(here + "mjpeg", status=503)
 
 
+def watch(_):
+    here = "http://127.0.0.1:8080/"
+    for on in "0", "1":
+        curl(here + "video/controls/station.draw", "-X", "PUT", "-d", on, status=204)
+        p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "live/mjpeg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "pictures")
+    curl(here + "video/controls/recorder.trigger", "-X", "PUT", "-d", "1", status=204)
+    time.sleep(1)
+
+
 # Name: port, what is asked, whether the program ends by itself.
 SERVERS = {
     "async_timer": (8080, async_timer, False),
@@ -317,6 +328,7 @@ SERVERS = {
     "tcp_echo_server": (18080, echo, True),
     "trading_platform": (8080, trading, False),
     "video_station_example": (8080, video, False),
+    "watch_station_example": (8080, watch, False),
     "ws_game_server": (9001, ws_lobby, False),
 }
 

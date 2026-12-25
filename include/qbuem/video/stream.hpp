@@ -58,6 +58,8 @@ struct Packet {
   uint64_t number = 0; ///< Of the frame.
   Frame::Clock::time_point taken{};
   bool key = true; ///< Can be understood without those before it.
+  uint32_t width = 0; ///< As far as it is known, and so is the next.
+  uint32_t height = 0;
 };
 using PacketPtr = std::shared_ptr<const Packet>;
 

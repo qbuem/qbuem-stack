@@ -3,6 +3,7 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/filter.hpp>
 #include <qbuem/video/live.hpp>
+#include <qbuem/video/record.hpp>
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
 
@@ -237,6 +238,51 @@ TEST(VideoMovie, EveryPictureInOrder) {
     });
   }
   std::filesystem::remove(path);
+}
+
+TEST(VideoMovie, WhatMp4FileWritesPlaysHere) {
+  for (const auto codec : {video::Codec::H264, video::Codec::H265}) {
+    for (const bool complete : {true, false}) {
+      const std::string path = (std::filesystem::temp_directory_path() / ("qbuem_mp4_" + std::to_string(::getpid()) + ".mp4")).string();
+      std::filesystem::remove(path);
+      const auto e = video::make_encoder(codec, {.kbps = 1500, .key_every = 1});
+      ASSERT_TRUE(e);
+      auto file = video::Mp4File::create(path, codec, 320, 240);
+      ASSERT_TRUE(file);
+      for (uint64_t i = 0; i < 90; ++i) {
+        auto f = video::picture({.width = 320, .height = 240, .pixels = Pixels::Nv12}, 0, i);
+        video::draw_pattern(f, i);
+        const auto p = std::make_shared<video::Packet>();
+        ASSERT_TRUE((*e)->encode(f, *p));
+        ASSERT_TRUE((*file)->write(p->bytes, std::chrono::microseconds(33'333) * i, p->key, p)) << i;
+      }
+      std::string shown = path;
+      if (complete) {
+        ASSERT_TRUE((*file)->finish());
+      } else { // as it is when the program dies: the last second is missing
+        shown = path + ".cut.mp4";
+        std::filesystem::copy_file(path, shown, std::filesystem::copy_options::overwrite_existing);
+      }
+      const auto s = video::open(shown, {.pixels = Pixels::Nv12, .real_time = false});
+      ASSERT_TRUE(s) << video::name_of(codec) << complete << s.error().message();
+      EXPECT_EQ((*s)->format(), (Format{320, 240, Pixels::Nv12}));
+      in_reactor([&]() -> Task<void> {
+        uint64_t n = 0;
+        for (;; ++n) {
+          auto next = (*s)->next();
+          const auto f = co_await next;
+          if (!f) break;
+          const auto r = video::pattern_square(f->format(), n);
+          EXPECT_GT(f->plane().row(r.y + r.height / 2)[r.x + r.width / 2], 180) << n;
+        }
+        if (complete) EXPECT_EQ(n, 90U);
+        else EXPECT_GE(n, 60U);
+        EXPECT_FALSE((*s)->error());
+      });
+      std::filesystem::remove(path);
+      std::filesystem::remove(shown);
+    }
+  }
 }
 
 TEST(VideoMovie, NotAMovie) {

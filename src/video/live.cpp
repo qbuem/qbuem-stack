@@ -133,6 +133,7 @@ struct Live::State {
     ControlSet controls;
     Broadcast out;
     std::atomic<std::size_t> seats{0}; ///< Changed with the mutex.
+    std::atomic<std::size_t> locals{0};
     std::atomic<int64_t> others_until{0};
     std::atomic<bool> key_wish{false};
     std::atomic<uint64_t> pictures{0};
@@ -223,7 +224,7 @@ struct Live::State {
     if (also) (*also)(i, message);
   }
   /// Of a lane where nothing has been published for a while nobody corrects them.
-  [[nodiscard]] bool is_quiet(const Lane &l) const noexcept { return l.seats == 0 && l.others_until.load() < time->now().time_since_epoch().count(); }
+  [[nodiscard]] bool is_quiet(const Lane &l) const noexcept { return l.seats == 0 && l.locals == 0 && l.others_until.load() < time->now().time_since_epoch().count(); }
 };
 
 Live::Live(std::vector<Profile> profiles, const LiveOptions &options) : state_(std::make_shared<State>()) {
@@ -323,6 +324,7 @@ void Live::publish(std::size_t profile, std::shared_ptr<Packet> packet) { // NOL
   State &s = *state_;
   packet->number = ++s.number;
   auto &b = packet->bytes;
+  if (packet->width > 0xFFFF || packet->height > 0xFFFF) packet->width = packet->height = 0;
   b.insert(b.begin(), LiveMessage::kHeader, 0);
   b[0] = 'Q';
   b[1] = 'V';
@@ -333,6 +335,8 @@ void Live::publish(std::size_t profile, std::shared_ptr<Packet> packet) { // NOL
   const auto age = s.time->now() - packet->taken;
   const auto taken = std::chrono::system_clock::now() - std::chrono::duration_cast<std::chrono::system_clock::duration>(age);
   put(b, 16, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(taken.time_since_epoch()).count()), 8);
+  put(b, 24, packet->width, 2);
+  put(b, 26, packet->height, 2);
   s.send(profile, packet);
 }
 
@@ -361,12 +365,17 @@ struct Live::Viewer::Self {
     std::shared_ptr<State> live;
     std::size_t lane;
     Broadcast::Viewer from;
-    Seat(std::shared_ptr<State> s, std::size_t i) : live(std::move(s)), lane(i), from(live->lanes[i]->out.subscribe(live->lanes[i]->profile.codec != Codec::Jpeg ? 8 : 2)) {
+    bool local;
+    Seat(std::shared_ptr<State> s, std::size_t i, bool is_local)
+        : live(std::move(s)), lane(i), from(live->lanes[i]->out.subscribe(is_local ? 64 : live->lanes[i]->profile.codec != Codec::Jpeg ? 8 : 2)), local(is_local) {
       live->lanes[i]->key_wish = true;
     }
     Seat(const Seat &) = delete;
     Seat &operator=(const Seat &) = delete;
-    ~Seat() { live->stand_up(lane); }
+    ~Seat() {
+      if (local) --live->lanes[lane]->locals;
+      else live->stand_up(lane);
+    }
   };
   struct Sent {
     uint64_t number;
@@ -394,6 +403,13 @@ struct Live::Viewer::Self {
   [[nodiscard]] std::size_t step_of(std::size_t lane) const noexcept {
     const auto it = std::ranges::find(steps, lane);
     return it == steps.end() ? 0 : static_cast<std::size_t>(it - steps.begin());
+  }
+
+  [[nodiscard]] bool sit(std::size_t lane, std::optional<std::size_t> from) const {
+    if (!options.local) return live->sit(lane, from);
+    if (live->closed || live->lanes[lane]->on == 0) return false;
+    ++live->lanes[lane]->locals;
+    return true;
   }
 
   static std::vector<std::size_t> steps_for(const State &s, const JoinOptions &o) {
@@ -428,8 +444,8 @@ struct Live::Viewer::Self {
       if (now == wanted[i]) {
         next_seat.reset();
       } else {
-        if (!live->sit(wanted[i], now)) continue;
-        auto s = std::make_unique<Seat>(live, wanted[i]);
+        if (!sit(wanted[i], now)) continue;
+        auto s = std::make_unique<Seat>(live, wanted[i], options.local);
         if (seat) {
           next_seat = std::move(s);
           asked = live->time->now();
@@ -460,8 +476,8 @@ struct Live::Viewer::Self {
     if (to == from) return;
     // Down: the first with room. Up: that one or none.
     for (std::size_t i = to; i < steps.size() && i != from; ++i) {
-      if (live->sit(steps[i], seat->lane)) {
-        next_seat = std::make_unique<Seat>(live, steps[i]);
+      if (sit(steps[i], seat->lane)) {
+        next_seat = std::make_unique<Seat>(live, steps[i], options.local);
         asked = now;
         return;
       }
@@ -476,6 +492,12 @@ struct Live::Viewer::Self {
     withheld = false;
     if (options.acknowledges) under_way.push_back({.number = p->number, .when = now});
     return LiveMessage(std::move(p));
+  }
+
+  bool over = false;
+  std::nullopt_t end() noexcept {
+    over = true;
+    return std::nullopt;
   }
 
   void move() {
@@ -500,11 +522,16 @@ Result<Live::Viewer> Live::join(const JoinOptions &options) {
   return Viewer(std::move(self));
 }
 
-Task<std::optional<LiveMessage>> Live::Viewer::next() {
+Task<std::optional<LiveMessage>> Live::Viewer::next() { return next_for(std::chrono::nanoseconds::max()); }
+bool Live::Viewer::is_over() const noexcept { return self_->over; }
+
+Task<std::optional<LiveMessage>> Live::Viewer::next_for(std::chrono::nanoseconds patience) {
   Self &s = *self_;
+  const auto begin = s.live->time->now();
   while (true) {
     const auto now = s.live->time->now();
-    if (s.is_late(now) && now - s.under_way.front().when > s.options.gone) co_return std::nullopt;
+    if (now - begin >= patience) co_return std::nullopt;
+    if (s.is_late(now) && now - s.under_way.front().when > s.options.gone) co_return s.end();
     s.adapt(now);
     if (s.next_seat) {
       // Not while it is late: the key would be taken and then not be given.
@@ -521,11 +548,11 @@ Task<std::optional<LiveMessage>> Live::Viewer::next() {
         if (s.steps.size() > 1) s.ladder->refuse(s.step_of(s.seat->lane), now);
       }
     }
-    if (!s.next_seat && s.live->lanes[s.seat->lane]->on == 0) co_return std::nullopt;
+    if (!s.next_seat && s.live->lanes[s.seat->lane]->on == 0) co_return s.end();
     auto coming = s.seat->from.next_until(std::chrono::steady_clock::now() + 100ms);
     auto p = co_await coming;
     if (!p) {
-      if (s.seat->from.is_over()) co_return std::nullopt;
+      if (s.seat->from.is_over()) co_return s.end();
       continue;
     }
     const auto then = s.live->time->now();
@@ -619,6 +646,8 @@ struct LiveEncoder::State {
       l.key_wish = true;
       return r;
     }
+    packet->width = small->width();
+    packet->height = small->height();
     if (packet->key) l.last_key = taken;
     small->reset();
     live.publish(i, packet);

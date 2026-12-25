@@ -96,11 +96,11 @@ private:
 // ─── Live ─────────────────────────────────────────────────────────────────────
 
 /// A compressed picture with what a player needs to know, as it goes over the network:
-/// `QV`, codec, flags (1: key), profile (4 bytes), number (8), when it was taken in microseconds since 1970 (8), all of them
-/// little endian, and then the picture.
+/// `QV`, codec, flags (1: key), profile (4 bytes), number (8), when it was taken in microseconds since 1970 (8), width (2),
+/// height (2), all of them little endian, and then the picture.
 class LiveMessage {
 public:
-  static constexpr std::size_t kHeader = 24;
+  static constexpr std::size_t kHeader = 28;
   explicit LiveMessage(PacketPtr p) noexcept : packet_(std::move(p)) {}
   [[nodiscard]] std::span<const uint8_t> bytes() const noexcept { return packet_->bytes; }
   [[nodiscard]] std::span<const uint8_t> picture() const noexcept { return bytes().subspan(kHeader); }
@@ -108,8 +108,17 @@ public:
   [[nodiscard]] bool key() const noexcept { return packet_->key; }
   [[nodiscard]] Codec codec() const noexcept { return static_cast<Codec>(packet_->bytes[2]); }
   [[nodiscard]] std::size_t profile() const noexcept { return packet_->bytes[4]; }
+  [[nodiscard]] std::chrono::microseconds taken() const noexcept { return std::chrono::microseconds(static_cast<int64_t>(read(16, 8))); }
+  /// 0 if who has compressed it did not say.
+  [[nodiscard]] uint32_t width() const noexcept { return static_cast<uint32_t>(read(24, 2)); }
+  [[nodiscard]] uint32_t height() const noexcept { return static_cast<uint32_t>(read(26, 2)); }
 
 private:
+  [[nodiscard]] uint64_t read(std::size_t at, std::size_t n) const noexcept {
+    uint64_t v = 0;
+    while (n-- > 0) v = v << 8U | packet_->bytes[at + n];
+    return v;
+  }
   PacketPtr packet_;
 };
 
@@ -130,6 +139,8 @@ struct JoinOptions {
   /// With `acknowledges`: who has not answered for so long has gone, and next() ends. A connection can break without a word.
   std::chrono::nanoseconds gone = std::chrono::seconds(10);
   LadderOptions ladder{};
+  /// In this process and not over the network, such as a Recorder: no limit counts it, and it is not among the viewers.
+  bool local = false;
 };
 
 /// The qualities and who looks at them. From any thread.
@@ -208,6 +219,10 @@ public:
   /// Nothing at the end, and when its profile is switched off and it does not want another one.
   /// Pictures that the connection cannot take are left out, up to the next key.
   Task<std::optional<LiveMessage>> next();
+  /// The same, but also nothing if there is none for about so long. Then is_over() is false.
+  Task<std::optional<LiveMessage>> next_for(std::chrono::nanoseconds patience);
+  /// next() has given nothing, and will not give anything any more.
+  [[nodiscard]] bool is_over() const noexcept;
   /// The player has got that message.
   void acknowledge(uint64_t number) noexcept;
   /// Another profile, or "auto". Errors as for join(); it stays where it is then.

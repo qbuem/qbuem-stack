@@ -60,10 +60,16 @@ int main() {
 - A `Frame` is a handle. To copy it, or to give it to two branches, copies no pixels. Its memory goes back when the last
   handle is gone, so a stage that keeps pictures takes them from the camera: see `Options::buffers`.
 - To change a picture, it must be `unique()`. Filters look at that themselves, and take other memory if it is not.
+- To draw what has been found there are `draw_rect()`, `fill_rect()` and `draw_text()`. A line of 40 letters and a frame take 9 µs in
+  a picture of 1920 x 1080.
 - `Motion` also sees the noise of a camera, as single spots: ignore a very small `share`.
 - Keep the channels short. What waits in them gets old. By default a camera gives only its newest picture.
 - For a neural network there is `video::ToTensor`, which writes into the input of an
   [`accel::Engine`](09-accelerators.md).
+- A network is slower than a camera. With `Beside` (in `pipeline/join.hpp`) no picture waits for it, and each gets the latest answer; with a
+  `PipelineGraph` and `Gather` each waits for its own. `watch_station_example` does both. In it, the pictures of 1280 x 720 came to the encoders
+  0.5 ms after they were taken with `Beside`, with answers from the picture before, and 1.1 ms with `Gather`; p99 0.5 and 1.3 ms, with a very
+  small network on the GPU of an M1 Pro.
 - For a filter on a GPU, or your own, derive from `video::Filter`.
 - `video::reconnecting()` opens a source again when it fails, and sets again what had been set. With `at_end` also when
   the other process has ended.
@@ -230,6 +236,40 @@ and that had not become better after 30 s.
 
 Memory: 42 MB with one viewer, encoder included, and about 8 KB for each more. A process that only passes pictures on had 15 MB.
 
+## Recordings
+
+```cpp
+#include <qbuem/video/record.hpp>
+
+void keep(video::Live &live, OffloadPool &threads, Dispatcher &d) {
+  static video::Recorder recorder(live, threads, {.directory = "/var/recordings", .profile = "high", .before = 5s, .after = 10s,
+                                                  .most_bytes = 20'000'000'000});
+  d.spawn([]() -> Task<void> {
+    if (const auto r = co_await recorder.run(); !r) std::println("{}", r.error().message());
+  }());
+}
+// recorder.trigger("door"); from any thread: a file that begins 5 s ago
+```
+
+- The files are MP4, with the pictures of a profile as they are: nothing is compressed twice. With `always` there is one file
+  after the other, each `piece` long, and no picture is missing between them.
+- To have pictures from before a trigger, the profile is compressed all the time, and its last seconds are in memory:
+  `before` and up to `key_every` more, with 2 Mbps about 2 MB.
+- For a quality of its own make a profile with `most_viewers = 0`. Nobody else can have it, and `Live` does not count the recorder
+  for its limits. But with `most_mbps` its bitrate goes down as well when that of all others does.
+- If the program dies, the file can be played up to a second or two before. After a loss of power that is up to the file system:
+  nothing here calls `fsync()`.
+- `most_bytes` deletes the oldest files that a recorder of this profile has made in this directory, and nothing else.
+- `Mp4File` is the part that writes, for pictures of your own.
+
+| Codec in MP4 | read back by |
+|---|---|
+| H.264, H.265 | macOS (AVFoundation), FFmpeg |
+| VP8, VP9, AV1, JPEG | FFmpeg. Browsers do not play JPEG in MP4 |
+
+There is no sound. A picture of 8 KB takes 1.6 µs in the mean, by a thread of the pool; the end of a file of ten minutes 0.5 ms (M1 Pro, its SSD).
+The file is 0.24 % larger than its pictures.
+
 ## To another process
 
 ```cpp
@@ -298,4 +338,5 @@ and p99 43 µs with `set_busy_poll()`. We have not compared this with other libr
 large pictures at high rates a hardware encoder will do better.
 
 Complete programs: [media_server](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/media_server/media_server_example.cpp),
-live for many, and [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/video_station/video_station_example.cpp).
+live for many, [watch_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/watch_station/watch_station_example.cpp),
+camera, network, decision, drawing, live pictures and recordings in one, and [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/video_station/video_station_example.cpp).

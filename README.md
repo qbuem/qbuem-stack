@@ -82,6 +82,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `chain()` | short steps in a row | 4 steps: p50 0.08 µs, or 35 ns per item in a stream | one stage: no queue and no worker count for each step |
 | `DynamicPipeline` | exchanging steps while it runs | 4 stages: 0.58 µs, 4 alloc. | |
 | `PipelineGraph` | branches and joins | three nodes: 89 ns per item, 0 alloc. | |
+| `Gather`, `Beside` | one item again of what branches have made; slow work that nobody waits for | `Gather`: 20 ns per part with 8 open | one worker |
 | `AsyncChannel` | passing values between coroutines and threads, with back-pressure | send and receive: 7 ns | |
 | `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
@@ -151,6 +152,7 @@ With `qbuem-stack::video`. Tested with files, between processes, with the camera
 | `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
 | `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
 | `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, else with FFmpeg; browsers want HTTPS for them |
+| `video::Recorder` | MP4 files, all the time or around an event, with the seconds before it | 1.6 µs for a picture of 8 KB, nothing is compressed twice | no sound |
 | `video::SharedLive` | those viewers in other processes, which may crash | compressed only once | same machine |
 | `use_ffmpeg()` | VP8, VP9, AV1 and network sources | 1080 lines: 4 to 9 ms, H.265 58 ms | optional module; mind the licence of FFmpeg |
 | `video::Panel`, `serve()` | changing everything from a console or browser | | no login of its own |

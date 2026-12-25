@@ -21,8 +21,13 @@ pre-release internal iteration and is not tracked here.
   [the guide](docs/guide/10-video.md).
 - `video::Live`: the pictures in several profiles, each with its codec, size and bitrate. Viewers get what their connection can
   take, with limits for viewers and bandwidth, a player for browsers, and viewers in other processes (`SharedLive`).
+- `video::Recorder`: MP4 files of a profile, all the time or around an event, with the seconds before it. They can be played even if the
+  program dies. `video::Mp4File`, `draw_text()`, `fill_rect()`.
+- `pipeline/join.hpp`: `Gather` makes one item of what several branches have made of it, `Beside` runs something slow that no item waits
+  for. A stage in any pipeline can return `no_result()` when it has nothing to pass on.
 - `qbuem-stack::video-ffmpeg`, optional (`-DQBUEM_FFMPEG=ON`): H.264, H.265, VP8, VP9, AV1, network cameras and more files.
-- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station` and `media_server`.
+- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server` and
+  `watch_station`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 

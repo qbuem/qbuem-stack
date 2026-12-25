@@ -97,6 +97,8 @@ endforeach()
 add_executable(video_station_example 11-advanced-apps/video_station/video_station_example.cpp)
 target_link_libraries(video_station_example PRIVATE qbuem-stack::video-web)
 
+add_executable(watch_station_example 11-advanced-apps/watch_station/watch_station_example.cpp)
+target_link_libraries(watch_station_example PRIVATE qbuem-stack::video-web qbuem-stack::accel)
 add_executable(media_server_example 11-advanced-apps/media_server/media_server_example.cpp)
 target_link_libraries(media_server_example PRIVATE qbuem-stack::video-web)
 if(QBUEM_FFMPEG)

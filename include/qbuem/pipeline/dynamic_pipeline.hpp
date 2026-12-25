@@ -312,7 +312,7 @@ private:
         result.emplace(unexpected(detail::error_of(std::current_exception())));
       }
       if (*result) (void)co_await plan.next->channel->send(ContextualItem<T>{std::move(**result), std::move(env.ctx)});
-      else if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+      else detail::tell(cfg.on_error, result->error(), env.ctx);
     }
     plan = {};
     if (stage->running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage->change([](Plan &p) { p.next.reset(); });

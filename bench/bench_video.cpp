@@ -2,7 +2,9 @@
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/pipeline/join.hpp>
 #include <qbuem/video/filter.hpp>
+#include <qbuem/video/record.hpp>
 #include <qbuem/video/shared.hpp>
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
@@ -14,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <random>
 #include <string>
 #include <thread>
@@ -66,6 +69,48 @@ Task<void> receive(video::Source &in, std::vector<double> &all, Dispatcher &d) {
 } // namespace
 
 int main() {
+  { // 2 Mbps, 30 pictures a second, a key every 4 seconds; ten minutes of it
+    const auto path = (std::filesystem::temp_directory_path() / ("bench-" + std::to_string(::getpid()) + ".mp4")).string();
+    auto p = std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{0, 0, 0, 1, 0x67, 0x64, 0, 0x1F, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80, 0, 0, 0, 1, 0x65});
+    p->resize(8333, 7);
+    auto q = std::make_shared<std::vector<uint8_t>>(p->begin() + 17, p->end());
+    (*q)[4] = 0x41;
+    constexpr int kPictures = 18'000;
+    std::vector<double> all;
+    auto file = video::Mp4File::create(path, video::Codec::H264, 1280, 720);
+    if (!file) return 1;
+    for (int i = 0; i < kPictures; ++i) {
+      const auto &one = i % 120 == 0 ? p : q;
+      const auto begin = Clock::now();
+      if (!(*file)->write(*one, 33'333us * i, i % 120 == 0, one)) return 1;
+      all.push_back(us(Clock::now() - begin));
+    }
+    const auto begin = Clock::now();
+    if (!(*file)->finish()) return 1;
+    const double end = us(Clock::now() - begin);
+    double sum = 0;
+    for (const double t : all) sum += t;
+    std::println("{:<46} {:>8.1f} us in the mean, {:.0f} us at most; finish(): {:.0f} us; {:.2f} % more than the pictures", "a picture of 8 KB into an MP4 file", sum / kPictures,
+                 *std::ranges::max_element(all), end, (static_cast<double>((*file)->bytes()) / (8316.0 * kPictures) - 1) * 100);
+    std::filesystem::remove(path);
+  }
+  {
+    struct Part {
+      uint64_t number;
+      uint64_t value;
+    };
+    auto gather = make_gather<Part>(2, [](const Part &x) { return x.number; }, [](Part &a, const Part &b) { a.value += b.value; });
+    constexpr uint64_t kTimes = 5'000'000;
+    uint64_t sum = 0;
+    const auto begin = Clock::now();
+    for (uint64_t i = 0; i < kTimes; ++i) { // the second branch is eight items behind
+      if (const auto r = gather({.number = i, .value = 1})) sum += r->value;
+      if (i >= 8)
+        if (const auto r = gather({.number = i - 8, .value = 1})) sum += r->value;
+    }
+    std::println("{:<46} {:>8.0f} ns", "two parts of an item, 8 open: Gather", us(Clock::now() - begin) * 1000 / kTimes);
+    if (sum != 2 * (kTimes - 8)) return 1;
+  }
   {
     const auto pool = *video::FramePool::make({.width = 1920, .height = 1080, .pixels = Pixels::Nv12}, 4);
     constexpr int kTimes = 5'000'000;
@@ -101,6 +146,10 @@ int main() {
     work("blur, radius 2", n, [&] { (void)blur(nv12); });
     video::Motion motion;
     work("motion", n, [&] { (void)motion(nv12); });
+    work("a line of 40 letters, size 2, and a frame", n, [&] {
+      (void)video::draw_text(back, 10, 10, "0123456789012345678901234567890123456789");
+      (void)video::draw_rect(back, {.x = 50, .y = 50, .width = 200, .height = 200}, {255, 0, 0});
+    });
     std::vector<uint8_t> jpeg;
     work("JPEG, quality 80", n, [&] { (void)video::encode_jpeg(nv12, 80, jpeg); });
     Frame out = to(Pixels::I420);

@@ -194,64 +194,168 @@ Result<void> resize(const Frame &in, Frame &out) {
   return {};
 }
 
-Result<void> draw_rect(Frame &f, Rect r, std::array<uint8_t, 3> rgb, uint32_t thick) {
-  if (!f.unique()) return failed(std::errc::operation_not_permitted);
-  if (f.pixels() == Pixels::Yuyv || f.pixels() == Pixels::Jpeg) return failed(std::errc::not_supported);
-  // One pixel of the colour, as this picture has it.
-  std::array<uint8_t, 3> yuv{};
-  {
+namespace {
+
+/// Fills rectangles of a picture with a colour. Clipped.
+class Brush {
+public:
+  Brush(Frame &frame, std::array<uint8_t, 3> rgb) : f_(frame), rgb_(rgb) {
     const int red = rgb[0];
     const int green = rgb[1];
     const int blue = rgb[2];
     double y = detail::luma(red, green, blue);
     double cb = (blue - y) * 0.564;
     double cr = (red - y) * 0.713;
-    if (!f.full_range) {
+    if (!f_.full_range) {
       y = 16 + y * 219 / 255;
       cb *= 224.0 / 255;
       cr *= 224.0 / 255;
     }
-    yuv = {static_cast<uint8_t>(y), detail::clamp8(static_cast<int>(std::lround(128 + cb))), detail::clamp8(static_cast<int>(std::lround(128 + cr)))};
+    yuv_ = {static_cast<uint8_t>(y), detail::clamp8(static_cast<int>(std::lround(128 + cb))), detail::clamp8(static_cast<int>(std::lround(128 + cr)))};
   }
-  const auto fill = [&](uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) {
-    x1 = std::min<uint64_t>(x1, f.width());
-    y1 = std::min<uint64_t>(y1, f.height());
+  static Result<void> check(Frame &f) {
+    if (!f.unique()) return failed(std::errc::operation_not_permitted);
+    if (f.pixels() == Pixels::Yuyv || f.pixels() == Pixels::Jpeg) return failed(std::errc::not_supported);
+    return {};
+  }
+  void fill(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) {
+    x1 = std::min<uint64_t>(x1, f_.width());
+    y1 = std::min<uint64_t>(y1, f_.height());
     if (x0 >= x1 || y0 >= y1) return;
-    const Plane p = f.edit();
+    const Plane p = f_.edit();
     for (uint64_t y = y0; y < y1; ++y) {
       uint8_t *row = p.row(y);
-      if (f.pixels() == Pixels::Rgb) {
-        for (uint64_t x = x0; x < x1; ++x) std::copy(rgb.begin(), rgb.end(), row + 3 * x);
-      } else if (f.pixels() == Pixels::Bgra) {
-        const std::array<uint8_t, 4> bgra{rgb[2], rgb[1], rgb[0], 255};
+      if (f_.pixels() == Pixels::Rgb) {
+        for (uint64_t x = x0; x < x1; ++x) std::copy(rgb_.begin(), rgb_.end(), row + 3 * x);
+      } else if (f_.pixels() == Pixels::Bgra) {
+        const std::array<uint8_t, 4> bgra{rgb_[2], rgb_[1], rgb_[0], 255};
         for (uint64_t x = x0; x < x1; ++x) std::copy(bgra.begin(), bgra.end(), row + 4 * x);
       } else {
-        std::memset(row + x0, yuv[0], x1 - x0);
+        std::memset(row + x0, yuv_[0], x1 - x0);
       }
     }
-    if (f.pixels() != Pixels::I420 && f.pixels() != Pixels::Nv12) return;
+    if (f_.pixels() != Pixels::I420 && f_.pixels() != Pixels::Nv12) return;
     for (uint64_t y = y0 / 2; y < (y1 + 1) / 2; ++y) {
       for (uint64_t x = x0 / 2; x < (x1 + 1) / 2; ++x) {
-        if (f.pixels() == Pixels::Nv12) {
-          f.edit(1).row(y)[2 * x] = yuv[1];
-          f.edit(1).row(y)[2 * x + 1] = yuv[2];
+        if (f_.pixels() == Pixels::Nv12) {
+          f_.edit(1).row(y)[2 * x] = yuv_[1];
+          f_.edit(1).row(y)[2 * x + 1] = yuv_[2];
         } else {
-          f.edit(1).row(y)[x] = yuv[1];
-          f.edit(2).row(y)[x] = yuv[2];
+          f_.edit(1).row(y)[x] = yuv_[1];
+          f_.edit(2).row(y)[x] = yuv_[2];
         }
       }
     }
-  };
+  }
+
+private:
+  Frame &f_;
+  std::array<uint8_t, 3> rgb_;
+  std::array<uint8_t, 3> yuv_{};
+};
+
+// The letters from 32 to 126: five columns each, the lowest bit is the upper row.
+constexpr std::size_t kLetters = 95;
+constexpr std::array<uint8_t, 5 * kLetters> kFont{
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5F, 0x00, 0x00, 0x00, 0x07, 0x00, 0x07, 0x00, 0x14, 0x7F, 0x14, 0x7F, 0x14,
+    0x24, 0x2A, 0x7F, 0x2A, 0x12, 0x23, 0x13, 0x08, 0x64, 0x62, 0x36, 0x49, 0x55, 0x22, 0x50, 0x00, 0x05, 0x03, 0x00, 0x00,
+    0x00, 0x1C, 0x22, 0x41, 0x00, 0x00, 0x41, 0x22, 0x1C, 0x00, 0x14, 0x08, 0x3E, 0x08, 0x14, 0x08, 0x08, 0x3E, 0x08, 0x08,
+    0x00, 0x50, 0x30, 0x00, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x00, 0x60, 0x60, 0x00, 0x00, 0x20, 0x10, 0x08, 0x04, 0x02,
+    0x3E, 0x51, 0x49, 0x45, 0x3E, 0x00, 0x42, 0x7F, 0x40, 0x00, 0x42, 0x61, 0x51, 0x49, 0x46, 0x21, 0x41, 0x45, 0x4B, 0x31,
+    0x18, 0x14, 0x12, 0x7F, 0x10, 0x27, 0x45, 0x45, 0x45, 0x39, 0x3C, 0x4A, 0x49, 0x49, 0x30, 0x01, 0x71, 0x09, 0x05, 0x03,
+    0x36, 0x49, 0x49, 0x49, 0x36, 0x06, 0x49, 0x49, 0x29, 0x1E, 0x00, 0x36, 0x36, 0x00, 0x00, 0x00, 0x56, 0x36, 0x00, 0x00,
+    0x08, 0x14, 0x22, 0x41, 0x00, 0x14, 0x14, 0x14, 0x14, 0x14, 0x00, 0x41, 0x22, 0x14, 0x08, 0x02, 0x01, 0x51, 0x09, 0x06,
+    0x32, 0x49, 0x79, 0x41, 0x3E, 0x7E, 0x11, 0x11, 0x11, 0x7E, 0x7F, 0x49, 0x49, 0x49, 0x36, 0x3E, 0x41, 0x41, 0x41, 0x22,
+    0x7F, 0x41, 0x41, 0x22, 0x1C, 0x7F, 0x49, 0x49, 0x49, 0x41, 0x7F, 0x09, 0x09, 0x09, 0x01, 0x3E, 0x41, 0x49, 0x49, 0x7A,
+    0x7F, 0x08, 0x08, 0x08, 0x7F, 0x00, 0x41, 0x7F, 0x41, 0x00, 0x20, 0x40, 0x41, 0x3F, 0x01, 0x7F, 0x08, 0x14, 0x22, 0x41,
+    0x7F, 0x40, 0x40, 0x40, 0x40, 0x7F, 0x02, 0x0C, 0x02, 0x7F, 0x7F, 0x04, 0x08, 0x10, 0x7F, 0x3E, 0x41, 0x41, 0x41, 0x3E,
+    0x7F, 0x09, 0x09, 0x09, 0x06, 0x3E, 0x41, 0x51, 0x21, 0x5E, 0x7F, 0x09, 0x19, 0x29, 0x46, 0x46, 0x49, 0x49, 0x49, 0x31,
+    0x01, 0x01, 0x7F, 0x01, 0x01, 0x3F, 0x40, 0x40, 0x40, 0x3F, 0x1F, 0x20, 0x40, 0x20, 0x1F, 0x3F, 0x40, 0x38, 0x40, 0x3F,
+    0x63, 0x14, 0x08, 0x14, 0x63, 0x07, 0x08, 0x70, 0x08, 0x07, 0x61, 0x51, 0x49, 0x45, 0x43, 0x00, 0x7F, 0x41, 0x41, 0x00,
+    0x02, 0x04, 0x08, 0x10, 0x20, 0x00, 0x41, 0x41, 0x7F, 0x00, 0x04, 0x02, 0x01, 0x02, 0x04, 0x40, 0x40, 0x40, 0x40, 0x40,
+    0x00, 0x01, 0x02, 0x04, 0x00, 0x20, 0x54, 0x54, 0x54, 0x78, 0x7F, 0x48, 0x44, 0x44, 0x38, 0x38, 0x44, 0x44, 0x44, 0x20,
+    0x38, 0x44, 0x44, 0x48, 0x7F, 0x38, 0x54, 0x54, 0x54, 0x18, 0x08, 0x7E, 0x09, 0x01, 0x02, 0x0C, 0x52, 0x52, 0x52, 0x3E,
+    0x7F, 0x08, 0x04, 0x04, 0x78, 0x00, 0x44, 0x7D, 0x40, 0x00, 0x20, 0x40, 0x44, 0x3D, 0x00, 0x7F, 0x10, 0x28, 0x44, 0x00,
+    0x00, 0x41, 0x7F, 0x40, 0x00, 0x7C, 0x04, 0x18, 0x04, 0x78, 0x7C, 0x08, 0x04, 0x04, 0x78, 0x38, 0x44, 0x44, 0x44, 0x38,
+    0x7C, 0x14, 0x14, 0x14, 0x08, 0x08, 0x14, 0x14, 0x18, 0x7C, 0x7C, 0x08, 0x04, 0x04, 0x08, 0x48, 0x54, 0x54, 0x54, 0x20,
+    0x04, 0x3F, 0x44, 0x40, 0x20, 0x3C, 0x40, 0x40, 0x20, 0x7C, 0x1C, 0x20, 0x40, 0x20, 0x1C, 0x3C, 0x40, 0x30, 0x40, 0x3C,
+    0x44, 0x28, 0x10, 0x28, 0x44, 0x0C, 0x50, 0x50, 0x50, 0x3C, 0x44, 0x64, 0x54, 0x4C, 0x44, 0x00, 0x08, 0x36, 0x41, 0x00,
+    0x00, 0x00, 0x7F, 0x00, 0x00, 0x00, 0x41, 0x36, 0x08, 0x00, 0x08, 0x04, 0x08, 0x10, 0x08,
+};
+constexpr std::array<uint8_t, 5> kUnknown{0x7F, 0x41, 0x41, 0x41, 0x7F};
+
+} // namespace
+
+Result<void> draw_rect(Frame &f, Rect r, std::array<uint8_t, 3> rgb, uint32_t thick) {
+  if (const auto ok = Brush::check(f); !ok) return ok;
+  Brush brush(f, rgb);
   const uint64_t x0 = r.x;
   const uint64_t y0 = r.y;
   const uint64_t x1 = x0 + r.width;
   const uint64_t y1 = y0 + r.height;
   const uint64_t across = std::min<uint64_t>(thick, r.width);
   const uint64_t down = std::min<uint64_t>(thick, r.height);
-  fill(x0, y0, x1, y0 + down);
-  fill(x0, y1 - down, x1, y1);
-  fill(x0, y0, x0 + across, y1);
-  fill(x1 - across, y0, x1, y1);
+  brush.fill(x0, y0, x1, y0 + down);
+  brush.fill(x0, y1 - down, x1, y1);
+  brush.fill(x0, y0, x0 + across, y1);
+  brush.fill(x1 - across, y0, x1, y1);
+  return {};
+}
+
+Result<void> fill_rect(Frame &f, Rect r, std::array<uint8_t, 3> rgb) {
+  if (const auto ok = Brush::check(f); !ok) return ok;
+  Brush(f, rgb).fill(r.x, r.y, uint64_t{r.x} + r.width, uint64_t{r.y} + r.height);
+  return {};
+}
+
+std::array<uint32_t, 2> text_size(std::string_view text, uint32_t size) noexcept {
+  if (text.empty()) return {0, 0};
+  std::size_t widest = 0;
+  std::size_t lines = 0;
+  for (std::size_t at = 0; at <= text.size(); ++lines) {
+    const std::size_t end = std::min(text.find('\n', at), text.size());
+    widest = std::max(widest, end - at);
+    at = end + 1;
+  }
+  // A dot of space around, and between letters and lines.
+  const auto dots = [size](std::size_t n) { return static_cast<uint32_t>(std::min<uint64_t>(uint64_t{n} * size, UINT32_MAX)); };
+  return {dots(widest * 6 + 1), dots(lines * 8 + 1)};
+}
+
+Result<void> draw_text(Frame &f, uint32_t x, uint32_t y, std::string_view text, const TextStyle &style) {
+  if (const auto ok = Brush::check(f); !ok) return ok;
+  const uint64_t s = std::clamp(style.size, 1U, 1000U);
+  const auto [width, height] = text_size(text, static_cast<uint32_t>(s));
+  if (style.behind) Brush(f, *style.behind).fill(x, y, uint64_t{x} + width, uint64_t{y} + height);
+  Brush brush(f, style.rgb);
+  uint64_t left = x + s;
+  uint64_t top = y + s;
+  for (const char c : text) {
+    if (c == '\n') {
+      left = x + s;
+      top += 8 * s;
+      if (top >= f.height()) break;
+      continue;
+    }
+    if (left < f.width()) {
+      const auto n = static_cast<std::size_t>(static_cast<unsigned char>(c)) - 32;
+      const uint8_t *columns = n < kLetters ? kFont.data() + 5 * n : kUnknown.data();
+      // Rows of dots that are next to each other in one go.
+      for (unsigned row = 0; row < 7; ++row) {
+        for (unsigned i = 0; i < 5;) {
+          if ((columns[i] >> row & 1U) == 0) {
+            ++i;
+            continue;
+          }
+          unsigned k = i;
+          while (k < 5 && (columns[k] >> row & 1U) != 0) ++k;
+          brush.fill(left + i * s, top + row * s, left + k * s, top + (row + 1) * s);
+          i = k;
+        }
+      }
+    }
+    left += 6 * s;
+  }
   return {};
 }
 
