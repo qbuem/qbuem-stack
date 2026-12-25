@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<link rel="icon" href="{{up}}logo.svg" type="image/svg+xml">
+<meta name="theme-color" content="#0f2a5c">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="{{up}}style.css">
+<script src="{{up}}page.js" defer data-up="{{up}}"></script>
+</head>
+<body class="{{class}}">
+<a class="skip" href="#content">To the text</a>
+<header>
+  <button id="menu" type="button" aria-expanded="false" aria-controls="side">Menu</button>
+  <a class="brand" href="{{up}}index.html"><img src="{{up}}logo.svg" alt="" width="26" height="30">qbuem-stack <small>{{version}}</small></a>
+  <div class="find" role="search"><input id="find" type="search" placeholder="Search" aria-label="Search the guide and the reference" autocomplete="off"><kbd>/</kbd><ol id="found" hidden></ol></div>
+  <a class="top" href="{{up}}api/index.html" {{api}}>Reference</a>
+  <a class="top" href="{{github}}">GitHub</a>
+</header>
+<div class="frame">
+<nav id="side" aria-label="Pages">{{nav}}</nav>
+<main id="content">
+{{body}}
+<div class="ends">{{ends}}</div>
+<footer><a href="{{edit}}">This page on GitHub</a></footer>
+</main>
+<aside aria-label="On this page"><h2>On this page</h2><ul>{{toc}}</ul></aside>
+</div>
+</body>
+</html>

@@ -5,17 +5,20 @@ A C++23 library for servers and data pipelines, built on coroutines: HTTP/1.1, H
 and pipelines between threads, shared memory between processes, and the parts below them. It uses the standard library and the
 operating system, and nothing else.
 
-This is the reference: what each class and function does. How to use them together is in the guide, `docs/guide/` in the
-repository, and in the programs of `examples/`. What was measured, and how, is in `docs/performance.md`.
+This is the reference: what each class and function does. How to use them together is in the <a href="../index.html">guide</a>, with
+diagrams and examples (`docs/guide/` in the repository), and in the programs of `examples/`. What was measured, and how, is in `docs/performance.md`.
 
-| Look here | for |
-|---|---|
-| @ref qbuem::App | HTTP servers |
-| @ref qbuem_pipeline | channels, stages, pipelines, streams, and signals that come at different times |
-| @ref qbuem_shm | messages between processes |
-| @ref qbuem_core | tasks, reactors, threads, timers |
-| @ref qbuem_io, @ref qbuem_net | files, serial lines, sockets |
-| @ref qbuem_video, @ref qbuem_accel | cameras, recording, streaming; networks on the CPU, GPU or NPU |
+| Look here | for | How to use it |
+|---|---|---|
+| @ref qbuem::App, @ref qbuem_http, @ref qbuem_middleware | HTTP servers and clients | <a href="../guide/04-http-and-server.html">HTTP, WebSocket, gRPC</a> |
+| @ref qbuem_pipeline | channels, stages, pipelines, streams | <a href="../guide/03-pipeline.html">Pipelines</a>, <a href="../guide/12-signals.html">Signals</a> |
+| @ref qbuem_shm | messages between processes | <a href="../guide/11-shared-memory.html">Shared memory</a> |
+| @ref qbuem_core | tasks, reactors, threads, timers | <a href="../guide/02-core-and-async.html">Tasks and threads</a> |
+| @ref qbuem_io, @ref qbuem_net | files, serial lines, sockets | <a href="../guide/06-net-io-shm.html">Network, files, serial</a> |
+| @ref qbuem_video | cameras, recording, streaming | <a href="../guide/10-video.html">Pictures and video</a> |
+| @ref qbuem_accel | networks on the CPU, GPU or NPU | <a href="../guide/09-accelerators.html">Neural networks</a> |
+| @ref qbuem_db, @ref qbuem_tracing | databases, where the time goes | <a href="../guide/08-db-tracing-config.html">Settings, databases, tracing</a> |
+| @ref qbuem_buf | containers for special purposes | <a href="../guide/07-buffers-codecs-middleware.html">Memory, containers, codecs</a> |
 
 What is in a namespace `detail` is not for use from outside, may change at any time, and is not described here.
 

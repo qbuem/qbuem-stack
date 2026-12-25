@@ -21,6 +21,25 @@ template <> struct grpc::Codec<HelloReply> {
 **The server has no TLS and no HTTP/3.** Put nginx, Envoy or a load balancer in front, which also protects from
 much of what the Internet sends.
 
+```mermaid
+%% title: The way of a request. Each thread has its own connections
+sequenceDiagram
+  participant C as Client
+  participant W as Thread of the App
+  participant M as Middlewares
+  participant H as Handler
+  C->>W: request
+  W->>W: parse, find the route
+  W->>M: in the order of use()
+  alt one returns false
+    M-->>C: its response, such as 401
+  else all let it pass
+    M->>H: handler of the route
+    Note over H: while it waits, the thread serves others
+    H-->>C: response
+  end
+```
+
 ## Routes
 
 <!-- cpp: App app; -->
@@ -35,6 +54,37 @@ app.post("/users", [](const Request &req, Response &res) -> Task<void> {
 });
 
 app.serve_static("/static", "./public"); // Last-Modified, ETag, ranges, sendfile()
+```
+
+### How a route is found
+
+The router has a tree for each method. Paths that begin alike share their beginning, so a request is compared with each piece of text once at most, however many routes there are. With
+100 routes it takes 18 ns, with one parameter 32, and no memory.
+
+```mermaid
+%% title: GET routes: /users, /users/:id, /users/:id/orders and /uploads
+flowchart LR
+  root([" / "]) --> u[u]
+  u --> s["sers"]
+  u --> p["ploads"]
+  s --> sl["/"]
+  sl --> id{":id"}
+  id --> o["/orders"]
+```
+
+Every request sees the same order: path decoded, route found, middlewares, handler. Middlewares also run if there is no route, so that they can log it.
+
+```mermaid
+%% title: What a connection does. set_timeouts() limits Idle, Reading and Writing; Handling is up to you: with_timeout()
+stateDiagram-v2
+  direction LR
+  [*] --> Idle: accepted
+  Idle --> Reading: first bytes
+  Reading --> Handling: request is complete
+  Handling --> Writing: handler is ready
+  Writing --> Idle: keep-alive
+  Idle --> [*]: idle for too long
+  Writing --> [*]: Connection: close
 ```
 
 Literal text wins over a parameter. A path that exists for other methods only gets 405. `HEAD` uses the
@@ -96,6 +146,19 @@ app.use_async([](const Request &req, Response &res, NextFn next) -> Task<bool> {
 });
 ```
 
+```mermaid
+%% title: A middleware of use_async() surrounds what comes after it, one of use() comes before it
+flowchart LR
+  r([request]) --> id[request_id]
+  id --> co[cors]
+  co --> rl{rate_limit}
+  rl -->|too many| no([429])
+  rl -->|ok| au{bearer_auth}
+  au -->|no token| un([401])
+  au -->|ok| h[handler]
+  h --> ok([response])
+```
+
 | | |
 | :-- | :-- |
 | `bearer_auth(verifier)` | tokens, see [chapter 5](05-crypto-and-security.md#tokens) |
@@ -118,6 +181,25 @@ app.ws("/chat", {
     .on_close = [](auto conn, uint16_t code) {},
     .on_request = [](const Request &req, std::string &) { return req.header("Origin") == "https://app.example.com"; },
 });
+```
+
+```mermaid
+%% title: A WebSocket and its four functions
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant F as Your functions
+  B->>A: GET /chat, Upgrade: websocket
+  A->>F: on_request: true lets it in
+  A-->>B: 101
+  A->>F: on_open(conn)
+  loop as long as it is open
+    B->>A: message
+    A->>F: on_message(conn, message)
+    F-->>B: conn->send_text()
+  end
+  B->>A: close
+  A->>F: on_close(conn, code)
 ```
 
 Browsers send cookies with WebSocket requests from **any** site: if you rely on cookies, check `Origin`.
@@ -184,6 +266,7 @@ each time.
 
 There is no https in this library, because it depends on no other. `set_tls()` takes a function that connects with the TLS library of your
 choice, and all the rest works over it:
+There is one ready to use, with OpenSSL, in qbuem-auth and in qbuem-db: [https for clients](15-together.md#https-for-clients).
 
 <!-- cpp-top: Task<Result<std::unique_ptr<ITransport>>> connect_with_tls(std::string host, uint16_t port); -->
 <!-- cpp: FetchClient client; -->
@@ -202,6 +285,17 @@ app.set_max_connections(10'000); // more get 503
 app.health_check();              // /health
 app.readiness_endpoint();        // /ready: 503 as soon as the server is stopping
 app.metrics_endpoint();          // /metrics, for Prometheus
+```
+
+```mermaid
+%% title: The end of a server
+stateDiagram-v2
+  direction LR
+  [*] --> Serving: listen()
+  Serving --> Draining: SIGTERM, stop()
+  Draining --> Ended: all have their response
+  Draining --> Ended: 5 s are over
+  Ended --> [*]: listen() returns
 ```
 
 SIGINT or SIGTERM stop accepting, let requests finish for up to 5 seconds, and then `listen()` returns.

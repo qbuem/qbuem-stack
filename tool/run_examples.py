@@ -32,6 +32,7 @@ PRINTS = {
     "canary_example": [],
     "hft_matching": [r"Orders submitted: +80000"],
     "idempotency_slo_example": [r"\[SLO\] p99=15000us", r"\[SLO\] violations=1"],
+    "modules_example": [r"ok   ask_all: 2 answers and 1 error", r"ok   end: all coroutines have ended"],
     "message_bus_example": [r"Received 8 events", r"Inventory events received: 2"],
     "pipeline_fanout": [],
     "saga_example": [r"txn=PG-\d+ refund processed"],
@@ -42,6 +43,7 @@ PRINTS = {
     "detector_example": [r"detector_example MODEL"],
     "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
     "media_server_example": [r"[1-9]\d* pictures taken"],
+    "order_service_example": [r"the core has ended, a new one begins", r"core: [1-9]\d* orders"],
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
     "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],
     "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
@@ -318,6 +320,29 @@ def watch(_):
 
 
 # Name: port, what is asked, whether the program ends by itself.
+def orders(_):
+    url = "http://127.0.0.1:8080"
+    order = ("-d", '{"item":"tea","quantity":3}')
+    first = json.loads(curl(url + "/orders", *order, status=201))
+    expect(first["price"] == 13.5 and first["number"] == 1, first)
+    curl(url + "/orders", "-d", '{"item":"gold","quantity":3}', status=422)
+    curl(url + "/orders", "-d", "no", status=400)
+    curl(url + "/orders", status=405)
+    expect(curl(url + "/price/coffee") == b"7.00", "price")
+    curl(url + "/price/gold", status=404)
+    live, until = events(url + "/live")
+    until(b'"orders":1')
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        got = [json.loads(b) for b in pool.map(lambda _i: curl(url + "/orders", *order, status=201), range(40))]
+    expect(sorted(r["number"] for r in got) == list(range(2, 42)), "each order once")
+    until(b'"orders":41')
+    os.kill(first["core"], signal.SIGKILL)
+    after = json.loads(curl(url + "/orders", *order, status=201))  # goes to the new one, and waits for it
+    expect(after["core"] != first["core"] and after["number"] == 1, after)
+    until(b'"core":%d' % after["core"])  # the same connection
+    return live
+
+
 SERVERS = {
     "async_timer": (8080, async_timer, False),
     "coro_json": (8080, coro_json, False),
@@ -326,6 +351,7 @@ SERVERS = {
     "hello_world": (8080, hello_world, False),
     "http2_server_example": (8080, http2, False),
     "media_server_example": (8080, media, False),
+    "order_service_example": (8080, orders, False),
     "tcp_echo_server": (18080, echo, True),
     "trading_platform": (8080, trading, False),
     "video_station_example": (8080, video, False),

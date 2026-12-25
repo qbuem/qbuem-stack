@@ -31,6 +31,8 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends doxygen
           python3 tool/check_api_docs.py
+      - name: The website can be made, its links lead somewhere, and its diagrams are readable
+        run: python3 tool/site.py
 
   # ── Build and test, warnings are errors ────────────────────────────────────
   test:

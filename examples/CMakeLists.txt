@@ -39,6 +39,7 @@ set(programs
     06-ipc-messaging/priority_spsc_channel/priority_spsc_channel_example.cpp
     06-ipc-messaging/scatter_send/scatter_send_example.cpp
     06-ipc-messaging/shm_channel/shm_channel_example.cpp
+    06-ipc-messaging/modules/modules_example.cpp
     06-ipc-messaging/shm_calls/shm_calls_example.cpp
     06-ipc-messaging/shm_prices_and_log/shm_prices_and_log_example.cpp
     07-resilience/canary/canary_example.cpp
@@ -66,6 +67,7 @@ set(programs
     09-database/db_session/db_session_example.cpp
     11-advanced-apps/game_server/game_server.cpp
     11-advanced-apps/middleware/middleware_example.cpp
+    11-advanced-apps/order_service/order_service_example.cpp
     11-advanced-apps/trading_platform/trading_platform.cpp
     12-saas/entity/entity_example.cpp
 )

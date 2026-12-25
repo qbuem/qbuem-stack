@@ -87,6 +87,8 @@ for file in files:
         if re.match(r"\w+:", link):
             continue
         path, _, anchor = link.partition("#")
+        if path == "api/" and file.parent.name == "site":
+            continue  # the reference: tool/site.py makes it
         target = file.parent / path if path else file
         if not target.exists() or anchor and anchor not in headings(target.read_text()):
             dead += 1

@@ -65,6 +65,45 @@ int main() {
 }
 ```
 
+```mermaid
+%% title: A request with a token. The second time the signature need not be checked
+sequenceDiagram
+  participant C as Client
+  participant B as bearer_auth
+  participant K as CachingTokenVerifier
+  participant V as Rs256JwtVerifier
+  participant H as Handler
+  C->>B: Authorization: Bearer ...
+  B->>K: verify
+  opt not known yet
+    K->>V: signature, issuer, audience, expiry
+    V-->>K: claims
+  end
+  K-->>B: claims
+  B->>H: request with X-Auth-Sub and others
+```
+
+```mermaid
+%% title: Verifiers. For another kind of token derive from ITokenVerifier
+classDiagram
+  class ITokenVerifier {
+    <<interface>>
+    +verify(token)
+  }
+  class CachingTokenVerifier {
+    +keeps results until they expire
+  }
+  class Rs256JwtVerifier {
+    +set_keys(keys)
+  }
+  class HmacJwtVerifier {
+    +also named Hs256JwtVerifier
+  }
+  ITokenVerifier <|-- HmacJwtVerifier
+  ITokenVerifier <|-- Rs256JwtVerifier
+  ITokenVerifier <|-- CachingTokenVerifier
+```
+
 - Claims are *attributes* of the request, not headers: a client cannot send them.
 - With `HS256` everybody who can check a token can also make one. For tokens of an identity provider use
   `Rs256JwtVerifier` with its keys, and `CachingTokenVerifier` around it: checking a signature takes some

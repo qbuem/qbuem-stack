@@ -11,10 +11,10 @@
 
 #include <string_view>
 
-#define QBUEM_VERSION_MAJOR 3
+#define QBUEM_VERSION_MAJOR 4
 #define QBUEM_VERSION_MINOR 0
 #define QBUEM_VERSION_PATCH 0
-#define QBUEM_VERSION_STRING "3.0.0"
+#define QBUEM_VERSION_STRING "4.0.0"
 
 namespace qbuem {
 
@@ -26,7 +26,7 @@ struct Version {
   static constexpr int minor = QBUEM_VERSION_MINOR;
   /// Changes with corrections.
   static constexpr int patch = QBUEM_VERSION_PATCH;
-  /// Such as "3.0.0".
+  /// Such as "4.0.0".
   static constexpr std::string_view string = QBUEM_VERSION_STRING;
 };
 

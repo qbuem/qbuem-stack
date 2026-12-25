@@ -29,7 +29,8 @@ int main() {
 }
 ```
 
-**[Getting started](docs/guide/01-getting-started.md)** · [Guide](docs/guide/README.md) ·
+**[Getting started](docs/guide/01-getting-started.md)** · [Guide](docs/guide/README.md) · [Concepts](docs/guide/14-concepts.md) ·
+[A whole service](docs/guide/13-web-to-worker.md) ·
 [Performance](docs/performance.md) · [Before production](docs/production-checklist.md) ·
 [Examples](examples/README.md) · [Changes](CHANGELOG.md)
 
@@ -50,7 +51,7 @@ int main() {
 - a framework that many others have run for years. This one is young, few people use it, and nobody outside the
   project has audited it
 - Windows
-- a stable interface: version 3 has changed much, see [CHANGELOG.md](CHANGELOG.md)
+- a stable interface: versions 3 and 4 have changed much, see [CHANGELOG.md](CHANGELOG.md)
 - maximum speed on macOS: a round trip takes 24 µs there
 
 ## What is in it, what it is for, what it costs
@@ -241,12 +242,12 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v3.0.0)
+    GIT_TAG        v4.0.0)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```
 
-`find_package(qbuem-stack 3)` works after `cmake --install`. There are
+`find_package(qbuem-stack 4)` works after `cmake --install`. There are
 [components](docs/guide/01-getting-started.md#use-it-in-a-project) if you need only a part.
 
 | CMake option | Default | |

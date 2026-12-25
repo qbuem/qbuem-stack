@@ -1,0 +1,26 @@
+/* The pages that Doxygen makes, in the colours of the site. With selectors: whether there are variables depends on its version. */
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap");
+body, table, div, p, dl, dt, dd, li, h1, h2, h3, h4, .title, #projectname, #projectbrief, .sm a, .sm-dox a, #nav-tree .label a, .memtitle, .navpath li.navelem a {
+  font-family: Outfit, "Segoe UI", system-ui, sans-serif !important;
+}
+code, tt, pre, .fragment, div.line, .memname, .memItemLeft, .memItemRight, .memTemplParams, .paramname, .paramtype, .memname td {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+}
+html, body, #doc-content, div.contents { background: #fbfdff; color: #0b1f45; }
+#titlearea { background: #fbfdff; border-bottom: 1px solid rgba(18, 48, 110, .13); }
+#projectlogo img { width: 28px; height: auto; padding: 8px 2px 6px 16px; vertical-align: middle; }
+#projectname { font-size: 20px; font-weight: 800; color: #12306e; }
+#projectbrief { font-size: 13px; color: rgba(11, 31, 69, .72); }
+#main-nav, .sm-dox, .sm-dox ul { background: #f3f7fc !important; }
+#side-nav, #nav-tree, #nav-tree-contents { background: #f3f7fc !important; }
+div.header { background: #fbfdff; border-bottom: 1px solid rgba(18, 48, 110, .13); }
+.title, h1, h2, h2.groupheader, h3 { color: #12306e; font-weight: 800; }
+div.contents { max-width: 1100px; font-size: 15px; line-height: 1.6; }
+div.contents a, a.el, a.elRef { color: #0b7285; }
+div.fragment { background: #f3f7fc; border: 1px solid rgba(18, 48, 110, .13); border-radius: 10px; padding: 12px 16px; }
+div.line { background: transparent; }
+.memtitle { background: #e6eef7; border-color: rgba(18, 48, 110, .13); color: #12306e; }
+.memproto, dl.reflist dt { background: #f3f7fc; border-color: rgba(18, 48, 110, .13); box-shadow: none; }
+.memdoc, dl.reflist dd { background: #fff; border-color: rgba(18, 48, 110, .13); box-shadow: none; }
+table.markdownTable td, table.markdownTable th { border: 0; border-bottom: 1px solid rgba(18, 48, 110, .13); padding: 9px 14px; }
+table.markdownTable th[class] { background: #ebeff5; color: #12306e; font-size: 100%; text-align: left; }
