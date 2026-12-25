@@ -168,9 +168,9 @@ int main(int argc, char **argv) {
   }
 
   // What is done with the pictures.
-  OffloadPool threads(2);
   video::Chain chain;
   chain.add<video::Convert>("convert", video::Pixels::Nv12).add<video::Flip>("flip").add<video::Adjust>("light").add<video::Blur>("blur", 1);
+  OffloadPool threads(2); // after the chain, so that its threads end before the chain does
   video::Motion motion;
   std::atomic<double> show_motion{1};
   video::ControlSet view;

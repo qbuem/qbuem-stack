@@ -241,6 +241,7 @@ TEST(AccelJob, OneRunAtATime) {
     EXPECT_TRUE(co_await first);
     EXPECT_FALSE(job.busy());
     std::jthread later([&] {
+      while (m.started < 2) std::this_thread::sleep_for(1ms); // or there is nothing to finish
       std::this_thread::sleep_for(5ms);
       m.finish(std::make_error_code(std::errc::io_error));
     });

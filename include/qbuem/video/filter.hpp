@@ -189,7 +189,8 @@ private:
   Panel panel_;
 };
 
-/// Stage that has a filter work in a thread of `threads`. For a stage with one worker. Both must live longer.
+/// Stage that has a filter work in a thread of `threads`. For a stage with one worker. Both must live longer, and the filter
+/// longer than the threads, which may still be at work when the pipeline has ended: declare it before them.
 [[nodiscard]] inline auto through(Filter &filter, OffloadPool &threads) {
   return [&filter, &threads](Frame in) -> Task<Result<Frame>> {
     auto work = threads.run([f = &filter, in = std::move(in)]() mutable { return (*f)(std::move(in)); });

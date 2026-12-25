@@ -515,13 +515,13 @@ private:
 template <class Ctx = std::monostate>
 struct WsHandlers {
   using Conn = std::shared_ptr<WsConnection<Ctx>>;
-  std::function<void(Conn)> on_open;
-  std::function<void(Conn, WsMessage)> on_message;
+  std::function<void(Conn)> on_open{};
+  std::function<void(Conn, WsMessage)> on_message{};
   /** @brief Last callback of a connection. The code comes from the client, from `close()`, or is
    *         `kWsAbnormalClosure`. */
-  std::function<void(Conn, uint16_t)> on_close;
+  std::function<void(Conn, uint16_t)> on_close{};
   /** @brief A socket error, a full send queue or no answer. `on_close` follows. */
-  std::function<void(Conn, std::error_code)> on_error;
+  std::function<void(Conn, std::error_code)> on_error{};
   /**
    * @brief Decide about a connection. False refuses it with 403.
    *
@@ -529,7 +529,7 @@ struct WsHandlers {
    * on cookies, compare the `Origin` header here. To choose one of the protocols in the request
    * header `Sec-WebSocket-Protocol`, assign it to `protocol`.
    */
-  std::function<bool(const Request& req, std::string& protocol)> on_request;
+  std::function<bool(const Request& req, std::string& protocol)> on_request{};
 };
 
 template <class Ctx = std::monostate>

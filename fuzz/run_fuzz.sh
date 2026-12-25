@@ -31,7 +31,7 @@ if ! $CXX $COMMON $SAN "$OUT/probe.cpp" -o "$OUT/probe" 2>"$OUT/probe.err"; then
 fi
 
 core_src() {
-  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
+  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/thread.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
 }
 
 mac_video() {
@@ -52,7 +52,7 @@ extra_src() {
     hpack) echo "src/http/hpack.cpp" ;;
     http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
     grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;
-    video_*) echo "$(ls src/video/*.cpp) $(core_src) $(mac_video)" ;;
+    video_*) echo "$(ls src/video/*.cpp | grep -v detect) $(core_src) $(mac_video)" ;;
     *) echo "" ;;
   esac
 }
@@ -62,7 +62,7 @@ run_one() {
   name="$(basename "$h" .cpp | sed 's/^fuzz_//')"
   bin="$OUT/fz_$name"
   if ! $CXX $COMMON $SAN "$h" $(extra_src "$name") -o "$bin" 2>"$OUT/${name}.cc"; then
-    echo "  ✗ $name: build failed"; grep -m2 error: "$OUT/${name}.cc" | sed 's/^/      /'
+    echo "  ✗ $name: build failed"; grep -m4 -E 'error:|undefined' "$OUT/${name}.cc" | sed 's/^/      /'
     return 1
   fi
   mkdir -p "$OUT/$name.d"; cd "$OUT/$name.d" || return 1

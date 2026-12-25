@@ -1027,9 +1027,9 @@ TEST(VideoSource, BeginningOfAPipeline) {
   camera->push_pattern(30);
   camera->end();
   Dispatcher d(1);
-  OffloadPool threads(1);
   video::Chain chain;
   chain.add<video::Resize>("size", 32, 24);
+  OffloadPool threads(1); // ends before the chain does
   auto pipeline = pipeline_builder<Frame>().with_source(video::from(camera), 2).add(video::through(chain, threads)).build();
   int n = 0;
   const auto drain = [](auto &p, int &count, Dispatcher &dispatcher) -> Task<void> {

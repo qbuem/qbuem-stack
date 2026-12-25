@@ -26,6 +26,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/number.hpp>
 #include <qbuem/crypto/secure_zero.hpp>
 
 #include <cerrno>
@@ -47,10 +48,8 @@
 #include <utility>
 #include <variant>
 
-#include <locale.h> // NOLINT(modernize-deprecated-headers) newlocale
 #if defined(__APPLE__)
 #  include <crt_externs.h>
-#  include <xlocale.h>
 #else
 #  include <unistd.h>
 #endif
@@ -175,7 +174,7 @@ public:
       if (const auto *d = std::get_if<double>(&v_)) return static_cast<T>(*d);
       if (const auto *i = std::get_if<int64_t>(&v_)) return static_cast<T>(*i);
       if (text != nullptr) {
-        const Result<double> d = parse_double(trim(*text));
+        const Result<double> d = qbuem::detail::parse_double(trim(*text));
         if (!d) return std::unexpected(d.error());
         return static_cast<T>(*d);
       }
@@ -217,18 +216,6 @@ private:
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec == std::errc::result_out_of_range) return error(ec);
     if (ec != std::errc{} || end != s.data() + s.size()) return error(std::errc::invalid_argument);
-    return v;
-  }
-  static Result<double> parse_double(std::string_view s) {
-    // from_chars() for double is missing in some libraries, strtod() follows the locale.
-    static const locale_t c_locale = ::newlocale(LC_ALL_MASK, "C", nullptr);
-    if (s.empty() || s.find_first_not_of("0123456789+-.eE") != std::string_view::npos) return error(std::errc::invalid_argument);
-    const std::string text(s);
-    char *end = nullptr;
-    const double v = ::strtod_l(text.c_str(), &end, c_locale);
-    if (end != text.c_str() + text.size()) return error(std::errc::invalid_argument);
-    if (v > std::numeric_limits<double>::max() || v < std::numeric_limits<double>::lowest())
-      return error(std::errc::result_out_of_range);
     return v;
   }
 

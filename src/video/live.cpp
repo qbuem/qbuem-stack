@@ -3,10 +3,10 @@
 #include "internal.hpp"
 
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/core/number.hpp>
 #include <qbuem/video/filter.hpp>
 
 #include <algorithm>
-#include <charconv>
 #include <condition_variable>
 #include <format>
 #include <stdexcept>
@@ -27,9 +27,8 @@ Result<Profile> profile_of(std::string_view text) {
     if (is == std::string_view::npos) return failed(std::errc::invalid_argument);
     const std::string_view what = word.substr(0, is);
     const std::string_view value = word.substr(is + 1);
-    double n = 0;
-    const auto r = std::from_chars(value.data(), value.data() + value.size(), n);
-    const bool number = r.ec == std::errc() && r.ptr == value.data() + value.size() && n >= 0 && n <= 1e6;
+    const double n = qbuem::detail::parse_double(value).value_or(-1);
+    const bool number = n >= 0 && n <= 1e6;
     if (what == "name") {
       p.name = value;
     } else if (what == "encoder") {

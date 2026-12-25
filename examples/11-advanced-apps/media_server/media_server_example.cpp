@@ -38,8 +38,8 @@
 #include <qbuem/video/web.hpp>
 #include <qbuem/video/web_live.hpp>
 
-#include <charconv>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -60,8 +60,8 @@ struct Wishes {
 
 bool understand(std::span<char *> words, Wishes &w) {
   const auto number = [](std::string_view text, auto &to) {
-    const auto r = std::from_chars(text.data(), text.data() + text.size(), to);
-    return r.ec == std::errc{} && r.ptr == text.data() + text.size();
+    std::istringstream in{std::string(text)};
+    return static_cast<bool>(in >> to) && in.peek() == std::istringstream::traits_type::eof();
   };
   for (const std::string_view a : words) {
     if (a.starts_with("share=")) w.share = a.substr(6);

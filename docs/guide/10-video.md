@@ -34,9 +34,9 @@ int main() {
   auto source = video::open("pattern:", {.width = 640, .height = 480}); // may take a second: not in a reactor
   if (!source) return 1;
 
-  OffloadPool threads(2);
   video::Chain chain;
   chain.add<video::Resize>("size", 320, 240).add<video::Adjust>("light").add<video::Blur>("blur", 1);
+  OffloadPool threads(2); // after the chain: its threads must end before the chain does
   video::Motion motion;
   video::Broadcast live;
   video::Streamer streamer(video::jpeg_encoder(80), live, threads);
