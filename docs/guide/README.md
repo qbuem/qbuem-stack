@@ -13,6 +13,7 @@ each function are in the comments of its header, and in the reference that Doxyg
 - [With qbuem-json, qbuem-db and qbuem-auth](15-together.md): JSON, databases and logins in the same service
 - [Designing a system](16-architecture.md): monolith or services, message buses, what to decide beforehand
 - [Modules that send each other events](17-modules.md): tell, ask, broadcast, ask all; one way in; small messages and large data
+- [Requests that take long](19-long-work.md): states, back-pressure, tries, time limits, cancelling, crashes
 - [Is it enough for your project?](18-fit.md) By kind of project, and what has not been shown
 
 **Main features**

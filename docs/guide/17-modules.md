@@ -2,7 +2,7 @@
 
 In a larger program the parts should not call into each other's insides. This chapter shows a shape that has proved itself: **each part has a queue of its own, and the others know only its address**. It is often called *actors* or *active objects*.
 
-All code here is from [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. The helpers in it, about 110 lines, are not a part of the library: take them, and change them as you need.
+All code here is from [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. Its helpers in [`inbox.hpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/inbox.hpp), about 130 lines, are not a part of the library: take them, and change them as you need.
 
 ## The idea
 
@@ -225,7 +225,7 @@ If the one who asked is gone, `tell` fails, and the work can end early.
 | up to some seconds | reply later | 200, a little later; the time limit of `ask` is above it |
 | longer | a job | **202** with the number. Then `GET /jobs/17`, or [`SseStream`](04-http-and-server.md) or a [WebSocket](04-http-and-server.md#websocket) that passes on each `Progress` |
 
-Jobs of this kind are gone when the process ends. If that must not happen, write them into a database before you answer 202.
+That is only the good case. What if there is too much to do, the work fails, or the client goes away? **[Requests that take long](19-long-work.md)** goes through all of it.
 
 ## When something must really wait
 

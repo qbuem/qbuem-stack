@@ -42,6 +42,7 @@ set(programs
     06-ipc-messaging/modules/modules_example.cpp
     06-ipc-messaging/shm_calls/shm_calls_example.cpp
     06-ipc-messaging/shm_prices_and_log/shm_prices_and_log_example.cpp
+    07-resilience/jobs/jobs_example.cpp
     07-resilience/canary/canary_example.cpp
     07-resilience/checkpoint/checkpoint_example.cpp
     07-resilience/idempotency_slo/idempotency_slo_example.cpp

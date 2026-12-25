@@ -33,6 +33,7 @@ PRINTS = {
     "hft_matching": [r"Orders submitted: +80000"],
     "idempotency_slo_example": [r"\[SLO\] p99=15000us", r"\[SLO\] violations=1"],
     "modules_example": [r"ok   long: another question is answered first", r"ok   job: 3 reports, then the result", r"ok   ask_all: 2 answers and 1 error", r"ok   end: all coroutines have ended"],
+    "jobs_example": [r"ok   passes with the third try", r"ok   too much", r"ok   cancelled while it ran", r"ok   no coroutine is left"],
     "message_bus_example": [r"Received 8 events", r"Inventory events received: 2"],
     "pipeline_fanout": [],
     "saga_example": [r"txn=PG-\d+ refund processed"],
