@@ -223,7 +223,7 @@ public:
    * @param task        Task<void> to run as fire-and-forget.
    */
   void spawn_on(size_t reactor_idx, Task<void> task);
-  void spawn_on(size_t reactor_idx, Task<Result<void>> task); ///< @overload Ignores the result.
+  void spawn_on(size_t reactor_idx, Task<Result<void>> task); ///< The same. Ignores the result.
 
   /**
    * @brief Number of spawned coroutines that have not yet completed.

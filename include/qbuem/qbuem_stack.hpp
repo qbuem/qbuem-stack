@@ -178,6 +178,7 @@ public:
 
   /** @brief Register a GET route. */
   void get(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void get(std::string_view path, Fn &&fn) {
     get(path, make_handler(std::forward<Fn>(fn)));
@@ -185,6 +186,7 @@ public:
 
   /** @brief Register a POST route. */
   void post(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void post(std::string_view path, Fn &&fn) {
     post(path, make_handler(std::forward<Fn>(fn)));
@@ -192,6 +194,7 @@ public:
 
   /** @brief Register a PUT route. */
   void put(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void put(std::string_view path, Fn &&fn) {
     put(path, make_handler(std::forward<Fn>(fn)));
@@ -202,6 +205,7 @@ public:
    * Named del() to avoid collision with the C keyword \c delete.
    */
   void del(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void del(std::string_view path, Fn &&fn) {
     del(path, make_handler(std::forward<Fn>(fn)));
@@ -209,6 +213,7 @@ public:
 
   /** @brief Register a PATCH route. */
   void patch(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void patch(std::string_view path, Fn &&fn) {
     patch(path, make_handler(std::forward<Fn>(fn)));
@@ -222,6 +227,7 @@ public:
    * the response body before sending.
    */
   void head(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void head(std::string_view path, Fn &&fn) {
     head(path, make_handler(std::forward<Fn>(fn)));
@@ -231,6 +237,7 @@ public:
    * @brief Register an OPTIONS route (CORS preflight etc.).
    */
   void options(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void options(std::string_view path, Fn &&fn) {
     options(path, make_handler(std::forward<Fn>(fn)));
@@ -512,10 +519,15 @@ public:
 
   // ── Internal atomic counters (updated by reactor threads) ────────────────
   // Placed on separate 64-byte cache lines to prevent false sharing across cores.
+  /// Bytes between the counters.
   static constexpr size_t kCacheLine = 64;
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_requests_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_errors_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_active_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_bytes_sent_{0};
 
 private:

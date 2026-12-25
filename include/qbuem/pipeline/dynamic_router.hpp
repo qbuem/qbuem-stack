@@ -39,15 +39,18 @@
 
 namespace qbuem {
 
+/// Where an item goes.
 enum class RoutingMode : uint8_t {
   FirstMatch,  ///< To the first route whose condition holds.
   AllMatch,    ///< A copy to every route whose condition holds.
   LoadBalance, ///< To one route after the other. Conditions are not looked at.
 };
 
+/// Passes items to channels, by conditions.
 template <typename T>
 class DynamicRouter {
 public:
+  /// Without routes.
   explicit DynamicRouter(RoutingMode mode = RoutingMode::AllMatch) noexcept : mode_(mode) {}
   DynamicRouter(const DynamicRouter &) = delete;
   DynamicRouter &operator=(const DynamicRouter &) = delete;
@@ -95,6 +98,7 @@ public:
     return {0, 0};
   }
 
+  /// How many there are.
   [[nodiscard]] size_t route_count() const noexcept { return routes_.size(); }
 
 private:

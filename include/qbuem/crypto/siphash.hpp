@@ -20,8 +20,10 @@
 
 namespace qbuem::crypto {
 
+/// 128 random bits.
 using SipKey = std::array<uint64_t, 2>;
 
+/// SipHash-2-4: a hash for tables with keys from strangers, who cannot aim at collisions without knowing @p key.
 [[nodiscard]] inline uint64_t siphash(const SipKey &key, std::span<const uint8_t> data) noexcept {
   uint64_t a = key[0] ^ 0x736f6d6570736575ULL;
   uint64_t b = key[1] ^ 0x646f72616e646f6dULL;
@@ -52,9 +54,11 @@ using SipKey = std::array<uint64_t, 2>;
   rounds(4);
   return a ^ b ^ c ^ d;
 }
+/// The same for bytes of the other type.
 [[nodiscard]] inline uint64_t siphash(const SipKey &key, std::span<const std::byte> data) noexcept {
   return siphash(key, std::span(reinterpret_cast<const uint8_t *>(data.data()), data.size()));
 }
+/// The same for a text.
 [[nodiscard]] inline uint64_t siphash(const SipKey &key, std::string_view s) noexcept {
   return siphash(key, detail::bytes(s));
 }

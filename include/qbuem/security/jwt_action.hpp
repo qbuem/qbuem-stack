@@ -32,7 +32,9 @@ namespace qbuem::security {
 /** @brief A message together with who sent it. */
 template <typename Msg>
 struct Authenticated {
+  /// The message.
   Msg message;
+  /// Who sent it, and what else the token says.
   middleware::TokenClaims claims;
 };
 

@@ -3,7 +3,7 @@
 /**
  * @file qbuem/entity/entity_router.hpp
  * @brief Messages of many types in one stream: written with the name of their type, given to the handler of it.
- * @ingroup qbuem_entity
+ * @ingroup qbuem_core
  *
  * The types are plain structs, without a base class. How one becomes bytes is up to the `Format`, because this library has no
  * JSON or other format of its own for your types:

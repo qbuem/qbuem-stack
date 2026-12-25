@@ -86,13 +86,21 @@ referrer_policy(std::string_view policy = "strict-origin-when-cross-origin") {
 
 /** @brief Settings of `secure_headers()`. A header whose text is empty is left out. */
 struct SecureHeadersConfig {
+  /// Send `Strict-Transport-Security`: browsers use only HTTPS from then on.
   bool hsts_enabled = true;
+  /// For how many seconds they do.
   int hsts_max_age = 31'536'000;
+  /// For subdomains, too.
   bool hsts_subdomains = true;
+  /// Agree to be in the lists that browsers are shipped with. Hard to undo.
   bool hsts_preload = false;
+  /// `Content-Security-Policy`: where a page may load things from.
   std::string csp_policy = "default-src 'self'";
+  /// `X-Frame-Options`: who may show the page in a frame.
   std::string frame_options = "SAMEORIGIN";
+  /// `Referrer-Policy`: what other sites are told about where somebody comes from.
   std::string referrer = "strict-origin-when-cross-origin";
+  /// `Permissions-Policy`: what a page may use.
   std::string perms_policy;
 };
 

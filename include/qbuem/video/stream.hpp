@@ -54,13 +54,15 @@ Result<void> decode_jpeg(std::span<const uint8_t> jpeg, Frame &out);
 
 /// A compressed picture.
 struct Packet {
+  /// The compressed picture.
   std::vector<uint8_t> bytes{};
   uint64_t number = 0; ///< Of the frame.
-  Frame::Clock::time_point taken{};
+  Frame::Clock::time_point taken{}; ///< When the picture was taken.
   bool key = true; ///< Can be understood without those before it.
   uint32_t width = 0; ///< As far as it is known, and so is the next.
-  uint32_t height = 0;
+  uint32_t height = 0; ///< 0 if it is not known.
 };
+/// Shared by all who send it.
 using PacketPtr = std::shared_ptr<const Packet>;
 
 /// For one thread at a time, but the controls are for all.
@@ -72,9 +74,11 @@ public:
   virtual ~Encoder() = default;
   /// For HTTP, such as `image/jpeg`.
   [[nodiscard]] virtual std::string_view media_type() const noexcept = 0;
+  /// Compress a picture into @p out, whose memory is used again.
   virtual Result<void> encode(const Frame &frame, Packet &out) = 0;
   /// The next one must be a key: somebody new is looking.
   virtual void want_key() noexcept {}
+  /// What can be changed while it runs.
   virtual Controls &controls() = 0;
 };
 /// With the control `quality`.
@@ -91,11 +95,14 @@ enum class Codec : uint8_t {
   Vp9 = 4,
   Av1 = 5,  ///< A temporal unit for each picture.
 };
+/// In lower case, such as "h264".
 [[nodiscard]] std::string_view name_of(Codec codec) noexcept;
+/// The other way. Nothing if there is none of that name.
 [[nodiscard]] std::optional<Codec> codec_of(std::string_view name) noexcept;
 /// What browsers call it (`avc1.640028`), read from a key. Empty if that cannot be read.
 [[nodiscard]] std::string codec_text(Codec codec, std::span<const uint8_t> key);
 
+/// Settings of an encoder.
 struct EncoderOptions {
   double kbps = 2000;   ///< Aimed at. Control `kbps`, which can be changed at any time. Not for Jpeg.
   double fps = 30;      ///< What to expect. Control `fps`. Not for Jpeg.
@@ -111,7 +118,9 @@ struct EncoderOptions {
  * Built in: Jpeg everywhere, and H264 and H265 on macOS, by VideoToolbox. Others with add_encoder(). `not_supported` if there is none.
  */
 [[nodiscard]] Result<std::unique_ptr<Encoder>> make_encoder(Codec codec, const EncoderOptions &options = {});
+/// Is there an encoder for it here?
 [[nodiscard]] bool can_encode(Codec codec);
+/// Makes an encoder.
 using EncoderMaker = std::function<Result<std::unique_ptr<Encoder>>(const EncoderOptions &)>;
 /// Asked before those that are there already. If it says `not_supported` they are asked. It should have the controls
 /// `kbps` and `fps`. From any thread.
@@ -172,10 +181,12 @@ public:
   /// @param waiting How many packets may wait for this one. When there are more, all of them are left out, up to the next
   ///                key. Little for what is live.
   [[nodiscard]] Viewer subscribe(std::size_t waiting = 2);
+  /// To all viewers. Does not wait for them.
   void publish(PacketPtr packet);
   /// No more. Those that wait are given nothing.
   void close() noexcept;
 
+  /// Who look now.
   [[nodiscard]] std::size_t viewers() const noexcept { return state_->viewers.load(std::memory_order_relaxed); }
   /// How many have come, also those that have left.
   [[nodiscard]] uint64_t joined() const noexcept { return state_->joined.load(std::memory_order_relaxed); }
@@ -192,6 +203,7 @@ private:
  */
 class Streamer {
 public:
+  /// Everything has to live longer, except the encoder, which belongs to this.
   Streamer(std::unique_ptr<Encoder> encoder, Broadcast &to, OffloadPool &threads);
   Streamer(const Streamer &) = delete;
   Streamer &operator=(const Streamer &) = delete;
@@ -203,6 +215,7 @@ public:
 
   /// Those of the encoder.
   [[nodiscard]] Controls &controls() noexcept;
+  /// Of the encoder.
   [[nodiscard]] std::string_view media_type() const noexcept;
   /// Pictures that have been left out because one was still being compressed.
   [[nodiscard]] uint64_t skipped() const noexcept;

@@ -1,0 +1,52 @@
+/**
+@mainpage qbuem-stack
+
+A C++23 library for servers and data pipelines, built on coroutines: HTTP/1.1, HTTP/2, WebSocket and gRPC on one port, channels
+and pipelines between threads, shared memory between processes, and the parts below them. It uses the standard library and the
+operating system, and nothing else.
+
+This is the reference: what each class and function does. How to use them together is in the guide, `docs/guide/` in the
+repository, and in the programs of `examples/`. What was measured, and how, is in `docs/performance.md`.
+
+| Look here | for |
+|---|---|
+| @ref qbuem::App | HTTP servers |
+| @ref qbuem_pipeline | channels, stages, pipelines, streams, and signals that come at different times |
+| @ref qbuem_shm | messages between processes |
+| @ref qbuem_core | tasks, reactors, threads, timers |
+| @ref qbuem_io, @ref qbuem_net | files, serial lines, sockets |
+| @ref qbuem_video, @ref qbuem_accel | cameras, recording, streaming; networks on the CPU, GPU or NPU |
+
+What is in a namespace `detail` is not for use from outside, may change at any time, and is not described here.
+
+@defgroup qbuem qbuem-stack
+@brief All of it.
+
+@defgroup qbuem_core Core
+@ingroup qbuem
+@brief Coroutines, reactors, threads, clocks and memory: what the rest is made of.
+
+@defgroup qbuem_http HTTP
+@ingroup qbuem
+@brief Requests, responses, routes, and the client.
+
+@defgroup qbuem_middleware Middleware
+@ingroup qbuem_http
+@brief What runs before and after the handlers: tokens, limits, headers, compression.
+
+@defgroup qbuem_shm Shared memory
+@ingroup qbuem
+@brief Messages between processes of one machine.
+
+@defgroup qbuem_tracing Tracing
+@ingroup qbuem
+@brief Which request has spent how much time where.
+
+@defgroup qbuem_buf Containers
+@ingroup qbuem
+@brief Containers for special purposes: they do not move their elements, or are for many threads, or for bits.
+
+@defgroup qbuem_db Databases
+@ingroup qbuem
+@brief The interfaces that drivers implement, and what works with all of them.
+*/

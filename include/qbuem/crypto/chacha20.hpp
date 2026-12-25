@@ -23,8 +23,11 @@
 
 namespace qbuem::crypto {
 
+/// A key: 256 random bits.
 using ChaCha20Key = std::array<uint8_t, 32>;
+/// Never use one twice with the same key.
 using ChaCha20Nonce = std::array<uint8_t, 12>;
+/// What one step of the cipher gives.
 using ChaCha20Block = std::array<uint8_t, 64>;
 
 namespace detail::chacha {

@@ -64,21 +64,24 @@ namespace qbuem::shm {
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
+/// First bytes of the memory, "QBUEMCH4". Another layout has another number.
 inline constexpr uint64_t kSHMMagic = 0x3448434D45554251; // "QBUEMCH4": changes with the layout
 
 /** @brief Who uses a channel: each object that has it open. */
 using SHMUser = detail::User;
+/// Objects that can have a channel open at the same time, in all processes.
 inline constexpr size_t kSHMMaxUsers = 511;
 
 /** @brief Start of the memory of a channel. What senders and receivers write is in lines of its own. */
 struct SHMHeader {
   std::atomic<uint64_t> magic; ///< Written last by `create()`.
   uint64_t capacity;           ///< Number of slots, a power of two.
-  uint32_t slot_size;
-  uint32_t value_size;
+  uint32_t slot_size; ///< Bytes from one slot to the next.
+  uint32_t value_size; ///< Bytes of a message.
+  /// Not 0: nothing more can be sent.
   std::atomic<uint32_t> closed;
   std::atomic<uint32_t> receivers_waiting; ///< Asleep, and no byte has been sent for them yet.
-  std::atomic<uint32_t> senders_waiting;
+  std::atomic<uint32_t> senders_waiting; ///< The same for those who wait for room.
   // Position * 4096 + who took the one before it.
   alignas(kCacheLineSize) std::atomic<uint64_t> tail; ///< Next position to send to.
   alignas(kCacheLineSize) std::atomic<uint64_t> head; ///< Next position to receive from.
@@ -98,7 +101,9 @@ struct SHMHeader {
  */
 template <typename T>
 struct alignas(kCacheLineAlign) alignas(T) SHMSlot {
+  /// See above.
   std::atomic<uint64_t> seq;
+  /// The message.
   T value;
 };
 
@@ -148,8 +153,11 @@ public:
     if (channel_ != nullptr) channel_->release(pos_);
   }
 
+  /// The message.
   const T &operator*() const noexcept { return *value_; }
+  /// The message.
   const T *operator->() const noexcept { return value_; }
+  /// The message.
   [[nodiscard]] const T *get() const noexcept { return value_; }
   bool operator==(std::nullptr_t) const noexcept { return channel_ == nullptr; }
 
@@ -178,7 +186,9 @@ class SHMChannel : public Waitable {
   using Slot = SHMSlot<T>;
 
 public:
+  /// How create() and open() give it.
   using Ptr = std::unique_ptr<SHMChannel>;
+  /// A received message in the ring.
   using View = SHMView<T>;
 
   ~SHMChannel() {
@@ -328,6 +338,7 @@ public:
     wake_all(header_->senders_waiting, senders_);
   }
 
+  /// Has nobody closed the channel?
   [[nodiscard]] bool is_open() const noexcept { return header_->closed.load() == 0; }
   /** @brief Messages in the ring, about. */
   [[nodiscard]] size_t size_approx() const noexcept {
@@ -335,6 +346,7 @@ public:
     const int64_t n = detail::slot_ahead(tail, detail::position_of(header_->head.load(std::memory_order_relaxed)));
     return static_cast<size_t>(std::clamp<int64_t>(n, 0, static_cast<int64_t>(mask_ + 1)));
   }
+  /// Messages that it has room for.
   [[nodiscard]] size_t capacity() const noexcept { return static_cast<size_t>(mask_ + 1); }
 
 private:

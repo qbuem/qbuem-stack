@@ -20,9 +20,9 @@
  *
  * ### Monadic operations (std::expected C++23 API)
  * - `transform(f)`         — maps success value, propagates error (was: map)
- * - `and_then(f)`          — flatMap: f must return Result<U>
+ * - `and_then(f)`          — flatMap: f must return `Result<U>`
  * - `transform_error(f)`   — maps error, propagates success
- * - `or_else(f)`           — on error, call f(error) returning Result<T>
+ * - `or_else(f)`           — on error, call f(error) returning `Result<T>`
  * - `value_or(default)`    — success value or fallback
  *
  * ### Factory patterns
@@ -39,7 +39,7 @@
  * Result<void> flush(int fd) {
  *     if (::fsync(fd) != 0)
  *         return std::unexpected(std::error_code{errno, std::system_category()});
- *     return {};   // <-- success
+ *     return {};   // success
  * }
  * ```
  */

@@ -220,12 +220,14 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
 
 } // namespace detail
 
+/// A stage with a channel in front of it and a number of workers that can be changed while it runs.
 template <typename In, typename Out>
 class Action : public detail::StageHandle<detail::ActionState<In, Out>, In, Out> {
   using State = detail::ActionState<In, Out>;
   using Handle = detail::StageHandle<State, In, Out>;
 
 public:
+  /// Its settings.
   using Config = ActionConfig;
 
   /**
@@ -273,6 +275,7 @@ public:
     if (n > st->cfg.min_workers) st->wanted.store(n - 1);
   }
 
+  /// Workers that run at the moment. After scale_in() one of them may still finish an item.
   [[nodiscard]] size_t worker_count() const noexcept { return this->state_->workers.size(); }
   /// Null without `Config::slo`.
   [[nodiscard]] const ErrorBudgetTracker *slo() const noexcept {

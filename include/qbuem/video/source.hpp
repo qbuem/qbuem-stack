@@ -53,11 +53,13 @@ namespace qbuem::video {
 using qbuem::system_time;
 using qbuem::TimeSource;
 
+/// How to open a source.
 struct Options {
   /// What you would like. A camera takes the nearest that it can do, and a file has its own: see Source::format().
   uint32_t width = 0; ///< 0: whatever it has.
-  uint32_t height = 0;
-  double fps = 0;
+  uint32_t height = 0; ///< 0: whatever it has.
+  double fps = 0; ///< Pictures in a second. 0: whatever it has.
+  /// Nothing: whatever it has.
   std::optional<Pixels> pixels{};
 
   /// How many pictures there is memory for, that is how many can be in use at once. A camera without a free one loses pictures.
@@ -72,6 +74,7 @@ struct Options {
   std::shared_ptr<TimeSource> time{}; ///< Null: system_time().
 };
 
+/// What a source has counted.
 struct SourceStats {
   uint64_t frames = 0;  ///< Given by next().
   uint64_t dropped = 0; ///< Lost because nobody took them in time, or because they were damaged.
@@ -85,7 +88,9 @@ public:
   Source &operator=(const Source &) = delete;
   virtual ~Source() = default;
 
+  /// For people.
   [[nodiscard]] virtual std::string name() const = 0;
+  /// What the pictures have. Known after start().
   [[nodiscard]] virtual Format format() const = 0;
 
   /// Switch it on. May block for a second, so not in a reactor; from() and the first next() do it if you have not.
@@ -103,6 +108,7 @@ public:
   /// From any thread.
   [[nodiscard]] virtual SourceStats stats() const noexcept = 0;
 };
+/// Shared, as a stage and those who control it both have it.
 using SourcePtr = std::shared_ptr<Source>;
 
 /// See the table above. `not_supported` if nobody knows what this is. Blocks.
@@ -113,18 +119,21 @@ using Opener = std::function<std::optional<Result<SourcePtr>>(const std::string 
 /// For things that this library does not know. They are asked before its own.
 void add_opener(Opener opener);
 
+/// A camera.
 struct Device {
   std::string what; ///< For open().
-  std::string name;
+  std::string name; ///< For people.
 };
 /// The cameras of this machine. Blocks.
 [[nodiscard]] std::vector<Device> cameras();
 
+/// Settings of reconnecting().
 struct ReconnectOptions {
+  /// Until the second try.
   std::chrono::milliseconds first_wait{200};
   std::chrono::milliseconds longest_wait{5000}; ///< It is doubled until then.
   int attempts = 0; ///< So many in a row without a picture, then its error is that of this. 0: for ever.
-  std::shared_ptr<TimeSource> time{};
+  std::shared_ptr<TimeSource> time{}; ///< Null: system_time().
   bool at_end = false; ///< Also when it ends without an error, as `shm:` does when the sender has ended. Not for files.
 };
 /**
@@ -138,14 +147,19 @@ Result<SourcePtr> reconnecting(std::function<Result<SourcePtr>()> open, const Re
 /// Beginning of a pipeline: `with_source(video::from(source), 2)`. Keep the channel short, otherwise old pictures wait in it.
 class SourceStage {
 public:
+  /// @param source Must not be null.
   explicit SourceStage(SourcePtr source) noexcept : source_(std::move(source)) {}
+  /// Starts the source. The pipeline calls it.
   [[nodiscard]] Result<void> init() const { return source_->start(); }
+  /// The next picture.
   Step<std::optional<Frame>> next() const { return source_->next(); }
+  /// Stops the source.
   void close() const noexcept { source_->stop(); }
 
 private:
   SourcePtr source_;
 };
+/// A source for PipelineBuilder::with_source().
 [[nodiscard]] inline SourceStage from(SourcePtr source) noexcept { return SourceStage(std::move(source)); }
 
 // ─── For sources of files ─────────────────────────────────────────────────────
@@ -157,6 +171,7 @@ public:
   Reader(const Reader &) = delete;
   Reader &operator=(const Reader &) = delete;
   virtual ~Reader() = default;
+  /// What the pictures have.
   [[nodiscard]] virtual Format format() const = 0;
   [[nodiscard]] virtual double fps() const = 0; ///< 0: not known.
   /// An empty one at the end.

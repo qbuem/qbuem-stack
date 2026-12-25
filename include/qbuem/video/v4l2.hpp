@@ -25,10 +25,15 @@ public:
   Kernel(const Kernel &) = delete;
   Kernel &operator=(const Kernel &) = delete;
   virtual ~Kernel() = default;
+  /// As the system call.
   virtual int open(const char *path, int flags);
+  /// As the system call.
   virtual int close(int fd);
+  /// As the system call.
   virtual int ioctl(int fd, unsigned long request, void *argument);
+  /// As the system call, to read, write and share.
   virtual void *mmap(std::size_t length, int fd, off_t offset);
+  /// As the system call.
   virtual int munmap(void *memory, std::size_t length);
 };
 

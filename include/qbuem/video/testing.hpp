@@ -92,11 +92,16 @@ public:
     const std::scoped_lock lock(mutex_);
     start_error_ = std::make_error_code(e);
   }
+  /// How often start() was called.
   [[nodiscard]] int starts() const noexcept { return starts_.load(); }
+  /// Has stop() been called?
   [[nodiscard]] bool stopped() const noexcept { return stopped_.load(); }
+  /// To add controls of your own.
   ControlSet &more_controls() noexcept { return controls_; }
 
+  /// "fake".
   [[nodiscard]] std::string name() const override { return "fake"; }
+  /// As the constructor was told.
   [[nodiscard]] Format format() const override { return format_; }
   Result<void> start() override {
     ++starts_;

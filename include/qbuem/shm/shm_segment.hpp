@@ -53,9 +53,11 @@ public:
     return {};
   }
 
+  /// The first byte.
   [[nodiscard]] void *base() const noexcept { return base_; }
   /** @brief At least what `create()` was given: systems round up to whole pages. */
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  /// Is there memory?
   [[nodiscard]] bool valid() const noexcept { return base_ != nullptr; }
 
 private:

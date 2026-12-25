@@ -49,7 +49,9 @@ Result<void> draw_rect(Frame &frame, Rect r, std::array<uint8_t, 3> rgb, uint32_
 Result<void> fill_rect(Frame &frame, Rect r, std::array<uint8_t, 3> rgb);
 /// How letters look: 5 x 7 dots of `size` x `size` pixels each.
 struct TextStyle {
+  /// Pixels for each dot.
   uint32_t size = 2;
+  /// Red, green and blue of the letters.
   std::array<uint8_t, 3> rgb{255, 255, 255};
   std::optional<std::array<uint8_t, 3>> behind = std::array<uint8_t, 3>{0, 0, 0}; ///< Nothing: the picture is behind them.
 };
@@ -85,6 +87,7 @@ private:
 /// Other pixels. Lets a picture that has them already pass. Decompresses Jpeg.
 class Convert final : public Filter {
 public:
+  /// @param to What comes out.
   explicit Convert(Pixels to) noexcept : to_(to) {}
   Result<Frame> operator()(Frame in) override;
 
@@ -96,6 +99,7 @@ private:
 /// Another size, whatever becomes of the proportions. Yuyv becomes Nv12.
 class Resize final : public Filter {
 public:
+  /// In pixels.
   Resize(uint32_t width, uint32_t height) noexcept : width_(width), height_(height) {}
   Result<Frame> operator()(Frame in) override;
 
@@ -108,6 +112,7 @@ private:
 /// A part. Copies nothing.
 class Crop final : public Filter {
 public:
+  /// @param r Clipped where it leaves the picture.
   explicit Crop(Rect r) noexcept : rect_(r) {}
   Result<Frame> operator()(Frame in) override { return in.crop(rect_); }
 
@@ -118,6 +123,8 @@ private:
 /// Controls `mirror` and `upside_down`. Yuyv becomes Nv12.
 class Flip final : public Filter {
 public:
+  /// @param mirror Left and right.
+  /// @param upside_down Above and below.
   explicit Flip(bool mirror = false, bool upside_down = false);
   Result<Frame> operator()(Frame in) override;
   Controls *controls() override { return &controls_; }
@@ -154,6 +161,7 @@ private:
 /// Takes the same time for every radius.
 class Blur final : public Filter {
 public:
+  /// @param radius How far it looks in each direction.
   explicit Blur(int radius = 1);
   Result<Frame> operator()(Frame in) override;
   Controls *controls() override { return &controls_; }
@@ -170,6 +178,8 @@ class Chain final : public Filter {
 public:
   Chain() = default;
 
+  /// One more at the end.
+  /// @param name For the controls.
   Chain &add(std::string name, std::unique_ptr<Filter> filter);
   /// Makes one: `add<Blur>("blur", 2)`.
   template <typename F, typename... Args>
@@ -200,13 +210,17 @@ private:
 
 // ─── For networks ─────────────────────────────────────────────────────────────
 
+/// What a network wants.
 struct TensorOptions {
+  /// In pixels.
   uint32_t width = 224;
+  /// In pixels.
   uint32_t height = 224;
   bool gray = false;   ///< One channel, otherwise red, green and blue.
   bool planar = true;  ///< All of red first (C, H, W), otherwise the channels of a pixel side by side (H, W, C).
   /// `(value from 0 to 1 - mean) / deviation`, for each channel. Only for floats.
   std::array<float, 3> mean{0, 0, 0};
+  /// See `mean`.
   std::array<float, 3> deviation{1, 1, 1};
   bool keep_shape = false; ///< Not stretched: in the middle, with gray beside it. See ToTensor::back().
   bool bgr = false;        ///< Blue first.
@@ -215,6 +229,7 @@ struct TensorOptions {
 /// The input of a neural network, such as Context::input() of accel::Engine. For one thread at a time.
 class ToTensor {
 public:
+  /// Works out its tables.
   explicit ToTensor(const TensorOptions &options);
   /// Numbers in all: `width * height * channels`.
   [[nodiscard]] std::size_t size() const noexcept;
@@ -244,6 +259,7 @@ private:
 /// Compares each picture with those before it. For one thread at a time.
 class Motion {
 public:
+  /// What has changed.
   struct Seen {
     double share = 0; ///< Of the picture that has changed, 0 to 1.
     Rect where{};     ///< What has changed is in there.

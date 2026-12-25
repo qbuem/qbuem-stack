@@ -74,10 +74,15 @@ public:
     return *this;
   }
 
+  /// The first byte.
   [[nodiscard]] std::byte *data() noexcept { return data_; }
+  /// The first byte.
   [[nodiscard]] const std::byte *data() const noexcept { return data_; }
+  /// Bytes that it has.
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  /// All of it.
   [[nodiscard]] std::span<std::byte> span() noexcept { return {data_, size_}; }
+  /// All of it.
   [[nodiscard]] std::span<const std::byte> span() const noexcept { return {data_, size_}; }
 
 private:
@@ -346,6 +351,7 @@ public:
     });
   }
 
+  /// Bytes of the file at the moment.
   [[nodiscard]] Result<uint64_t> size() const noexcept {
     struct stat st{};
     if (::fstat(fd_, &st) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
@@ -359,7 +365,9 @@ public:
     return in_thread([fd] { return fd < 0 ? 0 : ::close(fd); });
   }
 
+  /// The file descriptor, -1 without a file. It stays the property of this.
   [[nodiscard]] int fd() const noexcept { return fd_; }
+  /// Is a file open?
   [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }
 
 private:

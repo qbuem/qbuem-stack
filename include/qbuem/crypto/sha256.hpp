@@ -184,18 +184,24 @@ inline void compress(State &state, const uint8_t *p, size_t blocks) noexcept {
 /** @brief SHA-256 or SHA-224 over data that comes in parts. */
 class Sha256Context {
 public:
+  /// Bytes that it works on at a time.
   static constexpr size_t kBlockSize = 64;
+  /// Bytes of a SHA-256 digest.
   static constexpr size_t kDigestSize = 32;
+  /// What finalize() gives.
   using DigestType = Sha256Digest;
 
+  /// Which hash it is. SHA-224 begins with other numbers and gives fewer bytes.
   enum class Variant : uint8_t { SHA256, SHA224 };
 
+  /// Nothing has been hashed yet.
   explicit constexpr Sha256Context(Variant v = Variant::SHA256) noexcept
       : state_(v == Variant::SHA224 ? detail::sha256::H0_224 : detail::sha256::H0_256) {}
 
   /** @brief Starts again, as SHA-256. */
   void reset() noexcept { *this = Sha256Context{}; }
 
+  /// The next part of the message.
   void update(std::span<const uint8_t> data) noexcept {
     if (data.empty())
       return;
@@ -220,6 +226,7 @@ public:
     if (n != 0)
       std::memcpy(buf_.data(), p, n);
   }
+  /// The same for a text.
   void update(std::string_view s) noexcept { update(detail::bytes(s)); }
 
   /** @brief The digest of what came so far. The context is not changed. */
@@ -259,6 +266,7 @@ private:
   h.update(data);
   return h.finalize();
 }
+/// The same for a text.
 [[nodiscard]] inline Sha256Digest sha256(std::string_view s) noexcept {
   return sha256(detail::bytes(s));
 }
@@ -269,6 +277,7 @@ private:
   h.update(data);
   return h.finalize_224();
 }
+/// The same for a text.
 [[nodiscard]] inline Sha224Digest sha224(std::string_view s) noexcept {
   return sha224(detail::bytes(s));
 }

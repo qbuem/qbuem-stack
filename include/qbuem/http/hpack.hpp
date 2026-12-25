@@ -30,6 +30,7 @@ namespace qbuem {
  */
 class HpackDecoder {
 public:
+  /// What next() has found: a field, the end of the block, or that the block is wrong.
   enum class Step : uint8_t { Field, End, Error };
 
   /// @param max_table_size SETTINGS_HEADER_TABLE_SIZE as told to the other side.
@@ -47,6 +48,7 @@ public:
 
   /// Of the dynamic table, as RFC 7541 §4.1 counts it.
   [[nodiscard]] size_t table_size() const noexcept { return size_; }
+  /// Fields in the dynamic table.
   [[nodiscard]] size_t table_entries() const noexcept { return entries_.size() - oldest_; }
 
 private:
@@ -86,6 +88,7 @@ public:
   /// At the beginning of the first block of a connection: says that there is no dynamic table.
   static void no_table(std::string &out) { out += '\x20'; }
 
+  /// The field `:status`.
   static void status(std::string &out, int code);
 
   /// `name` may have upper-case letters; they are sent as lower-case ones, as HTTP/2 demands.

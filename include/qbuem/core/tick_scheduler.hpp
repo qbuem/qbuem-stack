@@ -135,9 +135,12 @@ struct TickSystemConfig {
  */
 class TickScheduler {
 public:
+  /// The clock it goes by.
   using Clock = TickLoop::Clock;
+  /// What a system is: a function without memory of its own on the heap.
   using SystemFn = inplace_function<void(const TickContext&), 64>;
 
+  /// @param base The rate of the ticks. Systems may run less often than that.
   explicit TickScheduler(TickConfig base)
       : loop_(base),
         base_interval_s_(static_cast<double>(base.interval.count()) / 1e9) {}
@@ -165,11 +168,15 @@ public:
 
   /** @brief Enable deterministic per-tick RNG seeded from `seed`. */
   void set_seed(uint64_t seed) noexcept { seed_ = seed; deterministic_ = true; }
+  /// From the next tick on nothing runs, except what step() asks for.
   void pause() noexcept { paused_ = true; }
+  /// Go on.
   void resume() noexcept { paused_ = false; }
+  /// Does it stand still?
   [[nodiscard]] bool paused() const noexcept { return paused_; }
   /** @brief Sim ticks per base tick: 1.0 normal, 0.5 slow-mo, 2.0 fast. Not more than 0: nothing runs. */
   void set_time_scale(double s) noexcept { time_scale_ = s > 0.0 ? s : 0.0; }
+  /// How fast the time of the simulation goes, 1 is normal.
   [[nodiscard]] double time_scale() const noexcept { return time_scale_; }
   /** @brief Queue `n` sim ticks to run even while paused (single-stepping). */
   void step(uint32_t n = 1) noexcept { step_credits_ += n; }
@@ -185,18 +192,24 @@ public:
     loop_.advance(now, [&](TickInfo) { sim += pump_base_tick(); });
     return sim;
   }
-  /** @overload Uses `Clock::now()`. */
+  /** @brief The same with the time as it is now. */
   uint32_t advance() { return advance(Clock::now()); }
 
   /** @brief Drive synchronously on a dedicated thread until `stop()`. */
   void run_pinned() {
     loop_.run_pinned([&](TickInfo) { (void)pump_base_tick(); });
   }
+  /// End run(), from any thread.
   void stop() noexcept { loop_.stop(); }
+  /// Is run() under way?
   [[nodiscard]] bool running() const noexcept { return loop_.running(); }
+  /// How long to sleep until something is due.
   [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return loop_.next_sleep(); }
+  /// The same for another time.
   [[nodiscard]] std::chrono::nanoseconds next_sleep(Clock::time_point now) const noexcept { return loop_.next_sleep(now); }
+  /// The same in milliseconds.
   [[nodiscard]] int next_sleep_ms() const noexcept { return loop_.next_sleep_ms(); }
+  /// The same for another time.
   [[nodiscard]] int next_sleep_ms(Clock::time_point now) const noexcept {
     return loop_.next_sleep_ms(now);
   }
@@ -241,6 +254,7 @@ public:
                : 0;
   }
 
+  /// What makes the ticks.
   [[nodiscard]] const TickLoop& loop() const noexcept { return loop_; }
 
 private:

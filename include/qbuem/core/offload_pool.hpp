@@ -65,6 +65,7 @@ public:
   OffloadPool(const OffloadPool &) = delete;
   OffloadPool &operator=(const OffloadPool &) = delete;
 
+  /// One for each CPU, at least one.
   static std::size_t default_threads() noexcept { return std::max(1U, std::thread::hardware_concurrency()); }
 
   /**

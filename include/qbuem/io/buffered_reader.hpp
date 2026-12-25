@@ -44,6 +44,7 @@ public:
     if (auto r = find(delim, max_bytes, seen)) return *r;
     return wait_for(delim, max_bytes, seen);
   }
+  /// Up to the next line break, which is dealt with as in read_until().
   [[nodiscard]] Step<Result<std::string_view>> read_line(size_t max_bytes = 64 * 1024) { return read_until('\n', max_bytes); }
 
   /** @brief Exactly `n` bytes, all of them in the buffer. Valid until the next call. */

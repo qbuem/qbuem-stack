@@ -76,6 +76,7 @@ derive(std::span<const uint8_t> ikm, std::span<const uint8_t> salt, std::span<co
                                                       std::span<const uint8_t> ikm) noexcept {
   return detail::hkdf::extract<Sha256Context>(salt, ikm);
 }
+/// The same with SHA-512.
 [[nodiscard]] inline Sha512Digest hkdf_extract_sha512(std::span<const uint8_t> salt,
                                                       std::span<const uint8_t> ikm) noexcept {
   return detail::hkdf::extract<Sha512Context>(salt, ikm);
@@ -87,6 +88,7 @@ derive(std::span<const uint8_t> ikm, std::span<const uint8_t> salt, std::span<co
                                                      std::span<uint8_t> out) noexcept {
   return detail::hkdf::expand<Sha256Context>(prk, info, out);
 }
+/// The same with SHA-512.
 [[nodiscard]] inline Result<void> hkdf_expand_sha512(const Sha512Digest &prk,
                                                      std::span<const uint8_t> info,
                                                      std::span<uint8_t> out) noexcept {
@@ -100,11 +102,13 @@ derive(std::span<const uint8_t> ikm, std::span<const uint8_t> salt, std::span<co
                                               std::span<uint8_t> out) noexcept {
   return detail::hkdf::derive<Sha256Context>(ikm, salt, info, out);
 }
+/// The same for texts.
 [[nodiscard]] inline Result<void> hkdf_sha256(std::string_view ikm, std::string_view salt,
                                               std::string_view info,
                                               std::span<uint8_t> out) noexcept {
   return hkdf_sha256(detail::bytes(ikm), detail::bytes(salt), detail::bytes(info), out);
 }
+/// The same with SHA-512.
 [[nodiscard]] inline Result<void> hkdf_sha512(std::span<const uint8_t> ikm,
                                               std::span<const uint8_t> salt,
                                               std::span<const uint8_t> info,
@@ -122,12 +126,14 @@ template <size_t N>
   (void)hkdf_sha256(ikm, salt, info, std::span<uint8_t>(out));
   return out;
 }
+/// The same for texts.
 template <size_t N>
   requires(N <= 255 * Sha256Context::kDigestSize)
 [[nodiscard]] inline std::array<uint8_t, N>
 hkdf_sha256(std::string_view ikm, std::string_view salt, std::string_view info) noexcept {
   return hkdf_sha256<N>(detail::bytes(ikm), detail::bytes(salt), detail::bytes(info));
 }
+/// The same with SHA-512.
 template <size_t N>
   requires(N <= 255 * Sha512Context::kDigestSize)
 [[nodiscard]] inline std::array<uint8_t, N> hkdf_sha512(std::span<const uint8_t> ikm,

@@ -52,24 +52,30 @@
 
 namespace qbuem::accel {
 
+/// What computes: the processor, the graphics unit, or the unit for neural networks.
 enum class Kind : uint8_t { Cpu, Gpu, Npu };
+/// "CPU", "GPU" or "NPU".
 [[nodiscard]] std::string_view name_of(Kind kind) noexcept;
 
 // ─── What is computed ─────────────────────────────────────────────────────────
 
 /// `result = weights * input + bias`, and with `relu` nothing below 0.
 struct Layer {
+  /// How many numbers it gives. It takes as many as the layer before it gives.
   std::size_t outputs = 0;
   std::vector<float> weights{}; ///< A row of all inputs for each output, one after the other.
   std::vector<float> bias{};    ///< One for each output, or empty.
-  bool relu = false;
+  bool relu = false; ///< Afterwards everything below 0 becomes 0.
 };
 
 /// Layers one after the other: what every device can do. Others come from a file.
 struct Network {
+  /// How many numbers the first layer takes.
   std::size_t inputs = 0;
+  /// One after the other.
   std::vector<Layer> layers{};
 
+  /// How many numbers the last layer gives, 0 if there is none.
   [[nodiscard]] std::size_t outputs() const noexcept { return layers.empty() ? 0 : layers.back().outputs; }
   /// Of all weights.
   [[nodiscard]] std::size_t bytes() const noexcept;
@@ -77,13 +83,18 @@ struct Network {
   [[nodiscard]] bool valid() const noexcept;
 };
 
+/// What the numbers in a tensor are.
 enum class Type : uint8_t { Float32, Float16, Int32, Uint8, Int64 };
+/// Bytes that one number takes.
 [[nodiscard]] std::size_t size_of(Type type) noexcept;
 
 /// An input or output of a model.
 struct Tensor {
+  /// What the file calls it.
   std::string name{};
+  /// How many in each direction, the outermost first.
   std::vector<std::size_t> shape{};
+  /// What the numbers are.
   Type type = Type::Float32;
   /// Its size depends on what is in the input, such as the number of things found. `shape` is the largest: more is cut off, and
   /// if there are fewer the rest is 0.
@@ -91,11 +102,13 @@ struct Tensor {
   /// A picture: Uint8 with the shape {height, width, 4}, which are blue, green, red and nothing; or {height, width}, gray.
   bool picture = false;
 
+  /// Bytes that the whole tensor takes.
   [[nodiscard]] std::size_t bytes() const noexcept;
 };
 
 // ─── Memory ───────────────────────────────────────────────────────────────────
 
+/// Bytes of a page of memory here.
 [[nodiscard]] std::size_t page_size() noexcept;
 
 /// Whole pages, set to 0. Memory that begins at a page need not be copied for a GPU that shares it with the CPU.
@@ -104,7 +117,9 @@ public:
   /// @throws std::bad_alloc
   explicit Pages(std::size_t bytes);
 
+  /// All of it.
   [[nodiscard]] std::span<std::byte> bytes() const noexcept { return {data_.get(), size_}; }
+  /// All of it as numbers of type `T`.
   template <typename T>
   [[nodiscard]] std::span<T> as() const noexcept {
     return {reinterpret_cast<T *>(data_.get()), size_ / sizeof(T)};
@@ -127,6 +142,7 @@ struct RunState;
 /// Tells that the work is over. To be called once for each start, from any thread, also from within start().
 class Done {
 public:
+  /// Over, with an error or without one.
   void operator()(std::error_code error = {}) const noexcept;
 
 private:
@@ -156,6 +172,7 @@ public:
  */
 class [[nodiscard]] Job {
 public:
+  /// For devices: `work` can be started again and again, `keep` lives as long as the job.
   Job(std::shared_ptr<const void> keep, std::unique_ptr<Work> work);
   Job(Job &&) noexcept = default;
   Job &operator=(Job &&other) noexcept;
@@ -195,7 +212,9 @@ public:
   Model &operator=(const Model &) = delete;
   virtual ~Model() = default;
 
+  /// What it takes, in the order in which bind() wants the memory.
   [[nodiscard]] const std::vector<Tensor> &inputs() const noexcept { return inputs_; }
+  /// What it gives, in the order in which bind() wants the memory.
   [[nodiscard]] const std::vector<Tensor> &outputs() const noexcept { return outputs_; }
   /// What the classes are called, in the order of the output, if the file says it.
   [[nodiscard]] const std::vector<std::string> &labels() const noexcept { return labels_; }
@@ -215,14 +234,20 @@ public:
   Result<Job> bind(std::span<std::byte> input, std::span<std::byte> output) { return bind({&input, 1}, {&output, 1}); }
 
 protected:
+  /// To be written for a device: prepare a run with memory that has the right sizes, see bind().
   virtual Result<std::unique_ptr<Work>> make_work(std::span<const std::span<std::byte>> inputs,
                                                   std::span<const std::span<std::byte>> outputs) = 0;
+  /// For inputs(), filled by the device.
   std::vector<Tensor> inputs_;
+  /// For outputs(), filled by the device.
   std::vector<Tensor> outputs_;
+  /// For labels(), filled by the device.
   std::vector<std::string> labels_;
+  /// For memory(), filled by the device.
   std::size_t memory_ = 0;
 };
 
+/// How a model is read from a file, see Device::load_file().
 struct FileOptions {
   /// For inputs that allow several sizes, by their name. Without it: what the file has as usual, and one item at a time.
   /// For an output, how much room there is for one that Tensor::variable would not be right about: the largest that is wanted.
@@ -233,6 +258,7 @@ struct FileOptions {
   std::string *why = nullptr;  ///< If it fails, what the system says about it.
 };
 
+/// Something that computes neural networks. From devices() or find(), or a class of your own, see add_backend().
 class Device {
 public:
   Device() = default;
@@ -240,7 +266,9 @@ public:
   Device &operator=(const Device &) = delete;
   virtual ~Device() = default;
 
+  /// What it is.
   [[nodiscard]] virtual Kind kind() const noexcept = 0;
+  /// What the system calls it, for people.
   [[nodiscard]] virtual std::string_view name() const noexcept = 0;
 
   /// Get ready to compute it, which can take from milliseconds to seconds, and blocks. The network is not needed after it.
@@ -254,6 +282,7 @@ public:
   Result<std::shared_ptr<Model>> load_file(const std::string &path, const FileOptions &options = {});
 
 protected:
+  /// To be written for a device that reads files itself. As it is here it gives `not_supported`.
   virtual Result<std::shared_ptr<Model>> read_file(const std::string &path, const FileOptions &options);
 };
 
@@ -263,14 +292,18 @@ using Backend = std::function<std::vector<std::shared_ptr<Device>>()>;
 void add_backend(Backend backend);
 /// For files whose name ends with `ending`, for all devices. It gets the device for which it is.
 using Loader = std::function<Result<std::shared_ptr<Model>>(Kind kind, const std::string &path, const FileOptions &options)>;
+/// Register such a loader.
 void add_loader(std::string ending, Loader loader);
 /// All there are. The last one is the CPU.
 [[nodiscard]] std::vector<std::shared_ptr<Device>> devices();
 /// The first one of that kind, or null.
 [[nodiscard]] std::shared_ptr<Device> find(Kind kind);
 
+/// What measure() found out about one device.
 struct Measured {
+  /// The device.
   std::shared_ptr<Device> device;
+  /// The model, loaded there and ready to be used.
   std::shared_ptr<Model> model;
   std::chrono::nanoseconds typical{}; ///< Half of the runs were faster.
 };

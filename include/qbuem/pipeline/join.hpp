@@ -32,6 +32,7 @@
 
 namespace qbuem {
 
+/// Settings of a Gather.
 struct GatherOptions {
   std::size_t most_open = 32;   ///< Items that wait for parts. When there is one more the oldest is given up.
   bool give_incomplete = false; ///< Pass on what is given up, as far as it is, instead of dropping it.
@@ -65,6 +66,7 @@ public:
     open_.reserve(options_.most_open + 1);
   }
 
+  /// One part. Gives the item with its last part, and otherwise says that there is no result.
   Result<T> operator()(T part) {
     if (parts_ == 1) return part;
     Key key = key_(std::as_const(part));
@@ -111,6 +113,7 @@ private:
   std::atomic<uint64_t> incomplete_{0};
   std::atomic<uint64_t> late_{0};
 };
+/// A Gather whose types are worked out.
 template <typename T, typename KeyFn, typename MergeFn>
 [[nodiscard]] Gather<T, KeyFn, MergeFn> make_gather(std::size_t parts, KeyFn key, MergeFn merge, GatherOptions options = {}) {
   return Gather<T, KeyFn, MergeFn>(parts, std::move(key), std::move(merge), options);
@@ -136,19 +139,26 @@ template <typename T, typename KeyFn, typename MergeFn>
 template <typename In, typename R>
 class Beside {
 public:
+  /// For the age of a result.
   using Clock = std::chrono::steady_clock;
+  /// A result.
   struct Seen {
+    /// What the function has given.
     R value;
     Clock::time_point offered; ///< When the item was there of which this is the result.
     uint64_t number = 0;       ///< Counts the results, from 1.
   };
+  /// How often what has happened.
   struct Numbers {
+    /// The function has given a result.
     uint64_t done = 0;
     uint64_t skipped = 0; ///< Offered while the function was busy.
-    uint64_t failed = 0;
+    uint64_t failed = 0; ///< The function has given an error, or thrown.
   };
+  /// The slow work.
   using Fn = std::function<Task<Result<R>>(In)>;
 
+  /// @param fn See above.
   explicit Beside(Fn fn) : fn_(std::move(fn)) {}
   Beside(const Beside &) = delete;
   Beside &operator=(const Beside &) = delete;
@@ -165,6 +175,7 @@ public:
     work_->resume();
     return true;
   }
+  /// Is the function at work? For the thread that offers.
   [[nodiscard]] bool busy() const noexcept { return busy_; }
 
   /// Null before the first. After a failure the one before it stays.
@@ -183,6 +194,7 @@ public:
     const std::scoped_lock lock(mutex_);
     latest_.reset();
   }
+  /// The numbers so far.
   [[nodiscard]] Numbers numbers() const noexcept {
     return {.done = done_.load(std::memory_order_relaxed), .skipped = skipped_.load(std::memory_order_relaxed), .failed = failed_.load(std::memory_order_relaxed)};
   }

@@ -4,7 +4,7 @@
  * @file qbuem/core/micro_ticker.hpp
  * @brief Calls a function at a fixed interval, more exactly than the system's timers.
  * @defgroup qbuem_reactor_ticker MicroTicker
- * @ingroup qbuem_reactor
+ * @ingroup qbuem_core
  *
  * @code
  * MicroTicker ticker(100us);
@@ -82,9 +82,12 @@ private:
 
 } // namespace detail
 
+/// Calls a function at a fixed rate, on the thread that calls run(). See the top of this file.
 class MicroTicker {
 public:
+  /// The clock it goes by.
   using Clock = std::chrono::steady_clock;
+  /// For intervals.
   using Duration = std::chrono::nanoseconds;
 
   /** @param spin How long before a tick to stop sleeping: about what the system takes to wake a thread. */
@@ -105,7 +108,9 @@ public:
 
   /** @brief From any thread or signal handler. If `run()` has not begun yet, it will return at once. */
   void stop() noexcept { switch_.stop(); }
+  /// Is run() under way?
   [[nodiscard]] bool running() const noexcept { return switch_.running(); }
+  /// From one tick to the next.
   [[nodiscard]] Duration interval() const noexcept { return interval_; }
 
 private:

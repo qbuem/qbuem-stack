@@ -46,7 +46,9 @@ enum class Answers : uint8_t {
   Ssd,     ///< `detection_boxes`, `detection_classes`, `detection_scores`: detectors of TensorFlow.
 };
 
+/// Settings of a Detector.
 struct DetectorOptions {
+  /// How to read what the network gives.
   Answers answers = Answers::Guess;
   float least = 0.25F;             ///< Score.
   float most_overlap = 0.45F;      ///< See accel::keep_best().
@@ -55,18 +57,22 @@ struct DetectorOptions {
   /// How the network was trained; its description says it. For inputs that are floats: `(value from 0 to 1 - mean) / deviation`. YOLOX
   /// wants a deviation of 1/255 and `bgr`.
   std::array<float, 3> mean{0, 0, 0};
+  /// See `mean`.
   std::array<float, 3> deviation{1, 1, 1};
+  /// The network wants blue first.
   bool bgr = false;
   bool keep_shape = true; ///< Gray beside the picture, instead of stretching it. Networks for classes mostly want `false`.
 };
 
+/// Something in a picture.
 struct Thing {
   Rect where{}; ///< In the picture. All of it for Answers::Classes.
-  float score = 0;
-  std::size_t label = 0;
+  float score = 0; ///< How sure the network is, 0 to 1.
+  std::size_t label = 0; ///< The number of its class, from 0.
   std::string_view name{}; ///< Empty if nobody has said it. Valid as long as the detector.
 };
 
+/// Finds things in pictures with a network: puts a picture into the shape that it wants, asks an engine, and reads the answer.
 class Detector {
 public:
   /**
@@ -87,6 +93,7 @@ public:
 
   /// What it does, or what it has guessed.
   [[nodiscard]] Answers answers() const noexcept;
+  /// What computes.
   [[nodiscard]] const std::shared_ptr<accel::Engine> &engine() const noexcept;
 
 private:

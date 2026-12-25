@@ -63,9 +63,11 @@ public:
   /// Write the rest and close it.
   Result<void> finish();
 
+  /// Pictures that have been written.
   [[nodiscard]] uint64_t pictures() const noexcept;
   /// As far as they are in the file.
   [[nodiscard]] uint64_t bytes() const noexcept;
+  /// From the first picture to the end of the last one.
   [[nodiscard]] std::chrono::microseconds length() const noexcept;
 
 private:
@@ -74,15 +76,21 @@ private:
   std::unique_ptr<State> state_;
 };
 
+/// A file that is complete.
 struct Recording {
+  /// Where it is.
   std::string path;
   std::string why;                    ///< What trigger() was told; several with ", " between them.
   std::chrono::system_clock::time_point begin;
+  /// How long it plays.
   std::chrono::microseconds length{0};
+  /// Pictures in it.
   uint64_t pictures = 0;
+  /// Bytes of the file.
   uint64_t bytes = 0;
 };
 
+/// Settings of a Recorder.
 struct RecorderOptions {
   std::string directory = ".";        ///< Is made if it does not exist.
   std::string profile{};              ///< Of Live. Empty: its first.
@@ -115,14 +123,17 @@ public:
   /// Something has happened. The recording that is under way goes on for longer, otherwise there is a new one.
   void trigger(const std::string &why = {});
 
+  /// What has happened so far.
   struct Numbers {
+    /// Is a file being written?
     bool recording = false;
     uint64_t files = 0; ///< Finished.
-    uint64_t pictures = 0;
-    uint64_t bytes = 0;
+    uint64_t pictures = 0; ///< Pictures in all files.
+    uint64_t bytes = 0; ///< Bytes of all files.
     uint64_t lost = 0;         ///< Pictures that are missing, because of the disk.
     std::size_t in_memory = 0; ///< Bytes: from before, and for the disk.
   };
+  /// The numbers so far.
   [[nodiscard]] Numbers numbers() const noexcept;
   /// What went wrong last with a file.
   [[nodiscard]] std::error_code error() const noexcept;

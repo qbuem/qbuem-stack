@@ -55,6 +55,7 @@ public:
   static const detail::NoResult kind;
   return std::unexpected(std::error_code(1, kind));
 }
+/// Is it what a stage says that has no result for this item? Not an error.
 [[nodiscard]] inline bool is_no_result(const std::error_code &e) noexcept { return e.value() == 1 && e.category() == no_result().error().category(); }
 
 namespace detail {

@@ -28,8 +28,10 @@
 
 namespace qbuem {
 
+/// Objects that stages share, one for each type. From any thread.
 class ServiceRegistry {
 public:
+  /// @param parent Asked for what is not here. Must live longer.
   explicit ServiceRegistry(ServiceRegistry *parent = nullptr) : parent_(parent) {}
   ServiceRegistry(const ServiceRegistry &) = delete;
   ServiceRegistry &operator=(const ServiceRegistry &) = delete;
@@ -75,6 +77,7 @@ public:
     return *std::static_pointer_cast<T>(service->get());
   }
 
+  /// Null if there is none.
   [[nodiscard]] ServiceRegistry *parent() const noexcept { return parent_; }
 
 private:
@@ -136,6 +139,7 @@ private:
   ServiceRegistry *parent_;
 };
 
+/// The one of the program.
 inline ServiceRegistry &global_registry() {
   static ServiceRegistry instance;
   return instance;

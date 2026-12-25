@@ -22,28 +22,35 @@
 
 namespace qbuem {
 
+/// Settings of a BatchAction.
 struct BatchActionConfig {
+  /// Items that the function gets at a time, at most.
   size_t max_batch_size = 64;
   size_t max_wait_ms = 10; ///< After the first item. 0: only take what is there.
-  size_t workers = 1;
+  size_t workers = 1; ///< Batches that are worked on at the same time. More than one gives up the order of the items.
   size_t channel_cap = 1024;           ///< Input, and output if start() gets none.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
   ItemErrorFn on_error;                ///< The function failed; the whole batch is lost.
   std::shared_ptr<TimeSource> time{};  ///< For tests, see ManualClock. Null: the real time.
 };
 
+/// What a BatchAction shares with its workers.
 template <typename In, typename Out>
 struct BatchActionState : detail::StageState<In, Out> {
+  /// What to do with a batch.
   std::function<Task<Result<std::vector<Out>>>(std::vector<In>, ActionEnv)> fn;
+  /// The settings.
   BatchActionConfig cfg;
 };
 
+/// A stage whose function gets several items at a time.
 template <typename In, typename Out>
 class BatchAction : public detail::StageHandle<BatchActionState<In, Out>, In, Out> {
   using State = BatchActionState<In, Out>;
   using Handle = detail::StageHandle<State, In, Out>;
 
 public:
+  /// Its settings.
   using Config = BatchActionConfig;
 
   /// @param fn `ActionEnv::ctx`, and the context of all results, is that of the batch's first item.

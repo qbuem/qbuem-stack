@@ -25,6 +25,7 @@ namespace qbuem {
 /** @brief Tells the time, and waits. */
 class TimeSource {
 public:
+  /// The same clock as `Timed`, timers and channels have.
   using TimePoint = std::chrono::steady_clock::time_point;
   TimeSource() = default;
   TimeSource(const TimeSource &) = delete;

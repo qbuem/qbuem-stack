@@ -88,6 +88,7 @@ inline void pbkdf2_hmac_sha256(std::span<const uint8_t> password, std::span<cons
                                uint32_t iterations, std::span<uint8_t> out) noexcept {
   detail::pbkdf2::derive<Sha256Context>(password, salt, iterations, out);
 }
+/// The same for texts.
 inline void pbkdf2_hmac_sha256(std::string_view password, std::string_view salt,
                                uint32_t iterations, std::span<uint8_t> out) noexcept {
   pbkdf2_hmac_sha256(detail::bytes(password), detail::bytes(salt), iterations, out);
@@ -102,6 +103,7 @@ template <size_t N>
   pbkdf2_hmac_sha256(password, salt, iterations, std::span<uint8_t>(out));
   return out;
 }
+/// The same for texts.
 template <size_t N>
 [[nodiscard]] inline std::array<uint8_t, N>
 pbkdf2_hmac_sha256(std::string_view password, std::string_view salt, uint32_t iterations) noexcept {
@@ -113,10 +115,12 @@ inline void pbkdf2_hmac_sha512(std::span<const uint8_t> password, std::span<cons
                                uint32_t iterations, std::span<uint8_t> out) noexcept {
   detail::pbkdf2::derive<Sha512Context>(password, salt, iterations, out);
 }
+/// The same for texts.
 inline void pbkdf2_hmac_sha512(std::string_view password, std::string_view salt,
                                uint32_t iterations, std::span<uint8_t> out) noexcept {
   pbkdf2_hmac_sha512(detail::bytes(password), detail::bytes(salt), iterations, out);
 }
+/// A key of @p N bytes, with HMAC-SHA-512.
 template <size_t N>
 [[nodiscard]] inline std::array<uint8_t, N> pbkdf2_hmac_sha512(std::span<const uint8_t> password,
                                                                std::span<const uint8_t> salt,
@@ -125,6 +129,7 @@ template <size_t N>
   pbkdf2_hmac_sha512(password, salt, iterations, std::span<uint8_t>(out));
   return out;
 }
+/// The same for texts.
 template <size_t N>
 [[nodiscard]] inline std::array<uint8_t, N>
 pbkdf2_hmac_sha512(std::string_view password, std::string_view salt, uint32_t iterations) noexcept {

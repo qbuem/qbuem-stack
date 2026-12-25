@@ -270,6 +270,8 @@ ctest --test-dir build --output-on-failure
 cmake -B build-asan -DQBUEM_SANITIZE=asan   # or tsan
 ```
 
+`doxygen` writes a description of every class and function to `docs/api/html`. `tool/check_api_docs.py` finds those that have none.
+
 ## License
 
 [MIT](LICENSE)

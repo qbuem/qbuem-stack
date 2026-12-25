@@ -25,6 +25,7 @@
 
 namespace qbuem {
 
+/// What the reactors for kqueue, epoll and io_uring have in common: callbacks, timers, posts, signals.
 class ReactorBase : public Reactor {
 public:
   size_t run_leftovers() noexcept final;
@@ -46,15 +47,19 @@ public:
   Result<int> register_timer(int timeout_ms, EventCallback callback) final;
   Result<int> register_timer(std::chrono::nanoseconds delay, EventCallback callback) final;
   Result<void> unregister_timer(int timer_id) final;
+  /// See Reactor.
   Result<void> register_signal(int sig, EventCallback callback) final;
+  /// See Reactor.
   Result<void> unregister_signal(int sig) final;
   Result<int> poll(int timeout_ms) final;
   void post(PostCallback fn) final;
+  /// See Reactor.
   void run_soon(Soon *s) noexcept final;
   void run_next_turn(Soon *s) noexcept final;
   void run_soon_from_any(Soon *s) noexcept final;
   void cancel_soon(Soon *s) noexcept final;
   void stop() final;
+  /// See Reactor.
   void add_poller(Poller *p) noexcept final;
   [[nodiscard]] bool prefers_to_look() const noexcept final {
     return busy_poll_ns_.load(std::memory_order_relaxed) > 0 && poller_count_ < 16 && soon_ == nullptr && next_turn_ == nullptr;
@@ -69,9 +74,13 @@ protected:
   /// For `arm()`: the fd is another file than the one that was watched.
   static constexpr uint8_t kReplaced = 4;
 
+  /// What the kernel says about an fd.
   struct Event {
+    /// Which one.
     int fd;
+    /// Of the Request; an event for an older one is dropped.
     uint32_t generation;
+    /// A mask of Side.
     uint8_t sides;
     bool forced = false; ///< Deliver although the kernel does not watch the fd (it refused to).
     bool ended = false;  ///< The peer has closed: there will be no other event for that.
@@ -80,7 +89,9 @@ protected:
 
   /// What `arm()` is to watch.
   struct Request {
+    /// Which one.
     int fd;
+    /// What to watch now.
     Side side;
     uint8_t others;    ///< Sides that are watched and must stay so.
     bool known;        ///< The fd is being watched already, in any way.
@@ -88,6 +99,7 @@ protected:
     uint32_t generation; ///< Events must carry it.
   };
 
+  /// Events that one wait() can bring.
   static constexpr size_t kMaxEvents = 256;
 
   /// @param keeps_interest See `disarm()`.
@@ -117,6 +129,7 @@ protected:
   uint64_t looks_ = 1; ///< See last_look(): a backend that does not keep interest counts its waits.
   /// Call back for what is no event of an fd, after `has_finished_` was set. Returns how many.
   virtual int run_finished() { return 0; }
+  /// There is something for run_finished().
   bool has_finished_ = false;
 
   /// Can `wait()` find anything? If not, a reactor that polls rarely asks.
@@ -128,6 +141,7 @@ protected:
   /// The kernel has forgotten everything: `arm()` again whatever is waited for.
   void arm_all_again();
 
+  /// For wait(): this has happened.
   void add_event(const Event &e) noexcept { events_[event_count_++] = e; }
   /// Deliver an event in the next round without the kernel's help.
   void inject_event(const Event &e) { injected_.push_back(e); }
@@ -135,6 +149,7 @@ protected:
   /// Backends call this first in their destructor: it runs what was posted and not yet run, so
   /// that spawned coroutines that never started are not leaked.
   void shutdown() noexcept;
+  /// For destructors: until no thread is within post() any more.
   void wait_for_posters() noexcept;
 
 private:

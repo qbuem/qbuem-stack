@@ -33,7 +33,9 @@
 
 namespace qbuem::video {
 
+/// A value that can be changed, and what is known about it.
 struct Control {
+  /// What kind of value it is.
   enum class Kind : uint8_t {
     Integer,
     Real,
@@ -42,13 +44,15 @@ struct Control {
     Button, ///< Does something when it is set. Has no value.
   };
   std::string name{}; ///< Lower case, digits, `_`, and `.` between groups.
-  Kind kind = Kind::Real;
-  double min = 0;
+  Kind kind = Kind::Real; ///< What it is.
+  double min = 0; ///< The least that is allowed.
+  /// The most that is allowed.
   double max = 1;
   double preset = 0; ///< The value in the beginning.
-  std::vector<std::string> choices{};
-  bool read_only = false;
+  std::vector<std::string> choices{}; ///< Names, for a Choice.
+  bool read_only = false; ///< It can be looked at, but not changed.
 };
+/// In lower case, such as "integer".
 [[nodiscard]] std::string_view name_of(Control::Kind kind) noexcept;
 
 /// Something with values that can be changed. All functions may be called from any thread, and return soon.
@@ -59,6 +63,7 @@ public:
   Controls &operator=(const Controls &) = delete;
   virtual ~Controls() = default;
 
+  /// All of them, as they are now.
   [[nodiscard]] virtual std::vector<Control> list() const = 0;
   /// `no_such_file_or_directory` if there is none of that name.
   [[nodiscard]] virtual Result<double> get(std::string_view name) const = 0;
@@ -69,7 +74,9 @@ public:
 /// The usual way to have some: a list of functions. add() them before others use it.
 class ControlSet final : public Controls {
 public:
+  /// Gives the value.
   using Getter = std::function<Result<double>()>;
+  /// Takes the value.
   using Setter = std::function<Result<void>(double)>;
 
   /// The functions may be called from any thread, also at the same time. `set` gets only values that are allowed.
@@ -77,6 +84,7 @@ public:
   /// A variable, which is set to `preset`. It must live as long as this.
   ControlSet &add(Control control, std::atomic<double> &value);
 
+  /// In the order in which they were added.
   [[nodiscard]] std::vector<Control> list() const override;
   [[nodiscard]] Result<double> get(std::string_view name) const override;
   Result<void> set(std::string_view name, double value) override;
@@ -106,12 +114,16 @@ public:
   /// Its names begin with `group.` from now on. Takes the place of an earlier one of that name.
   /// @param controls Must live as long as they are here.
   void add(std::string group, Controls &controls);
+  /// The same, and keeps them alive.
   void add(std::string group, std::shared_ptr<Controls> controls);
+  /// Nothing happens if there is no such group.
   void remove(std::string_view group);
 
+  /// Those of all groups, with the names that they have here.
   [[nodiscard]] std::vector<Control> list() const override;
   [[nodiscard]] Result<double> get(std::string_view name) const override;
   Result<void> set(std::string_view name, double value) override;
+  /// The same from a text, see parse().
   Result<void> set(std::string_view name, std::string_view text);
 
   /// An array of objects: name, kind, value, min, max, preset, choices, read_only.

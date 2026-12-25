@@ -275,6 +275,7 @@ public:
   /// False if the channel is full or closed.
   bool try_send(T value) { return push(value); }
 
+  /// The next item if there is one.
   std::optional<T> try_recv() {
     bool wake = false;
     std::optional<T> item = ring_.pop([&] { wake = senders_.somebody_waits(); });
@@ -329,7 +330,9 @@ public:
     senders_.wake_all();
   }
 
+  /// Has close() been called? There may still be items.
   [[nodiscard]] bool is_closed() const noexcept { return ring_.is_closed(); }
+  /// Items that it has room for.
   [[nodiscard]] size_t capacity() const noexcept { return ring_.capacity(); }
   /// Of interest for statistics only: other threads may be changing it.
   [[nodiscard]] size_t size_approx() const noexcept { return ring_.size(); }

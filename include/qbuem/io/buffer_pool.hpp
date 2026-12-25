@@ -26,8 +26,11 @@ class BufferPool {
   static_assert(Count < detail::FreeList<>::kNone);
 
 public:
+  /// One buffer of the pool.
   struct Buffer {
+    /// The bytes. They are not cleared.
     alignas(64) std::byte data[BufSize]; // NOLINT(modernize-avoid-c-arrays)
+    /// Where it belongs to.
     BufferPool *pool = nullptr;
 
     /// Give it back. It must not be used afterwards.

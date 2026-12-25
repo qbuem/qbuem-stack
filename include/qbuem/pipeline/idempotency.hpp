@@ -89,6 +89,7 @@ public:
  */
 class InMemoryIdempotencyStore : public IIdempotencyStore {
 public:
+    /// @param max_entries Keys that it remembers.
     explicit InMemoryIdempotencyStore(size_t max_entries = size_t{1} << 20)
         : max_entries_(std::max<size_t>(max_entries, 1)) {}
 
@@ -115,6 +116,7 @@ public:
         return it != map_.end() && it->second.until > Clock::now();
     }
 
+    /// Keys that it remembers, also those whose time is over and that have not been cleared up.
     [[nodiscard]] size_t size() const {
         const std::lock_guard lock(mutex_);
         return map_.size();

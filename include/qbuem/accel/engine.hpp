@@ -53,11 +53,15 @@ namespace qbuem::accel {
 /// Bytes that several engines may use together, for models and contexts.
 class Budget {
 public:
+  /// So many bytes in total.
   explicit Budget(std::size_t limit) noexcept : limit_(limit) {}
+  /// What it was made with.
   [[nodiscard]] std::size_t limit() const noexcept { return limit_; }
+  /// What is taken at the moment.
   [[nodiscard]] std::size_t used() const noexcept { return used_.load(std::memory_order_relaxed); }
   /// False if it would be too much.
   bool take(std::size_t bytes) noexcept;
+  /// To be called with what take() was given.
   void give_back(std::size_t bytes) noexcept { used_.fetch_sub(bytes, std::memory_order_relaxed); }
 
 private:
@@ -65,6 +69,7 @@ private:
   std::atomic<std::size_t> used_{0};
 };
 
+/// How an Engine works.
 struct EngineOptions {
   /// How many runs there can be at the same time, from 1 to 64.
   std::size_t contexts = 4;
@@ -77,6 +82,7 @@ struct EngineOptions {
   std::vector<std::span<std::byte>> inputs{};
 };
 
+/// What an Engine has done since it was made.
 struct EngineStats {
   uint64_t runs = 0;      ///< That gave a result in time.
   uint64_t late = 0;      ///< Longer than the deadline.
@@ -87,9 +93,11 @@ struct EngineStats {
   std::size_t bytes = 0;  ///< Of the model and the contexts, as far as it is known.
   /// Of the runs in time, not more than 12.5 % too long.
   std::chrono::nanoseconds p50{};
+  /// Only one run in a hundred took longer.
   std::chrono::nanoseconds p99{};
 };
 
+/// For Engine::compete().
 struct CompeteOptions {
   int runs = 100;                      ///< Questions of the running program to compare.
   float max_difference = 0.01F;        ///< Between two outputs, for `same`.
@@ -97,11 +105,14 @@ struct CompeteOptions {
 };
 /// How a new model did with the questions of the present one.
 struct Verdict {
+  /// How many questions both have answered.
   int runs = 0;
   std::chrono::nanoseconds champion{};   ///< Median of the present one.
   std::chrono::nanoseconds challenger{}; ///< Median of the new one.
-  float largest_difference = 0;
+  float largest_difference = 0; ///< Between two numbers of the outputs.
   bool same = false; ///< At least one run, and none differs by more than max_difference.
+
+  /// The new one gives the same, and faster.
   [[nodiscard]] bool better() const noexcept { return same && challenger < champion; }
 };
 
@@ -120,10 +131,12 @@ public:
   Context &operator=(const Context &) = delete;
   ~Context();
 
+  /// Where the question is written, as numbers of type `T`. `i` counts the inputs of the model.
   template <typename T>
   [[nodiscard]] std::span<T> input(std::size_t i = 0) const noexcept {
     return as<T>(bytes(true, i));
   }
+  /// Where the answer is after run(), as numbers of type `T`. `i` counts the outputs of the model.
   template <typename T>
   [[nodiscard]] std::span<T> output(std::size_t i = 0) const noexcept {
     return as<T>(bytes(false, i));
@@ -181,9 +194,11 @@ public:
    */
   Result<Verdict> compete(const std::shared_ptr<Model> &challenger, const CompeteOptions &options = {});
 
+  /// The present one.
   [[nodiscard]] std::shared_ptr<Model> model() const;
   /// How many there are, free or not.
   [[nodiscard]] std::size_t contexts() const noexcept { return slots_.size(); }
+  /// A snapshot, from any thread.
   [[nodiscard]] EngineStats stats() const noexcept;
 
 private:

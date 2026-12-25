@@ -47,20 +47,26 @@ namespace qbuem::tracing {
 
 /** @brief A span as it lies in shared memory. */
 struct alignas(64) SpanRecord {
+  /// Bytes for the name, with the NUL.
   static constexpr size_t kNameLen = 56;
+  /// Bytes for the service, with the NUL.
   static constexpr size_t kServiceLen = 16;
 
+  /// The trace it belongs to.
   TraceId trace_id;
+  /// Its own id.
   SpanId span_id;
   SpanId parent_span_id; ///< All zero for the first span of a trace.
   uint64_t start_ns = 0; ///< Since 1970.
-  uint64_t end_ns = 0;
+  uint64_t end_ns = 0; ///< Since 1970.
   uint8_t status = 0; ///< A `SpanStatus`.
-  std::array<uint8_t, 7> reserved{};
+  std::array<uint8_t, 7> reserved{}; ///< 0.
   std::array<char, kNameLen> name{};       ///< With a NUL at the end, like the next one.
-  std::array<char, kServiceLen> service{};
+  std::array<char, kServiceLen> service{}; ///< Which service it comes from.
 
+  /// What is too long is cut off.
   void set_name(std::string_view s) noexcept { copy(name, s); }
+  /// What is too long is cut off.
   void set_service(std::string_view s) noexcept { copy(service, s); }
 
 private:

@@ -207,6 +207,7 @@ template <typename In, typename Out>
 class StageFn {
 public:
   StageFn() = default;
+  /// Any function that can be a stage.
   template <typename Fn>
     requires(!std::same_as<std::remove_cvref_t<Fn>, StageFn> && ActionFn<std::remove_cvref_t<Fn>, In, Out>)
   StageFn(Fn &&fn) // NOLINT(google-explicit-constructor,bugprone-forwarding-reference-overload)
@@ -217,7 +218,9 @@ public:
           else return Result<Out>(std::in_place, detail::call_stage(f, std::move(in), env));
         }) {}
 
+  /// Call it.
   StageStep<Out> operator()(In in, const ActionEnv &env) const { return call_(std::move(in), env); }
+  /// Is there a function?
   explicit operator bool() const noexcept { return static_cast<bool>(call_); }
 
 private:
@@ -292,8 +295,10 @@ class Chain {
   };
 
 public:
+  /// One after the other.
   explicit Chain(Fns... fns) : fns_(std::move(fns)...) {}
 
+  /// The item through all of them, until one gives an error.
   template <typename In>
     requires(!std::is_reference_v<In>) && requires { typename Rest<0, In>::Out; }
   auto operator()(In in, const ActionEnv &env) {

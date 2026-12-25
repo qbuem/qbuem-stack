@@ -18,8 +18,10 @@
 
 namespace qbuem {
 
+/// High goes first, whatever waits in the others.
 enum class Priority { High = 0, Normal = 1, Low = 2 };
 
+/// A channel with three levels: a receiver gets the oldest item of the highest one that has any.
 template <typename T>
 class PriorityChannel {
   /// One level as a sender sees it.
@@ -54,6 +56,7 @@ public:
   /// False if the level is full or the channel closed.
   bool try_send(T item, Priority prio = Priority::Normal) { return level(prio).push(item); }
 
+  /// The next item if there is one.
   std::optional<T> try_recv() {
     for (Level &l : levels_) {
       if (auto item = l.ring.pop()) {
@@ -74,18 +77,22 @@ public:
     return detail::ReceiveAwaiter<PriorityChannel>(*this);
   }
 
+  /// No more can be sent. What is there can still be received.
   void close() {
     for (Level &l : levels_) (void)l.ring.close();
     receivers_.wake_all();
     for (Level &l : levels_) l.waiting.wake_all();
   }
 
+  /// Has close() been called? There may still be items.
   [[nodiscard]] bool is_closed() const noexcept { return levels_.back().ring.is_closed(); }
+  /// Items in all levels. Other threads may be changing it.
   [[nodiscard]] size_t size_approx() const noexcept {
     size_t n = 0;
     for (const Level &l : levels_) n += l.ring.size();
     return n;
   }
+  /// Items in one level. Other threads may be changing it.
   [[nodiscard]] size_t size_approx(Priority p) const noexcept { return levels_[static_cast<size_t>(p)].ring.size(); }
 
 private:

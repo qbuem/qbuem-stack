@@ -154,8 +154,11 @@ protected:
   Waitable() = default;
   ~Waitable() = default;
 
+  /// By stop().
   std::atomic<bool> stopped_{false};
+  /// By set_spin().
   std::atomic<std::chrono::nanoseconds> spin_{std::chrono::nanoseconds(0)};
+  /// Who waits through this object.
   std::shared_ptr<detail::Sleepers> local_ = std::make_shared<detail::Sleepers>();
 };
 

@@ -88,12 +88,18 @@ class TiledBitset {
     static_assert(D >= 1u && D <= 64u, "Layer count D must be in [1, 64]");
 
 public:
+    /// A piece of the world.
     using Tile       = GridBitset<TileW, TileH, D>;
+    /// A place in the world, in cells. May be negative.
     using WorldCoord = int64_t;
+    /// The number of a tile in one direction. May be negative.
     using TileCoord  = int32_t;
 
+    /// Cells of a tile from left to right.
     static constexpr uint32_t kTileW  = TileW;
+    /// Cells of a tile from top to bottom.
     static constexpr uint32_t kTileH  = TileH;
+    /// Layers above each other, a bit each.
     static constexpr uint32_t kLayers = D;
 
     // ── Ray hit result ────────────────────────────────────────────────────────

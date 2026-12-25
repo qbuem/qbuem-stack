@@ -35,12 +35,19 @@ namespace qbuem {
 
 /** @brief One finished request. Empty fields are not written. */
 struct AccessRecord {
+  /// GET and so on.
   std::string_view method;
+  /// As it was asked for.
   std::string_view path;
+  /// Of the response.
   int status = 0;
+  /// From the request to the response, in microseconds.
   long duration_us = 0;
+  /// Who has asked, if it is known.
   std::string_view remote_addr = {};
+  /// See `request_id()`, if there is one.
   std::string_view request_id = {};
+  /// Of the trace that it belongs to, if there is one.
   std::string_view trace_id = {};
 };
 
@@ -76,6 +83,7 @@ public:
     });
   }
 
+  /// Take a record. The strings are copied. Does not wait: if there is no room it is dropped.
   void log(const AccessRecord &r) noexcept {
     const auto now = std::chrono::system_clock::now();
     queue_.push([&](Entry &e) {
@@ -99,6 +107,7 @@ public:
       }
     });
   }
+  /// The same with the most important ones.
   void log(std::string_view method, std::string_view path, int status, long duration_us) noexcept {
     log({.method = method, .path = path, .status = status, .duration_us = duration_us});
   }
@@ -129,7 +138,7 @@ private:
       from += e.sizes[i];
     }
     if (format_ == LogFormat::Json) {
-      buffer_ += R"({"ts":")";
+      buffer_ += "{\"ts\":\"";
       times_.append(buffer_, e.time, 3);
       json("\",\"method\":\"", texts[0]);
       json("\",\"path\":\"", texts[1]);
@@ -165,7 +174,7 @@ private:
   void write() {
     if (const uint64_t all = queue_.dropped(); all != reported_) {
       const std::string n = std::to_string(all - std::exchange(reported_, all));
-      buffer_ += format_ == LogFormat::Json ? R"({"dropped":)" + n + "}\n" : "(" + n + " records dropped)\n";
+      buffer_ += format_ == LogFormat::Json ? "{\"dropped\":" + n + "}\n" : "(" + n + " records dropped)\n";
     }
     std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
     std::fflush(out_);

@@ -28,11 +28,17 @@ namespace qbuem {
 
 /** @brief Options for the Set-Cookie response header. */
 struct CookieOptions {
+  /// The cookie is sent for paths that begin with this.
   std::string path       = "/";
+  /// Empty: only for the host that has set it.
   std::string domain = {};      // empty → omit Domain attribute
+  /// "Strict", "Lax" or "None". Empty: the browser decides.
   std::string same_site  = "";  // "Strict" | "Lax" | "None" | "" (omit)
+  /// Seconds that it is kept. Below 0: until the browser is closed.
   int         max_age    = -1;  // < 0 → omit Max-Age (session cookie)
+  /// Scripts of the page cannot read it.
   bool        http_only  = false;
+  /// Sent over HTTPS only.
   bool        secure     = false;
 };
 
@@ -41,11 +47,13 @@ class Response;
 /// Sends parts of a response while the handler is running.
 class ResponseStream {
 public:
+  /// What is sent at a time.
   struct Part {
+    /// For its status and header, when it is the first part.
     const Response &response;
     std::string_view bytes; ///< As they go to the client, unless the protocol has its own framing.
-    bool first;
-    bool last;
+    bool first; ///< Status and header have not been sent yet.
+    bool last; ///< Nothing follows.
   };
   ResponseStream() = default;
   ResponseStream(const ResponseStream &) = delete;
@@ -72,6 +80,7 @@ class Response {
 public:
   Response() = default;
 
+  /// Set the status. It is 200 if nobody does.
   Response &status(int code);
 
   /**
@@ -86,6 +95,7 @@ public:
   /** @brief Add a header field, keeping earlier ones of the same name (`Link`, `Vary`). */
   Response &add_header(std::string_view key, std::string_view value);
 
+  /// Set the body, as a copy.
   Response &body(std::string_view b);
 
   /** @brief Take over a string as the body, without copying it. */
@@ -199,6 +209,7 @@ public:
   /// Calls `f(name, value)` for every header field, in order.
   template <typename F>
   void for_each_header(F &&f) const { for_each_line(fields_, f); }
+  /// `f(name, value)` for each trailer.
   template <typename F>
   void for_each_trailer(F &&f) const { for_each_line(trailers_, f); }
 
@@ -208,6 +219,7 @@ public:
   /** @brief Return the HTTP status code. */
   [[nodiscard]] int status_code() const { return status_code_; }
 
+  /// The whole response as HTTP/1.1.
   [[nodiscard]] std::string serialize() const;
 
   /**
@@ -252,7 +264,9 @@ public:
 
   /** @brief True when send should use sendfile() rather than write(). */
   [[nodiscard]] bool has_sendfile() const noexcept { return !sendfile_path_.empty(); }
+  /// The file to be sent, empty if there is none.
   [[nodiscard]] const std::string &get_sendfile_path() const noexcept { return sendfile_path_; }
+  /// Bytes of the file to be sent.
   [[nodiscard]] size_t sendfile_size() const noexcept { return sendfile_size_; }
 
   /** @brief True when response uses chunked transfer encoding. */
@@ -279,14 +293,17 @@ public:
 
   /// Part of the response has been sent: status and header cannot be changed any more.
   [[nodiscard]] bool is_streamed() const noexcept { return streamed_; }
+  /// The end of the response has been sent.
   [[nodiscard]] bool is_stream_ended() const noexcept { return stream_ended_; }
   /// flush() can send something. A loop that streams should end when this is false: the client is gone.
   [[nodiscard]] bool is_stream_open() const noexcept { return stream_ != nullptr && stream_->is_open(); }
+  /// Bytes of the body that have been sent by flush().
   [[nodiscard]] std::size_t streamed_bytes() const noexcept { return streamed_bytes_; }
 
   /// For connections: false if the protocol has no chunks (HTTP/1.0) or its own framing. chunk()
   /// then adds to the body. Not changed by clear().
   void set_framed(bool framed) noexcept { framed_ = framed; }
+  /// See set_framed().
   [[nodiscard]] bool is_framed() const noexcept { return framed_; }
   /// For connections: where flush() sends to.
   void set_stream(ResponseStream *stream) noexcept { stream_ = stream; }

@@ -47,7 +47,9 @@ public:
   /// do not change that any more then.
   bool send(const Frame &frame) noexcept;
 
+  /// Does somebody have it open?
   [[nodiscard]] bool has_receiver() const noexcept;
+  /// What all pictures have.
   [[nodiscard]] const Format &format() const noexcept;
   /// Pictures that have been dropped since there was no room.
   [[nodiscard]] uint64_t dropped() const noexcept;

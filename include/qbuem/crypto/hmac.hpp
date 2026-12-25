@@ -43,10 +43,14 @@ concept HashContext = requires(H h, const H c, std::span<const uint8_t> s) {
 template <HashContext H>
 class HmacContext {
 public:
+  /// Bytes that the hash works on at a time.
   static constexpr size_t kBlockSize = H::kBlockSize;
+  /// Bytes of a tag.
   static constexpr size_t kDigestSize = H::kDigestSize;
+  /// A tag.
   using DigestType = typename H::DigestType;
 
+  /// @param key Of any length. As long as the tag, or longer, is best.
   explicit HmacContext(std::span<const uint8_t> key) noexcept {
     std::array<uint8_t, kBlockSize> pad{};
     if (key.size() > kBlockSize) {
@@ -68,12 +72,15 @@ public:
     secure_zero(pad);
     inner_ = inner_key_;
   }
+  /// The same for a text.
   explicit HmacContext(std::string_view key) noexcept : HmacContext(detail::bytes(key)) {}
 
   /** @brief Starts a new message with the same key. */
   void reset() noexcept { inner_ = inner_key_; }
 
+  /// The next part of the message.
   void update(std::span<const uint8_t> data) noexcept { inner_.update(data); }
+  /// The same for a text.
   void update(std::string_view s) noexcept { inner_.update(s); }
 
   /** @brief The tag of what came so far. The context is not changed. */
@@ -89,6 +96,7 @@ public:
     update(msg);
     return finalize();
   }
+  /// The same for a text.
   [[nodiscard]] DigestType compute(std::string_view msg) noexcept {
     return compute(detail::bytes(msg));
   }
@@ -98,6 +106,7 @@ public:
 
   /** @brief The hash after the inner and the outer key block, for PBKDF2. */
   [[nodiscard]] const H &inner_key() const noexcept { return inner_key_; }
+  /// The one after the outer key block.
   [[nodiscard]] const H &outer_key() const noexcept { return outer_key_; }
 
 private:
@@ -118,6 +127,7 @@ using HmacSha512 = HmacContext<Sha512Context>;
   h.update(message);
   return h.finalize();
 }
+/// The same for texts.
 [[nodiscard]] inline Sha256Digest hmac_sha256(std::string_view key,
                                               std::string_view message) noexcept {
   return hmac_sha256(detail::bytes(key), detail::bytes(message));
@@ -130,6 +140,7 @@ using HmacSha512 = HmacContext<Sha512Context>;
   h.update(message);
   return h.finalize();
 }
+/// The same for texts.
 [[nodiscard]] inline Sha512Digest hmac_sha512(std::string_view key,
                                               std::string_view message) noexcept {
   return hmac_sha512(detail::bytes(key), detail::bytes(message));
@@ -142,6 +153,7 @@ using HmacSha512 = HmacContext<Sha512Context>;
   const Sha256Digest d = hmac_sha256(key, message);
   return detail::same_bytes(d.data(), expected.data(), d.size());
 }
+/// The same for HMAC-SHA-512.
 [[nodiscard]] inline bool verify_hmac_sha512(std::span<const uint8_t> key,
                                              std::span<const uint8_t> message,
                                              const Sha512Digest &expected) noexcept {

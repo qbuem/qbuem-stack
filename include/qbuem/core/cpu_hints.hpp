@@ -123,6 +123,7 @@ inline void prefetch_ahead(const T* arr, size_t cur, size_t count) noexcept {
  * ```
  */
 struct CacheLinePad {
+  /// Not used, only there.
   char pad[kCacheLineSize];
 };
 

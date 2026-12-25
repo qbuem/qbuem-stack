@@ -163,12 +163,15 @@ template <typename T = void>
 struct [[nodiscard]] Task {
   using value_type = T;
 
+  /// For the compiler: how the coroutine behaves.
   struct promise_type : detail::TaskValue<T> {
     Task get_return_object() noexcept { return Task{std::coroutine_handle<promise_type>::from_promise(*this)}; }
   };
 
+  /// The coroutine. Null if there is none, or not any more.
   std::coroutine_handle<promise_type> handle;
 
+  /// For the compiler: takes over the coroutine.
   explicit Task(std::coroutine_handle<promise_type> h) noexcept : handle(h) {}
   ~Task() { reset(); }
   Task(const Task &) = delete;
@@ -307,6 +310,7 @@ public:
     requires(std::is_convertible_v<U, T> && !std::is_same_v<std::remove_cvref_t<U>, Step> &&
              !std::is_same_v<std::remove_cvref_t<U>, Task<T>>)
   Step(U &&value) : state_(std::in_place_index<0>, std::forward<U>(value)) {} // NOLINT(google-explicit-constructor)
+  /// What has to wait for its value.
   Step(Task<T> task) : state_(std::in_place_index<1>, std::move(task)) {} // NOLINT(google-explicit-constructor)
 
   [[nodiscard]] bool await_ready() const { return state_.index() == 0 || std::get<1>(state_).await_ready(); }
@@ -319,6 +323,7 @@ public:
     return state_.index() == 0 ? std::move(std::get<0>(state_)) : std::get<1>(state_).await_resume();
   }
 
+  /// For code that wants a Task. If the value is there already a coroutine is made for it.
   operator Task<T>() && { // NOLINT(google-explicit-constructor)
     if (state_.index() == 1) return std::move(std::get<1>(state_));
     return [](T value) -> Task<T> { co_return value; }(std::move(std::get<0>(state_)));
@@ -328,12 +333,14 @@ private:
   std::variant<T, Task<T>> state_;
 };
 
+/// Without a value: done, or a `Task` that still has to be awaited.
 template <>
 class [[nodiscard]] Step<void> {
 public:
   using value_type = void;
 
   Step() noexcept : task_(nullptr) {}
+  /// What has to be waited for.
   Step(Task<void> task) noexcept : task_(std::move(task)) {} // NOLINT(google-explicit-constructor)
 
   [[nodiscard]] bool await_ready() const noexcept { return task_.await_ready(); }
@@ -344,6 +351,7 @@ public:
   bool resume() const { return task_.resume(); } // NOLINT(modernize-use-nodiscard)
   void await_resume() { task_.await_resume(); }
 
+  /// For code that wants a Task. If it is done already a coroutine is made for it.
   operator Task<void>() && { // NOLINT(google-explicit-constructor)
     if (task_.handle) return std::move(task_);
     return []() -> Task<void> { co_return; }();

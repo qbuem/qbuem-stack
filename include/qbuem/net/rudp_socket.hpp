@@ -67,26 +67,40 @@ struct Connection;
 
 /// A coroutine that waits for something to happen to a connection.
 struct Waiter {
+  /// Who waits. Null: nobody yet.
   std::coroutine_handle<> handle;
+  /// For what connection.
   Connection *connection = nullptr;
+  /// Has it happened?
   bool (*is_over)(Connection &) = nullptr;
 };
 
+/// A connection and what its Endpoint needs to know about it.
 struct Connection : std::enable_shared_from_this<Connection> {
+  /// @param opened_here By this side.
+  /// @param a The other side.
   Connection(const RudpConfig &config, uint32_t local, uint32_t peer, bool opened_here, const sockaddr_storage &a,
              socklen_t size)
       : link(config, local, peer, opened_here, Clock::now()), address(a), address_size(size) {}
+  /// The protocol.
   Link link;
+  /// The other side.
   sockaddr_storage address;
+  /// Bytes of `address`.
   socklen_t address_size;
+  /// Coroutines that wait for something.
   std::vector<Waiter *> waiters;
+  /// In the reactor, -1 for none.
   int timer = -1;
+  /// When `timer` will go off.
   Clock::time_point timer_at;
+  /// Ended with an error by this side.
   bool aborted = false;
   bool detached = false; ///< Nobody has the socket any more. What was sent is still delivered.
-  bool touched = false;
+  bool touched = false; ///< Something has arrived for it in this turn.
 };
 
+/// Do they mean the same host and port?
 inline bool same_address(const sockaddr_storage &a, const sockaddr_storage &b) noexcept {
   if (a.ss_family != b.ss_family) return false;
   if (a.ss_family == AF_INET) {
@@ -103,9 +117,13 @@ inline bool same_address(const sockaddr_storage &a, const sockaddr_storage &b) n
 /// A UDP socket and its connections. Lives as long as one of them, or the listener.
 class Endpoint : public std::enable_shared_from_this<Endpoint> {
 public:
+  /// Shared by its connections and the listener.
   using Ptr = std::shared_ptr<Endpoint>;
+  /// Shared by the socket and its Endpoint.
   using ConnectionPtr = std::shared_ptr<Connection>;
 
+  /// Make a UDP socket.
+  /// @param remote The only one to talk to, null for a listener.
   static Result<Ptr> open(const SocketAddr &local, const SocketAddr *remote, const RudpConfig &config, size_t backlog,
                           bool reuse_port = false) {
     Reactor *reactor = Reactor::current();
@@ -153,13 +171,21 @@ public:
 
   // ── Client: opening ──────────────────────────────────────────────────────
 
+  /// To be awaited: opens the connection of a client.
   struct Opening {
+    /// Where.
     Endpoint *endpoint;
+    /// Who waits.
     std::coroutine_handle<> handle;
+    /// Number of the connection here.
     uint32_t id = 0;
+    /// In the reactor, -1 for none.
     int timer = -1;
+    /// Until the next try. Doubled each time.
     std::chrono::milliseconds interval{200};
+    /// Then it gives up.
     Clock::time_point until;
+    /// What it will give.
     Result<ConnectionPtr> result = std::unexpected(std::make_error_code(std::errc::operation_canceled));
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -177,9 +203,11 @@ public:
       endpoint->opening_ = nullptr;
       stop_timer();
     }
+    /// No more tries.
     void stop_timer() {
       if (timer >= 0) (void)endpoint->reactor_->unregister_timer(std::exchange(timer, -1));
     }
+    /// Ask the server, and try again later.
     void knock() {
       const std::chrono::nanoseconds left = until - Clock::now();
       if (left.count() > 0) {
@@ -198,6 +226,7 @@ public:
       if (t) timer = *t;
       else endpoint->reactor_->post([this, e = t.error()] { finish(std::unexpected(e)); });
     }
+    /// Resume who waits. It may destroy this.
     void finish(Result<ConnectionPtr> r) {
       endpoint->opening_ = nullptr;
       stop_timer();
@@ -208,8 +237,11 @@ public:
 
   // ── Server: accepting ────────────────────────────────────────────────────
 
+  /// To be awaited: until a connection has come, or listening has ended.
   struct Accept {
+    /// Where.
     Endpoint *endpoint;
+    /// Who waits. Null: nobody yet.
     std::coroutine_handle<> handle;
     [[nodiscard]] bool await_ready() const noexcept { return !endpoint->accepted_.empty() || !endpoint->listening_; }
     void await_suspend(std::coroutine_handle<> h) {
@@ -229,7 +261,9 @@ public:
     accepted_.pop_front();
     return c;
   }
+  /// Does it take new connections?
   [[nodiscard]] bool is_listening() const noexcept { return listening_; }
+  /// No new connections. Those that nobody has accepted are ended.
   void stop_listening() {
     const auto self = shared_from_this();
     if (!std::exchange(listening_, false)) return;
@@ -250,7 +284,9 @@ public:
   template <typename T, typename Op>
   class [[nodiscard]] Call : Waiter {
   public:
+    /// @param op Gives the result, see above.
     Call(Endpoint &e, Connection &c, Op op) : Waiter{{}, &c, Op::is_over}, endpoint_(&e), op_(op) { try_now(); }
+    /// The result is known.
     explicit Call(T result) : Waiter{}, result_(std::move(result)) {}
     Call(Call &&) noexcept = default;
     Call &operator=(Call &&) = delete;
@@ -276,6 +312,7 @@ public:
       if (!result_) result_.emplace(op_(*endpoint_, *connection));
       return std::move(*result_);
     }
+    /// For code that wants a `Task`.
     operator Task<T>() && { // NOLINT(google-explicit-constructor)
       return [](Call c) -> Task<T> { co_return co_await c; }(std::move(*this));
     }
@@ -290,6 +327,7 @@ public:
     Ptr keep_endpoint_; // while it waits
     ConnectionPtr keep_connection_;
   };
+  /// It was to be resumed, but has gone.
   void do_not_resume(std::coroutine_handle<> h) {
     resume_.erase_if([h](const Ready &r) { return r.handle == h; });
   }
@@ -300,6 +338,7 @@ public:
     pump(c);
     finish();
   }
+  /// End a connection at once. The other side is told.
   void abort(Connection &c) {
     if (!c.link.error() && !is_gone(c)) {
       Header h;
@@ -311,11 +350,13 @@ public:
     c.aborted = true;
     pump(c);
   }
+  /// Nobody has the socket any more: deliver what was sent, and say goodbye.
   void drop_socket(Connection &c) {
     c.detached = true;
     c.link.close();
     update(c);
   }
+  /// Where it is bound to.
   [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
     sockaddr_storage a{};
     socklen_t size = sizeof(a);
@@ -600,6 +641,7 @@ private:
  */
 class RudpSocket {
 public:
+  /// The bytes of a message.
   using Message = std::vector<std::byte>;
 
   /**
@@ -684,11 +726,13 @@ public:
     e->update(*c);
   }
 
+  /// The other side.
   [[nodiscard]] const SocketAddr &remote() const noexcept { return remote_; }
   /** @brief Time for a datagram to the other side and back, smoothed. 0 if not known yet. */
   [[nodiscard]] std::chrono::microseconds round_trip() const noexcept { return connection_->link.round_trip(); }
   /** @brief Datagrams that had to be sent again. */
   [[nodiscard]] uint64_t retransmits() const noexcept { return connection_->link.retransmits(); }
+  /// Bytes of the longest message that can be sent.
   [[nodiscard]] size_t max_message() const noexcept { return connection_->link.max_message(); }
 
 private:

@@ -171,6 +171,7 @@ struct RetryConfig {
 /** @brief What `async_sleep()` returns: to be awaited, or converted to a `Task<void>`. */
 class [[nodiscard]] Pause {
 public:
+    /// @param delay Below 0: 0.
     explicit Pause(std::chrono::milliseconds delay) noexcept
         : sleep_(static_cast<int>(std::clamp<long long>(delay.count(), 0, std::numeric_limits<int>::max()))) {}
 
@@ -182,6 +183,7 @@ public:
     }
     void await_resume() const noexcept {}
 
+    /// For code that wants a `Task`.
     operator Task<void>() && { // NOLINT(google-explicit-constructor)
         return [](Pause p) -> Task<void> { co_await p; }(*this);
     }

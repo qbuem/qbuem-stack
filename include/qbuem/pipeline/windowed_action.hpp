@@ -40,13 +40,16 @@ using std::chrono::system_clock;
 
 /// All events up to `ts` have arrived.
 struct Watermark {
+  /// The time.
   system_clock::time_point ts;
 };
 
+/// Tumbling: one after the other. Sliding: they overlap. Session: as long as items follow each other closely.
 enum class WindowType { Tumbling, Sliding, Session };
 
 /// From `start` up to but not including `end`.
 struct WindowDesc {
+  /// Its beginning.
   system_clock::time_point start;
   system_clock::time_point end;
   bool operator==(const WindowDesc &) const = default;
@@ -61,18 +64,25 @@ inline system_clock::time_point floor_to(system_clock::time_point t, millisecond
 }
 } // namespace detail
 
+/// Windows of the same size, one after the other.
 struct TumblingWindow {
+  /// Of each.
   milliseconds size;
 
+  /// The one that a time belongs to.
   [[nodiscard]] WindowDesc window_for(system_clock::time_point event_time) const {
     const auto start = detail::floor_to(event_time, size);
     return {start, start + size};
   }
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return size; }
 };
 
+/// Windows of the same size that begin at regular intervals.
 struct SlidingWindow {
+  /// Of each.
   milliseconds size;
+  /// From the beginning of one to that of the next.
   milliseconds step;
 
   /// Earliest first.
@@ -83,25 +93,31 @@ struct SlidingWindow {
     std::ranges::reverse(result);
     return result;
   }
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return step; }
 };
 
+/// Windows that end when nothing has come for a while.
 struct SessionWindow {
+  /// How long that is.
   milliseconds gap;
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return std::max(gap / 2, milliseconds{1}); }
 };
 
+/// Settings of a WindowedAction.
 template <typename T, typename Key, typename Acc, typename Out>
 struct WindowedActionConfig {
+  /// What kind of windows.
   WindowType type = WindowType::Tumbling;
   milliseconds size{1000}; ///< Tumbling and sliding. At least 1 ms, like the others.
   milliseconds step{500};  ///< Sliding.
   milliseconds gap{5000};  ///< Session.
-  std::function<Key(const T &)> key_fn;
+  std::function<Key(const T &)> key_fn; ///< Each key has windows of its own.
   std::function<void(Acc &, const T &)> acc_fn;                      ///< Add an item.
   std::function<Out(Key, Acc, system_clock::time_point)> emit_fn; ///< The result; the time is the window's start.
-  Acc init_acc{};
-  size_t channel_cap = 256;
+  Acc init_acc{}; ///< What each window begins with.
+  size_t channel_cap = 256; ///< Items that the input has room for.
   /**
    * @brief For tests, see ManualClock. Null: the real time.
    *
@@ -110,8 +126,10 @@ struct WindowedActionConfig {
   std::shared_ptr<TimeSource> time{};
 };
 
+/// What a WindowedAction shares with its worker.
 template <typename T, typename Key, typename Acc, typename Out>
 struct WindowedActionState : detail::StageState<T, Out> {
+  /// The settings.
   WindowedActionConfig<T, Key, Acc, Out> cfg;
   std::atomic<int64_t> watermark{INT64_MIN}; ///< Of advance_watermark(), as a system_clock count.
 };
@@ -125,11 +143,16 @@ class WindowedAction
   using Time = system_clock::time_point;
 
 public:
+  /// See the settings.
   using KeyFn = std::function<Key(const T &)>;
+  /// See the settings.
   using AccFn = std::function<void(Acc &, const T &)>;
+  /// See the settings.
   using EmitFn = std::function<Out(Key, Acc, Time)>;
+  /// Its settings.
   using Config = WindowedActionConfig<T, Key, Acc, Out>;
 
+  /// Does nothing before start().
   explicit WindowedAction(Config cfg) : Handle(std::make_shared<State>()) {
     State &st = *this->state_;
     st.cfg = std::move(cfg);
@@ -137,6 +160,8 @@ public:
     st.in = std::make_shared<AsyncChannel<ContextualItem<T>>>(st.cfg.channel_cap);
   }
 
+  /// Begin.
+  /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->enter();

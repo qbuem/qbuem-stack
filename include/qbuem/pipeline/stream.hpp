@@ -45,17 +45,22 @@ namespace qbuem {
 /// `T` for `Result<T>`, and for `T`.
 template <typename R>
 struct unwrap_result_impl {
+  /// The type.
   using type = R;
 };
+/// The type in a `Result`.
 template <typename T>
 struct unwrap_result_impl<Result<T>> {
+  /// The type.
   using type = T;
 };
+/// `T` for `Result<T>`, and for `T`.
 template <typename R>
 using unwrap_result_t = typename unwrap_result_impl<R>::type;
 
 /// For code that wants to have the end of a stream as an item.
 struct StreamEnd {};
+/// An item, or the end.
 template <typename T>
 using StreamItem = std::variant<T, StreamEnd>;
 
@@ -65,6 +70,7 @@ class Stream {
 public:
   using value_type = T;
 
+  /// @param channel Where the items come from.
   explicit Stream(std::shared_ptr<AsyncChannel<T>> channel) : receiver_(std::make_shared<Receiver>(std::move(channel))) {}
 
   /// `co_await` gives `std::optional<T>`: nothing at the end.
@@ -73,6 +79,7 @@ public:
   /// Two streams that both get all items. The slower one determines the speed.
   [[nodiscard]] std::pair<Stream, Stream> tee(size_t cap = 128) &&;
 
+  /// The channel behind it.
   [[nodiscard]] std::shared_ptr<AsyncChannel<T>> channel() const { return receiver_->channel; }
 
 private:
@@ -122,8 +129,10 @@ Stream<U> transformed(Input input, Body body, size_t cap = 256) {
 
 } // namespace detail
 
+/// Made by stream_map().
 template <typename Fn>
 struct StreamMapOp {
+  /// The function.
   Fn fn;
 };
 /**
@@ -146,8 +155,10 @@ auto operator|(Stream<T> stream, StreamMapOp<Fn> op) {
   });
 }
 
+/// Made by stream_filter().
 template <typename Fn>
 struct StreamFilterOp {
+  /// The condition.
   Fn fn;
 };
 /// Only the items for which `bool fn(const T &)` is true.
@@ -163,7 +174,9 @@ Stream<T> operator|(Stream<T> stream, StreamFilterOp<Fn> op) {
   });
 }
 
+/// Made by stream_chunk().
 struct StreamChunkOp {
+  /// Items in a chunk.
   size_t n;
 };
 /// Vectors of `n` items; the last may be shorter.
@@ -182,8 +195,10 @@ Stream<std::vector<T>> operator|(Stream<T> stream, StreamChunkOp op) {
   });
 }
 
+/// Made by stream_take_while().
 template <typename Fn>
 struct StreamTakeWhileOp {
+  /// The condition.
   Fn fn;
 };
 /// Ends with the first item for which `bool fn(const T &)` is false.
@@ -199,9 +214,12 @@ Stream<T> operator|(Stream<T> stream, StreamTakeWhileOp<Fn> op) {
   });
 }
 
+/// Made by stream_scan().
 template <typename State, typename Fn>
 struct StreamScanOp {
+  /// The state at first.
   State init;
+  /// The function.
   Fn fn;
 };
 /// Every item becomes `fn(state, item)`; `State &state` is kept from one to the next.
@@ -219,9 +237,12 @@ auto operator|(Stream<T> stream, StreamScanOp<State, Fn> op) {
   });
 }
 
+/// Made by stream_map_filter().
 template <typename MapFn, typename FilterFn>
 struct StreamMapFilterOp {
+  /// The function.
   MapFn map_fn;
+  /// The condition for its results.
   FilterFn pred;
 };
 /// stream_map() and then stream_filter(), with one coroutine instead of two.
@@ -242,8 +263,10 @@ auto operator|(Stream<T> stream, StreamMapFilterOp<MapFn, FilterFn> op) {
   });
 }
 
+/// Made by stream_flat_map().
 template <typename Fn>
 struct StreamFlatMapOp {
+  /// The function.
   Fn fn;
 };
 /// Every item becomes a stream, `Stream<U> fn(T)`; their items follow each other.

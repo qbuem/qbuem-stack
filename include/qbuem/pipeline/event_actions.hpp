@@ -25,8 +25,11 @@
 
 namespace qbuem {
 
+/// Settings of a DebounceAction.
 struct DebounceConfig {
+  /// How long nothing must follow an item.
   std::chrono::milliseconds gap{100};
+  /// Items that the input has room for.
   size_t channel_cap = 256;
   std::shared_ptr<TimeSource> time{}; ///< For tests, see ManualClock. Null: the real time.
 };
@@ -38,12 +41,16 @@ class DebounceAction : public detail::StageHandle<detail::StageState<T, T>, T, T
   using Handle = detail::StageHandle<State, T, T>;
 
 public:
+  /// Its settings.
   using Config = DebounceConfig;
 
+  /// Does nothing before start().
   explicit DebounceAction(Config cfg = {}) : Handle(std::make_shared<State>()), cfg_(cfg) {
     this->state_->in = std::make_shared<AsyncChannel<ContextualItem<T>>>(cfg.channel_cap);
   }
 
+  /// Begin.
+  /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->enter();
@@ -69,10 +76,12 @@ private:
   Config cfg_;
 };
 
+/// Settings of a ThrottleAction.
 struct ThrottleConfig {
+  /// Items that pass in a second.
   size_t rate_per_sec = 1000;
   size_t burst = 100; ///< So many may pass at once after a pause.
-  size_t channel_cap = 1024;
+  size_t channel_cap = 1024; ///< Items that the input has room for.
   std::shared_ptr<TimeSource> time{}; ///< For tests, see ManualClock. Null: the real time.
 };
 
@@ -83,14 +92,18 @@ class ThrottleAction : public detail::StageHandle<detail::StageState<T, T>, T, T
   using Handle = detail::StageHandle<State, T, T>;
 
 public:
+  /// Its settings.
   using Config = ThrottleConfig;
 
+  /// Does nothing before start().
   explicit ThrottleAction(Config cfg = {}) : Handle(std::make_shared<State>()), cfg_(cfg) {
     cfg_.rate_per_sec = std::max<size_t>(cfg.rate_per_sec, 1);
     cfg_.burst = std::max<size_t>(cfg.burst, 1);
     this->state_->in = std::make_shared<AsyncChannel<ContextualItem<T>>>(cfg.channel_cap);
   }
 
+  /// Begin.
+  /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->enter();
@@ -129,18 +142,24 @@ private:
   Config cfg_;
 };
 
+/// Settings of a ScatterGatherAction.
 struct ScatterGatherConfig {
   size_t max_parallel = 8; ///< So many parts of an item are worked on at the same time.
-  size_t channel_cap = 256;
+  size_t channel_cap = 256; ///< Items that the input has room for.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
   ItemErrorFn on_error;                ///< A part failed. The others are gathered without it.
 };
 
+/// What a ScatterGatherAction shares with its worker.
 template <typename In, typename SubIn, typename SubOut, typename Out>
 struct ScatterGatherState : detail::StageState<In, Out> {
+  /// Splits an item.
   std::function<std::vector<SubIn>(In)> scatter;
+  /// Works on a part.
   StageFn<SubIn, SubOut> process;
+  /// Puts the results together.
   std::function<Out(In, std::vector<SubOut>)> gather;
+  /// The settings.
   ScatterGatherConfig cfg;
 };
 
@@ -156,10 +175,12 @@ class ScatterGatherAction
   using Handle = detail::StageHandle<State, In, Out>;
 
 public:
+  /// Splits an item.
   using ScatterFn = std::function<std::vector<SubIn>(In)>;
   using GatherFn = std::function<Out(In, std::vector<SubOut>)>; ///< The results have the order of the parts.
-  using Config = ScatterGatherConfig;
+  using Config = ScatterGatherConfig; ///< Its settings.
 
+  /// Does nothing before start().
   template <typename FnT>
     requires ActionFn<FnT, SubIn, SubOut>
   ScatterGatherAction(ScatterFn scatter, FnT process, GatherFn gather, Config cfg = {})
@@ -173,6 +194,8 @@ public:
     st.in = std::make_shared<AsyncChannel<ContextualItem<In>>>(st.cfg.channel_cap);
   }
 
+  /// Begin.
+  /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->enter();

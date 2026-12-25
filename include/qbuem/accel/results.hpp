@@ -28,8 +28,11 @@ namespace qbuem::accel {
 void widen(std::span<const uint16_t> from, std::span<float> to) noexcept;  ///< As many as fit into `to`.
 void narrow(std::span<const float> from, std::span<uint16_t> to) noexcept; ///< As many as fit into `to`.
 
+/// A class and how likely it is.
 struct Class {
+  /// Its number, see Model::labels().
   std::size_t label = 0;
+  /// As the network gave it.
   float score = 0;
 };
 /// The largest ones, the best first.
@@ -41,9 +44,11 @@ void softmax(std::span<float> scores) noexcept;
 struct Box {
   float x = 0; ///< Left.
   float y = 0; ///< Above.
-  float width = 0;
-  float height = 0;
+  float width = 0; ///< To the right of `x`.
+  float height = 0; ///< Downwards from `y`.
+  /// How sure the network is.
   float score = 0;
+  /// Of its class, see Model::labels().
   std::size_t label = 0;
 };
 /// How much two have in common: the area of both divided by the area of either.
@@ -51,16 +56,20 @@ struct Box {
 /// Of boxes with the same label that overlap more than that, only the best stays ("NMS"). The best comes first.
 void keep_best(std::vector<Box> &boxes, float most_overlap = 0.45F, std::size_t most = 100);
 
+/// How the output of a detector of the YOLO family is laid out.
 enum class Yolo : uint8_t {
   Rows,    ///< Version 5 and 7: a row {x, y, width, height, any, classes...} for each box.
   Columns, ///< Version 8, 9 and 11: {4 + classes} rows, a column for each box, and no `any`.
   Grid,    ///< YOLOX: as Rows, but the numbers are relative to a grid of 8, 16 and 32 pixels.
 };
+/// For yolo_boxes().
 struct YoloOptions {
+  /// The layout.
   Yolo kind = Yolo::Rows;
+  /// How many the network knows.
   std::size_t classes = 80;
   std::size_t width = 640; ///< Of the network's input, in pixels.
-  std::size_t height = 640;
+  std::size_t height = 640; ///< The same.
   float least = 0.25F;     ///< Score.
 };
 /// Before keep_best(). `invalid_argument` if the size of the output does not fit.

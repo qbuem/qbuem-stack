@@ -32,6 +32,7 @@ namespace qbuem::tracing {
 
 class Tracer;
 
+/// How it went.
 enum class SpanStatus {
   Ok,    ///< Worked.
   Error, ///< Failed, see `SpanData::error_message`.
@@ -48,26 +49,33 @@ enum class SpanKind : uint8_t { Internal = 1, Server = 2, Client = 3, Producer =
  */
 class SpanAttributes {
 public:
+  /// A name and its value.
   struct Attribute {
     std::string_view key;   ///< Valid until something is set.
-    std::string_view value;
+    std::string_view value; ///< Valid until something is set.
   };
 
+  /// Goes through them in their order.
   class Iterator {
   public:
     using value_type = Attribute;
+    /// For the standard library.
     using difference_type = std::ptrdiff_t;
     Iterator() = default;
+    /// For SpanAttributes.
     explicit Iterator(const char *at) noexcept : at_(at) {}
+    /// The attribute it is at.
     Attribute operator*() const noexcept {
       const Sizes n = sizes(at_);
       return {{at_ + sizeof(Sizes), n.key}, {at_ + sizeof(Sizes) + n.key, n.value}};
     }
+    /// The next one.
     Iterator &operator++() noexcept {
       const Sizes n = sizes(at_);
       at_ += sizeof(Sizes) + n.key + n.value;
       return *this;
     }
+    /// The next one.
     Iterator operator++(int) noexcept {
       const Iterator old = *this;
       ++*this;
@@ -80,6 +88,7 @@ public:
   };
 
   SpanAttributes() = default;
+  /// For `{{"key", "value"}}`.
   SpanAttributes(std::initializer_list<Attribute> all) {
     for (const auto &[key, value] : all) set(key, value);
   }
@@ -96,7 +105,9 @@ public:
   }
   ~SpanAttributes() = default;
 
+  /// How many there are.
   [[nodiscard]] size_t size() const noexcept { return count_; }
+  /// Is there none?
   [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
   [[nodiscard]] Iterator begin() const noexcept { return Iterator(bytes_.data()); }
   [[nodiscard]] Iterator end() const noexcept { return Iterator(bytes_.data() + bytes_.size()); }
@@ -161,23 +172,32 @@ struct SpanData {
   /** @brief Most attributes of a span. */
   static constexpr size_t kMaxAttributes = 16;
 
+  /// A name and its value.
   using Attribute = SpanAttributes::Attribute;
 
+  /// The trace it belongs to.
   TraceId trace_id;
+  /// Its own id.
   SpanId span_id;
   SpanId parent_span_id; ///< Not valid for the first span of a trace.
-  SpanKind kind = SpanKind::Internal;
-  SpanStatus status = SpanStatus::Unset;
+  SpanKind kind = SpanKind::Internal; ///< Which side of a call it is.
+  SpanStatus status = SpanStatus::Unset; ///< How it went.
 
+  /// What was done.
   std::string name;
+  /// In which pipeline.
   std::string pipeline_name;
+  /// In which stage.
   std::string action_name;
+  /// What went wrong, for `SpanStatus::Error`.
   std::string error_message;
 
+  /// When it began, by the clock of the system.
   std::chrono::system_clock::time_point start_time;
   /// The start plus the time that passed, even if the clock of the system was changed meanwhile.
   std::chrono::system_clock::time_point end_time;
 
+  /// Whatever else there is to say.
   SpanAttributes attributes;
   uint32_t dropped_attributes = 0; ///< Those beyond `kMaxAttributes`.
 
@@ -228,14 +248,17 @@ public:
   /** @brief Will the span be exported? If not, there is no need to work out attributes. */
   [[nodiscard]] bool recording() const noexcept { return tracer_ != nullptr; }
 
+  /// How it went. An empty message leaves the earlier one.
   void set_status(SpanStatus s, std::string_view message = {}) {
     if (!recording()) return;
     data_.status = s;
     if (!message.empty()) data_.error_message = message;
   }
+  /// See SpanData::set_attribute().
   void set_attribute(std::string_view key, std::string_view value) {
     if (recording()) data_.set_attribute(key, value);
   }
+  /// Which side of a call it is.
   void set_kind(SpanKind kind) noexcept { data_.kind = kind; }
 
   /** @brief To start children with, here or in another service. */

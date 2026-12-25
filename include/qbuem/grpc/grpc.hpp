@@ -45,6 +45,7 @@
 
 namespace qbuem::grpc {
 
+/// The codes of gRPC.
 enum class Code : uint8_t {
   Ok = 0,
   Cancelled = 1,
@@ -67,11 +68,15 @@ enum class Code : uint8_t {
 
 /// How a call ends.
 struct Status {
+  /// What has happened.
   Code code = Code::Ok;
+  /// For people. The client gets it.
   std::string message;
 
   Status() = default;
+  /// For `return {Code::NotFound, "no such order"};`.
   Status(Code c, std::string text = {}) : code(c), message(std::move(text)) {} // NOLINT(google-explicit-constructor)
+  /// Has it worked?
   [[nodiscard]] bool ok() const noexcept { return code == Code::Ok; }
 };
 
@@ -91,18 +96,24 @@ concept ProtobufMessage = requires(T &m, const T &c, std::string *out, const voi
 template <typename T>
 struct Codec;
 
+/// Messages of Protobuf.
 template <ProtobufMessage T>
 struct Codec<T> {
+  /// Append @p m to @p out.
   static bool encode(const T &m, std::string &out) { return m.AppendToString(&out); }
+  /// Read @p m from @p in.
   static bool decode(std::string_view in, T &m) { return m.ParseFromArray(in.data(), static_cast<int>(in.size())); }
 };
 
+/// Bytes as they are.
 template <>
 struct Codec<std::string> {
+  /// Append @p m to @p out.
   static bool encode(const std::string &m, std::string &out) {
     out += m;
     return true;
   }
+  /// Read @p m from @p in.
   static bool decode(std::string_view in, std::string &m) {
     m.assign(in);
     return true;
@@ -111,6 +122,7 @@ struct Codec<std::string> {
 
 // ─── A call ──────────────────────────────────────────────────────────────────
 
+/// What a call may use.
 struct Limits {
   size_t max_message = 4 * 1024 * 1024; ///< In both directions, as in other implementations.
 };
@@ -118,6 +130,7 @@ struct Limits {
 /// What a method knows about the call it serves. Lives as long as the call.
 class Call {
 public:
+  /// For Service. Reads the deadline of the client.
   Call(const Request &req, Response &res, const Limits &limits) : req_(req), res_(res), limits_(limits) {
     if (const auto t = parse_timeout(req.header("grpc-timeout"))) deadline_ = std::chrono::steady_clock::now() + *t;
   }
@@ -126,14 +139,17 @@ public:
 
   /// Metadata from the client. Names that end in "-bin" have base64 values.
   [[nodiscard]] std::string_view metadata(std::string_view name) const noexcept { return req_.header(name); }
+  /// The HTTP request behind the call.
   [[nodiscard]] const Request &request() const noexcept { return req_; }
   /// Metadata for the client: before the first message, or at the end.
   void add_metadata(std::string_view name, std::string_view value) { res_.add_header(name, value); }
+  /// The same, at the end in any case.
   void add_trailer(std::string_view name, std::string_view value) { res_.trailer(name, value); }
 
   /// When the client stops waiting, if it said so. Calls that go on longer end with
   /// DEADLINE_EXCEEDED, but nothing interrupts a method: pass it on to what the method waits for.
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> deadline() const noexcept { return deadline_; }
+  /// Has the deadline of the client passed?
   [[nodiscard]] bool is_expired() const noexcept {
     return deadline_ && std::chrono::steady_clock::now() >= *deadline_;
   }
@@ -178,6 +194,7 @@ public:
 
   // ── For Service ────────────────────────────────────────────────────────────
 
+  /// A message from its bytes. If it cannot be read the call fails, and there is none.
   template <typename T>
   std::optional<T> decode(std::optional<std::string_view> bytes) {
     std::optional<T> m;
@@ -216,6 +233,7 @@ public:
     return true;
   }
 
+  /// The status as trailers. An error from before, and a deadline that has passed, count more than @p s.
   void finish(Status s) {
     if (!error_.ok()) s = error_;
     else if (s.ok() && is_expired()) s = Status(Code::DeadlineExceeded, "the method took too long");
@@ -240,6 +258,7 @@ public:
     }
   }
 
+  /// As `grpc-message` wants it: `%XX` for `%` and all that is not printable ASCII.
   static std::string percent_encode(std::string_view s) {
     constexpr std::string_view kHex = "0123456789ABCDEF";
     std::string out;
@@ -325,9 +344,11 @@ private:
 template <typename T>
 class Reader {
 public:
+  /// @param call Has to live longer.
   explicit Reader(Call &call) noexcept : call_(&call) {}
   /// Nothing at the end. After an error too, which the client is told, whatever the method returns.
   Step<std::optional<T>> read() { return call_->template read<T>(); }
+  /// The call it belongs to.
   [[nodiscard]] Call &call() const noexcept { return *call_; }
 
 private:
@@ -338,9 +359,11 @@ private:
 template <typename T>
 class Writer {
 public:
+  /// @param call Has to live longer.
   explicit Writer(Call &call) noexcept : call_(&call) {}
   /// Waits while the client does not take any more. False if it is no use to go on.
   Step<bool> write(const T &message) { return call_->write(message); }
+  /// The call it belongs to.
   [[nodiscard]] Call &call() const noexcept { return *call_; }
 
 private:

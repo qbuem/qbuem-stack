@@ -39,11 +39,12 @@ namespace qbuem {
 
 /** @brief How the line is set. Both ends have to agree. */
 struct SerialOptions {
+  /// A bit for each byte that shows some errors.
   enum class Parity : uint8_t { None, Even, Odd };
   uint32_t baud = 115200; ///< One of the usual ones, 1200 to 230400; on Linux up to 4000000. Others: `invalid_argument`.
   uint8_t data_bits = 8;  ///< 5 to 8.
   uint8_t stop_bits = 1;  ///< 1 or 2.
-  Parity parity = Parity::None;
+  Parity parity = Parity::None; ///< None is usual.
   bool hardware_flow_control = false; ///< RTS and CTS.
 };
 
@@ -110,6 +111,7 @@ public:
 
   /** @brief For what is not here, as `ioctl()`. */
   [[nodiscard]] int fd() const noexcept { return fd_; }
+  /// Is a line open?
   [[nodiscard]] bool is_open() const noexcept { return fd_ >= 0; }
   /** @brief Nobody may wait for it any more. */
   void close() noexcept {

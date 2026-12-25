@@ -43,6 +43,7 @@ struct CorsConfig {
 
   /// What a preflight allows.
   std::string allow_methods = "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD";
+  /// Request headers that a preflight allows.
   std::string allow_headers = "Content-Type, Authorization";
 
   /// Response headers that pages may read besides the common ones, for example "ETag, X-Request-ID".

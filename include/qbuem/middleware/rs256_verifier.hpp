@@ -94,6 +94,8 @@ struct JwkRsaKey {
 /** @brief Checks tokens that were signed with RS256. Keys have at least 2048 bits (RFC 7518). */
 class Rs256JwtVerifier final : public JwtVerifierBase<Rs256JwtVerifier> {
 public:
+  /// @param keys A token names the one it is for.
+  /// @param leeway_seconds See leeway().
   explicit Rs256JwtVerifier(const std::vector<JwkRsaKey> &keys, int64_t leeway_seconds = 0)
       : JwtVerifierBase(leeway_seconds), keys_(prepare(keys)) {}
 

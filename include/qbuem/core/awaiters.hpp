@@ -110,7 +110,9 @@ private:
 
 /** @brief What a system call returned, and `errno` if that was -1. */
 struct IoResult {
+  /// What the call gave.
   ssize_t value;
+  /// 0 if it worked.
   int error;
 };
 
@@ -137,6 +139,7 @@ enum class IoStart : uint8_t {
 template <EventType Type, IoStart Start, typename Op>
 class [[nodiscard]] AsyncIo {
 public:
+  /// Nothing happens before it is awaited.
   AsyncIo(int fd, Op op) noexcept : fd_(fd), op_(std::move(op)) {}
 
   bool await_ready() {
@@ -241,7 +244,9 @@ inline auto async_accept(int fd) noexcept {
 
 /** @brief What a stream socket remembers from one wait to the next. Lives and dies with the open fd. */
 struct StreamState {
+  /// Of the last wait for reading, see `Reactor::wait_event()`.
   uint64_t read_ticket = 0;
+  /// Of the last wait for writing.
   uint64_t write_ticket = 0;
   uint64_t look = 0;    ///< `Reactor::last_look()` when the socket was found empty.
   bool drained = false; ///< The last read took everything there was.
@@ -299,10 +304,12 @@ public:
     return static_cast<size_t>(result_);
   }
 
+  /// For code that wants a Task. That allocates.
   operator Task<Result<size_t>>() && { // NOLINT(google-explicit-constructor)
     return [](StreamIo io) -> Task<Result<size_t>> { co_return co_await io; }(std::move(*this));
   }
 
+  /// For the reactor: make the call. False if it has to wait.
   bool attempt() {
     do result_ = op_(fd_);
     while (result_ < 0 && errno == EINTR);
@@ -370,9 +377,13 @@ struct MsgOp {
 
 } // namespace detail
 
+/// Read from a stream socket, see `TcpStream::read()`.
 using StreamRead = StreamIo<EventType::Read, detail::RecvOp>;
+/// Write to a stream socket, see `TcpStream::write()`.
 using StreamWrite = StreamIo<EventType::Write, detail::SendOp>;
+/// Read into several pieces of memory at once.
 using StreamReadv = StreamIo<EventType::Read, detail::MsgOp<EventType::Read>>;
+/// Write several pieces of memory at once.
 using StreamWritev = StreamIo<EventType::Write, detail::MsgOp<EventType::Write>>;
 
 namespace detail {
@@ -465,11 +476,17 @@ bool attempt(Io *io, Op op) {
  * Usage: `ssize_t n = co_await AsyncRead{fd, buf, size};`
  */
 struct AsyncRead {
+  /// What to read from.
   int fd;
+  /// Where to.
   void *buf;
+  /// Bytes at most.
   size_t count;
+  /// Of the call.
   ssize_t result = -1;
+  /// `errno` of the call.
   int error = 0;
+  /// For the reactor.
   detail::Waiting<EventType::Read> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -478,6 +495,7 @@ struct AsyncRead {
     if (result < 0) errno = error;
     return result;
   }
+  /// For the reactor: make the call. False if it has to wait.
   bool attempt() {
     return detail::attempt(this, [this] { return ::read(fd, buf, count); });
   }
@@ -485,11 +503,17 @@ struct AsyncRead {
 
 /** @brief Wait until the fd is writable, then `write()` once, maybe less than `count` bytes. */
 struct AsyncWrite {
+  /// What to write to.
   int fd;
+  /// What to write.
   const void *buf;
+  /// Bytes.
   size_t count;
+  /// Of the call.
   ssize_t result = -1;
+  /// `errno` of the call.
   int error = 0;
+  /// For the reactor.
   detail::Waiting<EventType::Write> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -498,6 +522,7 @@ struct AsyncWrite {
     if (result < 0) errno = error;
     return result;
   }
+  /// For the reactor: make the call. False if it has to wait.
   bool attempt() {
     return detail::attempt(this, [this] { return ::write(fd, buf, count); });
   }
@@ -558,11 +583,16 @@ using SendAll = detail::Everything<detail::CallSend>;
  * @brief Awaiter for asynchronous sleep.
  */
 struct AsyncSleep {
+  /// How long.
   std::chrono::nanoseconds time;
+  /// The one that has the timer while this waits.
   Reactor *reactor = nullptr;
+  /// Its number there, or -1.
   int timer = -1;
 
+  /// Milliseconds.
   explicit AsyncSleep(int ms) noexcept : time(int64_t{ms} * 1'000'000) {}
+  /// Any duration.
   explicit AsyncSleep(std::chrono::nanoseconds t) noexcept : time(t) {}
   AsyncSleep(const AsyncSleep &) = default; // before it is awaited
   AsyncSleep &operator=(const AsyncSleep &) = delete;
@@ -603,10 +633,15 @@ struct AsyncSleep {
  *   }
  */
 struct AsyncAccept {
+  /// The socket that listens.
   int listen_fd;
+  /// The new connection, or -1.
   int client_fd = -1;
+  /// Of the call.
   int result = -1;
+  /// `errno` of the call.
   int error = 0;
+  /// For the reactor.
   detail::Waiting<EventType::Read> waiting{};
 
   [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -617,6 +652,7 @@ struct AsyncAccept {
     if (client_fd < 0) errno = error;
     return client_fd;
   }
+  /// For the reactor: make the call. False if it has to wait.
   bool attempt() {
     const bool done = detail::attempt(this, [this] { return ::accept(listen_fd, nullptr, nullptr); });
     client_fd = result;
@@ -624,6 +660,7 @@ struct AsyncAccept {
   }
 };
 
+/// Wait so many milliseconds: `co_await sleep(5)`. The thread goes on with other work meanwhile.
 inline AsyncSleep sleep(int ms) { return AsyncSleep{ms}; }
 /** @brief The same with a duration: `co_await sleep(250us)`. Never too short; see `Reactor::register_timer()`. */
 inline AsyncSleep sleep(std::chrono::nanoseconds time) { return AsyncSleep{time}; }

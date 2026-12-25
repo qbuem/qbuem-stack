@@ -52,13 +52,13 @@ namespace qbuem {
 struct UdpOptions {
   bool reuse_port = false;  ///< Several sockets share the port. Linux spreads the senders over them.
   int receive_buffer = 0;   ///< Bytes for datagrams that wait to be read, 0: as the system has it. Linux caps it (net.core.rmem_max).
-  int send_buffer = 0;
+  int send_buffer = 0; ///< Bytes for datagrams that wait to be sent, 0: as the system has it.
 };
 
 /** @brief What `UdpSocket::recv_from()` got. */
 struct UdpReceived {
   size_t size = 0;        ///< Bytes in the buffer.
-  SocketAddr from;
+  SocketAddr from; ///< Who has sent it.
   bool truncated = false; ///< The datagram was longer than the buffer. The rest is lost.
 };
 
@@ -66,17 +66,24 @@ struct UdpReceived {
 template <size_t N = 64, size_t Size = 1500>
 class UdpRecvBatch {
 public:
+  /// Datagrams that it has room for.
   static constexpr size_t kCapacity = N;
+  /// Bytes for each. What is longer is cut off.
   static constexpr size_t kDatagramSize = Size;
 
   UdpRecvBatch() noexcept {} // NOLINT: the buffers are not cleared
   UdpRecvBatch(const UdpRecvBatch &) = delete;
   UdpRecvBatch &operator=(const UdpRecvBatch &) = delete;
 
+  /// How many have arrived.
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  /// Has none arrived?
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+  /// The bytes of one.
   [[nodiscard]] std::span<const std::byte> operator[](size_t i) const noexcept { return {data_[i].data(), length_[i]}; }
+  /// Who has sent it.
   [[nodiscard]] SocketAddr from(size_t i) const noexcept { return SocketAddr::from_sockaddr(from_[i]); }
+  /// Was it longer than there was room?
   [[nodiscard]] bool truncated(size_t i) const noexcept { return truncated_[i]; }
 
 private:
@@ -92,6 +99,7 @@ private:
 template <size_t N = 64>
 class UdpSendBatch {
 public:
+  /// Datagrams that it has room for.
   static constexpr size_t kCapacity = N;
 
   /** @returns false if it is full, or `to` is no internet address. */
@@ -100,8 +108,11 @@ public:
     bytes_[size_++] = {const_cast<std::byte *>(bytes.data()), bytes.size()}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
     return true;
   }
+  /// How many there are.
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  /// Is there none?
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+  /// Remove all.
   void clear() noexcept { size_ = 0; }
 
 private:
@@ -182,6 +193,7 @@ public:
     if (::bind(s->fd_, reinterpret_cast<const sockaddr *>(&a), size) != 0) return std::unexpected(detail::last_error());
     return s;
   }
+  /// The same with the usual options.
   [[nodiscard]] static Result<UdpSocket> bind(const SocketAddr &addr) noexcept { return bind(addr, UdpOptions{}); }
 
   // ── One datagram ─────────────────────────────────────────────────────────
@@ -228,6 +240,7 @@ public:
   [[nodiscard]] Result<void> join(const SocketAddr &group, std::string_view interface = {}) const noexcept {
     return membership(group, interface, IP_ADD_MEMBERSHIP, IPV6_JOIN_GROUP);
   }
+  /// The opposite of join().
   [[nodiscard]] Result<void> leave(const SocketAddr &group, std::string_view interface = {}) const noexcept {
     return membership(group, interface, IP_DROP_MEMBERSHIP, IPV6_LEAVE_GROUP);
   }
@@ -281,6 +294,7 @@ public:
 
   // ─────────────────────────────────────────────────────────────────────────
 
+  /// Where it is bound to: with port 0 this tells the port.
   [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
     sockaddr_storage a{};
     socklen_t size = sizeof(a);

@@ -51,6 +51,7 @@ public:
   explicit FileSink(std::string path, bool append = false, bool sync = false)
       : path_(std::move(path)), append_(append), sync_(sync) {}
 
+  /// Opens the file. The pipeline calls it.
   Result<void> init() {
     auto f = detail::open_now(path_, O_WRONLY | O_CREAT | (append_ ? 0 : O_TRUNC));
     if (!f) return std::unexpected(f.error());
@@ -99,8 +100,10 @@ template <typename T>
   requires std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>
 class FileSource {
 public:
+  /// @param path A file as FileSink writes it.
   explicit FileSource(std::string path) : path_(std::move(path)) {}
 
+  /// Opens the file. The pipeline calls it.
   Result<void> init() {
     auto f = detail::open_now(path_, O_RDONLY);
     if (!f) return std::unexpected(f.error());

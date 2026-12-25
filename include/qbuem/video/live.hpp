@@ -45,14 +45,17 @@ namespace qbuem::video {
 
 // ─── Profiles ─────────────────────────────────────────────────────────────────
 
+/// A quality that viewers can have.
 struct Profile {
+  /// For JoinOptions::profile and the controls.
   std::string name;
+  /// How it is compressed.
   Codec codec = Codec::Jpeg;
   uint32_t height = 480;            ///< The width follows. 0, or more than the source has: as the source.
   double fps = 30;                  ///< At most.
   double kbps = 2000;               ///< Aimed at. Jpeg: a guess, until it is measured.
   int quality = 75;                 ///< Jpeg.
-  std::size_t most_viewers = 1000;
+  std::size_t most_viewers = 1000; ///< More are turned away.
   std::string encoder{};            ///< EncoderOptions::name. Empty: the first that can do it.
 };
 /// From words, as in a configuration or on a command line: `name=hd codec=h265 height=1080 fps=30 kbps=3000`. Also `quality`,
@@ -64,6 +67,7 @@ struct Profile {
 
 // ─── Which one ────────────────────────────────────────────────────────────────
 
+/// Settings of a Ladder.
 struct LadderOptions {
   std::chrono::milliseconds settle{2000};      ///< Not one step down after the other: the first must have had its effect.
   std::chrono::milliseconds up_after{10'000};  ///< So long without trouble, then a step up is tried.
@@ -73,6 +77,7 @@ struct LadderOptions {
 /// Decides which of several qualities a connection can take. Only that: it knows no clock and no network.
 class Ladder {
 public:
+  /// The clock is that of whoever calls it.
   using TimePoint = TimeSource::TimePoint;
   /// 0 is the best of `steps`, `at` is where it begins.
   Ladder(std::size_t steps, std::size_t at, const LadderOptions &options = {}) noexcept;
@@ -80,6 +85,7 @@ public:
   std::size_t update(TimePoint now, bool trouble) noexcept;
   /// The step that was to be used cannot be: back to `at`, and a try up counts as failed.
   void refuse(std::size_t at, TimePoint now) noexcept;
+  /// The step in use.
   [[nodiscard]] std::size_t at() const noexcept { return at_; }
 
 private:
@@ -100,17 +106,27 @@ private:
 /// height (2), all of them little endian, and then the picture.
 class LiveMessage {
 public:
+  /// Bytes before the picture.
   static constexpr std::size_t kHeader = 28;
+  /// @param p As Live makes them.
   explicit LiveMessage(PacketPtr p) noexcept : packet_(std::move(p)) {}
+  /// All of it, to be sent.
   [[nodiscard]] std::span<const uint8_t> bytes() const noexcept { return packet_->bytes; }
+  /// The compressed picture.
   [[nodiscard]] std::span<const uint8_t> picture() const noexcept { return bytes().subspan(kHeader); }
+  /// The number of the picture.
   [[nodiscard]] uint64_t number() const noexcept { return packet_->number; }
+  /// Can it be understood without those before it?
   [[nodiscard]] bool key() const noexcept { return packet_->key; }
+  /// How it is compressed.
   [[nodiscard]] Codec codec() const noexcept { return static_cast<Codec>(packet_->bytes[2]); }
+  /// Which one of Live::profiles().
   [[nodiscard]] std::size_t profile() const noexcept { return packet_->bytes[4]; }
+  /// When it was taken, since 1970.
   [[nodiscard]] std::chrono::microseconds taken() const noexcept { return std::chrono::microseconds(static_cast<int64_t>(read(16, 8))); }
   /// 0 if who has compressed it did not say.
   [[nodiscard]] uint32_t width() const noexcept { return static_cast<uint32_t>(read(24, 2)); }
+  /// 0 if who has compressed it did not say.
   [[nodiscard]] uint32_t height() const noexcept { return static_cast<uint32_t>(read(26, 2)); }
 
 private:
@@ -122,11 +138,13 @@ private:
   PacketPtr packet_;
 };
 
+/// Settings of a Live.
 struct LiveOptions {
   double most_mbps = 0; ///< For all viewers together. 0: no limit. Control `most_mbps`.
   std::shared_ptr<TimeSource> time{}; ///< Null: system_time().
 };
 
+/// What a viewer wants.
 struct JoinOptions {
   std::string profile = "auto";  ///< Or the name of one, which it stays with.
   uint32_t height = 0;           ///< "auto": no more lines than needed for so many. 0: as many as there are.
@@ -138,6 +156,7 @@ struct JoinOptions {
   std::chrono::milliseconds late{400}; ///< An answer that comes so much later than the fastest one is trouble.
   /// With `acknowledges`: who has not answered for so long has gone, and next() ends. A connection can break without a word.
   std::chrono::nanoseconds gone = std::chrono::seconds(10);
+  /// For "auto": when to change.
   LadderOptions ladder{};
   /// In this process and not over the network, such as a Recorder: no limit counts it, and it is not among the viewers.
   bool local = false;
@@ -146,6 +165,7 @@ struct JoinOptions {
 /// The qualities and who looks at them. From any thread.
 class Live {
 public:
+  /// Most profiles that there can be.
   static constexpr std::size_t kMostProfiles = 16;
 
   /// @throws std::invalid_argument without profiles, with too many, or with two of the same name.
@@ -164,14 +184,18 @@ public:
 
   /// As they are now.
   [[nodiscard]] std::vector<Profile> profiles() const;
+  /// What happens in a profile.
   struct Numbers {
+    /// Who look at it now.
     std::size_t viewers = 0;
     double kbps = 0; ///< Of one viewer, over the last second or so.
-    double fps = 0;
-    uint64_t pictures = 0;
+    double fps = 0; ///< Pictures in a second, over the last second or so.
+    uint64_t pictures = 0; ///< Pictures so far.
     uint64_t skipped = 0; ///< Because the one before was still being compressed.
   };
+  /// Those of a profile.
   [[nodiscard]] Numbers numbers(std::size_t profile) const;
+  /// Of all profiles.
   [[nodiscard]] std::size_t viewers() const noexcept;
   /// How many have been turned away.
   [[nodiscard]] uint64_t refused() const noexcept;
@@ -188,9 +212,11 @@ public:
   [[nodiscard]] bool is_wanted(std::size_t profile) const noexcept;
   /// Whether somebody needs a key. Asks once.
   [[nodiscard]] bool take_key_wish(std::size_t profile) noexcept;
+  /// The next picture is to be a key.
   void want_key(std::size_t profile) noexcept;
   /// `packet` has the compressed picture only. For each profile one thread at a time.
   void publish(std::size_t profile, std::shared_ptr<Packet> packet);
+  /// A picture was left out because the one before was still being compressed.
   void count_skipped(std::size_t profile) noexcept;
 
   // For shared_live.hpp.
@@ -228,6 +254,7 @@ public:
   /// Another profile, or "auto". Errors as for join(); it stays where it is then.
   Result<void> choose(const std::string &profile);
 
+  /// The one it gets now, of Live::profiles().
   [[nodiscard]] std::size_t profile() const noexcept;
   /// Pictures left out for this one.
   [[nodiscard]] uint64_t missed() const noexcept;
@@ -249,6 +276,7 @@ private:
  */
 class LiveEncoder {
 public:
+  /// Makes the encoder of a profile.
   using Maker = std::function<Result<std::unique_ptr<Encoder>>(const Profile &)>;
   /// @param maker For an encoder of your own. Its controls `kbps` and `fps`, or `quality`, are set if it has them.
   LiveEncoder(Live &live, OffloadPool &threads, Maker maker = {});

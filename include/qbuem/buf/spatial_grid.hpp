@@ -25,6 +25,7 @@
 
 namespace qbuem {
 
+/// Objects by the place where they are: finds those near a point. See the top of this file.
 template <class T, std::uint32_t Width, std::uint32_t Height,
           std::uint32_t Layers = 1, std::uint32_t BucketSize = 16>
 class SpatialGrid {
@@ -32,9 +33,13 @@ class SpatialGrid {
                   "SpatialGrid dimensions must be positive");
 
 public:
+    /// Buckets from left to right.
     static constexpr std::uint32_t kCols            = (Width  + BucketSize - 1) / BucketSize;  // ceil
+    /// Buckets from top to bottom.
     static constexpr std::uint32_t kRows            = (Height + BucketSize - 1) / BucketSize;
+    /// Buckets of a layer.
     static constexpr std::uint32_t kBucketsPerLayer = kCols * kRows;
+    /// Buckets of all layers.
     static constexpr std::uint32_t kBucketCount     = kBucketsPerLayer * Layers;
 
     SpatialGrid() : buckets_(kBucketCount) {}

@@ -46,7 +46,9 @@ namespace qbuem {
 /** @brief A value, and when it was measured. Can go through shared memory and into files if `T` can. */
 template <typename T>
 struct Timed {
+  /// When it was measured.
   std::chrono::steady_clock::time_point at;
+  /// What was measured.
   T value;
 };
 
@@ -65,7 +67,9 @@ concept Interpolates = std::floating_point<T> || requires(const T &a, const T &b
   { interpolate(a, b, 0.5) } -> std::convertible_to<T>;
 };
 
+/// Settings of an Align.
 struct AlignOptions {
+  /// Which value of the others belongs to a value of the lead.
   Pick pick = Pick::Nearest;
   /** @brief A value that is further away than this does not belong to the moment: that signal is missing there. */
   std::chrono::nanoseconds most_apart = std::chrono::milliseconds(50);
@@ -85,13 +89,16 @@ struct AlignOptions {
    * one is used only for the moments that have not been given yet.
    */
   std::chrono::nanoseconds out_of_order{0};
+  /// For `most_apart`: any distance.
   static constexpr std::chrono::nanoseconds kNoLimit = std::chrono::nanoseconds::max();
 };
 
 /** @brief One moment: a value of the leading signal, and what the others were then. */
 template <typename Lead, typename... Others>
 struct Aligned {
+  /// The time of `lead`.
   std::chrono::steady_clock::time_point at;
+  /// The value that the others were chosen for.
   Lead lead;
   /** @brief With the time of each, so its age is `at - other<0>()->at`. With Pick::Between that is `at`. */
   std::tuple<std::optional<Timed<Others>>...> others;
@@ -188,8 +195,10 @@ class Align {
   using Time = detail::SignalTime;
 
 public:
+  /// What it gives.
   using Moment = Aligned<Lead, Others...>;
 
+  /// Nothing has arrived yet.
   explicit Align(AlignOptions options = {}) : options_(options) {}
 
   /** @brief A value of the leading signal. */
@@ -373,6 +382,7 @@ template <typename Lead, typename... Others>
 
 // ─── Is it still there? ───────────────────────────────────────────────────────
 
+/// Settings of a SignalWatch.
 struct SignalWatchOptions {
   std::shared_ptr<TimeSource> time{}; ///< Null: system_time().
   /** @brief The silence before the first value counts from here. Nothing: from now. For a recording, the time at which it begins. */
@@ -397,12 +407,17 @@ struct SignalWatchOptions {
  */
 class SignalWatch {
 public:
+  /// Of steady_clock, or of the clock in the options.
   using TimePoint = std::chrono::steady_clock::time_point;
+  /// Something that look() has found.
   struct Change {
+    /// Its number, as watch() has given it.
     std::size_t signal;
+    /// It has been lost; otherwise it is back.
     bool lost;
     TimePoint last; ///< When it was last seen: before the silence, or now that it is back.
   };
+  /// Gets each change.
   using Told = std::function<void(const Change &)>;
 
   /** @param limits For each signal, how long it may be silent. */
@@ -492,6 +507,7 @@ private:
 
 // ─── Once more ────────────────────────────────────────────────────────────────
 
+/// Settings of a Replay.
 struct ReplayOptions {
   double speed = 1; ///< 2: twice as fast. 0 or less: without waiting.
   /** @brief A longer pause in the recording is made so short. */
@@ -533,11 +549,14 @@ class Replay {
   using Item = std::remove_cvref_t<typename detail::GivenBy<std::remove_cvref_t<decltype(std::declval<Source &>().next())>>::type>;
 
 public:
+  /// @param source A source for with_source().
+  /// @param time_of When a value was taken: `time_of(const T &)`.
   Replay(Source source, TimeFn time_of, ReplayOptions options = {})
       : source_(std::move(source)), time_of_(std::move(time_of)), options_(std::move(options)) {
     if (!options_.time) options_.time = system_time();
   }
 
+  /// Starts the source. The pipeline calls it.
   Result<void> init() {
     before_.reset();
     return source_.init();

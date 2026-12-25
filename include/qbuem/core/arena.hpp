@@ -27,6 +27,7 @@ namespace qbuem {
  */
 class Arena {
 public:
+  /// @param initial_size Bytes of the first block, and of the others, at least 64.
   explicit Arena(size_t initial_size = 64 * 1024) : block_size_(std::max<size_t>(initial_size, 64)) {
     add_block(block_size_);
   }
@@ -62,6 +63,7 @@ public:
     if (!blocks_.empty()) use_block(0);
   }
 
+  /// Blocks that it has got from the system and keeps.
   [[nodiscard]] size_t block_count() const noexcept { return blocks_.size(); }
 
 private:
@@ -114,6 +116,7 @@ class FixedPoolResource {
   static constexpr size_t kSlotSize = (std::max(ObjectSize, sizeof(void *)) + kAlign - 1) & ~(kAlign - 1);
 
 public:
+  /// @param capacity Slots. All the memory is taken here. @throws std::bad_alloc
   explicit FixedPoolResource(size_t capacity) : capacity_(capacity) {
     if (capacity > SIZE_MAX / kSlotSize) throw std::bad_alloc{};
     storage_.reset(static_cast<std::byte *>(::operator new[](kSlotSize * capacity, std::align_val_t{kAlign})));
@@ -136,14 +139,18 @@ public:
     return std::exchange(free_, free_->next);
   }
 
+  /// Give a slot back. Null is ignored.
   void deallocate(void *p) noexcept {
     if (p == nullptr) return;
     free_ = ::new (p) Free{free_};
     --used_;
   }
 
+  /// Slots in total.
   [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+  /// Slots given out.
   [[nodiscard]] size_t used() const noexcept { return used_; }
+  /// Slots left.
   [[nodiscard]] size_t available() const noexcept { return capacity_ - used_; }
 
 private:

@@ -36,40 +36,60 @@ enum class Pixels : uint8_t {
   Bgra, ///< 4 bytes each.
   Jpeg, ///< Compressed. One plane with one row; see Decoder in stream.hpp.
 };
+/// In lower case, such as "nv12".
 [[nodiscard]] std::string_view name_of(Pixels p) noexcept;
+/// The other way. `invalid_argument` if there is none of that name.
 [[nodiscard]] Result<Pixels> pixels_of(std::string_view name) noexcept;
 
+/// Size and pixels of a picture.
 struct Format {
+  /// In pixels.
   uint32_t width = 0;
+  /// In pixels.
   uint32_t height = 0;
+  /// How they are stored.
   Pixels pixels = Pixels::Nv12;
 
+  /// The largest width and height.
   static constexpr uint32_t kLargest = 16384;
   bool operator==(const Format &) const = default;
   /// Not empty, not larger than kLargest, and an even width for Yuyv.
   [[nodiscard]] bool valid() const noexcept;
   /// Without gaps between the rows. For Jpeg the most that a picture may have.
   [[nodiscard]] std::size_t bytes() const noexcept;
+  /// How many pieces of memory it consists of.
   [[nodiscard]] int planes() const noexcept { return pixels == Pixels::I420 ? 3 : pixels == Pixels::Nv12 ? 2 : 1; }
 };
 
 /// Rows of bytes, `stride` apart.
 template <typename Byte>
 struct BasicPlane {
+  /// The first row.
   Byte *data = nullptr;
+  /// Bytes from one row to the next.
   std::size_t stride = 0;
+  /// Bytes of a row that belong to the picture.
   uint32_t row_bytes = 0;
+  /// How many there are.
   uint32_t rows = 0;
 
+  /// A row, from 0.
   [[nodiscard]] Byte *row(std::size_t y) const noexcept { return data + y * stride; }
 };
+/// One that can be written.
 using Plane = BasicPlane<uint8_t>;
+/// One that can only be read.
 using ConstPlane = BasicPlane<const uint8_t>;
 
+/// A part of a picture, in pixels.
 struct Rect {
+  /// From the left.
   uint32_t x = 0;
+  /// From above.
   uint32_t y = 0;
+  /// To the right.
   uint32_t width = 0;
+  /// Downwards.
   uint32_t height = 0;
   bool operator==(const Rect &) const = default;
 };
@@ -96,7 +116,9 @@ private:
 /// A picture. Different handles of the same one may be used by different threads.
 class Frame {
 public:
+  /// For `taken`.
   using Clock = std::chrono::steady_clock;
+  /// Most planes that a picture has.
   static constexpr std::size_t kPlanes = 3;
 
   Frame() = default;
@@ -123,15 +145,22 @@ public:
   }
   ~Frame() { reset(); }
 
+  /// Is there a picture?
   [[nodiscard]] explicit operator bool() const noexcept { return buffer_ != nullptr; }
+  /// Let go of the picture.
   void reset() noexcept {
     if (Buffer *b = std::exchange(buffer_, nullptr); b != nullptr && b->users_.fetch_sub(1, std::memory_order_acq_rel) == 1) b->release();
   }
 
+  /// Size and pixels.
   [[nodiscard]] const Format &format() const noexcept { return format_; }
+  /// In pixels.
   [[nodiscard]] uint32_t width() const noexcept { return format_.width; }
+  /// In pixels.
   [[nodiscard]] uint32_t height() const noexcept { return format_.height; }
+  /// How they are stored.
   [[nodiscard]] Pixels pixels() const noexcept { return format_.pixels; }
+  /// One of its planes, to be read.
   [[nodiscard]] ConstPlane plane(std::size_t i = 0) const noexcept {
     const Plane &p = planes_[i];
     return {.data = p.data, .stride = p.stride, .row_bytes = p.row_bytes, .rows = p.rows};
@@ -168,6 +197,7 @@ private:
  */
 class FramePool {
 public:
+  /// Most pictures that a pool can have.
   static constexpr std::size_t kMost = 64;
 
   /// @param count At most kMost.
@@ -185,7 +215,9 @@ public:
   /// Nobody gets one any more.
   void close() const noexcept;
 
+  /// Of all its pictures.
   [[nodiscard]] const Format &format() const noexcept;
+  /// Pictures that it has, free or not.
   [[nodiscard]] std::size_t count() const noexcept;
   /// Of interest for statistics only.
   [[nodiscard]] std::size_t free() const noexcept;

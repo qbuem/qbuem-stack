@@ -58,7 +58,9 @@ public:
    * @returns EBUSY if there are some already; ENOMEM where `ulimit -l` is too low.
    */
   Result<void> register_fixed_buffers(std::span<const iovec> iovecs);
+  /// Forget them. Not while a transfer uses one.
   void unregister_fixed_buffers() noexcept;
+  /// How many there are, 0 if none are registered.
   [[nodiscard]] size_t fixed_buffer_count() const noexcept;
 
   /**

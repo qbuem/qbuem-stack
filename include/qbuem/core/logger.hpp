@@ -71,8 +71,10 @@ namespace qbuem {
 template <typename T>
 inline constexpr bool kLogByValue = std::is_arithmetic_v<T> || std::is_enum_v<T> || std::same_as<T, void *> ||
                                     std::same_as<T, const void *> || std::same_as<T, std::nullptr_t>;
+/// Durations are kept as they are and formatted by the thread that writes.
 template <typename Rep, typename Period>
 inline constexpr bool kLogByValue<std::chrono::duration<Rep, Period>> = std::is_arithmetic_v<Rep>;
+/// Points in time as well.
 template <typename Clock, typename D>
 inline constexpr bool kLogByValue<std::chrono::time_point<Clock, D>> = kLogByValue<D>;
 
@@ -330,17 +332,19 @@ struct LogRings {
 /** @brief See the top of this file. All functions may be called from any thread. */
 class Logger {
 public:
+  /// How a logger works.
   struct Options {
     std::FILE *out = stderr;                  ///< Stays open, and has to outlive the logger.
     std::function<void(std::string_view)> write = {}; ///< Instead of `out`: gets whole lines, many at once.
     LogLevel level = LogLevel::Info;          ///< What is below is not logged.
-    LogFormat format = LogFormat::Text;
+    LogFormat format = LogFormat::Text; ///< For people, or JSON.
     size_t bytes_per_thread = size_t{1} << 18U; ///< For what waits to be written. Rounded up to a power of two.
     bool wait_if_full = false;                ///< Otherwise messages are dropped, and the log says how many.
     std::chrono::microseconds interval{1000}; ///< How long the thread that writes sleeps in between.
   };
 
   Logger() : Logger(Options{}) {}
+  /// Starts the thread that writes.
   explicit Logger(Options o) : options_(std::move(o)), level_(options_.level), id_(next_id()) {
     thread_ = Thread([this](const std::stop_token &st) { run(st); });
   }
@@ -353,17 +357,23 @@ public:
   Logger(const Logger &) = delete;
   Logger &operator=(const Logger &) = delete;
 
+  /// What std::format takes, checked by the compiler.
   template <typename... A>
   using Format = std::format_string<const std::remove_cvref_t<A> &...>;
 
+  /// Log with LogLevel::Trace.
   template <typename... A>
   void trace(Format<A...> f, const A &...args) { log<A...>(LogLevel::Trace, f, args...); }
+  /// Log with LogLevel::Debug.
   template <typename... A>
   void debug(Format<A...> f, const A &...args) { log<A...>(LogLevel::Debug, f, args...); }
+  /// Log with LogLevel::Info.
   template <typename... A>
   void info(Format<A...> f, const A &...args) { log<A...>(LogLevel::Info, f, args...); }
+  /// Log with LogLevel::Warn.
   template <typename... A>
   void warn(Format<A...> f, const A &...args) { log<A...>(LogLevel::Warn, f, args...); }
+  /// Log with LogLevel::Error.
   template <typename... A>
   void error(Format<A...> f, const A &...args) { log<A...>(LogLevel::Error, f, args...); }
   /** @brief Returns when it is written. It does not end the program. */
@@ -392,7 +402,9 @@ public:
     }
   }
 
+  /// Would a message of that level be logged?
   [[nodiscard]] bool enabled(LogLevel l) const noexcept { return l >= level_.load(std::memory_order_relaxed); }
+  /// From now on. From any thread.
   void set_level(LogLevel l) noexcept { level_.store(l, std::memory_order_relaxed); }
 
   /** @brief Get the memory for this thread now, and not with its first message. */
@@ -554,13 +566,13 @@ private:
     std::string_view name = level_str(level);
     if (options_.format == LogFormat::Json) {
       if (name.back() == ' ') name.remove_suffix(1);
-      lines_ += R"({"ts":")";
+      lines_ += "{\"ts\":\"";
       times_text_.append(lines_, t, 6);
-      lines_ += R"(","level":")";
+      lines_ += "\",\"level\":\"";
       lines_ += name;
-      lines_ += R"(","thread":)";
+      lines_ += "\",\"thread\":";
       lines_ += std::to_string(thread);
-      lines_ += R"(,"msg":")";
+      lines_ += ",\"msg\":\"";
       detail::append_json(lines_, message_);
       lines_ += "\"}\n";
     } else {
@@ -616,8 +628,12 @@ private:
  */
 class RotatingFile {
 public:
+  /// @param path Its directory must be there.
+  /// @param max_bytes When it would become longer than that, a new one is begun.
+  /// @param keep How many old ones stay.
   RotatingFile(std::string path, size_t max_bytes, int keep) : path_(std::move(path)), max_(max_bytes), keep_(std::max(keep, 0)) { open(); }
 
+  /// Write whole lines. Called by the logger.
   void operator()(std::string_view lines) {
     if (size_ != 0 && size_ + lines.size() > max_) rotate();
     if (!file_) open(); // there was no room, or no such directory: perhaps there is one now
@@ -625,6 +641,7 @@ public:
     size_ += std::fwrite(lines.data(), 1, lines.size(), file_.get());
     std::fflush(file_.get());
   }
+  /// Could the file be opened?
   [[nodiscard]] bool is_open() const noexcept { return file_ != nullptr; }
 
 private:

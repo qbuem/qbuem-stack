@@ -49,6 +49,7 @@ pre-release internal iteration and is not tracked here.
 - Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
   stream the whole program ended.
 - Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
+- Every public class, function and value has a description. `doxygen` makes pages of them, and CI finds what has none.
 - `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new
   tests let system calls and memory allocations fail on purpose.
 - Fixed, found that way, all of it in the parts that are new here: `SharedLiveOutput` silenced the one that had taken its place;

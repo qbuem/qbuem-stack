@@ -29,8 +29,11 @@ namespace qbuem {
 
 using std::chrono::microseconds;
 
+/// What an action promises.
 struct SloConfig {
+  /// 99 of 100 items are at most as slow as this.
   microseconds p99_target{10'000};
+  /// 999 of 1000 items are at most as slow as this.
   microseconds p999_target{50'000};
   double error_budget{0.001}; ///< Share of errors that is acceptable, 0 to 1.
   /// Called by check_slo() if a target is missed.
@@ -40,8 +43,10 @@ struct SloConfig {
 /// Percentiles of the last 1024 latencies, and counts of all since the last reset().
 class LatencyHistogram {
 public:
+  /// Latencies that it remembers.
   static constexpr size_t kWindow = 1024;
 
+  /// One more. From any thread.
   void record(microseconds latency) noexcept {
     const auto us = static_cast<uint64_t>(std::max<microseconds::rep>(latency.count(), 0));
     const uint64_t i = next_.fetch_add(1, std::memory_order_relaxed);
@@ -49,6 +54,7 @@ public:
     buckets_.add(us < 1'000 ? 0 : us < 10'000 ? 1 : us < 100'000 ? 2 : 3);
   }
 
+  /// The latency that 99 of 100 do not exceed. 0 if there is none.
   [[nodiscard]] microseconds p99() const { return percentile(990); }
   /// With so few samples this is the second highest.
   [[nodiscard]] microseconds p999() const { return percentile(999); }
@@ -60,6 +66,7 @@ public:
     return out;
   }
 
+  /// From 0 again. Not while others record.
   void reset() noexcept {
     next_.store(0, std::memory_order_relaxed);
     results_.store(0, std::memory_order_relaxed);
@@ -87,16 +94,21 @@ private:
   std::array<std::atomic<uint32_t>, kWindow> samples_{};
 };
 
+/// Compares latencies and errors with what an SloConfig promises. From any thread.
 class ErrorBudgetTracker {
 public:
+  /// Results that error_rate() looks at.
   static constexpr size_t kRollingWindow = 1024;
 
+  /// @param action_name For `SloConfig::on_violation`.
   ErrorBudgetTracker(SloConfig cfg, std::string_view action_name) : cfg_(std::move(cfg)), action_name_(action_name) {}
 
+  /// One has worked.
   void record_success(microseconds latency) noexcept {
     record(false);
     histogram_.record(latency);
   }
+  /// One has failed.
   void record_error() noexcept {
     errors_.fetch_add(1, std::memory_order_relaxed);
     record(true);
@@ -108,6 +120,7 @@ public:
       cfg_.on_violation(action_name_);
   }
 
+  /// Are there more errors than `SloConfig::error_budget` allows?
   [[nodiscard]] bool budget_exhausted() const noexcept { return error_rate() > cfg_.error_budget; }
 
   /// Of the last 1024 results.
@@ -117,9 +130,11 @@ public:
     return n == 0 ? 0.0 : static_cast<double>(errors) / static_cast<double>(n);
   }
 
+  /// Of those that have worked.
   [[nodiscard]] const LatencyHistogram &histogram() const noexcept { return histogram_; }
   /// Since the last reset().
   [[nodiscard]] uint64_t total_count() const noexcept { return histogram_.results_.load(std::memory_order_relaxed); }
+  /// Since the last reset().
   [[nodiscard]] uint64_t error_count() const noexcept { return errors_.load(std::memory_order_relaxed); }
 
   /// While nothing is being recorded.

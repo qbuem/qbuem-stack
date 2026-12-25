@@ -20,9 +20,13 @@ namespace qbuem {
 
 /** @brief The same as constants. */
 struct Version {
+  /// Changes when programs have to be changed.
   static constexpr int major = QBUEM_VERSION_MAJOR;
+  /// Changes with new functions.
   static constexpr int minor = QBUEM_VERSION_MINOR;
+  /// Changes with corrections.
   static constexpr int patch = QBUEM_VERSION_PATCH;
+  /// Such as "3.0.0".
   static constexpr std::string_view string = QBUEM_VERSION_STRING;
 };
 

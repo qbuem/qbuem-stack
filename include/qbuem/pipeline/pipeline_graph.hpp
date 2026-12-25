@@ -43,6 +43,7 @@
 
 namespace qbuem {
 
+/// Stages for one type of item with any connections between them that do not go round in a circle.
 template <typename T>
 class PipelineGraph {
   using Channel = AsyncChannel<ContextualItem<T>>;
@@ -90,6 +91,7 @@ public:
     return *this;
   }
 
+  /// From one stage to another, for all items. Several from one stage give each a copy.
   PipelineGraph &edge(std::string from, std::string to) { return edge_if(std::move(from), std::move(to), nullptr); }
 
   /// Only for results for which `predicate` is true. The workers of `from` call it at the same time.
@@ -190,6 +192,7 @@ public:
     shared_->output->close();
   }
 
+  /// The results of the nodes that sink() has named.
   [[nodiscard]] std::shared_ptr<Channel> output() const { return shared_->output; }
 
   // ─── Description ──────────────────────────────────────────────────────────
@@ -234,8 +237,11 @@ private:
   };
 
   struct Node {
+    /// An edge.
     struct Next {
+      /// Where to.
       std::shared_ptr<Node> node;
+      /// Null: always.
       std::function<bool(const T &)> when;
     };
     std::string name;

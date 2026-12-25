@@ -48,6 +48,7 @@ public:
   void spawn(Task<Result<T>> task) {
     spawn(Step<Result<T>>(std::move(task)));
   }
+  /// The same for a Step.
   template <typename T>
   void spawn(Step<Result<T>> task) {
     size_t place = 0;
@@ -82,6 +83,7 @@ public:
 
   /// Ask all tasks to stop.
   void cancel() { state_->cancel({}); }
+  /// Asked to stop by cancel(), and when a task fails.
   [[nodiscard]] std::stop_token stop_token() const { return state_->stop_token(); }
 
 private:

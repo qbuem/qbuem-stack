@@ -44,7 +44,9 @@ template <typename T>
 class IPipelineInput {
 public:
   virtual ~IPipelineInput() = default;
+  /// Give it an item. Waits while there is no room.
   virtual StageStep<void> push(T item, Context ctx = {}) = 0;
+  /// Give it an item if there is room. False if there is none.
   virtual bool try_push(T item, Context ctx = {}) = 0;
 };
 
@@ -254,8 +256,10 @@ private:
 template <typename In, typename Out>
 class StaticPipeline : public IPipelineInput<In> {
 public:
+  /// What it is doing.
   enum class State { Created, Starting, Running, Draining, Stopped };
 
+  /// For PipelineBuilder.
   StaticPipeline(std::shared_ptr<AsyncChannel<ContextualItem<In>>> head,
                  std::shared_ptr<AsyncChannel<ContextualItem<Out>>> tail,
                  std::vector<std::shared_ptr<detail::AnyStage>> stages)
@@ -322,6 +326,7 @@ public:
   [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<In>>> input() const { return shared_->head; }
   /// The results. It is closed after the last one.
   [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const { return shared_->tail; }
+  /// What it is doing.
   [[nodiscard]] State state() const noexcept { return shared_->state.load(); }
 
 private:
@@ -351,6 +356,7 @@ private:
 template <typename OrigIn, typename CurOut = OrigIn>
 class PipelineBuilder {
 public:
+  /// Settings of a stage.
   using Config = ActionConfig;
 
   PipelineBuilder() = default;
@@ -373,6 +379,7 @@ public:
     stages_.push_back(std::make_shared<detail::SourceStage<CurOut, Source>>(std::move(source), tail_->get(), std::move(on_error)));
     return std::move(*this);
   }
+  /// The same for a builder with a name.
   template <typename Source>
     requires std::same_as<OrigIn, CurOut>
   PipelineBuilder with_source(Source source, size_t cap = 256, ItemErrorFn on_error = {}) & {
@@ -392,6 +399,7 @@ public:
         std::make_shared<detail::SinkStage<CurOut, Sink>>(std::move(sink), tail_, std::move(on_error)));
     return std::move(*this);
   }
+  /// The same for a builder with a name.
   template <typename Sink>
   PipelineBuilder with_sink(Sink sink, ItemErrorFn on_error = {}) & {
     return std::move(*this).with_sink(std::move(sink), std::move(on_error));
@@ -446,6 +454,7 @@ private:
   std::vector<std::shared_ptr<detail::AnyStage>> stages_;
 };
 
+/// The beginning of a pipeline for items of this type.
 template <typename OrigIn>
 PipelineBuilder<OrigIn, OrigIn> pipeline_builder() {
   return {};

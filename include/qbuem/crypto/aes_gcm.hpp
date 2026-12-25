@@ -29,7 +29,9 @@
 
 namespace qbuem::crypto {
 
+/// Never use one twice with the same key.
 using AesGcmNonce = std::array<uint8_t, 12>;
+/// Proves that nobody has changed the message.
 using AesGcmTag = std::array<uint8_t, 16>;
 
 /** @brief Whether this processor has the instructions that AesGcm needs. */
@@ -341,6 +343,7 @@ class AesGcm {
   static_assert(KeyBytes == 16 || KeyBytes == 32, "AES-GCM takes keys of 16 or 32 bytes");
 
 public:
+  /// A key.
   using KeyArray = std::array<uint8_t, KeyBytes>;
 
   /** @brief Prepares a key. `errc::function_not_supported` without AES instructions. */

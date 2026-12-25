@@ -27,6 +27,10 @@ jobs:
         run: bash tool/check_coro_spawn.sh
       - name: No co_await behind && in the condition of a loop, which GCC gets wrong
         run: python3 tool/check_coro_loops.py
+      - name: Everything public has a description that Doxygen understands
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends doxygen
+          python3 tool/check_api_docs.py
 
   # ── Build and test, warnings are errors ────────────────────────────────────
   test:
