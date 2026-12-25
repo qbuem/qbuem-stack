@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qbuem/video/source.hpp>
+#include <qbuem/video/stream.hpp>
 
 #include <qbuem/video/v4l2.hpp>
 
@@ -54,6 +55,7 @@ std::vector<Device> list_v4l2(Kernel &kernel, const std::string &directory);
 #ifdef __APPLE__
 Result<SourcePtr> open_camera(std::string_view which, const Options &options);
 std::vector<Device> list_cameras();
+Result<std::unique_ptr<Encoder>> toolbox_encoder(Codec codec, const EncoderOptions &options);
 Result<std::unique_ptr<Reader>> read_movie(const std::string &path, const Options &options);
 #endif
 

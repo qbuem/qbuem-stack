@@ -2,13 +2,17 @@
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/video/filter.hpp>
+#include <qbuem/video/live.hpp>
+#include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
 
 #include <gtest/gtest.h>
 
 #import <AVFoundation/AVFoundation.h>
+#import <VideoToolbox/VideoToolbox.h>
 
 #include <filesystem>
+#include <random>
 #include <unistd.h>
 
 using namespace qbuem;
@@ -68,7 +72,131 @@ void in_reactor(F test) {
   d.run();
 }
 
+/// What a player does: only with what is in the packets.
+class Decoder {
+public:
+  explicit Decoder(bool hevc) : hevc_(hevc) {}
+  Decoder(const Decoder &) = delete;
+  Decoder &operator=(const Decoder &) = delete;
+  ~Decoder() { end(); }
+  /// The brightness, in rows without gaps. Empty if it cannot be decoded.
+  std::vector<uint8_t> operator()(const video::Packet &p) {
+    std::vector<std::span<const uint8_t>> sets;
+    std::vector<uint8_t> rest;
+    const auto &b = p.bytes;
+    std::vector<std::size_t> starts;
+    for (std::size_t i = 0; i + 4 <= b.size(); ++i)
+      if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 0 && b[i + 3] == 1) starts.push_back(i + 4);
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+      const std::size_t end = k + 1 < starts.size() ? starts[k + 1] - 4 : b.size();
+      const std::span part(b.data() + starts[k], end - starts[k]);
+      const int type = hevc_ ? part[0] >> 1 & 0x3F : part[0] & 0x1F;
+      if (hevc_ ? type >= 32 && type <= 34 : type == 7 || type == 8) {
+        sets.push_back(part);
+        continue;
+      }
+      for (int s = 24; s >= 0; s -= 8) rest.push_back(static_cast<uint8_t>(part.size() >> s));
+      rest.insert(rest.end(), part.begin(), part.end());
+    }
+    if (!sets.empty()) {
+      end();
+      std::vector<const uint8_t *> at;
+      std::vector<std::size_t> sizes;
+      for (const auto &s : sets) at.push_back(s.data()), sizes.push_back(s.size());
+      const OSStatus s = hevc_ ? CMVideoFormatDescriptionCreateFromHEVCParameterSets(nullptr, at.size(), at.data(), sizes.data(), 4, nullptr, &format_)
+                               : CMVideoFormatDescriptionCreateFromH264ParameterSets(nullptr, at.size(), at.data(), sizes.data(), 4, &format_);
+      if (s != noErr) return {};
+      NSDictionary *want = @{(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)};
+      const VTDecompressionOutputCallbackRecord out{.decompressionOutputCallback = &Decoder::on_output, .decompressionOutputRefCon = this};
+      if (VTDecompressionSessionCreate(nullptr, format_, nullptr, (__bridge CFDictionaryRef)want, &out, &session_) != noErr) return {};
+    }
+    if (session_ == nullptr) return {};
+    CMBlockBufferRef block = nullptr;
+    CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, rest.size(), nullptr, nullptr, 0, rest.size(), kCMBlockBufferAssureMemoryNowFlag, &block);
+    CMBlockBufferReplaceDataBytes(rest.data(), block, 0, rest.size());
+    CMSampleBufferRef sample = nullptr;
+    const std::size_t size = rest.size();
+    CMSampleBufferCreateReady(nullptr, block, format_, 1, 0, nullptr, 1, &size, &sample);
+    luma_.clear();
+    VTDecompressionSessionDecodeFrame(session_, sample, 0, nullptr, nullptr);
+    VTDecompressionSessionWaitForAsynchronousFrames(session_);
+    CFRelease(sample);
+    CFRelease(block);
+    return luma_;
+  }
+
+private:
+  void end() {
+    if (session_ != nullptr) VTDecompressionSessionInvalidate(session_), CFRelease(session_);
+    if (format_ != nullptr) CFRelease(format_);
+    session_ = nullptr;
+    format_ = nullptr;
+  }
+  static void on_output(void *me, void *, OSStatus s, VTDecodeInfoFlags, CVImageBufferRef pixels, CMTime, CMTime) {
+    if (s != noErr || pixels == nullptr) return;
+    auto &to = static_cast<Decoder *>(me)->luma_;
+    CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    const auto *from = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixels, 0));
+    for (std::size_t y = 0; y < CVPixelBufferGetHeight(pixels); ++y)
+      to.insert(to.end(), from + y * CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), from + y * CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) + CVPixelBufferGetWidth(pixels));
+    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+  }
+  bool hevc_;
+  CMVideoFormatDescriptionRef format_ = nullptr;
+  VTDecompressionSessionRef session_ = nullptr;
+  std::vector<uint8_t> luma_;
+};
+
+/// The mean difference to what went in.
+double difference(const video::Frame &in, const std::vector<uint8_t> &out) {
+  const auto p = in.plane();
+  if (out.size() != std::size_t{p.rows} * p.row_bytes) return 999;
+  double sum = 0;
+  for (uint32_t y = 0; y < p.rows; ++y)
+    for (uint32_t x = 0; x < p.row_bytes; ++x) sum += std::abs(int{p.row(y)[x]} - int{out[std::size_t{y} * p.row_bytes + x]});
+  return sum / static_cast<double>(out.size());
+}
+
 } // namespace
+
+TEST(VideoToolboxEncoder, WhatComesOutCanBeDecoded) {
+  for (const video::Codec codec : {video::Codec::H264, video::Codec::H265}) {
+    SCOPED_TRACE(video::name_of(codec));
+    auto e = video::make_encoder(codec, {.kbps = 3000});
+    ASSERT_TRUE(e);
+    Decoder decode(codec == video::Codec::H265);
+    std::size_t much = 0;
+    std::minstd_rand random(1);
+    std::size_t little = 0;
+    for (uint64_t i = 0; i < 90; ++i) {
+      video::Frame f = video::picture({.width = 640, .height = 360, .pixels = Pixels::Nv12}, 128, i);
+      video::draw_pattern(f, i);
+      // Noise is hard to compress, so that the bitrate matters.
+      if (i > 30)
+        for (uint32_t y = 0; y < 360; ++y)
+          for (uint32_t x = 0; x < 640; ++x) f.edit().row(y)[x] = static_cast<uint8_t>(80 + random() % 64);
+      f.taken = video::Frame::Clock::time_point(std::chrono::hours(1) + std::chrono::milliseconds(33) * i);
+      if (i == 30) (*e)->want_key();
+      if (i == 45) EXPECT_TRUE((*e)->controls().set("kbps", 400));
+      video::Packet p;
+      const auto r = (*e)->encode(f, p);
+      if (!r && i == 0) GTEST_SKIP() << "no encoder here: " << r.error().message();
+      ASSERT_TRUE(r) << r.error().message();
+      EXPECT_EQ(p.key, i == 0 || i == 30) << i;
+      if (p.key) EXPECT_TRUE(video::codec_text(codec, p.bytes).starts_with(codec == video::Codec::H264 ? "avc1.64" : "hev1.1.6.L")) << video::codec_text(codec, p.bytes);
+      if (i >= 31 && i < 45) much += p.bytes.size();
+      if (i >= 70 && i < 84) little += p.bytes.size();
+      EXPECT_LT(difference(f, decode(p)), i <= 30 ? 4 : 30) << i;
+    }
+    EXPECT_LT(little, much / 2);
+    // Another size in the middle, also an odd one.
+    video::Frame odd = video::picture({.width = 321, .height = 241, .pixels = Pixels::Bgra}, 90);
+    video::Packet p;
+    ASSERT_TRUE((*e)->encode(odd, p));
+    EXPECT_TRUE(p.key);
+    EXPECT_EQ(decode(p).size(), 320U * 240U);
+  }
+}
 
 TEST(VideoMovie, EveryPictureInOrder) {
   const std::string path = (std::filesystem::temp_directory_path() / ("qbuem_movie_" + std::to_string(::getpid()) + ".mp4")).string();

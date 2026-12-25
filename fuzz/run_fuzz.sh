@@ -37,7 +37,7 @@ core_src() {
 mac_video() {
   [ "$(uname)" = Darwin ] || return 0
   echo "$(ls src/video/*.mm) -fobjc-arc -Wno-unused-command-line-argument"
-  for f in AVFoundation CoreMedia CoreVideo Foundation; do echo "-framework $f"; done
+  for f in AVFoundation CoreMedia CoreVideo Foundation VideoToolbox; do echo "-framework $f"; done
 }
 
 # target name -> extra source files (http parser needs its .cpp implementation).

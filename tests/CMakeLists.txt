@@ -101,7 +101,7 @@ add_executable(qbuem_accel_engine_tests accel_engine_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_accel_engine_tests PRIVATE qbuem-stack::qbuem qbuem-stack::accel GTest::gtest_main)
 add_test(NAME qbuem_accel_engine_tests COMMAND qbuem_accel_engine_tests)
 
-add_executable(qbuem_video_tests video_test.cpp video_web_test.cpp ${QBUEM_TLS_FIX})
+add_executable(qbuem_video_tests video_live_test.cpp video_test.cpp video_web_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_video_tests PRIVATE qbuem-stack::video-web GTest::gtest_main)
 add_test(NAME qbuem_video_tests COMMAND qbuem_video_tests)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -113,7 +113,7 @@ elseif(APPLE)
     set_source_files_properties(video_movie_test.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     set_target_properties(qbuem_video_movie_tests PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
     target_link_libraries(qbuem_video_movie_tests PRIVATE qbuem-stack::video GTest::gtest_main "-framework Foundation"
-        "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
+        "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
     add_test(NAME qbuem_video_movie_tests COMMAND qbuem_video_movie_tests)
 endif()
 

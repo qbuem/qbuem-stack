@@ -26,11 +26,14 @@
 #include <qbuem/video/frame.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -75,6 +78,41 @@ public:
 /// With the control `quality`.
 [[nodiscard]] std::unique_ptr<Encoder> jpeg_encoder(int quality = 80);
 
+// ─── Codecs ───────────────────────────────────────────────────────────────────
+
+/// The numbers go over the network and stay as they are.
+enum class Codec : uint8_t {
+  Jpeg = 0, ///< Each picture for itself: works everywhere, and is a lot of data.
+  H264 = 1, ///< With start codes (Annex B), and all that a decoder needs before each key. So is H265.
+  H265 = 2,
+  Vp8 = 3,
+  Vp9 = 4,
+  Av1 = 5,  ///< A temporal unit for each picture.
+};
+[[nodiscard]] std::string_view name_of(Codec codec) noexcept;
+[[nodiscard]] std::optional<Codec> codec_of(std::string_view name) noexcept;
+/// What browsers call it (`avc1.640028`), read from a key. Empty if that cannot be read.
+[[nodiscard]] std::string codec_text(Codec codec, std::span<const uint8_t> key);
+
+struct EncoderOptions {
+  double kbps = 2000;   ///< Aimed at. Control `kbps`, which can be changed at any time. Not for Jpeg.
+  double fps = 30;      ///< What to expect. Control `fps`. Not for Jpeg.
+  double key_every = 4; ///< Seconds, at most.
+  int quality = 75;     ///< Jpeg only.
+};
+/**
+ * @brief An encoder for live pictures: little delay, none out of order.
+ *
+ * Built in: Jpeg everywhere, and H264 and H265 on macOS, by VideoToolbox. Link to `qbuem-stack::video-ffmpeg` and call
+ * use_ffmpeg() for the others, or add_encoder(). `not_supported` if there is none.
+ */
+[[nodiscard]] Result<std::unique_ptr<Encoder>> make_encoder(Codec codec, const EncoderOptions &options = {});
+[[nodiscard]] bool can_encode(Codec codec);
+using EncoderMaker = std::function<Result<std::unique_ptr<Encoder>>(const EncoderOptions &)>;
+/// Asked before those that are there already. If it says `not_supported` they are asked. It should have the controls
+/// `kbps` and `fps`. From any thread.
+void add_encoder(Codec codec, EncoderMaker maker);
+
 // ─── To everybody ─────────────────────────────────────────────────────────────
 
 /// Gives each packet to all viewers. From any thread.
@@ -105,6 +143,12 @@ public:
 
     /// `co_await` gives a std::optional: nothing when the broadcast is over.
     [[nodiscard]] auto next() noexcept { return seat_->waiting.recv(); }
+    /// The same, but gives up at `until`.
+    [[nodiscard]] auto next_until(std::chrono::steady_clock::time_point until) noexcept { return seat_->waiting.recv_until(until); }
+    /// What waits, or nothing.
+    [[nodiscard]] std::optional<PacketPtr> try_next() { return seat_->waiting.try_recv(); }
+    /// Nothing will come any more.
+    [[nodiscard]] bool is_over() const noexcept { return seat_->waiting.is_closed(); }
     /// How many have been left out because this one was too slow.
     [[nodiscard]] uint64_t missed() const noexcept { return seat_->missed.load(std::memory_order_relaxed); }
 
