@@ -109,18 +109,18 @@ inline bool pin_reactor_to_cpu(Dispatcher &dispatcher, size_t worker, int cpu) {
 }
 
 /** @brief How many groups of CPUs with memory of their own there are. At least 1. */
-inline int numa_node_count() {
+inline int numa_node_count(const std::string &nodes_at = "/sys/devices/system/node") {
   int most = 0;
-  for (const int n : detail::read_cpu_list("/sys/devices/system/node/online")) most = std::max(most, n);
+  for (const int n : detail::read_cpu_list(nodes_at + "/online")) most = std::max(most, n);
   return most + 1;
 }
 
 /** @brief The node of every CPU, by its number. All 0 if the system does not tell. */
-inline std::vector<int> cpu_to_numa_map() {
+inline std::vector<int> cpu_to_numa_map(const std::string &nodes_at = "/sys/devices/system/node") {
   std::vector<int> map(std::max(1U, std::thread::hardware_concurrency()), 0);
-  const int nodes = numa_node_count();
+  const int nodes = numa_node_count(nodes_at);
   for (int node = 0; node < nodes; ++node)
-    for (const int cpu : detail::read_cpu_list("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist")) {
+    for (const int cpu : detail::read_cpu_list(nodes_at + "/node" + std::to_string(node) + "/cpulist")) {
       if (static_cast<size_t>(cpu) >= map.size()) map.resize(static_cast<size_t>(cpu) + 1, 0);
       map[static_cast<size_t>(cpu)] = node;
     }

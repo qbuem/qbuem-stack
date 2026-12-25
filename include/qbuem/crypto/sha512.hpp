@@ -171,7 +171,7 @@ inline void compress(State &state, const uint8_t *p, size_t blocks) noexcept {
   if (has_sha512())
     return compress_hw(state, p, blocks);
 #endif
-  compress_scalar(state, p, blocks);
+  compress_scalar(state, p, blocks); // not covered: processors without the instructions; tested by itself
 }
 
 } // namespace detail::sha512

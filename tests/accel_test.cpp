@@ -380,3 +380,52 @@ TEST(Accel, ADeviceOfYourOwn) {
   for (const auto &x : measured) std::printf("%s: %.1f us\n", std::string(x.device->name()).c_str(), static_cast<double>(x.typical.count()) / 1000);
   EXPECT_TRUE(std::ranges::is_sorted(measured, {}, &accel::Measured::typical));
 }
+
+TEST(AccelJob, OneTakesThePlaceOfTheOther) {
+  Manual m;
+  auto a = m.job();
+  auto b = m.job();
+  (void)a.run();
+  std::jthread device([&] {
+    std::this_thread::sleep_for(10ms);
+    m.finish();
+  });
+  a = std::move(b); // waits for the device, as when it is destroyed
+  EXPECT_TRUE(m.waiting.empty());
+  EXPECT_EQ(m.alive, 1);
+  auto &same = a;
+  a = std::move(same);
+  EXPECT_EQ(m.alive, 1);
+  m.at_once = true;
+  EXPECT_TRUE(a.run_blocking());
+}
+
+/// More at once than there is room for on the device: they are refused at once, and nobody waits.
+TEST(Accel, MoreThanADeviceTakes) {
+  std::mt19937 random(5);
+  const auto n = random_network(random, {4, 4}, false, false);
+  for (const auto &d : accel::devices()) {
+    if (d->kind() != accel::Kind::Gpu) continue;
+    const auto model = *d->load(n);
+    std::array<float, 4> in{};
+    std::vector<std::array<float, 4>> out(1100);
+    std::vector<accel::Job> jobs;
+    for (auto &o : out) {
+      const std::array<std::span<std::byte>, 1> i{bytes(in)};
+      const std::array<std::span<std::byte>, 1> to{bytes(o)};
+      jobs.push_back(*model->bind(i, to));
+    }
+    int refused = 0;
+    in_reactor([&]() -> Task<void> {
+      std::vector<Step<Result<void>>> steps;
+      steps.reserve(jobs.size());
+      for (auto &job : jobs) steps.push_back(job.run()); // all of them have begun
+      for (auto &step : steps) {
+        const auto r = co_await step;
+        if (!r) EXPECT_EQ(r.error(), std::errc::resource_unavailable_try_again);
+        refused += r ? 0 : 1;
+      }
+    });
+    std::printf("%d refused\n", refused);
+  }
+}

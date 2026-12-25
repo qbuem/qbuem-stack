@@ -128,6 +128,53 @@ jobs:
       - name: io_uring
         run: tests/conformance/run.sh build/tests/conformance/qbuem_conformance_server uring
 
+  # ── Which lines the tests run. No system runs all of them, so both are put together. ──
+  measure:
+    name: Coverage / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-24.04-arm, cxx: clang++-18, flags: "-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" }
+          - { name: macos, os: macos-15,         cxx: clang++ }
+    env:
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select latest Xcode
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 llvm-18 ninja-build
+        if: runner.os == 'Linux'
+      - run: brew install -q ninja
+        if: runner.os == 'macOS'
+      - run: cmake -B build -G Ninja -DQBUEM_COVERAGE=ON -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake --build build --parallel 2
+      - run: python3 tool/coverage.py run build ${{ matrix.name }}.json --jobs 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.name }}
+          path: ${{ matrix.name }}.json
+
+  # Less than 100: the shared Macs have no camera, no neural processor, and not always an encoder for video.
+  coverage:
+    name: Coverage
+    needs: measure
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - run: python3 tool/coverage.py report --lines --least 98 linux.json macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail
+
   # ── Fuzzing, a short time each ─────────────────────────────────────────────
   fuzz:
     name: Fuzz

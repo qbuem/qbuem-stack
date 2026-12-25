@@ -352,8 +352,10 @@ public:
       return out;
     }
 #endif
+    // not covered from here: processors without the instructions
     (void)key;
     return detail::fail(std::errc::function_not_supported);
+    // covered again
   }
 
   /**

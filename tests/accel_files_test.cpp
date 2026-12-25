@@ -194,6 +194,138 @@ TEST(AccelFiles, TheCacheIsUsed) {
   EXPECT_TRUE(cpu->load_file(file, {.cache = "/dev/null/no"}));
 }
 
+namespace {
+
+constexpr uint64_t kFloat = 65568;
+Message array_type(const std::vector<uint64_t> &shape, uint64_t type = kFloat) {
+  Message a;
+  for (const uint64_t n : shape) a.number(1, n);
+  return Message().message(5, a.number(2, type));
+}
+/// `colours`: 10 for gray, 30 for BGRA.
+Message picture_type(uint64_t w, uint64_t h, uint64_t colours) { return Message().message(4, Message().number(1, w).number(2, h).number(3, colours)); }
+Message named(std::string_view name, const Message &type) { return Message().bytes(1, name).message(3, type); }
+struct Shape {
+  std::string name;
+  Message type;
+};
+/// `exact`: the layers see the shape of the inputs as it is.
+std::string model_of(const std::vector<Shape> &in, const std::vector<Shape> &out, const std::vector<Message> &layers, bool exact = false) {
+  Message about;
+  for (const auto &s : in) about.message(1, named(s.name, s.type));
+  for (const auto &s : out) about.message(10, named(s.name, s.type));
+  Message network;
+  for (const auto &l : layers) network.message(1, l);
+  if (exact) network.number(5, 1);
+  return Message().number(1, 4).message(2, about).message(500, network).data_;
+}
+Message layer(std::string_view in, std::string_view out, uint32_t kind, const Message &how) { return Message().bytes(1, out).bytes(2, in).bytes(3, out).message(kind, how); }
+/// Gives what it gets, if that is not negative.
+Message same(std::string_view in, std::string_view out) { return layer(in, out, 130, Message().message(10, Message())); }
+std::shared_ptr<accel::Device> cpu() { return accel::find(accel::Kind::Cpu); }
+
+} // namespace
+
+TEST(AccelFiles, PicturesComeOut) {
+  const Place place;
+  const std::array<std::pair<uint64_t, uint64_t>, 2> kinds{{{30, 3}, {10, 1}}}; // and how many channels
+  for (const auto &[colours, channels] : kinds) {
+    std::string why;
+    const auto file = place.write("p" + std::to_string(colours) + ".mlmodel", model_of({{"in", array_type({channels, 2, 5})}}, {{"out", picture_type(5, 2, colours)}}, {same("in", "out")}));
+    const auto model = cpu()->load_file(file, {.why = &why});
+    ASSERT_TRUE(model) << why;
+    const auto &t = (*model)->outputs().at(0);
+    EXPECT_TRUE(t.picture);
+    EXPECT_EQ(t.type, accel::Type::Uint8);
+    EXPECT_EQ(t.shape, channels == 3 ? (std::vector<std::size_t>{2, 5, 4}) : (std::vector<std::size_t>{2, 5}));
+    accel::Pages in((*model)->inputs()[0].bytes());
+    accel::Pages out(t.bytes());
+    const std::span<float> x(reinterpret_cast<float *>(in.bytes().data()), channels * 10);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i * 3);
+    const std::array<std::span<std::byte>, 1> from{in.bytes().first((*model)->inputs()[0].bytes())};
+    const std::array<std::span<std::byte>, 1> to{out.bytes().first(t.bytes())};
+    auto job = (*model)->bind(from, to);
+    ASSERT_TRUE(job);
+    ASSERT_TRUE(job->run_blocking());
+    const auto at = [&](std::size_t i) { return static_cast<int>(to[0][i]); };
+    EXPECT_NEAR(at(channels == 3 ? 4 * 7 : 7), 21, 1) << "the first channel of the third pixel in the second row";
+    if (channels == 3) EXPECT_NEAR(at(4 * 7 + 2), 81, 1);
+  }
+}
+
+/// How many answers there are depends on the question: so many places are there as one asks for, and the rest is 0.
+TEST(AccelFiles, OutputsWithoutAFixedSize) {
+  const Place place;
+  const auto file = place.write("where.mlmodel", model_of({{"in", array_type({6})}}, {{"where", array_type({0, 1})}}, {layer("in", "where", 1313, Message())}, true));
+  std::string why;
+  auto model = cpu()->load_file(file, {.most_rows = 4, .why = &why});
+  ASSERT_TRUE(model) << why;
+  EXPECT_EQ((*model)->outputs().at(0).shape, (std::vector<std::size_t>{4, 1}));
+  EXPECT_TRUE((*model)->outputs()[0].variable);
+  std::array<float, 6> in{0, 1, 0, 1, 1, 0};
+  std::array<float, 4> out{9, 9, 9, 9};
+  const std::array<std::span<std::byte>, 1> from{std::as_writable_bytes(std::span(in))};
+  const std::array<std::span<std::byte>, 1> to{std::as_writable_bytes(std::span(out))};
+  auto job = (*model)->bind(from, to);
+  ASSERT_TRUE(job);
+  ASSERT_TRUE(job->run_blocking());
+  EXPECT_EQ(out, (std::array<float, 4>{1, 3, 4, 0}));
+  in.fill(0);
+  ASSERT_TRUE(job->run_blocking());
+  EXPECT_EQ(out, (std::array<float, 4>{0, 0, 0, 0})) << "none at all";
+  // Said by the program.
+  model = cpu()->load_file(file, {.shapes = {{"where", {2, 1}}}, .why = &why});
+  ASSERT_TRUE(model) << why;
+  EXPECT_EQ((*model)->outputs()[0].shape, (std::vector<std::size_t>{2, 1}));
+  EXPECT_FALSE(cpu()->load_file(file, {.shapes = {{"where", {2}}}, .why = &why}));
+  EXPECT_NE(why.find("where"), std::string::npos) << why;
+  // The columns are how many there are.
+  const auto across = place.write("across.mlmodel", model_of({{"in", array_type({2, 3})}}, {{"out", array_type({2, 0})}},
+                                                             {layer("in", "where", 1313, Message()), layer("where", "out", 985, Message().number(1, 1).number(1, 0))}, true));
+  EXPECT_FALSE(cpu()->load_file(across, {.why = &why}));
+  EXPECT_NE(why.find("first size"), std::string::npos) << why;
+}
+
+TEST(AccelFiles, ShapesAndKindsThatDoNotGo) {
+  const Place place;
+  std::string why;
+  const auto adds = place.write("doubles.mlmodel", doubles());
+  EXPECT_FALSE(cpu()->load_file(adds, {.shapes = {{"in", {7, 7}}}, .why = &why}));
+  EXPECT_FALSE(why.empty());
+  const auto colours = place.write("colours.mlmodel", classifier());
+  EXPECT_FALSE(cpu()->load_file(colours, {.shapes = {{"picture", {3, 3, 4}}}, .why = &why})) << "it can only be 2 x 2";
+  // Models that are no networks: 2 x + 1.
+  const Message number = Message().message(2, Message());
+  const auto sum = [&](std::string_view in, const Message &type) {
+    const double two = 2;
+    const double one = 1;
+    const auto packed = [](const double &d) { return std::string_view(reinterpret_cast<const char *>(&d), sizeof(d)); };
+    const auto about = Message().message(1, named(in, type)).message(10, named("y", number)).bytes(11, "y");
+    return Message().number(1, 1).message(2, about).message(300, Message().message(1, Message().bytes(1, packed(two))).bytes(2, packed(one)));
+  };
+  why.clear();
+  EXPECT_FALSE(cpu()->load_file(place.write("number.mlmodel", sum("x", number).data_), {.why = &why}));
+  EXPECT_NE(why.find("x: neither"), std::string::npos) << why;
+  why.clear();
+  EXPECT_FALSE(cpu()->load_file(place.write("array.mlmodel", sum("a", array_type({1}, 65600)).data_), {.why = &why}));
+  EXPECT_NE(why.find("there is none"), std::string::npos) << why;
+  // One after the other, which has no main result.
+  const auto about = Message().message(1, named("a", array_type({1}, 65600))).message(10, named("y", number));
+  why.clear();
+  EXPECT_FALSE(cpu()->load_file(place.write("pipeline.mlmodel", Message().number(1, 1).message(2, about).message(202, Message().message(1, sum("a", array_type({1}, 65600)))).data_), {.why = &why}));
+  EXPECT_NE(why.find("y: neither"), std::string::npos) << why;
+  EXPECT_EQ(cpu()->load_file(place.write("x.onnx", "x"), {.why = &why}).error(), std::errc::not_supported);
+  EXPECT_NE(why.find("add_loader"), std::string::npos) << why;
+}
+
+TEST(AccelFiles, WhichDeviceIsTheFastest) {
+  const Place place;
+  const auto file = place.write("colours.mlmodel", classifier());
+  const auto all = accel::devices();
+  const auto measured = accel::measure(file, all, std::chrono::milliseconds(1), 3);
+  EXPECT_EQ(measured.size(), all.size());
+}
+
 TEST(AccelFiles, ItSaysWhatIsWrong) {
   const Place place;
   const auto cpu = accel::find(accel::Kind::Cpu);

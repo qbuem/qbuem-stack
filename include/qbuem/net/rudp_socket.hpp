@@ -316,7 +316,6 @@ public:
     c.link.close();
     update(c);
   }
-  [[nodiscard]] Reactor *reactor() const noexcept { return reactor_; }
   [[nodiscard]] Result<SocketAddr> local_address() const noexcept {
     sockaddr_storage a{};
     socklen_t size = sizeof(a);

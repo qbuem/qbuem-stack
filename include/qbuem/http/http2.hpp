@@ -147,7 +147,6 @@ public:
   void fill(size_t max = kOutput);
   /// To be sent to the client. Whoever does so removes it.
   [[nodiscard]] std::string &output() noexcept { return out_; }
-  [[nodiscard]] bool wants_to_send() const noexcept { return !out_.empty(); }
 
   // ── The end ────────────────────────────────────────────────────────────────
 
@@ -163,8 +162,6 @@ public:
 
   [[nodiscard]] size_t stream_count() const noexcept { return streams_.size(); }
   [[nodiscard]] bool is_going_away() const noexcept { return going_away_; }
-  /// Is the client in the middle of a request?
-  [[nodiscard]] bool is_receiving() const noexcept { return receiving_ > 0 || in_block_ || !in_.empty(); }
   template <typename F>
   void for_each(F &&f) {
     for (size_t i = streams_.size(); i-- > 0;) f(*streams_[i]);

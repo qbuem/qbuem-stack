@@ -5,6 +5,7 @@
 #include "internal.hpp"
 
 #include <cerrno>
+#include <charconv>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -461,6 +462,16 @@ std::vector<Device> detail::list_v4l2(Kernel &kernel, const std::string &directo
     (void)kernel.close(fd);
   }
   return all;
+}
+
+Result<SourcePtr> detail::open_v4l2_camera(std::string_view which, const Options &options, std::shared_ptr<Kernel> kernel, const std::string &directory) {
+  std::size_t n = 0;
+  const auto number = std::from_chars(which.data(), which.data() + which.size(), n);
+  const bool counted = which.empty() || (number.ec == std::errc() && number.ptr == which.data() + which.size());
+  const auto all = list_v4l2(*kernel, directory);
+  for (std::size_t i = 0; i < all.size(); ++i)
+    if (counted ? i == n : all[i].name.starts_with(which)) return open_v4l2(all[i].what, options, std::move(kernel));
+  return failed(std::errc::no_such_device);
 }
 
 #endif

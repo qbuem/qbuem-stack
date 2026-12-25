@@ -1151,7 +1151,30 @@ struct App::Worker::Http2 final : Http2Events {
     if (waiter) w.reactor->post([h = std::exchange(waiter, nullptr)] { h.resume(); });
   }
 
+  /// Memory may run out in the middle of a frame. Then nobody can make sense of what would follow: the connection ends,
+  /// and the others go on. False if so.
+  template <typename F>
+  bool unless_out_of_memory(F f) {
+    const bool outer = busy;
+    try {
+      f();
+      return true;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[ERROR] connection: %s\n", e.what());
+    }
+    busy = outer;
+    give_up();
+    return false;
+  }
+
   bool receive() {
+    bool ok = false;
+    (void)unless_out_of_memory([&] { ok = take_input(); });
+    pump();
+    return ok;
+  }
+
+  bool take_input() {
     InputBuffer &in = c.x->in;
     const std::string_view input = in.data();
     active = heard = true;
@@ -1168,12 +1191,11 @@ struct App::Worker::Http2 final : Http2Events {
     busy = outer;
     in.consume(input.size());
     if (session.stream_count() == 0) idle_since = coarse_ms();
-    pump();
     return ok;
   }
 
   void drain() {
-    session.go_away();
+    (void)unless_out_of_memory([&] { session.go_away(); });
     if (std::exchange(asleep, false)) c.start_timer(period);
     pump();
   }
@@ -1183,7 +1205,19 @@ struct App::Worker::Http2 final : Http2Events {
   /// Hand the socket as much as it takes, and have the reactor tell when it takes more.
   void pump() {
     if (busy || dead) return;
-    busy = true;
+    (void)unless_out_of_memory([&] {
+      busy = true;
+      send_all();
+      busy = false;
+    });
+    wake();
+    if (!ending && !dead && closing_since == 0 && is_finished()) {
+      closing_since = coarse_ms(); // the client is to close now
+      ::shutdown(c.fd, SHUT_WR);
+    }
+  }
+
+  void send_all() {
     std::string &out = session.output();
     while (!waiting_for_room) {
       session.fill(kBacklog);
@@ -1215,12 +1249,6 @@ struct App::Worker::Http2 final : Http2Events {
       give_up();
       break;
     }
-    busy = false;
-    wake();
-    if (!ending && !dead && closing_since == 0 && is_finished()) {
-      closing_since = coarse_ms(); // the client is to close now
-      ::shutdown(c.fd, SHUT_WR);
-    }
   }
 
   void give_up() {
@@ -1232,6 +1260,22 @@ struct App::Worker::Http2 final : Http2Events {
   }
 
   void tick() {
+    if (!unless_out_of_memory([&] { look_after_streams(); })) return;
+    pump();
+    if (dead) return;
+
+    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0) {
+      if (session.output().capacity() > kKeepBuffer) std::string().swap(session.output());
+      if (!std::exchange(active, false)) { // so an idle connection wakes up once, not every second
+        asleep = true;
+        c.start_timer(std::max<int64_t>(idle_since + w.app.timeouts_.idle - coarse_ms() + 1, period));
+        return;
+      }
+    }
+    c.start_timer(period);
+  }
+
+  void look_after_streams() {
     const int64_t now = coarse_ms();
     const HttpTimeouts &limit = w.app.timeouts_;
     if (now - last_second >= 1000) {
@@ -1271,18 +1315,6 @@ struct App::Worker::Http2 final : Http2Events {
     busy = false;
     if (session.stream_count() != 0) idle_since = now;
     else if (now - idle_since >= limit.idle) session.go_away();
-    pump();
-    if (dead) return;
-
-    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0) {
-      if (session.output().capacity() > kKeepBuffer) std::string().swap(session.output());
-      if (!std::exchange(active, false)) { // so an idle connection wakes up once, not every second
-        asleep = true;
-        c.start_timer(std::max<int64_t>(idle_since + limit.idle - now + 1, period));
-        return;
-      }
-    }
-    c.start_timer(period);
   }
 
   // ── Requests ───────────────────────────────────────────────────────────────
@@ -1414,14 +1446,12 @@ struct App::Worker::Http2 final : Http2Events {
     if (call.stream->closed) {
       count(call);
       release(call);
-    } else if (failed || (call.res.is_streamed() && !call.res.is_stream_ended())) {
-      count(call);
-      session.reset(*call.stream, Http2Error::InternalError);
-    } else if (!call.res.is_streamed()) {
-      respond(call);
     } else {
-      call.answered = true;
-      count(call);
+      (void)unless_out_of_memory([&] {
+        if (!failed && !call.res.is_streamed()) return respond(call);
+        count(call); // with its end the stream would be closed
+        session.reset(*call.stream, Http2Error::InternalError);
+      });
     }
     pump();
     wake();
@@ -1533,15 +1563,21 @@ Task<bool> App::Worker::Call::wait_sent(bool last) {
 Step<bool> App::Worker::Call::send(Part p) {
   if (Reactor::current() != link->w.reactor) return send_elsewhere(p);
   if (stream->closed) return false;
-  if (p.first) link->send_header(*this, -1, false);
-  link->session.send(*stream, p.bytes, p.last, p.last ? link->trailers(res) : std::string{});
-  link->session.send_now(*stream, Http2::kBacklog); // pump() does nothing while the client's frames are read
+  if (!link->unless_out_of_memory([&] {
+        if (p.first) link->send_header(*this, -1, false);
+        link->session.send(*stream, p.bytes, p.last, p.last ? link->trailers(res) : std::string{});
+        link->session.send_now(*stream, Http2::kBacklog); // pump() does nothing while the client's frames are read
+      }))
+    return false;
   link->pump();
   if (!WaitToWrite{this}.await_ready()) return wait_sent(p.last);
   return p.last ? stream->is_ended() : !stream->closed;
 }
 
-App::Worker::Worker(App &a, Reactor *r) : app(a), reactor(r) {}
+App::Worker::Worker(App &a, Reactor *r) : app(a), reactor(r) {
+  spare.reserve(kKeepExchanges); // to give something back must not take memory
+  spare_calls.reserve(kKeepExchanges);
+}
 App::Worker::~Worker() = default;
 
 std::unique_ptr<App::Worker::Call> App::Worker::borrow_call() {

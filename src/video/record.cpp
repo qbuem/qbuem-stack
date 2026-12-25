@@ -111,8 +111,12 @@ struct Recorder::State {
       for (Order &o : now) {
         try {
           obey(o);
-        } catch (const std::exception &) { // no memory, or on_file
+        } catch (const std::exception &) { // no memory
           fail(std::make_error_code(std::errc::not_enough_memory));
+          if (o.message) {
+            ++lost;
+            wait_for_key = true;
+          }
         }
         if (o.message) queued_bytes -= o.message->bytes().size();
         o.message.reset();
@@ -201,7 +205,12 @@ struct Recorder::State {
     bytes += about.bytes;
     ++files;
     make_room();
-    if (options.on_file) options.on_file(about);
+    if (!options.on_file) return;
+    try {
+      options.on_file(about);
+    } catch (...) { // the next file must not suffer from it
+      fail(std::make_error_code(std::errc::operation_canceled));
+    }
   }
 
   /// Delete the oldest until the rest is small enough. Never the one that was written last.

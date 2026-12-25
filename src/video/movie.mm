@@ -58,9 +58,8 @@ Frame frame_of(CVPixelBufferRef pixels) noexcept {
     planes[0].stride = CVPixelBufferGetBytesPerRow(pixels);
   }
   auto *held = new (std::nothrow) Held(CVPixelBufferRetain(pixels));
-  if (held == nullptr) {
+  if (held == nullptr) { // and nothing has been retained
     CVPixelBufferUnlockBaseAddress(pixels, 0);
-    CVPixelBufferRelease(pixels);
     return {};
   }
   Frame frame(*held, f, planes);

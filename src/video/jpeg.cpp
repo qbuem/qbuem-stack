@@ -32,7 +32,7 @@ struct HuffmanSpec {
   int size = 0;
 };
 template <std::size_t N>
-constexpr HuffmanSpec spec(const std::array<uint8_t, 16> &counts, const std::array<uint8_t, N> &symbols) {
+consteval HuffmanSpec spec(const std::array<uint8_t, 16> &counts, const std::array<uint8_t, N> &symbols) {
   HuffmanSpec s{.counts = counts, .size = static_cast<int>(N)};
   std::copy(symbols.begin(), symbols.end(), s.symbols.begin());
   return s;
@@ -145,7 +145,7 @@ struct Code {
   uint16_t bits = 0;
   uint8_t length = 0;
 };
-constexpr std::array<Code, 256> codes_of(const HuffmanSpec &s) {
+consteval std::array<Code, 256> codes_of(const HuffmanSpec &s) {
   std::array<Code, 256> out{};
   uint32_t code = 0;
   std::size_t k = 0;

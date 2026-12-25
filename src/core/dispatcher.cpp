@@ -70,9 +70,6 @@ void Dispatcher::stop() {
 
 Result<void> Dispatcher::register_listener(int fd,
                                            EventCallback callback) {
-  if (reactors_.empty()) {
-    return std::unexpected(std::make_error_code(std::errc::no_such_device));
-  }
   return reactors_[0]->register_event(fd, EventType::Read, std::move(callback));
 }
 
@@ -90,8 +87,6 @@ Reactor *Dispatcher::get_worker_reactor(int fd) {
 }
 
 void Dispatcher::post(PostCallback fn) {
-  if (reactors_.empty())
-    return;
   size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
                reactors_.size();
   reactors_[idx]->post(std::move(fn));

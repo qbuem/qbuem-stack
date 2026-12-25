@@ -469,6 +469,7 @@ TEST(Span, ExportsOnDestruction) {
         tr::Span s = tracer.start_span("op", "pipeline", "action");
         s.set_status(tr::SpanStatus::Ok);
         s.set_attribute("k", "v");
+        EXPECT_EQ(s.data().action_name, "action");
     }  // destructor exports here
     ASSERT_EQ(exp->count, 1);
     EXPECT_EQ(exp->names[0], "op");

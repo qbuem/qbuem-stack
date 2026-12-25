@@ -302,8 +302,6 @@ public:
   [[nodiscard]] std::chrono::microseconds round_trip() const noexcept { return std::chrono::duration_cast<std::chrono::microseconds>(srtt_); }
   /** @brief Segments that had to be sent again. */
   [[nodiscard]] uint64_t retransmits() const noexcept { return retransmits_; }
-  /** @brief Segments that are not confirmed yet, sent or not. */
-  [[nodiscard]] size_t unconfirmed() const noexcept { return out_.size(); }
 
 private:
   struct Out {

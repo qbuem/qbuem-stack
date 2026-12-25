@@ -187,7 +187,7 @@ bool SharedOutput::send(const Frame &frame) noexcept {
   }
   const auto index = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ours.plane().data) - begin) / s.header->each);
   Place &p = s.header->places[index];
-  p.users.fetch_or(kReceiver, std::memory_order_acq_rel);
+  const bool again = (p.users.fetch_or(kReceiver, std::memory_order_acq_rel) & kReceiver) != 0; // the same picture as before
   const Note note{.index = index,
                   .round = p.round.load(std::memory_order_relaxed),
                   .number = frame.number,
@@ -195,7 +195,7 @@ bool SharedOutput::send(const Frame &frame) noexcept {
                   .bytes = frame.plane().row_bytes,
                   .full_range = frame.full_range};
   if (s.notes->try_send(note)) return true;
-  let_go(*s.header, index, kReceiver);
+  if (!again) let_go(*s.header, index, kReceiver);
   s.dropped.fetch_add(1, std::memory_order_relaxed);
   return false;
 }

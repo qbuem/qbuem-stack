@@ -192,6 +192,18 @@ TEST(VideoDetect, EachBoxWithItsClass) {
   EXPECT_EQ((*things)[1].label, 3U);
 }
 
+TEST(VideoDetect, BoxesAndClassesInTwoOutputs) {
+  OffloadPool threads(1);
+  const auto model = std::make_shared<Fake>(std::vector{tensor("in", {1, 32, 32, 3}, Type::Uint8)}, std::vector{tensor("confidence", {2, 3}), tensor("coordinates", {2, 4})}, [](Spans, Spans out) {
+    std::ranges::copy(std::array<float, 6>{0, 0.9F, 0, 0.1F, 0, 0}, floats(out[0]));
+    std::ranges::copy(std::array<float, 8>{0.5F, 0.5F, 0.5F, 0.5F, 0.1F, 0.1F, 0.1F, 0.1F}, floats(out[1])); // middle and size
+  });
+  const auto things = detector_of(model, threads)->look(white(100, 100));
+  ASSERT_TRUE(things && things->size() == 1);
+  EXPECT_EQ((*things)[0].label, 1U);
+  EXPECT_EQ((*things)[0].where, (video::Rect{25, 25, 50, 50}));
+}
+
 TEST(VideoDetect, ManyAtOnceAndSomeGivenUp) {
   OffloadPool threads(3);
   const auto model = std::make_shared<Fake>(

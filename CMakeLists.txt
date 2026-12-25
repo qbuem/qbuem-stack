@@ -119,14 +119,17 @@ elseif(QBUEM_SANITIZE STREQUAL "msan")
     add_link_options(-fsanitize=memory)
 endif()
 
-# ── Coverage (gcov/lcov) ──────────────────────────────────────────────────────
-# cmake -DQBUEM_COVERAGE=ON
-option(QBUEM_COVERAGE "Enable gcov coverage instrumentation" OFF)
-
+# ── Coverage: tool/coverage.py uses it ───────────────────────────────────────
+option(QBUEM_COVERAGE "Count which lines run" OFF)
 if(QBUEM_COVERAGE)
-    message(STATUS "[qbuem-stack] Coverage: gcov/lcov enabled")
-    add_compile_options(-g -O0 --coverage -fprofile-arcs -ftest-coverage)
-    add_link_options(--coverage)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Counters in a mapped file: those of children that end with _exit() or a signal count as well.
+        add_compile_options(-g -O0 -fprofile-instr-generate -fcoverage-mapping "SHELL:-mllvm -runtime-counter-relocation")
+        add_link_options(-fprofile-instr-generate)
+    else()
+        add_compile_options(-g -O0 --coverage -fprofile-update=atomic)
+        add_link_options(--coverage)
+    endif()
 endif()
 
 # ── Hardware crypto ──────────────────────────────────────────────────────────

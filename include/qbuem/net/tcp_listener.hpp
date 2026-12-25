@@ -98,7 +98,10 @@ public:
     const int domain = addr.family() == SocketAddr::Family::IPv6   ? AF_INET6
                        : addr.family() == SocketAddr::Family::Unix ? AF_UNIX
                                                                    : AF_INET;
-    int fd = net::make_socket(domain, SOCK_STREAM, 0);
+    sockaddr_storage ss{};
+    socklen_t len{};
+    if (const auto r = addr.to_sockaddr(ss, len); !r) return unexpected(r.error());
+    const int fd = net::make_socket(domain, SOCK_STREAM, 0);
     if (fd < 0)
       return unexpected(std::error_code(errno, std::system_category()));
 
@@ -112,14 +115,6 @@ public:
     {
       int opt = 1;
       ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    }
-
-    sockaddr_storage ss{};
-    socklen_t len{};
-    auto r = addr.to_sockaddr(ss, len);
-    if (!r) {
-      ::close(fd);
-      return unexpected(r.error());
     }
 
     if (::bind(fd, reinterpret_cast<const sockaddr *>(&ss), len) != 0) {

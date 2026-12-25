@@ -244,7 +244,7 @@ public:
 private:
   size_t next_worker() noexcept {
     const size_t n = next_post_idx_.fetch_add(1, std::memory_order_relaxed);
-    return reactors_.empty() ? 0 : n % reactors_.size();
+    return n % reactors_.size();
   }
   template <typename T>
   void spawn_at(size_t reactor_idx, Task<T> task);

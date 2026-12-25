@@ -39,6 +39,15 @@ pre-release internal iteration and is not tracked here.
   `watch_station` and `detector`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
+- Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
+  stream the whole program ended.
+- `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new
+  tests let system calls and memory allocations fail on purpose.
+- Fixed, found that way, all of it in the parts that are new here: `SharedLiveOutput` silenced the one that had taken its place;
+  a picture sent twice through shared memory could be taken back too early; an exception of `on_file` ended a recording; without
+  memory a movie on macOS released a picture that it did not own; outputs of Core ML models with sizes that vary were refused.
+- **Breaking:** removed, since nothing used them: `rudp::Link::unconfirmed()`, `rudp::Endpoint::reactor()`,
+  `Http2Session::wants_to_send()` and `is_receiving()`, and the `StringMap` of `http/request.hpp`.
 
 ## [3.0.0] — Correct first, then fast
 

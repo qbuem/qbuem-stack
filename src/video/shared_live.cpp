@@ -138,8 +138,7 @@ SharedLiveOutput &SharedLiveOutput::operator=(SharedLiveOutput &&o) noexcept {
 }
 SharedLiveOutput::~SharedLiveOutput() {
   if (!state_) return;
-  stop();
-  state_->live->set_tap({});
+  stop(); // The tap stays, and does nothing without the state: there may be another output's by now.
 }
 
 Result<SharedLiveOutput> SharedLiveOutput::create(std::string_view name, Live &live, std::size_t bytes) {

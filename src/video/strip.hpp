@@ -177,7 +177,7 @@ inline void write_strip(Frame &f, uint32_t y, const uint8_t *y0, const uint8_t *
 struct Expand {
   std::array<uint8_t, 256> y{};
   std::array<uint8_t, 256> c{};
-  constexpr Expand() noexcept {
+  consteval Expand() noexcept {
     for (int i = 0; i < 256; ++i) {
       y[static_cast<std::size_t>(i)] = static_cast<uint8_t>(std::clamp(((i - 16) * 255 * 2 + 219) / (2 * 219), 0, 255));
       const int d = (i - 128) * 255;

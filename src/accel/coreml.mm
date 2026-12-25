@@ -89,12 +89,17 @@ std::vector<std::size_t> sizes(NSArray<NSNumber *> *from) {
 bool copy(MLMultiArray *from, std::span<std::byte> to, const Tensor &t) {
   if (from == nil) return false;
   std::vector<std::size_t> shape = sizes(from.shape);
+  std::vector<std::size_t> strides = sizes(from.strides);
+  // Core ML may put ones in front of it, and that only if there are answers at all.
+  while (shape.size() > t.shape.size() && shape.front() == 1) {
+    shape.erase(shape.begin());
+    strides.erase(strides.begin());
+  }
   if (shape.size() != t.shape.size()) return false;
   for (std::size_t i = 0, free = 1; i < shape.size(); ++i) {
     if (shape[i] != t.shape[i] && free == 0) return false;
     if (shape[i] != 1 || t.shape[i] != 1) free = 0;
   }
-  const std::vector<std::size_t> strides = sizes(from.strides);
   const bool is_double = from.dataType == MLMultiArrayDataTypeDouble;
   if (!is_double && from.dataType != type_of(t.type)) return false;
   const std::size_t each = size_of(t.type);
@@ -503,8 +508,10 @@ Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind, 
       return load(compiled, true, options);
     }
   }
+  // not covered from here: the system is newer
   say(options, nil, "this needs macOS 14");
   return failed(std::errc::not_supported);
+  // covered again
 }
 
 std::shared_ptr<Device> neural_engine() {

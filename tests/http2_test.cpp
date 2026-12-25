@@ -239,6 +239,7 @@ TEST(Http2Core, FramesOfLittleInterest) {
   ASSERT_TRUE(c.put(frame(kGoAway, 0, 0, u32(0) + u32(0)))); // what it has asked for it still gets
   (void)c.out();
   EXPECT_TRUE(c.session.is_going_away());
+  ASSERT_TRUE(c.put(frame(kHeaders, kEnd | kEndHeaders, 5, block(get("/"))))); // but nothing new
   EXPECT_EQ(c.session.stream_count(), 1U);
 }
 
@@ -468,6 +469,21 @@ TEST_P(Http2Server, SlowRequestsDoNotHoldUpOthers) {
   EXPECT_FALSE(c.answers[slow[0]].ended);
   for (int i = 0; i < 100; ++i) EXPECT_EQ(c.wait(slow[static_cast<size_t>(i)]).body, std::to_string(i));
   EXPECT_LT(std::chrono::steady_clock::now() - start, 4s); // 40 s one after the other
+}
+
+/// The answer is over, and the client still has something to say.
+TEST_P(Http2Server, AnsweredBeforeTheEndOfTheRequest) {
+  app.stream(Method::Post, "/early", [](const Request &, Response &res) -> Task<void> {
+    res.chunk("enough");
+    co_await res.flush();
+  });
+  Client c(run());
+  const uint32_t id = c.send(get("/early", "POST"), false);
+  const Answer a = c.wait(id);
+  EXPECT_EQ(a.body, "enough");
+  EXPECT_EQ(a.reset, -1);
+  c.put(frame(kData, kEnd, id, "more"));
+  EXPECT_EQ(c.ask(get("/hello")).body, "hi");
 }
 
 TEST_P(Http2Server, StreamsInBothDirections) {
@@ -853,4 +869,22 @@ TEST_P(Http2Server, Chaos) {
   for (auto &t : clients) t.join();
   EXPECT_EQ(wrong, 0);
   wait_until_empty();
+}
+
+TEST(Http2Off, IsNotUnderstoodThen) {
+  App app(1);
+  app.set_signal_handling(false);
+  app.set_http2(false);
+  app.set_busy_poll(std::chrono::microseconds(50));
+  app.get("/hello", [](const Request &, Response &res) { res.body("hi"); });
+  std::thread t([&] { EXPECT_TRUE(app.listen(0)); });
+  while (app.port() == 0) std::this_thread::sleep_for(1ms);
+  {
+    Client c(app.port());
+    const uint32_t id = c.send(get("/hello"));
+    while (c.step()) {}
+    EXPECT_FALSE(c.answers[id].ended);
+  }
+  app.stop();
+  t.join();
 }

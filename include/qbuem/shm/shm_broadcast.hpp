@@ -72,12 +72,27 @@ struct SHMBroadcastHeader {
 
 namespace detail {
 
+// To copy several words at once is several times faster for large messages. The language has no name for a copy of
+// bytes that may change meanwhile, only for single words. What is read is thrown away if `seq` has changed, and the
+// compiler cannot look through copy(); ThreadSanitizer would report it nevertheless.
+#if defined(__SANITIZE_THREAD__)
+inline constexpr bool kCopyAtOnce = false;
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+inline constexpr bool kCopyAtOnce = false;
+#  else
+inline constexpr bool kCopyAtOnce = true;
+#  endif
+#else
+inline constexpr bool kCopyAtOnce = true;
+#endif
+
 /**
  * One message. `seq` is 2 * position + 1 while it is written, and one more when it is complete.
  * Readers copy it, and see by `seq` whether it was overwritten meanwhile. So its bytes are read
  * while they are written: that has to be done with atomics.
  */
-template <typename T>
+template <typename T, bool AtOnce = kCopyAtOnce && (sizeof(T) > 64)>
 struct alignas(kCacheLineAlign) BroadcastSlot {
   static constexpr size_t kWords = (sizeof(T) + 7) / 8;
   std::atomic<uint64_t> seq;
@@ -85,7 +100,7 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
 
   void write(const T &value) noexcept {
     const auto *from = reinterpret_cast<const char *>(&value);
-    if constexpr (kCopyAtOnce) {
+    if constexpr (AtOnce) {
       copy(&words, from);
       return;
     }
@@ -97,7 +112,7 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
   }
   void read(T &value) const noexcept {
     auto *to = reinterpret_cast<char *>(&value);
-    if constexpr (kCopyAtOnce) {
+    if constexpr (AtOnce) {
       copy(to, &words);
       return;
     }
@@ -108,20 +123,6 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
   }
 
 private:
-  // Several times faster for large messages. The language has no name for a copy of bytes that may
-  // change meanwhile, only for single words. What is read is thrown away if `seq` has changed, and the
-  // compiler cannot look through copy(); ThreadSanitizer would report it nevertheless.
-#if defined(__SANITIZE_THREAD__)
-  static constexpr bool kCopyAtOnce = false;
-#elif defined(__has_feature)
-#  if __has_feature(thread_sanitizer)
-  static constexpr bool kCopyAtOnce = false;
-#  else
-  static constexpr bool kCopyAtOnce = sizeof(T) > 64;
-#  endif
-#else
-  static constexpr bool kCopyAtOnce = sizeof(T) > 64;
-#endif
   static void copy(void *to, const void *from) noexcept {
     __asm__ volatile("" : "+r"(to), "+r"(from) : : "memory");
     std::memcpy(to, from, sizeof(T));

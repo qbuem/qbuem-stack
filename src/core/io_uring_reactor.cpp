@@ -145,8 +145,10 @@ struct IOUringReactor::Impl {
       } else if (it == buffers.end() || it->second.number != t.ring_number) {
         t.received(-ECANCELED, 0, nullptr); // unregistered in the meantime, and the bytes with it
       } else if (c.result <= 0) {
+        // not covered from here: it depends on the kernel whether it takes a buffer before it finds the end
         give_back(it->second, id);
         t.received(c.result, 0, nullptr);
+        // covered again
       } else {
         it->second.lent[id] = true;
         t.received(c.result, id, it->second.memory.get() + id * it->second.size);

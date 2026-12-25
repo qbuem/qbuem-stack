@@ -327,10 +327,6 @@ struct Mp4File::State {
     }
     return {};
   }
-  Result<void> put(const Bytes &b) {
-    std::array<iovec, 1> io{{{.iov_base = const_cast<uint8_t *>(b.data()), .iov_len = b.size()}}}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
-    return put(io);
-  }
   /// Everything or nothing.
   Result<void> append(std::span<iovec> io, uint64_t bytes) {
     if (const auto r = put(io); !r) {
@@ -616,8 +612,9 @@ Result<void> Mp4File::write(View picture, std::chrono::microseconds taken, bool 
   if (s.last_taken) taken = std::max(taken, *s.last_taken + std::chrono::microseconds(12));
   if (!s.waiting.empty() && (taken - s.waiting.front().taken >= std::chrono::seconds(1) || s.waiting_bytes > (64U << 20U)))
     if (const auto r = s.flush(taken); !r) return r;
-  s.last_taken = taken;
   const uint32_t size = s.add(picture);
+  if (size == 0) return failed(std::errc::invalid_argument); // nothing but a start code, for example
+  s.last_taken = taken;
   s.waiting.push_back({.taken = taken, .size = size, .key = key, .keeper = std::move(keeper)});
   return {};
 }

@@ -106,6 +106,7 @@ struct TaskPromise {
         if (p.detached) h.destroy();
         return std::noop_coroutine();
       }
+#if !defined(__clang__) // see await_suspend()
       if (p.starter == this_thread() && !p.split) {
         // Either it has never been away from the thread, which is still in await_suspend() ...
         // (Acquire: that one may have ended, and this be a new thread with the same address.)
@@ -115,11 +116,12 @@ struct TaskPromise {
         }
         return p.continuation;
       }
+#endif
       // ... or another thread may be there right now. Who comes second goes on.
       if (p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody) return std::noop_coroutine();
       return p.continuation;
     }
-    void await_resume() noexcept {}
+    void await_resume() noexcept {} // not covered: nobody resumes a coroutine from its end
   };
   Final final_suspend() noexcept { return {}; }
 

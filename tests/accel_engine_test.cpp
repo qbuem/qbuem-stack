@@ -26,6 +26,7 @@ public:
     std::atomic<bool> fail{false};
     std::atomic<int> delay_us{0}; ///< 0: finished within start().
     std::atomic<int> started{0};
+    std::atomic<bool> lazy{false}; ///< Finished without having computed anything.
   };
   explicit Fake(float factor, std::size_t memory = 1000, std::size_t size = 256) : factor_(factor) {
     inputs_ = {{.name = "in", .shape = {size}}};
@@ -58,6 +59,7 @@ private:
     void start(accel::Done done) noexcept override {
       ++m_.b.started;
       const auto compute = [this] {
+        if (m_.b.lazy) return;
         const auto *x = reinterpret_cast<const float *>(in_.data());
         auto *y = reinterpret_cast<float *>(out_.data());
         for (std::size_t i = 0; i < in_.size() / 4; ++i) y[i] = x[i] * m_.factor_;
@@ -343,6 +345,26 @@ TEST(AccelEngine, CompetitionWithRealQuestions) {
   EXPECT_EQ(nothing->runs, 0);
   EXPECT_FALSE(nothing->same);
   EXPECT_EQ(e->model(), champion);
+}
+
+/// The time is up while the program is just giving its input: that has to be waited for, because it writes to our memory.
+TEST(AccelEngine, ACompetitionEndsWhileItGetsItsQuestion) {
+  constexpr std::size_t kLarge = 8U << 20U;
+  auto model = std::make_shared<Fake>(2.F, 1000, kLarge);
+  auto e = *Engine::make(model, {.contexts = 1});
+  model->b.lazy = true; // so the program does nothing else than to give its input, which takes milliseconds
+  std::atomic<bool> stop{false};
+  std::jthread program([&] {
+    while (!stop) {
+      auto c = e->try_acquire();
+      EXPECT_TRUE(c->run().await_resume());
+    }
+  });
+  for (int i = 0; i < 10; ++i) {
+    const auto v = e->compete(std::make_shared<Fake>(2.F, 1000, kLarge), {.runs = 1, .patience = 200us * i});
+    EXPECT_TRUE(v);
+  }
+  stop = true;
 }
 
 TEST(AccelEngine, TheFirstAnswerWins) {

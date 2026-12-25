@@ -123,6 +123,16 @@ TEST(VideoFormat, Sizes) {
   EXPECT_FALSE(video::pixels_of("purple"));
 }
 
+TEST(VideoFormat, PlanesWithGaps) { // as cameras and other systems have them
+  std::array<uint8_t, 1000> memory{};
+  const auto p = video::planes_at(memory.data(), {.width = 15, .height = 7, .pixels = Pixels::I420}, 20);
+  EXPECT_EQ(p[1].data - p[0].data, 140);
+  EXPECT_EQ(p[2].data - p[1].data, 40);
+  EXPECT_EQ(p[2].stride, 10U);
+  EXPECT_EQ(p[2].row_bytes, 8U);
+  EXPECT_EQ(p[2].rows, 4U);
+  EXPECT_EQ(FramePool::make({.width = 15, .height = 7, .pixels = Pixels::I420}, 5)->count(), 5U);
+}
 TEST(VideoFormat, PlanesFillTheMemoryExactly) {
   for (const Pixels p : kRaw)
     for (const uint32_t w : {2U, 6U, 7U, 64U})
@@ -505,6 +515,34 @@ TEST(VideoFilter, TensorOfTheSameShape) {
   EXPECT_EQ(stretched.back(wide, 0.5, 0.5, 0.5, 0.5), (video::Rect{40, 20, 40, 20}));
 }
 
+TEST(VideoFilter, OnesThatNeedPlanes) {
+  // Where the colours are half as many as the pixels, side by side, planes are made first.
+  for (const Pixels p : {Pixels::Yuyv, Pixels::Rgb}) {
+    const Frame in = scene({.width = 34, .height = 18, .pixels = p});
+    const auto flipped = video::Flip(true)(in);
+    ASSERT_TRUE(flipped);
+    const auto blurred = video::Blur(1)(in);
+    ASSERT_TRUE(blurred);
+    EXPECT_EQ(blurred->pixels(), p == Pixels::Yuyv ? Pixels::Nv12 : p);
+    EXPECT_EQ(blurred->width(), 34U);
+  }
+  const Frame in = scene({.width = 34, .height = 18, .pixels = Pixels::I420});
+  const auto blurred = video::Blur(2)(in);
+  ASSERT_TRUE(blurred);
+  EXPECT_EQ(psnr(in, *blurred, 1), 100) << "only the brightness";
+  EXPECT_FALSE(video::Flip(true)({}));
+  EXPECT_FALSE(video::Blur(1)({}));
+}
+TEST(VideoFilter, Crop) {
+  const Frame in = scene({.width = 34, .height = 18, .pixels = Pixels::Gray});
+  const auto part = video::Crop({.x = 10, .y = 4, .width = 8, .height = 6})(in);
+  ASSERT_TRUE(part);
+  EXPECT_EQ(part->plane().data, in.plane().row(4) + 10);
+  EXPECT_FALSE(video::Crop({.x = 30, .y = 4, .width = 8, .height = 6})(in));
+  video::Motion motion;
+  EXPECT_TRUE(motion.controls().set("threshold", 0.2));
+}
+
 TEST(VideoFilter, MotionFindsWhatMoves) {
   video::Motion motion;
   const Format f{.width = 320, .height = 240, .pixels = Pixels::Nv12};
@@ -534,6 +572,17 @@ TEST(VideoDraw, StaysInsideThePicture) {
 }
 
 // ─── JPEG ─────────────────────────────────────────────────────────────────────
+
+TEST(VideoDraw, AFullOne) {
+  Frame f = video::picture({.width = 16, .height = 16, .pixels = Pixels::Rgb}, 0);
+  ASSERT_TRUE(video::fill_rect(f, {.x = 12, .y = 2, .width = 100, .height = 3}, {1, 2, 3}));
+  int n = 0;
+  for (uint32_t y = 0; y < 16; ++y)
+    for (uint32_t x = 0; x < 16; ++x) n += f.plane().row(y)[3 * x] == 1 && f.plane().row(y)[3 * x + 2] == 3 ? 1 : 0;
+  EXPECT_EQ(n, 12);
+  Frame none;
+  EXPECT_FALSE(video::fill_rect(none, {.width = 1, .height = 1}, {}));
+}
 
 TEST(VideoJpeg, LooksTheSameAfterwards) {
   for (const Pixels p : kRaw)
@@ -608,6 +657,93 @@ TEST(VideoJpeg, CamerasLeaveOutTheTables) {
   ASSERT_TRUE(video::decode_jpeg(jpeg, a));
   ASSERT_TRUE(video::decode_jpeg(without, b));
   EXPECT_EQ(psnr(a, b), 100);
+}
+
+/// 33 x 17, red until x = 16 and then blue, from another program: colours of every size, a restart after each unit, no tables.
+TEST(VideoJpeg, RestartsAndColoursOfEverySize) {
+  const auto bytes_of = [](std::string_view hex) {
+    std::vector<uint8_t> b;
+    for (std::size_t i = 0; i < hex.size(); i += 2) b.push_back(static_cast<uint8_t>(std::stoi(std::string(hex.substr(i, 2)), nullptr, 16)));
+    return b;
+  };
+  const std::string head =
+      "ffd8ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f62676867"
+      "3e4d71797064785c656763ffdb0043011112121815182f1a1a2f63423842636363636363636363636363636363636363636363636363636363636363"
+      "6363636363636363636363636363636363636363";
+  const std::array<std::string, 3> rest{
+      // 4:4:4
+      "ffc00011080011002103011100021101031101ffdd00040001ffda000c03010002110311003f00a55c87d09fffd0a55c87d09fffd1c5afa1323fffd2"
+      "c5afa1323fffd3c5afa1323fffd4a55c87d09fffd5a55c87d09fffd6c5afa1323fffd7c5afa1323fffd0c5afa1323fffd1a55c87d09fffd2a55c87d0"
+      "9fffd3c5afa1323fffd4c5afa1323fffd5c5afa1323fffd9",
+      // 4:2:2
+      "ffc00011080011002103012100021101031101ffdd00040001ffda000c03010002110311003f00a545721f427fffd0c5a2be84c8ffd1c5a2be84c8ff"
+      "d2a545721f427fffd3c5a2be84c8ffd4c5a2be84c8ffd5a545721f427fffd6c5a2be84c8ffd7c5a2be84c8ffd9",
+      // 4:2:0
+      "ffc00011080011002103012200021101031101ffdd00040001ffda000c03010002110311003f00a545145721f427ffd0c5a28a2be84c8fffd1c5a28a"
+      "2be84c8fffd2a545145721f427ffd3c5a28a2be84c8fffd4c5a28a2be84c8fffd9"};
+  for (const auto &r : rest) {
+    const auto jpeg = bytes_of(head + r);
+    const auto format = video::jpeg_format(jpeg);
+    ASSERT_TRUE(format);
+    EXPECT_EQ(*format, (Format{33, 17, Pixels::I420}));
+    Frame out = video::picture(*format);
+    ASSERT_TRUE(video::decode_jpeg(jpeg, out));
+    for (const uint32_t y : {0U, 7U, 16U}) {
+      EXPECT_NEAR(out.plane(0).row(y)[3], 102, 6) << y;
+      EXPECT_NEAR(out.plane(0).row(y)[32], 76, 6) << y;
+      EXPECT_NEAR(out.plane(1).row(y / 2)[1], 104, 6) << y;
+      EXPECT_NEAR(out.plane(1).row(y / 2)[16], 198, 6) << y;
+      EXPECT_NEAR(out.plane(2).row(y / 2)[1], 198, 6) << y;
+      EXPECT_NEAR(out.plane(2).row(y / 2)[16], 117, 6) << y;
+    }
+    // The first restart has the wrong number, or is not there.
+    auto wrong = jpeg;
+    for (std::size_t i = 0; i + 1 < wrong.size(); ++i)
+      if (wrong[i] == 0xFF && wrong[i + 1] == 0xD0) wrong[i + 1] = 0xD3;
+    EXPECT_FALSE(video::decode_jpeg(wrong, out));
+  }
+}
+
+TEST(VideoJpeg, AsAFrame) {
+  struct Kept final : video::Buffer {
+    std::vector<uint8_t> bytes;
+    void release() noexcept override {}
+  } kept;
+  const Frame in = scene({.width = 48, .height = 32, .pixels = Pixels::Nv12});
+  ASSERT_TRUE(video::encode_jpeg(in, 90, kept.bytes));
+  const auto frame = [&] {
+    std::array<video::Plane, Frame::kPlanes> planes{};
+    planes[0] = {.data = kept.bytes.data(), .stride = 0, .row_bytes = static_cast<uint32_t>(kept.bytes.size()), .rows = 1};
+    Frame f(kept, {.width = 48, .height = 32, .pixels = Pixels::Jpeg}, planes);
+    f.number = 7;
+    return f;
+  };
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(video::encode_jpeg(frame(), 10, out));
+  EXPECT_EQ(out, kept.bytes) << "it is one already";
+  for (const Pixels p : {Pixels::I420, Pixels::Nv12}) {
+    video::Convert convert(p);
+    const auto f = convert(frame());
+    ASSERT_TRUE(f);
+    EXPECT_EQ(f->pixels(), p);
+    EXPECT_EQ(f->number, 7U);
+    EXPECT_GT(psnr(in, *f), 30);
+  }
+  // All that need planes take it, too.
+  EXPECT_TRUE(video::Flip(true)(frame()));
+  EXPECT_TRUE(video::Blur(1)(frame()));
+  video::Convert same(Pixels::I420);
+  std::vector<Frame> all;
+  for (auto f = same(frame()); f; f = same(frame())) all.push_back(std::move(*f));
+  EXPECT_EQ(all.size(), 8U);
+  EXPECT_EQ(same(frame()).error(), std::errc::no_buffer_space);
+  all.clear();
+  kept.bytes.resize(kept.bytes.size() / 2);
+  EXPECT_FALSE(same(frame()));
+  kept.bytes.assign(20, 0);
+  EXPECT_FALSE(same(frame()));
+  EXPECT_FALSE(video::Flip(true)(frame()));
+  EXPECT_FALSE(video::Blur(1)(frame()));
 }
 
 TEST(VideoJpeg, DamagedOnesAreErrors) {
@@ -793,6 +929,36 @@ TEST(VideoFile, Mjpeg) {
   });
 }
 
+TEST(VideoFile, LargeOnesAgainAndAgain) {
+  std::vector<uint8_t> jpeg;
+  ASSERT_TRUE(video::encode_jpeg(video::picture({.width = 40, .height = 24, .pixels = Pixels::Gray}, 100), 90, jpeg));
+  const File one("l.jpg", std::string(jpeg.begin(), jpeg.end()));
+  const File large("l.y4m", y4m(2, 640, 480)); // more than is read ahead
+  for (const auto &path : {one.path, large.path}) {
+    const auto s = video::open(path, {.real_time = false, .loop = true});
+    ASSERT_TRUE(s) << s.error().message();
+    EXPECT_EQ((*s)->name(), path);
+    EXPECT_TRUE((*s)->start());
+    in_reactor([&]() -> Task<void> {
+      for (uint64_t i = 0; i < 5; ++i) {
+        auto next = (*s)->next();
+        const auto f = co_await next;
+        EXPECT_TRUE(f);
+        if (f && path == large.path) EXPECT_EQ(f->plane().row(479)[639], i % 2);
+      }
+    });
+  }
+  const File cut("m.y4m", y4m(1, 640, 480).substr(0, 200'000));
+  const auto s = video::open(cut.path, {.real_time = false});
+  in_reactor([&]() -> Task<void> {
+    auto next = (*s)->next();
+    EXPECT_FALSE(co_await next);
+    EXPECT_EQ((*s)->error(), std::errc::bad_message);
+  });
+  // What can be opened but not read.
+  EXPECT_EQ(video::read_y4m(::open("/tmp", O_RDONLY | O_CLOEXEC)).error(), std::errc::is_a_directory);
+}
+
 TEST(VideoFile, StopEndsAPipeWhereNothingComes) {
   std::array<int, 2> pipe{};
   ASSERT_EQ(::pipe(pipe.data()), 0);
@@ -934,6 +1100,27 @@ TEST(VideoReconnect, OpensAgainAndSetsAgain) {
   EXPECT_EQ(made[1]->controls().get("exposure"), 55);
 }
 
+TEST(VideoReconnect, IsAsTheOneThatIsThere) {
+  const auto fake = std::make_shared<video::FakeSource>();
+  const auto s = *video::reconnecting([&]() -> Result<video::SourcePtr> { return fake; });
+  EXPECT_EQ(s->name(), "fake");
+  EXPECT_EQ(s->format(), fake->format());
+  EXPECT_TRUE(s->start());
+  EXPECT_EQ(fake->starts(), 1);
+  EXPECT_EQ(s->controls().list().size(), 2U);
+  fake->more_controls().add({.name = "zoom", .max = 3}, [] { return Result<double>(2); }, [](double) { return Result<void>(); });
+  EXPECT_EQ(s->controls().list().size(), 3U);
+  EXPECT_EQ(s->controls().get("zoom"), 2);
+  EXPECT_FALSE(fake->stopped());
+  s->stop();
+  EXPECT_TRUE(fake->stopped());
+  const auto none = *video::reconnecting([]() -> Result<video::SourcePtr> { return std::unexpected(std::make_error_code(std::errc::no_such_device)); });
+  EXPECT_TRUE(none->start()) << "it tries again";
+  EXPECT_TRUE(none->controls().list().empty());
+  EXPECT_EQ(none->controls().get("zoom").error(), std::errc::no_such_device);
+  EXPECT_EQ(none->controls().set("zoom", 1).error(), std::errc::no_such_device);
+}
+
 TEST(VideoReconnect, GivesUpAndCanBeStopped) {
   const auto never = []() -> Result<video::SourcePtr> { return std::unexpected(std::make_error_code(std::errc::no_such_device)); };
   EXPECT_FALSE(video::reconnecting(never, {.attempts = 1}));
@@ -986,6 +1173,20 @@ TEST(VideoBroadcast, SlowViewersMissAndTheOthersDoNot) {
   });
   EXPECT_EQ(slow.missed(), 8U);
   EXPECT_EQ(fast.missed(), 0U);
+}
+
+TEST(VideoStreamer, IsAsItsEncoder) {
+  OffloadPool threads(1);
+  video::Broadcast live;
+  video::Streamer streamer(video::jpeg_encoder(70), live, threads);
+  EXPECT_EQ(streamer.media_type(), "image/jpeg");
+  EXPECT_EQ(streamer.controls().get("quality"), 70);
+  auto a = live.subscribe();
+  a = live.subscribe();
+  EXPECT_EQ(live.viewers(), 1U) << "the first has gone";
+  auto &same = a;
+  a = std::move(same);
+  EXPECT_EQ(live.viewers(), 1U);
 }
 
 TEST(VideoStreamer, WorksOnlyForViewersAndNeverHoldsUp) {
@@ -1122,6 +1323,50 @@ TEST(VideoShared, NewestAndStop) {
     EXPECT_FALSE((*in)->error());
   });
   stopper.join();
+}
+
+TEST(VideoShared, NewerOnesWhileItWaits) {
+  const SharedName n;
+  const Format f{.width = 32, .height = 32, .pixels = Pixels::Gray};
+  auto out = *video::SharedOutput::create(n.name, f, 8);
+  EXPECT_EQ(out.format(), f);
+  const auto in = *video::open(n.what);
+  EXPECT_TRUE(in->controls().list().empty());
+  in_reactor([&]() -> Task<void> {
+    auto next = in->next();
+    std::optional<Frame> got;
+    auto waiting = [](Step<std::optional<Frame>> &s, std::optional<Frame> &to) -> Task<void> { to = co_await s; }(next, got);
+    (void)waiting.start();
+    co_await sleep(5ms);
+    for (uint64_t i = 1; i <= 3; ++i) EXPECT_TRUE(out.send(video::picture(f, 0, i))); // before it can go on
+    co_await waiting;
+    EXPECT_TRUE(got);
+    if (got) EXPECT_EQ(got->number, 3U);
+    EXPECT_EQ(in->stats().dropped, 2U);
+  });
+  out = *video::SharedOutput::create(n.name + "b", f); // and the first one ends
+  EXPECT_FALSE(video::open(n.what));
+}
+
+/// The same picture may be sent several times; the notes about it are what runs out then.
+TEST(VideoShared, NoRoomForNotes) {
+  const SharedName n;
+  const Format f{.width = 32, .height = 32, .pixels = Pixels::Gray};
+  auto out = *video::SharedOutput::create(n.name, f, 2);
+  const auto in = *video::open(n.what, {.newest = false});
+  Frame one = out.room();
+  one.number = 1;
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE(out.send(one));
+  EXPECT_FALSE(out.send(one));
+  EXPECT_FALSE(out.send(video::picture(f)));
+  EXPECT_EQ(out.dropped(), 2U);
+  EXPECT_TRUE(out.room()) << "the other one is free again";
+  in_reactor([&]() -> Task<void> {
+    auto next = in->next();
+    const auto got = co_await next;
+    EXPECT_TRUE(got) << "what could not be sent takes nothing away";
+    if (got) EXPECT_EQ(got->number, 1U);
+  });
 }
 
 TEST(VideoShared, SenderThatEndsAndComesBack) {

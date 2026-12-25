@@ -295,6 +295,57 @@ TEST(VideoMp4, Refuses) {
   EXPECT_EQ(samples_of(load(d.path + "/a.mp4")).size(), 3U);
 }
 
+TEST(VideoMp4, TheNewerCodecs) {
+  const Directory d;
+  int n = 0;
+  // The box with the settings, after one key and one other picture. Empty if the key is refused.
+  const auto settings = [&](Codec codec, const char *entry, const char *box, const Bytes &key) {
+    const std::string path = d.path + "/" + std::to_string(++n) + ".mp4";
+    auto f = Mp4File::create(path, codec, 64, 48);
+    EXPECT_TRUE(f);
+    if (!put(**f, key, 0s, true)) return Bytes{};
+    EXPECT_TRUE(put(**f, {0x42, 1, 2, 3}, 33ms, false));
+    EXPECT_TRUE((*f)->finish());
+    const Bytes b = load(path);
+    const auto all = samples_of(b);
+    EXPECT_EQ(all.size(), 2U);
+    EXPECT_EQ(all[0].data, codec == Codec::Av1 ? Bytes(key.begin() + 2, key.end()) : key) << "as it came, without the delimiter";
+    const Box stsd = find(b, {"moov", "trak", "mdia", "minf", "stbl", "stsd"});
+    const auto entries = boxes(b, {stsd.begin + 8, stsd.end});
+    EXPECT_EQ(entries.at(0).first, entry);
+    for (const auto &[name, at] : boxes(b, {entries.at(0).second.begin + 78, entries.at(0).second.end}))
+      if (name == box) return Bytes(b.begin() + static_cast<std::ptrdiff_t>(at.begin), b.begin() + static_cast<std::ptrdiff_t>(at.end));
+    ADD_FAILURE() << "no " << box;
+    return Bytes{};
+  };
+  EXPECT_EQ(settings(Codec::Vp8, "vp08", "vpcC", {0x10, 1, 2}), (Bytes{1, 0, 0, 0, 0, 41, 0x82, 2, 2, 2, 0, 0}));
+  EXPECT_EQ(settings(Codec::Vp9, "vp09", "vpcC", {0x82, 0x49}), (Bytes{1, 0, 0, 0, 0, 41, 0x82, 2, 2, 2, 0, 0}));
+  EXPECT_TRUE(settings(Codec::Vp9, "vp09", "vpcC", {0xA2, 0x49}).empty()) << "other colours";
+
+  // AV1: a delimiter, the header with the level in bits 24 to 28, and a picture whose size is not said.
+  const auto av1 = [](Bytes header) {
+    Bytes b{0x12, 0x00, 0x0A, static_cast<uint8_t>(header.size())};
+    b.insert(b.end(), header.begin(), header.end());
+    b.insert(b.end(), {0x30, 9, 9, 9});
+    return b;
+  };
+  const auto expected = [](uint8_t level, Bytes header) {
+    Bytes b{0x81, level, 0x0C, 0, 0x0A, static_cast<uint8_t>(header.size())};
+    b.insert(b.end(), header.begin(), header.end());
+    return b;
+  };
+  const Bytes usual{0x00, 0x00, 0x00, 13U << 3U, 0x55};
+  EXPECT_EQ(settings(Codec::Av1, "av01", "av1C", av1(usual)), expected(13, usual));
+  const Bytes one_picture{0x18 | 0x01, 0x40, 0x00, 0x00}; // the short header: the level is in bits 5 to 9
+  EXPECT_EQ(settings(Codec::Av1, "av01", "av1C", av1(one_picture)), expected(5, one_picture));
+  const Bytes with_times{0x04, 0x00, 0x00, 0x00};
+  EXPECT_EQ(settings(Codec::Av1, "av01", "av1C", av1(with_times)), expected(8, with_times)) << "it would take long to find it";
+  EXPECT_TRUE(settings(Codec::Av1, "av01", "av1C", av1({0x20, 0, 0, 0})).empty()) << "other colours";
+  EXPECT_TRUE(settings(Codec::Av1, "av01", "av1C", {0x12, 0x00, 0x30, 1}).empty()) << "no header";
+  EXPECT_TRUE(settings(Codec::Av1, "av01", "av1C", {0x0A, 0x85, 0x01, 1, 2, 3}).empty()) << "it says that it is longer than it is";
+  EXPECT_TRUE(settings(Codec::Av1, "av01", "av1C", {0x0E}).empty()) << "it ends where the size should be";
+}
+
 TEST(VideoMp4, ADiskThatIsFull) {
   const Directory d;
   const std::string path = d.path + "/a.mp4";
@@ -487,6 +538,61 @@ TEST(VideoRecorder, ASlowDiskCostsPicturesNotMemory) {
   EXPECT_EQ(all.size() + r.numbers().lost, 210U);
   for (std::size_t i = 1; i < all.size(); ++i)
     if (!all[i].key) EXPECT_EQ((all[i].data.back() + 100 - all[i - 1].data.back()) % 100, 1) << "after a gap there is a key";
+}
+
+/// What goes wrong is said, costs as little as possible, and the next key begins anew.
+TEST(VideoRecorder, GoesOnAfterAnError) {
+  const Directory d;
+  Live live(kOne);
+  OffloadPool threads(1);
+  std::atomic<int> told{0};
+  video::Recorder r(live, threads, {.directory = d.path, .always = true, .before = 0ms, .on_file = [&](const video::Recording &) {
+                                      if (told++ == 0) throw std::runtime_error("the program's own mistake");
+                                    }});
+  const auto publish = [&](bool key, Bytes b) {
+    const auto p = std::make_shared<video::Packet>();
+    p->key = key;
+    p->bytes = std::move(b);
+    p->width = 1280;
+    p->height = 720;
+    p->taken = video::Frame::Clock::now();
+    live.publish(0, p);
+  };
+  with(r, [&]() -> Task<void> {
+    co_await sleep(150ms);
+    publish(true, {0, 0, 1, 0x65, 1, 2, 3}); // a key that does not say how to decode it
+    publish(true, h264(true, 10));
+    publish(false, h264(false, 11));
+    publish(false, {0, 0, 0, 1}); // no picture at all
+    publish(false, h264(false, 12)); // needs the one before
+    publish(true, h264(true, 13));
+    publish(false, h264(false, 14));
+    co_await sleep(50ms);
+  });
+  EXPECT_EQ(r.numbers().lost, 3U);
+  EXPECT_EQ(r.numbers().files, 2U) << "nothing is left of the first one";
+  EXPECT_EQ(told, 2);
+  EXPECT_EQ(r.error(), std::errc::operation_canceled) << "of on_file";
+  const auto files = d.files();
+  ASSERT_EQ(files.size(), 2U);
+  EXPECT_EQ(samples_of(load(d.path + "/" + files[0])).size() + samples_of(load(d.path + "/" + files[1])).size(), 4U);
+}
+
+TEST(VideoRecorder, TheDirectoryIsGone) {
+  auto d = std::make_unique<Directory>();
+  Live live(kOne);
+  OffloadPool threads(1);
+  video::Recorder r(live, threads, {.directory = d->path, .always = true, .before = 0ms});
+  Camera camera(live, 5);
+  with(r, [&]() -> Task<void> {
+    co_await sleep(150ms);
+    d.reset();
+    for (int i = 0; i < 20; ++i) camera.take(); // enough to be given to the thread
+    for (int i = 0; i < 5000 && r.numbers().lost == 0; ++i) co_await sleep(1ms);
+  });
+  EXPECT_EQ(r.error(), std::errc::no_such_file_or_directory);
+  EXPECT_GE(r.numbers().lost, 1U);
+  EXPECT_EQ(r.numbers().files, 0U);
 }
 
 TEST(VideoRecorder, NoSuchProfileOrDirectory) {

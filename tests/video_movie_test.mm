@@ -12,9 +12,19 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <dlfcn.h>
 #include <filesystem>
 #include <random>
 #include <unistd.h>
+
+/// The machine has no encoder, or all are in use.
+static bool no_sessions = false;
+// The one that the library calls, since it is linked into this program.
+extern "C" OSStatus VTCompressionSessionCreate(CFAllocatorRef a, int32_t w, int32_t h, CMVideoCodecType codec, CFDictionaryRef wish, CFDictionaryRef pixels, CFAllocatorRef memory,
+                                               VTCompressionOutputCallback output, void *context, VTCompressionSessionRef *to) {
+  static auto *const real = reinterpret_cast<decltype(&VTCompressionSessionCreate)>(dlsym(RTLD_NEXT, "VTCompressionSessionCreate"));
+  return no_sessions ? kVTCouldNotFindVideoEncoderErr : real(a, w, h, codec, wish, pixels, memory, output, context, to);
+}
 
 using namespace qbuem;
 using video::Format;
@@ -202,6 +212,25 @@ TEST(VideoToolboxEncoder, WhatComesOutCanBeDecoded) {
     ASSERT_TRUE((*e)->encode(odd, p));
     EXPECT_TRUE(p.key);
     EXPECT_EQ(decode(p).size(), 320U * 240U);
+  }
+}
+
+TEST(VideoToolboxEncoder, TooLarge) {
+  for (const video::Codec codec : {video::Codec::H264, video::Codec::H265}) {
+    auto e = video::make_encoder(codec, {});
+    ASSERT_TRUE(e);
+    EXPECT_EQ((*e)->media_type(), codec == video::Codec::H264 ? "video/h264" : "video/h265");
+    video::Packet p;
+    for (const auto &[w, h] : {std::pair(16384U, 2U), std::pair(2U, 8192U), std::pair(16384U, 16384U)}) {
+      const auto r = (*e)->encode(video::picture({.width = w, .height = h, .pixels = Pixels::Nv12}), p);
+      if (codec == video::Codec::H264) EXPECT_FALSE(r) << w << " x " << h;
+    }
+    no_sessions = true;
+    EXPECT_EQ((*e)->encode(video::picture({.width = 640, .height = 360, .pixels = Pixels::Nv12}), p).error(), std::errc::not_supported);
+    no_sessions = false;
+    const auto r = (*e)->encode(video::picture({.width = 640, .height = 360, .pixels = Pixels::Nv12}), p);
+    if (!r) SKIP_TEST() << "no encoder here: " << r.error().message();
+    EXPECT_TRUE(p.key) << "as if nothing had been";
   }
 }
 

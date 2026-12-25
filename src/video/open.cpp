@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
@@ -65,10 +64,7 @@ public:
     draw_pattern(f, number_++);
     return f;
   }
-  Result<void> rewind() override {
-    number_ = 0;
-    return {};
-  }
+  Result<void> rewind() override { return {}; } // not covered: only asked for at the end, and there is none
   void cancel() noexcept override { pool_.close(); }
 
 private:
@@ -133,15 +129,11 @@ Result<SourcePtr> open(const std::string &what, const Options &options) {
   if (what.starts_with("/dev/video")) return open_v4l2(what, options);
   if (what.starts_with("camera:")) {
     const std::string which = what.substr(7);
-#ifdef __APPLE__
+#if defined(__APPLE__)
     return detail::open_camera(which, options);
+#elif defined(__linux__)
+    return detail::open_v4l2_camera(which, options, std::make_shared<Kernel>(), "/dev");
 #else
-    const auto all = cameras();
-    uint32_t n = 0;
-    const auto number = std::from_chars(which.data(), which.data() + which.size(), n);
-    const bool counted = which.empty() || (number.ec == std::errc() && number.ptr == which.data() + which.size());
-    for (std::size_t i = 0; i < all.size(); ++i)
-      if (counted ? i == n : all[i].name.starts_with(which)) return open_v4l2(all[i].what, options);
     return failed(std::errc::no_such_device);
 #endif
   }

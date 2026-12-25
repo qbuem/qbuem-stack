@@ -47,6 +47,7 @@ public:
   v4l2_pix_format now{};
   std::map<uint32_t, int32_t> values{{V4L2_CID_BRIGHTNESS, 128}, {V4L2_CID_EXPOSURE_AUTO, 3}, {V4L2_CID_GAIN, 1}};
   uint32_t rate = 0;
+  std::atomic<int> signal_lost{0}; ///< So many pictures get lost on the way.
 
   FakeDriver() {
     now.width = 640;
@@ -172,6 +173,7 @@ public:
       return 0;
     }
     case VIDIOC_DQBUF: {
+      if (signal_lost > 0) return --signal_lost, fail(EIO);
       if (done_.empty()) return fail(EAGAIN);
       char c = 0;
       (void)!::read(fd, &c, 1);
@@ -530,19 +532,71 @@ TEST(VideoV4l2, ListsCameras) {
   for (const char *name : {"video0", "video10", "video2", "videos", "video", "null"}) std::ofstream(dir / name) << "x";
   class Lister final : public video::Kernel {
   public:
-    int open(const char *path, int) override { return std::string_view(path).ends_with("video2") ? -1 : 100 + static_cast<int>(std::string_view(path).size()); }
+    std::string last;
+    int open(const char *path, int) override {
+      last = path;
+      return last.ends_with("video2") ? -1 : 100 + static_cast<int>(last.size());
+    }
     int close(int) override { return 0; }
-    int ioctl(int, unsigned long, void *argument) override {
+    int ioctl(int, unsigned long request, void *argument) override {
+      if (request != VIDIOC_QUERYCAP) {
+        errno = ENOTTY;
+        return -1;
+      }
       auto &c = *static_cast<v4l2_capability *>(argument);
       std::memcpy(c.card, "Cam", 4);
       c.capabilities = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
       return 0;
     }
-  } kernel;
-  const auto all = video::detail::list_v4l2(kernel, dir.string());
+  };
+  const auto kernel = std::make_shared<Lister>();
+  const auto all = video::detail::list_v4l2(*kernel, dir.string());
   ASSERT_EQ(all.size(), 2U);
   EXPECT_TRUE(all[0].what.ends_with("video0"));
   EXPECT_TRUE(all[1].what.ends_with("video10"));
   EXPECT_EQ(all[1].name, "cam");
+  // Which one it tries to open. Lister cannot do more than that.
+  const auto tried = [&](std::string_view which) {
+    kernel->last.clear();
+    const auto e = video::detail::open_v4l2_camera(which, {}, kernel, dir.string()).error();
+    return e == std::errc::no_such_device ? "none" : std::filesystem::path(kernel->last).filename().string();
+  };
+  EXPECT_EQ(tried(""), "video0");
+  EXPECT_EQ(tried("0"), "video0");
+  EXPECT_EQ(tried("1"), "video10");
+  EXPECT_EQ(tried("2"), "none");
+  EXPECT_EQ(tried("cam"), "video0");
+  EXPECT_EQ(tried("dog"), "none");
   std::filesystem::remove_all(dir);
+  EXPECT_FALSE(video::open("camera:no such name"));
+}
+
+TEST(VideoV4l2, TheCallsAreThoseOfTheSystem) {
+  video::Kernel k;
+  EXPECT_EQ(k.open("/nowhere", O_RDWR), -1);
+  const int fd = k.open("/dev/zero", O_RDWR);
+  ASSERT_GE(fd, 0);
+  v4l2_capability c{};
+  EXPECT_EQ(k.ioctl(fd, VIDIOC_QUERYCAP, &c), -1) << "that is no camera";
+  void *m = k.mmap(4096, fd, 0);
+  ASSERT_NE(m, MAP_FAILED);
+  static_cast<uint8_t *>(m)[4095] = 1;
+  EXPECT_EQ(k.munmap(m, 4096), 0);
+  EXPECT_EQ(k.close(fd), 0);
+}
+
+TEST(VideoV4l2, TheSignalIsLostForAMoment) {
+  in_reactor([&]() -> Task<void> {
+    Rig r;
+    EXPECT_FALSE(r.open());
+    EXPECT_TRUE(r.source->start());
+    r.driver->signal_lost = 2;
+    r.driver->produce(7);
+    auto next = r.source->next();
+    const auto f = co_await next;
+    EXPECT_TRUE(f);
+    if (f) EXPECT_EQ(f->plane().data[0], 7);
+    EXPECT_FALSE(r.source->error());
+    EXPECT_EQ(r.source->stats().dropped, 2U);
+  });
 }

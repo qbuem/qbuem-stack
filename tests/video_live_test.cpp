@@ -135,7 +135,7 @@ TEST(VideoLive, ProfilesThatMakeNoSense) {
 }
 
 TEST(VideoLive, ProfilesFromText) {
-  const auto p = video::profile_of("name=hd codec=h265  height=1080 fps=25 kbps=3000 most_viewers=50 encoder=hevc_nvenc");
+  const auto p = video::profile_of("name=hd codec=h265  height=1080 fps=25 kbps=3000 most_viewers=50 quality=60 encoder=hevc_nvenc");
   ASSERT_TRUE(p);
   EXPECT_EQ(p->name, "hd");
   EXPECT_EQ(p->codec, Codec::H265);
@@ -143,6 +143,7 @@ TEST(VideoLive, ProfilesFromText) {
   EXPECT_EQ(p->fps, 25);
   EXPECT_EQ(p->kbps, 3000);
   EXPECT_EQ(p->most_viewers, 50U);
+  EXPECT_EQ(p->quality, 60);
   EXPECT_EQ(p->encoder, "hevc_nvenc");
   for (const char *bad : {"", "codec=h264", "name=a codec=h266", "name=a height=-1", "name=a height=1x", "name=a fps=nan", "name=a sound=1", "name=a x", "name=a fps="})
     EXPECT_FALSE(video::profile_of(bad)) << bad;
@@ -349,6 +350,28 @@ TEST(VideoLive, AProfileThatIsSwitchedOff) {
   });
 }
 
+TEST(VideoLive, NobodyFillsTheNextOne) {
+  const auto time = std::make_shared<video::ManualClock>();
+  Live live(kThree, {.time = time});
+  auto fixed = *live.join({.profile = "mid"});
+  EXPECT_TRUE(fixed.choose("low"));
+  EXPECT_TRUE(fixed.choose("mid")) << "back, before it has gone";
+  auto automatic = *live.join();
+  in_reactor([&]() -> Task<void> {
+    put(live, 1, true);
+    auto still = fixed.next();
+    EXPECT_EQ((co_await still)->profile(), 1U);
+    EXPECT_TRUE(live.controls().set("high.on", 0));
+    std::jthread later([&] {
+      std::this_thread::sleep_for(50ms);
+      time->advance(6s);
+    });
+    auto end = automatic.next();
+    EXPECT_FALSE(co_await end) << "it cannot stay where it is, and the other one gives nothing";
+    EXPECT_TRUE(automatic.is_over());
+  });
+}
+
 TEST(VideoLive, ViewersMayLiveLonger) {
   std::optional<Live::Viewer> v;
   {
@@ -525,6 +548,59 @@ TEST(VideoLiveEncoder, SqueezedAndBroken) {
   EXPECT_EQ(encoder.error(), std::errc::not_supported);
 }
 
+TEST(VideoLiveEncoder, SlowAndThenBroken) {
+  struct Slow final : video::Encoder {
+    std::atomic<bool> hold{true};
+    std::atomic<bool> fail{true};
+    std::atomic<int> begun{0};
+    std::atomic<int> keys{0};
+    video::ControlSet none;
+    [[nodiscard]] std::string_view media_type() const noexcept override { return "video/slow"; }
+    void want_key() noexcept override { ++keys; }
+    Result<void> encode(const Frame &, video::Packet &out) override {
+      ++begun;
+      while (hold) std::this_thread::sleep_for(100us);
+      if (fail) return std::unexpected(std::make_error_code(std::errc::io_error));
+      out.bytes = {1};
+      out.key = true;
+      return {};
+    }
+    video::Controls &controls() override { return none; }
+  };
+  std::atomic<Slow *> made{nullptr}; // by a thread of the pool
+  OffloadPool threads(1);
+  Live live({{.name = "a", .codec = Codec::H264, .kbps = 1000}});
+  video::LiveEncoder encoder(live, threads, [&](const Profile &) -> Result<std::unique_ptr<video::Encoder>> {
+    auto e = std::make_unique<Slow>();
+    made = e.get();
+    return e;
+  });
+  const auto v = live.join();
+  auto taken = Frame::Clock::now();
+  const auto feed = [&] {
+    Frame f = video::picture({.width = 64, .height = 48, .pixels = Pixels::Nv12});
+    f.taken = taken += 1s;
+    encoder(f);
+  };
+  feed();
+  feed();
+  EXPECT_EQ(live.numbers(0).skipped, 1U) << "the first is still at work";
+  while (threads.queued() > 0) std::this_thread::sleep_for(1ms);
+  for (int i = 0; i < 5000 && made == nullptr; ++i) std::this_thread::sleep_for(1ms);
+  Slow *const slow = made;
+  ASSERT_NE(slow, nullptr);
+  slow->hold = false;
+  for (int i = 0; i < 5000 && !encoder.error(); ++i) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(encoder.error(), std::errc::io_error);
+  EXPECT_EQ(slow->keys, 1);
+  slow->fail = false;
+  while (slow->begun < 2) {
+    feed();
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(slow->keys, 2) << "the key was lost with the first";
+}
+
 TEST(VideoLiveEncoder, JpegFromEnd) {
   OffloadPool threads(1);
   Live live({{.name = "m", .codec = Codec::Jpeg, .height = 120}});
@@ -547,8 +623,8 @@ TEST(VideoLiveEncoder, JpegFromEnd) {
 
 namespace {
 struct SharedName {
-  std::string name = "vl" + std::to_string(::getpid());
-  SharedName() { clean(); }
+  std::string name;
+  explicit SharedName(const std::string &more = "") : name("vl" + std::to_string(::getpid()) + more) { clean(); }
   ~SharedName() { clean(); }
   SharedName(const SharedName &) = delete;
   SharedName &operator=(const SharedName &) = delete;
@@ -688,4 +764,75 @@ TEST(VideoSharedLive, TheSenderComesBack) {
   });
   ::close(ready[0]);
   ::close(ready[1]);
+}
+
+TEST(VideoSharedLive, WhoIsTooSlowBeginsWithAKey) {
+  const SharedName n;
+  const SharedName other("b");
+  Live live(kTwo);
+  auto out = video::SharedLiveOutput::create(n.name, live, 200'000);
+  ASSERT_TRUE(out);
+  { // One takes the place of the other.
+    auto second = video::SharedLiveOutput::create(other.name, live, 200'000);
+    ASSERT_TRUE(second);
+    *out = std::move(*second);
+  }
+  out = video::SharedLiveOutput::create(n.name, live, 200'000);
+  ASSERT_TRUE(out);
+  auto in = video::SharedLive::open(n.name);
+  ASSERT_TRUE(in);
+  *in = std::move(*video::SharedLive::open(n.name));
+  in_reactor([&]() -> Task<void> {
+    auto running = in->run();
+    (void)running.start();
+    auto v = *in->live().join({.profile = "big"});
+    // Much more than there is room for, while this reactor is busy; what is left begins in the middle of a picture.
+    for (uint8_t i = 0; i < 40; ++i) put(live, 0, i == 0, 1, 17'000);
+    for (int i = 0; i < 2000 && in->lost() == 0; ++i) co_await sleep(1ms);
+    EXPECT_GT(in->lost(), 0U);
+    EXPECT_GT(in->live().numbers(0).viewers, 0U);
+    // Those without a key are of no use, and it says so.
+    put(live, 0, false);
+    auto none = v.next();
+    EXPECT_FALSE(co_await with_timeout(std::move(none), 50ms));
+    // Nobody reads the wishes: they are kept until they can be sent.
+    for (int i = 0; i < 300; ++i) {
+      in->live().want_key(0);
+      co_await sleep(11ms);
+    }
+    put(live, 0, true, 9);
+    auto next = v.next();
+    const auto m = co_await with_timeout(std::move(next), 5s);
+    EXPECT_TRUE(m && *m);
+    if (m && *m) EXPECT_EQ((*m)->picture().front(), 9);
+    in->stop();
+    EXPECT_TRUE(co_await running);
+  });
+}
+
+/// The other process is not trusted either.
+TEST(VideoSharedLive, ANameThatNoProfileCanHave) {
+  const SharedName n;
+  Live live(kTwo);
+  const auto out = video::SharedLiveOutput::create(n.name, live);
+  ASSERT_TRUE(out);
+  ASSERT_TRUE(video::SharedLive::open(n.name));
+  auto s = shm::SHMSegment::open("ql." + n.name);
+  ASSERT_TRUE(s);
+  const std::span<char> all(static_cast<char *>(s->base()), s->size());
+  const auto name = std::ranges::search(all, std::string_view("small"));
+  ASSERT_FALSE(name.empty());
+  name.front() = '.';
+  EXPECT_EQ(video::SharedLive::open(n.name).error(), std::errc::bad_message);
+}
+
+TEST(VideoSharedLive, MemoryOfSomebodyElse) {
+  const SharedName n;
+  auto s = shm::SHMSegment::create("ql." + n.name, 100'000);
+  ASSERT_TRUE(s);
+  std::memset(s->base(), 0xFF, 100'000);
+  EXPECT_EQ(video::SharedLive::open(n.name).error(), std::errc::bad_message);
+  n.clean();
+  ASSERT_TRUE(shm::SHMSegment::create("ql." + n.name, 64)); // some systems make it larger
+  EXPECT_EQ(video::SharedLive::open(n.name).error(), std::errc::bad_message);
 }

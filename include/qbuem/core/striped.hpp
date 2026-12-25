@@ -86,14 +86,9 @@ class StripedMutex {
 public:
   [[nodiscard]] std::mutex &for_reading() noexcept { return stripes_[own_stripe()].mutex; }
 
-  void lock() {
-    size_t held = 0;
-    try {
-      for (; held < kStripes; ++held) stripes_[held].mutex.lock();
-    } catch (...) {
-      while (held-- > 0) stripes_[held].mutex.unlock();
-      throw;
-    }
+  /// Always in the same order. That a mutex cannot be locked at all is the fault of the program.
+  void lock() noexcept {
+    for (Stripe &s : stripes_) s.mutex.lock();
   }
   void unlock() noexcept {
     for (Stripe &s : stripes_) s.mutex.unlock();

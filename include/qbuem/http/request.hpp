@@ -22,30 +22,9 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <unordered_map>
 #include <vector>
 
 namespace qbuem {
-
-// ---------------------------------------------------------------------------
-// Heterogeneous hash/equality for string maps — allows string_view lookup
-// without constructing a std::string key.
-// Used by the lazy query-parameter cache only (cold path).
-// ---------------------------------------------------------------------------
-struct StringViewHash {
-  using is_transparent = void;
-  std::size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-};
-struct StringViewEqual {
-  using is_transparent = void;
-  bool operator()(std::string_view a, std::string_view b) const noexcept {
-    return a == b;
-  }
-};
-using StringMap = std::unordered_map<std::string, std::string,
-                                     StringViewHash, StringViewEqual>;
 
 // ---------------------------------------------------------------------------
 // Header-name / header-token helpers (RFC 9110: field names and most field

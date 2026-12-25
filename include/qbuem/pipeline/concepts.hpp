@@ -280,7 +280,7 @@ class Chain {
     using Fn = std::tuple_element_t<I, std::tuple<Fns...>>;
     using Mid = stage_out_t<Fn, In>;
     static constexpr bool sync_here = !detail::StageOut<detail::stage_result_t<Fn, In>>::is_task;
-    static auto next() {
+    static consteval auto next() {
       if constexpr (I + 1 == sizeof...(Fns)) return std::type_identity<Mid>{};
       else return std::type_identity<typename Rest<I + 1, Mid>::Out>{};
     }
