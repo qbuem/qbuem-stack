@@ -247,5 +247,19 @@ M1 Pro, macOS, `bench/bench_accel`, one run every 2 ms, 1024 inputs and three la
 
 An `Engine` adds about 100 ns to a run, also while another thread injects one model after the other.
 
+Real models with `video::Detector`: from a frame of 1280 x 720 to the boxes, 30 times a second, p50 / p99 in ms. One or two other programs
+were using a core each meanwhile.
+
+| | CPU | GPU | NPU |
+|---|---|---|---|
+| MobileNet v2, Core ML | 9.8 / 10.8 | 5.8 / 7.5 | 3.0 / 3.5 |
+| ResNet 50, Core ML | 14.3 / 14.9 | 9.6 / 13.0 | 4.3 / 5.0 |
+| YOLOv3 tiny, Core ML | 11.9 / 12.7 | 13.2 / 16.0 | 7.7 / 8.6 |
+| YOLOv8n, ONNX | 42.9 / 45.9 | 11.5 / 14.7 | 24.2 / 25.4 |
+| YOLOX nano, ONNX | 13.9 / 16.9 | 6.5 / 8.5 | 13.4 / 14.2 |
+
+One after the other without a pause most are faster, because the devices do not go to sleep: MobileNet on the NPU 1.4 ms, ResNet 50 2.7 ms.
+Core ML or ONNX Runtime called directly need the same, within 0.4 ms.
+
 A complete program with a camera, motion sensors, two devices and models that change:
 [perception](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/perception/perception_example.cpp).

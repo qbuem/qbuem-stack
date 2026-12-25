@@ -140,7 +140,7 @@ With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an 
 | :-- | :-- | :-- | :-- |
 | `accel::Device`, `Model`, `Job` | computing a network, without holding up the thread | to start a run on the GPU holds the thread for 3 µs (p99 10) | a round trip to the GPU takes about 0.5 ms however small the network: `accel::measure()` tells what is faster |
 | `accel::Engine` | models in a pipeline: limits of time and memory, models replaced and compared while it runs | adds about 0.1 µs to a run, also while models are replaced | a deadline ends the waiting, not the work of the device |
-| `Device::load_file()` | models from files: Core ML on macOS, ONNX everywhere with `qbuem-stack::accel-onnx` | as fast as calling Core ML or ONNX Runtime directly, within 0.3 ms | CUDA and other GPUs of Linux only through ONNX Runtime, and not tried |
+| `Device::load_file()` | models from files: Core ML on macOS, ONNX everywhere with `qbuem-stack::accel-onnx` | as fast as calling Core ML or ONNX Runtime directly, within 0.4 ms | CUDA and other GPUs of Linux only through ONNX Runtime, and not tried |
 | `video::Detector` | from a picture to boxes with names, for YOLO, SSD and classifiers | the network takes most of it: see the guide | the colours that a network wants you have to tell it |
 | `accel::race()` | a second device if the first one is slow | | both compute |
 
