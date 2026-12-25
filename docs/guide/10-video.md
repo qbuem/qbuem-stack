@@ -18,6 +18,52 @@ Linux has been connected yet. On macOS the built-in camera of a MacBook has been
 1920 x 1080 at 30 pictures a second. A picture was about 0.1 s old when it came, and as old with nothing but the functions of
 Apple: that is the camera. macOS asks for permission the first time, and `start()` waits for the answer.
 
+```mermaid
+%% title: The parts of video, and how they are mostly joined
+flowchart LR
+  src([Source]) -->|Frame| fil[Chain of filters]
+  fil --> det[Detector]
+  det --> enc[LiveEncoder]
+  enc --> live[Live: profiles]
+  live --> web([Browsers])
+  live --> rec[Recorder]
+  rec --> mp4[(MP4)]
+```
+
+```mermaid
+%% title: What can be replaced by something of your own
+classDiagram
+  class Source {
+    <<interface>>
+    +start(), stop()
+    +next()
+    +controls()
+  }
+  class Filter {
+    <<interface>>
+    +operator()(frame)
+    +controls()
+  }
+  class Encoder {
+    <<interface>>
+    +encode(frame, packet)
+    +want_key()
+    +controls()
+  }
+  class Controls {
+    <<interface>>
+    +list(), get(), set()
+  }
+  Source --> Controls
+  Filter --> Controls
+  Encoder --> Controls
+  Filter <|-- Resize
+  Filter <|-- Blur
+  Filter <|-- Chain
+  Source <|-- FakeSource
+  Controls <|-- Panel
+```
+
 ## In a pipeline
 
 ```cpp
@@ -142,6 +188,18 @@ int main() {
 which codec it gets, so put the best codec first. Of the profiles with that codec it begins with the smallest that has enough
 lines, or with a smaller one if there is no room. `join profile=low` asks for one and stays there.
 
+```mermaid
+%% title: Which profile a viewer has: trouble leads down, a quiet time up
+stateDiagram-v2
+  state "high<br/>1080 lines" as high
+  state "mid<br/>720 lines" as mid
+  state "low<br/>360 lines" as low
+  high --> mid: answers come late
+  mid --> low: still late after 2 s
+  low --> mid: 10 s without trouble
+  mid --> high: 10 s without trouble
+```
+
 **Slow connections.** The player answers. If answers come 0.4 s later than usual, nothing more is sent until it has caught up,
 and it goes one profile down, always with a key. After 10 s without trouble it tries the one above; if that was too much, the next
 try is after 20 s, and so on up to 160 s. Tried with a connection held at 100 KB/s: from 2 Mbps to 0.5 Mbps after 2.6 s, 30
@@ -158,6 +216,24 @@ bitrate goes down, to a half at most, and after that nobody else is let in. Coun
 From another machine without TLS the player shows the JPEG profile. `web_live.hpp` describes the messages for players of your own.
 
 ### Viewers in other processes
+
+```mermaid
+%% title: One process has the camera and compresses, others serve the viewers
+flowchart LR
+  subgraph a [Process with the camera]
+    cam([Camera]) --> enc[LiveEncoder]
+    enc --> so[SharedLiveOutput]
+  end
+  subgraph b [Processes that serve]
+    s1[SharedLive]
+    s2[SharedLive]
+  end
+  so --> ring[(shared memory)]
+  ring --> s1
+  ring --> s2
+  s1 --> v1([viewers])
+  s2 --> v2([viewers])
+```
 
 ```cpp
 #include <qbuem/video/shared_live.hpp>
@@ -223,6 +299,22 @@ void keep(video::Live &live, OffloadPool &threads, Dispatcher &d) {
   }());
 }
 // recorder.trigger("door"); from any thread: a file that begins 5 s ago
+```
+
+```mermaid
+%% title: A recording begins before its trigger
+sequenceDiagram
+  participant L as Live
+  participant R as Recorder
+  participant F as MP4 file
+  loop always
+    L->>R: pictures, the last seconds stay in memory
+  end
+  Note over R: trigger("door")
+  R->>F: the 5 s before
+  L->>R: pictures
+  R->>F: pictures, until 10 s after it
+  R->>F: end: the file is complete
 ```
 
 - The files are MP4, with the pictures of a profile as they are: nothing is compressed twice. With `always` there is one file

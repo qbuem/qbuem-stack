@@ -29,7 +29,8 @@ int main() {
 }
 ```
 
-**[Getting started](docs/guide/01-getting-started.md)** · [Guide](docs/guide/README.md) ·
+**[Getting started](docs/guide/01-getting-started.md)** · [Guide](docs/guide/README.md) · [Concepts](docs/guide/14-concepts.md) ·
+[A whole service](docs/guide/13-web-to-worker.md) ·
 [Performance](docs/performance.md) · [Before production](docs/production-checklist.md) ·
 [Examples](examples/README.md) · [Changes](CHANGELOG.md)
 

@@ -16,6 +16,17 @@ Measure before you use one of these. The general allocator and `std::unordered_m
 | `BufferPool` | the same for any number of threads: each gets the block back that it has returned last | a fixed number |
 | `HugeBufferPool` | large buffers with fewer TLB misses (Linux) | falls back to normal pages if none are reserved |
 
+```mermaid
+%% title: Which memory?
+flowchart TD
+  q1{Do all objects end together?} -->|yes| ar[Arena]
+  q1 -->|no| q2{All of one size?}
+  q2 -->|no| ge[new and delete]
+  q2 -->|yes| q3{Several threads?}
+  q3 -->|no| fp[FixedPoolResource]
+  q3 -->|yes| bp[BufferPool]
+```
+
 ```cpp
 void with_arena() {
   Arena arena;
@@ -57,6 +68,21 @@ Task<Book> cached(SmartCache<Book> &books, std::string name) {
 }
 ```
 
+```mermaid
+%% title: A handle of GenerationPool knows the generation of its place, so it cannot reach the next object there
+sequenceDiagram
+  participant A as Your code
+  participant P as GenerationPool
+  A->>P: emplace(Session 42)
+  P-->>A: handle: place 7, generation 1
+  A->>P: release(handle)
+  Note over P: place 7 is free, generation 2
+  A->>P: emplace(Session 43)
+  P-->>A: handle: place 7, generation 2
+  A->>P: resolve(the first handle)
+  P-->>A: nullptr
+```
+
 ## Codecs
 
 A codec finds messages in a stream of bytes, `AcceptLoop` does the rest:
@@ -91,6 +117,15 @@ Task<void> shout_server() {
   });
   co_await loop.run();
 }
+```
+
+```mermaid
+%% title: AcceptLoop makes a codec and a handler for each connection
+flowchart LR
+  c([Client]) -->|bytes| al[AcceptLoop]
+  al --> co[codec: finds messages]
+  co -->|frame| h[your on_frame]
+  h -->|SendAll| c
 ```
 
 | | |

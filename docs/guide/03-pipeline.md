@@ -19,6 +19,28 @@ size: if a step is slow, those before it wait instead of filling the memory.
 something: about 10 to 60 ns per item with many of them on the way, and a wake-up of another thread, that
 is microseconds, if it sleeps.
 
+## Which one?
+
+```mermaid
+%% title: The way to the right kind
+flowchart TD
+  q1{Steps known when you compile?} -->|yes| q2{Branches or joins?}
+  q1 -->|"no, they change while it runs"| dyn[DynamicPipeline]
+  q2 -->|no| q3{Does a step wait or take long?}
+  q2 -->|yes| graph[PipelineGraph]
+  q3 -->|no| chain["chain() in one stage"]
+  q3 -->|yes| stat[StaticPipeline]
+```
+
+| | Types | Shape | Change while it runs | One item through four plain steps |
+| :-- | :-- | :-- | :-- | --: |
+| `chain()` in one stage | each step its own | a row | no | 0.08 µs |
+| `StaticPipeline` | each step its own | a row | no | 0.17 µs |
+| `PipelineGraph` | one for all | any without a circle | no | |
+| `DynamicPipeline` | one for all | a row | add, remove, replace, switch off | 0.58 µs |
+
+Measured on Linux in a virtual machine on an M1 Pro, all in one thread: see [Performance](../performance.md).
+
 ## Channels
 
 ```cpp
@@ -32,6 +54,22 @@ Task<void> consumer(AsyncChannel<int> &numbers) {
 }
 ```
 
+A channel has two ends and a fixed number of places between them. That is what keeps a fast sender from filling the memory:
+
+```mermaid
+%% title: Back-pressure: the sender sleeps while the channel is full
+sequenceDiagram
+  participant S as Sender
+  participant C as Channel with 2 places
+  participant R as Receiver
+  S->>C: send(1)
+  S->>C: send(2)
+  S->>C: send(3): full, the coroutine sleeps
+  R->>C: recv()
+  C-->>R: 1
+  C-->>S: there is room: goes on
+```
+
 | | Senders : receivers | |
 | :-- | :-- | :-- |
 | `AsyncChannel<T>` | any : any | the usual one |
@@ -39,7 +77,7 @@ Task<void> consumer(AsyncChannel<int> &numbers) {
 | `PriorityChannel<T>` | any : any | three levels |
 | `ArenaChannel<T>` | within one thread | no atomics |
 | `SpscQueue<T>` | 1 : 1 | for threads that never sleep: only `try_…` |
-| `shm::SHMChannel<T>` | between processes | [chapter 6](06-net-io-shm.md#shared-memory) |
+| `shm::SHMChannel<T>` | between processes | [Shared memory](11-shared-memory.md) |
 | `shm::SHMPublisher<T>` | 1 : all, between processes | the same chapter |
 | `shm::SHMSender`, `SHMReceiver` | 1 : 1, between processes | messages of any length |
 
@@ -65,6 +103,21 @@ Task<void> run(Dispatcher &threads) {
 }
 ```
 
+```mermaid
+%% title: The pipeline above. Each stage has workers of its own and a channel before it
+flowchart LR
+  push([push]) --> c1[(channel)]
+  c1 --> p[parse_order]
+  p --> c2[(channel)]
+  c2 --> k[check_order]
+  k --> c3[(channel)]
+  c3 --> s[store_order<br/>4 workers]
+  s --> o([output])
+```
+
+The results of the last stage are in `output()`. Somebody has to take them out, or the pipeline comes to a halt when that is full.
+Mostly it is easier to give the pipeline a [beginning and an end](#beginning-and-end) of its own.
+
 Types are checked by the compiler. A step may take more parameters: `std::stop_token`, or an `ActionEnv`
 with the context of the item, the number of the worker and the `ServiceRegistry`:
 
@@ -73,6 +126,79 @@ Task<Result<Order>> traced(Order o, ActionEnv env) {
   if (const RequestId *id = env.ctx.get_ptr<RequestId>()) std::cout << id->value << '\n';
   co_return o;
 }
+```
+
+### What a stage is
+
+```mermaid
+%% title: The classes behind a pipeline. An Action can also be used alone
+classDiagram
+  class StaticPipeline {
+    push(), try_push()
+    start(), drain(), stop()
+    output()
+  }
+  class Action {
+    function In to Out
+    scale_to(n)
+  }
+  class ActionConfig {
+    min_workers, max_workers
+    channel_cap, auto_scale
+    on_error, observer, slo
+  }
+  class AsyncChannel {
+    send(), recv()
+    close()
+  }
+  class ContextualItem {
+    value
+    ctx: trace, request, time
+  }
+  class ActionEnv {
+    ctx, stop, worker_idx
+    registry
+  }
+  StaticPipeline *-- Action : stages
+  Action *-- ActionConfig
+  Action --> AsyncChannel : takes from
+  AsyncChannel o-- ContextualItem
+  Action --> ActionEnv : gives to the function
+```
+
+Each worker is a coroutine with a simple loop:
+
+```mermaid
+%% title: The loop of a worker
+flowchart LR
+  r[recv] --> f[your function]
+  f -->|a value| s[send to the next]
+  f -->|an error| e[on_error]
+  f -->|no_result| r
+  s --> r
+  e --> r
+```
+
+- `min_workers` is how many of them there are. They are spread over the threads of the dispatcher, so your function is called by several at the same time if there is more than one. With `auto_scale` there
+  are more, up to `max_workers`, while the channel is more than half full.
+- `channel_cap` is the size of the channel *before* the stage. When it is full, the stage before waits: [Back-pressure](14-concepts.md#channels-and-back-pressure).
+- `on_error` gets the error and the context of an item whose function has failed. Without it the item is gone silently. An exception counts as an error.
+- The context goes along with each item through all stages: the trace, the number of the request, the time of the event.
+
+**At the end** each stage waits for the one before: `drain()` closes the first channel; its workers finish what is in it, and then close the next one.
+
+```mermaid
+%% title: drain(): the end goes through the pipeline like an item
+sequenceDiagram
+  participant C as Caller
+  participant A as Stage 1
+  participant B as Stage 2
+  C->>A: drain(): close the channel
+  A->>A: finish what is there
+  A->>B: last item
+  A->>B: close the channel
+  B->>B: finish what is there
+  B-->>C: all is through
 ```
 
 How to divide the steps, by what counts for you (one item, four steps that do almost nothing):
@@ -86,10 +212,82 @@ How to divide the steps, by what counts for you (one item, four steps that do al
 
 So more stages are for steps that take long or wait, and more threads for steps that take longer than a microsecond.
 
-`DynamicPipeline<T>` has steps from `T` to `T` that can be added, replaced (`hot_swap()`), switched off and
-removed while it runs. It is slower: use it if you need that.
+### Beginning and end
+
+A source is a class with `init()` and `next()`, a sink one with `init()` and `sink()`. Then nobody has to push, and nobody has to take the results out:
+
+```cpp
+struct Count {
+  int to;
+  int n = 0;
+  Result<void> init() { return {}; }           // an error here is the error of start()
+  Step<std::optional<int>> next() {            // or a Task, to wait for something
+    if (n == to) return std::optional<int>{};  // nothing: the end
+    return std::optional<int>{++n};
+  }
+};
+struct Add {
+  std::atomic<int> &sum;
+  Result<void> init() { return {}; }
+  Step<Result<void>> sink(const int &v) {
+    sum += v;
+    return Result<void>{};
+  }
+};
+
+auto doubled(std::atomic<int> &sum) {
+  return PipelineBuilder<int>{}.with_source(Count{100}).add<int>([](int n) { return n * 2; }).with_sink(Add{sum}).build();
+}
+```
+
+There are sources and sinks for [shared memory](11-shared-memory.md#in-a-pipeline), files (`FileSource`, `FileSink`), topics (`MessageBusSource`) and cameras.
+
+`drain()` closes the first input and waits until everything is through. `stop()` throws away what has not been begun.
+
+```mermaid
+%% title: The life of a pipeline
+stateDiagram-v2
+  direction LR
+  [*] --> Built: build()
+  Built --> Running: start(threads)
+  Running --> Draining: drain()
+  Draining --> Ended: all is through
+  Running --> Ended: stop()
+  Ended --> [*]
+```
+
+### Steps that change while it runs
+
+`DynamicPipeline<T>` has steps from `T` to `T` that can be added, replaced, switched off and removed while it runs. It is slower:
+use it if you need that.
+
+```cpp
+Task<void> changing(Dispatcher &threads) {
+  DynamicPipeline<Order> p;
+  p.add_stage("check", check_order);
+  p.add_stage("reserve", reserve, 2); // two workers
+  p.start(threads);
+  co_await p.push(Order{.id = 1});
+  p.hot_swap("reserve", check_order); // for all items from now on
+  p.set_enabled("check", false);      // items pass by it
+  p.remove_stage("check");            // finishes what it has received
+  co_await p.drain();
+}
+```
+
+No item is lost when the steps change. Newer items may overtake those that a removed step still has.
 
 ## Branches and joins
+
+```mermaid
+%% title: The graph below: a condition for each way
+flowchart LR
+  push([push]) --> check[check]
+  check -->|"qty > 1000"| large[large<br/>4 workers]
+  check -->|"qty <= 1000"| small[small]
+  large --> o([output])
+  small --> o
+```
 
 ```cpp
 Task<void> branches(Dispatcher &threads) {
@@ -103,7 +301,21 @@ Task<void> branches(Dispatcher &threads) {
 }
 ```
 
+An item goes along **every** edge whose condition is true. Without conditions each branch gets a copy, which is how one result
+is given to several. A node that nobody has a condition for drops nothing: an item that fits no edge ends there. `to_mermaid()` and
+`to_dot()` give a picture of your own graph.
+
 To make one item again of what several branches have made of it, there is `Gather` in `pipeline/join.hpp`:
+
+```mermaid
+%% title: Fan out and gather: both branches get each item, and Gather waits for both parts
+flowchart LR
+  split[split] -->|copy| a[a<br/>4 workers]
+  split -->|copy| b[b]
+  a -->|part| g[gather<br/>1 worker]
+  b -->|part| g
+  g -->|one item| o([output])
+```
 
 ```cpp
 Task<void> together(Dispatcher &threads) {
@@ -122,6 +334,23 @@ Task<void> together(Dispatcher &threads) {
 The branches may be out of order. If a part never comes, the item is given up when `most_open` younger ones wait. If something fast
 must not wait for something slow at all, such as pictures for a neural network, use `Beside`: the slow function works on the newest
 item, and the pipeline goes on with its latest result.
+
+```mermaid
+%% title: Beside: pictures do not wait for the slow function, and each gets the latest answer
+sequenceDiagram
+  participant P as Pipeline
+  participant B as Beside
+  participant N as Slow function
+  P->>B: picture 1
+  B->>N: picture 1
+  B-->>P: no answer yet
+  P->>B: picture 2
+  B-->>P: no answer yet, 2 is skipped
+  N-->>B: answer to 1
+  P->>B: picture 3
+  B->>N: picture 3
+  B-->>P: answer to 1
+```
 
 A stage that has nothing to pass on returns `no_result()`. The item ends there, in any kind of pipeline, and `on_error` does
 not hear of it. So a filter is `if (!interesting(x)) return no_result();`.
@@ -151,6 +380,39 @@ Task<void> careful(Dispatcher &threads) {
 | `SagaOrchestrator` | undoes the finished steps in reverse order if a later one fails | survive the end of the program: for money, write down the steps in a database |
 | `IdempotencyFilter` | lets each key through once | work across processes with the in-memory store |
 
+**The circuit breaker** has three states. While it is open nobody asks the service that is down, and callers get their error at once
+instead of after a timeout:
+
+```mermaid
+%% title: CircuitBreaker, with the settings that decide
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure_threshold in a row
+  Open --> HalfOpen: timeout is over
+  HalfOpen --> Closed: success_threshold have worked
+  HalfOpen --> Open: one has failed
+```
+
+**A saga** goes back the way it has come if a step fails:
+
+```mermaid
+%% title: SagaOrchestrator: the third step fails
+sequenceDiagram
+  participant C as Caller
+  participant S as Saga
+  participant A as reserve
+  participant B as charge
+  participant D as ship
+  C->>S: run(order)
+  S->>A: execute
+  S->>B: execute
+  S->>D: execute
+  D-->>S: error
+  S->>B: compensate
+  S->>A: compensate
+  S-->>C: the error of ship
+```
+
 ```cpp
 Task<Result<Order>> buy(Order o) {
   SagaOrchestrator<Order> saga;
@@ -165,6 +427,14 @@ Task<Result<Order>> buy(Order o) {
 
 ## Time
 
+```mermaid
+%% title: The three kinds of windows
+flowchart TD
+  q{What shall belong together?} -->|"each hour for itself"| t[TumblingWindow]
+  q -->|"the last hour, every 5 minutes"| s[SlidingWindow]
+  q -->|"until nothing comes for a while"| e[SessionWindow]
+```
+
 `WindowedAction` groups items by key and time (tumbling, sliding, session). It goes by the time in the items, if they have
 an `EventTime`; one that comes after its window was given out opens it again, which gives a second result. `BatchAction` gives a
 function several items at once, for bulk inserts. `DebounceAction` and `ThrottleAction` limit how often something happens.
@@ -173,64 +443,8 @@ All of them have `time` in their configuration. Put a `ManualClock` there in a t
 
 ## Signals with rates of their own
 
-`pipeline/signals.hpp` is for values that carry the time at which they were measured, `Timed<T>`.
-
-**What belongs to the same moment.** A camera gives 30 pictures per second and the speed comes 100 times. For each picture you want
-the speed at that time, not the latest one:
-
-<!-- cpp-top: struct Picture {}; void use(const Picture &, double, double); -->
-```cpp
-Task<void> together(Stream<Timed<Picture>> pictures, Stream<Timed<double>> speed, Stream<Timed<double>> distance) {
-  auto moments = stream_align({.pick = Pick::Between, .most_apart = 20ms, .most_wait = 100ms},
-                              std::move(pictures), std::move(speed), std::move(distance));
-  while (auto m = co_await moments.next()) {
-    if (!m->is_complete()) continue; // nothing within 20 ms from one of them
-    use(m->lead, m->other<0>()->value, m->other<1>()->value);
-  }
-}
-```
-
-| `pick` | gives |
-| :-- | :-- |
-| `Pick::Nearest` | the value closest in time |
-| `Pick::Before` | the last one that was known then: for switches and modes |
-| `Pick::Between` | a value computed from the one before and the one after; types of your own need `interpolate(a, b, part)` |
-
-A picture waits until the other signals have got as far as that, so it is given when the next value of the slowest one has come. If
-one falls silent it is not waited for longer than `most_wait`. Set `out_of_order` if the values of *one* signal may overtake each other,
-for instance over UDP. `Align` is the same without streams, for a stage with one worker.
-
-**What has fallen silent.** `SignalWatch` tells once when a signal is lost and once when it is back:
-
-<!-- cpp-top: void tell(std::size_t signal, bool lost); -->
-```cpp
-Task<void> watch_them(Dispatcher &threads, std::stop_token stop) {
-  static SignalWatch watch({20ms, 200ms}, [](const SignalWatch::Change &c) { // how long each may be silent
-    tell(c.signal, c.lost);
-  });
-  threads.spawn(watch.run(stop)); // sleeps until a limit may be over
-  watch.seen(0);                  // for each value, from any thread
-  co_return;
-}
-```
-
-**The same once more.** Record what comes in with a `FileSink`, and give it to the same pipeline later, at the pace at which it came,
-faster, or without waiting:
-
-<!-- cpp-top: Result<Timed<double>> judge(Timed<double> v); -->
-```cpp
-auto again(std::string file) {
-  return PipelineBuilder<Timed<double>>{}
-      .with_source(Replay(FileSource<Timed<double>>(file), [](const Timed<double> &v) { return v.at; }, {.speed = 10}))
-      .add<Timed<double>>(judge)
-      .build();
-}
-```
-
-`Align` never looks at a clock, and `SignalWatch` does not if you call `look()` with the time of the values instead of `run()`. So
-the same values in the same order lead to the same decisions, to the last digit:
-[`record_replay`](https://github.com/qbuem/qbuem-stack/blob/main/examples/05-pipeline/record_replay/record_replay_example.cpp) shows that.
-Record the values of all signals in one file, because their order among each other counts.
+Values that were measured at the same moment, signals that have fallen silent, and recordings that are played once more have
+[a chapter of their own](12-signals.md).
 
 ## After a restart
 

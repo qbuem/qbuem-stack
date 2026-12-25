@@ -1,0 +1,30 @@
+# The website: docs/site, docs/guide and the reference. Only by hand, so that it describes what has been released.
+name: Pages
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make it
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends doxygen
+          python3 tool/site.py --out build/site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+      - id: publish
+        uses: actions/deploy-pages@v4

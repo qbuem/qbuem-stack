@@ -21,6 +21,18 @@ Task<Result<int>> twice(int id) {
 }
 ```
 
+```mermaid
+%% title: The life of a task
+stateDiagram-v2
+  direction LR
+  [*] --> Created: call it
+  Created --> Running: co_await, spawn
+  Running --> Waiting: nothing there yet
+  Waiting --> Running: it has come
+  Running --> Done: co_return
+  Done --> [*]
+```
+
 - **A `Task` that nobody awaits does nothing.** Start it with `Dispatcher::spawn()`, a `TaskGroup`, or
   `resume()`. `detach()` does not start it; it only says that the coroutine cleans up after itself.
 - An exception goes to whoever awaits. If nobody does, it goes to `set_unhandled_exception_handler()`,
@@ -33,7 +45,45 @@ Task<Result<int>> twice(int id) {
 ## Threads
 
 A `Reactor` waits for sockets and timers in one thread. A `Dispatcher` has several, each with its own.
-`App` contains one.
+`App` contains one. Why it is done that way: [Waiting without a thread](14-concepts.md#waiting-without-a-thread).
+
+```mermaid
+%% title: Who has whom
+classDiagram
+  class App {
+    get(), post(), ws()
+    listen(port)
+  }
+  class Dispatcher {
+    spawn(task), spawn_on(n, task)
+    post_to(n, function)
+    run(), stop(), drain()
+  }
+  class Reactor {
+    one for each thread
+    sockets, timers, functions
+  }
+  class Task {
+    runs on the thread that begins it
+  }
+  class OffloadPool {
+    threads that may block
+    run(function)
+  }
+  App *-- Dispatcher
+  Dispatcher *-- Reactor
+  Reactor --> Task : goes on with
+  Task ..> OffloadPool : co_await run
+```
+
+| To begin something | On which thread | When |
+| :-- | :-- | :-- |
+| `co_await task` | this one | now, and wait for the result |
+| `group.spawn(task)` | this one | now, and wait for all later |
+| `threads.spawn(task)` | the next in turn | when it gets there |
+| `threads.spawn_on(n, task)` | that one | likewise |
+| `pool.run(f)` | one of the pool, which may block | as soon as one is free |
+
 
 ```cpp
 Task<void> job(int n) {
@@ -52,6 +102,19 @@ int main() {
   runner.join();
 }
 ```
+
+```mermaid
+%% title: One turn of a reactor. It begins again until stop()
+flowchart LR
+  a[wait in the kernel] --> b[callbacks of sockets]
+  b --> c[coroutines that can go on]
+  c --> d[functions of post]
+  d --> e[timers that are over]
+  e --> a
+```
+
+Everything in this circle runs one after the other. If one step takes 10 ms, all the others come 10 ms later: that is why long
+work belongs [elsewhere](#work-that-blocks).
 
 A coroutine stays on the thread where it waits. Objects used by one thread only need no lock, and that is
 where the speed comes from: keep the data of a connection on its thread.
@@ -112,6 +175,22 @@ variables, too, if the awaiter has no members and is awaited in a loop: they are
 
 ## Several things at once
 
+```mermaid
+%% title: Three tasks take as long as the slowest of them, not as long as all together
+sequenceDiagram
+  participant A as all()
+  participant G as TaskGroup
+  participant T as Three load()
+  A->>G: spawn, spawn, spawn
+  G->>T: begin
+  A->>G: co_await join_all()
+  Note over A: sleeps
+  T-->>G: 2
+  T-->>G: 1
+  T-->>G: 3
+  G-->>A: results in the order 1, 2, 3
+```
+
 ```cpp
 Task<Result<std::vector<Row>>> all(std::vector<int> ids) {
   TaskGroup group;
@@ -133,6 +212,23 @@ Task<void> patient(std::stop_token stop) {
 It works with what channels give as well: `co_await with_timeout(channel.recv(), 1s)` is a `Result<std::optional<T>>`.
 What has not been received in time stays in the channel.
 
+```mermaid
+%% title: with_timeout(): what comes first counts
+sequenceDiagram
+  participant C as Your coroutine
+  participant T as with_timeout
+  participant I as Inner task
+  C->>T: co_await with_timeout(task, 500ms)
+  T->>I: start
+  alt it is ready in time
+    I-->>T: value
+    T-->>C: Result with the value
+  else 500 ms are over
+    T->>I: destroy it: sockets and timers are given back
+    T-->>C: errc::timed_out
+  end
+```
+
 The inner task is destroyed where it waits, its destructors run, and its sockets and timers are taken
 back. It has to wait on the same reactor. What another thread is doing for it cannot be interrupted.
 
@@ -146,6 +242,19 @@ Task<std::string> hash(OffloadPool &pool, std::string password) {
     return crypto::password_hash(password).value_or("");
   });
 }
+```
+
+```mermaid
+%% title: Blocking work in an OffloadPool
+sequenceDiagram
+  participant C as Coroutine
+  participant R as Its reactor
+  participant P as Thread of the pool
+  C->>P: co_await pool.run(f)
+  Note over R: serves other coroutines
+  P->>P: f() may block
+  P->>R: ready
+  R->>C: goes on with the result, on its own thread
 ```
 
 There and back takes some 5 to 20 µs, so it is not worth it for less than about 50 µs of work. With

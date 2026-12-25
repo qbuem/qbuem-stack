@@ -12,6 +12,9 @@ pre-release internal iteration and is not tracked here.
 
 ## [Unreleased]
 
+- A website, made by `tool/site.py` from the guide, with a search, diagrams, and the reference of all classes behind their names. New chapters: how it is
+  built, [concepts](docs/guide/14-concepts.md), and [a whole service](docs/guide/13-web-to-worker.md) from the router through shared memory into a pipeline
+  and back, with the program `order_service`.
 - **Nothing depends on another library any more, not even optionally**, and nothing is downloaded, also not for tests and examples.
   - io_uring is used by system calls, without liburing. The reactor is there whenever the headers of the system know it.
   - **Breaking:** `qbuem-stack::tls`, TLS for clients with OpenSSL, is gone. `FetchClient::set_tls()` and `ITransport` stay, for a TLS library of

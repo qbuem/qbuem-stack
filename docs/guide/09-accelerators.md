@@ -14,6 +14,46 @@ bring [a library of your choice](#other-files) or [a device of your own](#anothe
 Core ML itself decides where it computes a layer, and gives small ones to the CPU although the NPU was asked for.
 `Model::placement()` says what it has planned.
 
+```mermaid
+%% title: What there is, and who has whom. For another device derive from Device, Model and Work
+classDiagram
+  class Device {
+    <<abstract>>
+    +kind()
+    +load(network)
+    +load_file(path)
+  }
+  class Model {
+    <<abstract>>
+    +inputs(), outputs()
+    +placement()
+    +bind(in, out)
+  }
+  class Work {
+    <<abstract>>
+    +start(done)
+  }
+  class Job {
+    +run()
+    +run_blocking()
+  }
+  class Engine {
+    +try_acquire()
+    +inject(model)
+    +compete(model)
+    +stats()
+  }
+  class Context {
+    +input(), output()
+    +run()
+  }
+  Device --> Model : loads
+  Model --> Job : makes
+  Job *-- Work
+  Engine o-- Model
+  Engine --> Context : lends
+```
+
 ## Three steps
 
 ```cpp
@@ -116,6 +156,23 @@ Models to begin with: [Apple's](https://developer.apple.com/machine-learning/mod
 
 ## In a pipeline: `Engine`
 
+A model alone computes one question after the other and can take any time. A stage of a pipeline needs more: several questions at once, a limit for the time, and a model that can be exchanged. That is what an
+`Engine` is for.
+
+```mermaid
+%% title: One context, from the view of the engine
+stateDiagram-v2
+  direction LR
+  [*] --> Free
+  Free --> Lent: try_acquire()
+  Lent --> Running: run()
+  Running --> Lent: ready in time
+  Lent --> Free: context is destroyed
+  Running --> Late: deadline is over
+  Late --> Free: device is ready, context destroyed
+```
+
+
 ```cpp
 #include <qbuem/accel/engine.hpp>
 
@@ -133,6 +190,25 @@ Result<std::shared_ptr<accel::Engine>> prepare(std::shared_ptr<accel::Model> mod
 }
 ```
 
+```mermaid
+%% title: One run of an Engine, with a deadline
+sequenceDiagram
+  participant S as Stage
+  participant E as Engine
+  participant D as Device
+  S->>E: try_acquire()
+  E-->>S: context, or nothing at once
+  S->>S: writes into input()
+  S->>D: co_await context.run()
+  Note over S: the thread does something else
+  alt ready in time
+    D-->>S: output() has the answer
+  else the deadline is over
+    D-->>S: timed_out
+    Note over E,D: the context is given out again when the device is ready
+  end
+```
+
 - **Contexts** are the memory and the prepared job of one run. All are made at the beginning.
 - **The deadline** limits how long the coroutine waits, not how long the device works: that cannot be interrupted. A context
   whose device is late is not given out before it is ready. It is as exact as the timers of the reactor; on macOS a thread
@@ -143,6 +219,24 @@ Result<std::shared_ptr<accel::Engine>> prepare(std::shared_ptr<accel::Model> mod
 - **`compete(model)`** computes some inputs of the running program with both models, and says how long each took and
   how much the outputs differ.
 - **`stats()`**: runs, late, failed, refused, memory, p50 and p99.
+
+```mermaid
+%% title: inject(): a new model, while everything runs
+sequenceDiagram
+  participant P as Thread of a pool
+  participant E as Engine
+  participant S as Stages
+  S->>E: runs with the old model
+  P->>E: inject(new model)
+  E->>E: prepares its jobs, tries it once
+  alt it works
+    E->>S: from now on runs use the new one
+    Note over E: the old one goes when its last run is over
+    E-->>P: ok
+  else it does not
+    E-->>P: the error, and the old one stays
+  end
+```
 
 `inject()`, `compete()`, `load()` and `make()` block. Call them in a thread that may wait:
 
