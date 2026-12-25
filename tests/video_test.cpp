@@ -456,6 +456,55 @@ TEST(VideoFilter, Tensor) {
   EXPECT_FLOAT_EQ(t[0], 1) << "235 is white";
 }
 
+TEST(VideoFilter, TensorOfBytes) {
+  Frame in = video::picture({.width = 8, .height = 8, .pixels = Pixels::Rgb}, 0);
+  for (uint32_t y = 0; y < 8; ++y)
+    for (uint32_t x = 0; x < 8; ++x) in.edit().row(y)[3 * x] = 200; // red
+  video::ToTensor bgr({.width = 4, .height = 2, .bgr = true});
+  std::vector<uint8_t> four(32, 7);
+  ASSERT_TRUE(bgr(in, four));
+  EXPECT_EQ((std::vector<uint8_t>(four.begin(), four.begin() + 5)), (std::vector<uint8_t>{0, 0, 200, 255, 0}));
+  std::vector<uint8_t> planar(24);
+  ASSERT_TRUE(bgr(in, planar));
+  EXPECT_EQ(planar[0], 0);
+  EXPECT_EQ(planar[16], 200);
+  EXPECT_FALSE(bgr(in, std::span(four).first(30)));
+  EXPECT_FALSE(bgr({}, planar));
+  // The numbers of a colour go with it.
+  video::ToTensor turned({.width = 4, .height = 2, .mean = {0.5F, 0, 0}, .bgr = true});
+  std::vector<float> t(24);
+  ASSERT_TRUE(turned(in, t));
+  EXPECT_NEAR(t[16], 200 / 255.F - 0.5F, 1e-6);
+  EXPECT_FLOAT_EQ(t[0], 0);
+}
+
+TEST(VideoFilter, TensorOfTheSameShape) {
+  const Format wide{.width = 80, .height = 40, .pixels = Pixels::Rgb};
+  Frame in = video::picture(wide, 0);
+  for (uint32_t y = 0; y < 40; ++y) std::memset(in.edit().row(y), 255, 240);
+  for (const bool planar : {true, false}) {
+    video::ToTensor to({.width = 20, .height = 20, .planar = planar, .keep_shape = true});
+    std::vector<float> t(to.size());
+    ASSERT_TRUE(to(in, t));
+    for (std::size_t y = 0; y < 20; ++y)
+      for (std::size_t x = 0; x < 20; ++x)
+        for (std::size_t c = 0; c < 3; ++c) ASSERT_NEAR(t[planar ? c * 400 + y * 20 + x : (y * 20 + x) * 3 + c], y >= 5 && y < 15 ? 1 : 114 / 255.F, 0.01) << y;
+    EXPECT_EQ(to.back(wide, 0, 0.25, 1, 0.5), (video::Rect{0, 0, 80, 40}));
+    EXPECT_EQ(to.back(wide, 0.5, 0.5, 0.25, 0.125), (video::Rect{40, 20, 20, 10}));
+    EXPECT_EQ(to.back(wide, -3, 0, 9, 9), (video::Rect{0, 0, 80, 40})); // clipped
+    EXPECT_EQ(to.back(wide, NAN, 0, NAN, 9).width, 0U);
+    // Another shape with the same object.
+    const Format tall{.width = 10, .height = 40, .pixels = Pixels::Rgb};
+    Frame other = video::picture(tall, 0);
+    for (uint32_t y = 0; y < 40; ++y) std::memset(other.edit().row(y), 255, 30);
+    ASSERT_TRUE(to(other, t));
+    EXPECT_NEAR(t[0], 114 / 255.F, 0.01);
+    EXPECT_EQ(to.back(tall, 0.375, 0, 0.25, 1).height, 40U);
+  }
+  const video::ToTensor stretched({.width = 20, .height = 20});
+  EXPECT_EQ(stretched.back(wide, 0.5, 0.5, 0.5, 0.5), (video::Rect{40, 20, 40, 20}));
+}
+
 TEST(VideoFilter, MotionFindsWhatMoves) {
   video::Motion motion;
   const Format f{.width = 320, .height = 240, .pixels = Pixels::Nv12};
@@ -692,6 +741,7 @@ TEST(VideoFile, BadFiles) {
   EXPECT_EQ(opened("YUV4MPEG2 W4 H4 C444\n"), std::errc::not_supported);
   EXPECT_FALSE(opened("YUV4MPEG2 W4 H4 F0:0 Ip A1:1 Cmono XFOO\n"));
   EXPECT_TRUE(opened("not a jpeg", "x.mjpeg"));
+  EXPECT_TRUE(opened("not a jpeg", "x.jpg"));
   EXPECT_EQ(video::open("/nowhere/x.y4m").error(), std::errc::no_such_file_or_directory);
   EXPECT_EQ(video::open("x.avi").error(), std::errc::not_supported);
   EXPECT_EQ(video::open("").error(), std::errc::not_supported);

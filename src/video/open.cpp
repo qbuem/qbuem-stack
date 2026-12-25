@@ -147,10 +147,10 @@ Result<SourcePtr> open(const std::string &what, const Options &options) {
   }
 
   const std::string kind = ending(what);
-  if (what == "-" || kind == "y4m" || kind == "mjpeg" || kind == "mjpg") {
+  if (what == "-" || kind == "y4m" || kind == "mjpeg" || kind == "mjpg" || kind == "jpg" || kind == "jpeg") {
     const int fd = what == "-" ? ::dup(STDIN_FILENO) : ::open(what.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return failed_call(errno);
-    auto reader = kind.starts_with("mj") ? read_mjpeg(fd, options.fps > 0 ? options.fps : 30, options.buffers) : read_y4m(fd, options.buffers);
+    auto reader = kind != "y4m" && what != "-" ? read_mjpeg(fd, options.fps > 0 ? options.fps : 30, options.buffers) : read_y4m(fd, options.buffers);
     if (!reader) return std::unexpected(reader.error());
     return play(what, std::move(*reader), options);
   }

@@ -152,7 +152,7 @@ public:
       return model;
     }
   }
-  Result<std::shared_ptr<Model>> load_file(const std::string &path) override { return load_core_ml(path, Kind::Gpu); }
+  Result<std::shared_ptr<Model>> read_file(const std::string &path, const FileOptions &options) override { return load_core_ml(path, Kind::Gpu, options); }
 
 private:
   std::shared_ptr<Gpu> gpu_;

@@ -39,6 +39,7 @@ PRINTS = {
     "sensor_fusion_example": [r"ALL OK"],
     "spatial_fusion_example": [r"any_in_box\(150\.\.170, 90\.\.110, z=25\.\.40\): HIT", r"z=28\.\.63\): clear", r"column is empty"],
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
+    "detector_example": [r"detector_example MODEL"],
     "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
     "media_server_example": [r"[1-9]\d* pictures taken"],
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],

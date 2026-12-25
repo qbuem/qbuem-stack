@@ -100,6 +100,26 @@ jobs:
       - run: ctest --test-dir build --output-on-failure --timeout 300 -R ffmpeg
       - run: tool/test_package.sh -G Ninja -DQBUEM_FFMPEG=ON
 
+  # ── With ONNX Runtime, which is optional ───────────────────────────────────
+  onnx:
+    name: ONNX Runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CXX: g++-14
+      ORT_DISABLE_TELEMETRY: 1
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: |
+          curl -sSfL -o ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz
+          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  ort.tgz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/ort" && tar xzf ort.tgz -C "$RUNNER_TEMP/ort" --strip-components 1
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_WERROR=ON -DQBUEM_ONNX=ON -DOnnxRuntime_ROOT="$RUNNER_TEMP/ort" -DQBUEM_SANITIZE=asan -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake --build build --parallel 2 --target qbuem_accel_onnx_tests qbuem_video_detect_tests detector_example
+      - run: ctest --test-dir build --output-on-failure --timeout 300 -R 'onnx|detect'
+      - run: tool/test_package.sh -G Ninja -DQBUEM_ONNX=ON -DOnnxRuntime_ROOT="$RUNNER_TEMP/ort"
+
   # ── Tests with sanitizers ──────────────────────────────────────────────────
   sanitizers:
     name: ${{ matrix.name }}

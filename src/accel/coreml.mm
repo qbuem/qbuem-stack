@@ -4,6 +4,7 @@
 #include "backends.hpp"
 
 #import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -38,13 +39,22 @@ namespace {
 
 std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
 
-std::optional<MLMultiArrayDataType> type_of(Type t) {
+void say(const FileOptions &options, NSError *error, const char *otherwise) {
+  if (options.why != nullptr) *options.why = error != nil ? error.localizedDescription.UTF8String : otherwise;
+}
+
+MLMultiArrayDataType type_of(Type t) {
+  return t == Type::Float16 ? MLMultiArrayDataTypeFloat16 : t == Type::Int32 ? MLMultiArrayDataTypeInt32 : MLMultiArrayDataTypeFloat32;
+}
+/// Doubles are given as floats: nobody needs more, and all the rest of the program is spared a type.
+std::optional<Type> type_of(MLMultiArrayDataType t) {
   switch (t) {
-  case Type::Float32: return MLMultiArrayDataTypeFloat32;
-  case Type::Float16: return MLMultiArrayDataTypeFloat16;
-  case Type::Int32: return MLMultiArrayDataTypeInt32;
+  case MLMultiArrayDataTypeFloat16: return Type::Float16;
+  case MLMultiArrayDataTypeInt32: return Type::Int32;
+  case MLMultiArrayDataTypeFloat32:
+  case MLMultiArrayDataTypeDouble: return Type::Float32;
+  default: return std::nullopt;
   }
-  return std::nullopt;
 }
 
 /// Memory of somebody else as Core ML wants it.
@@ -57,15 +67,96 @@ MLMultiArray *array_of(std::span<std::byte> memory, const Tensor &t) {
     [strides insertObject:@(stride) atIndex:0];
     stride *= t.shape[i];
   }
-  return [[MLMultiArray alloc] initWithDataPointer:memory.data() shape:shape dataType:*type_of(t.type) strides:strides deallocator:nil error:nil];
+  return [[MLMultiArray alloc] initWithDataPointer:memory.data() shape:shape dataType:type_of(t.type) strides:strides deallocator:nil error:nil];
+}
+/// The same for a picture. Whoever gets it has to release it.
+CVPixelBufferRef picture_of(std::span<std::byte> memory, const Tensor &t) {
+  const bool colour = t.shape.size() == 3;
+  CVPixelBufferRef p = nullptr;
+  CVPixelBufferCreateWithBytes(nullptr, t.shape[1], t.shape[0], colour ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_OneComponent8, memory.data(),
+                               t.shape[1] * (colour ? 4 : 1), nullptr, nullptr, nullptr, &p);
+  return p;
 }
 
-/// Where Core ML did not write to our memory.
-bool copy(MLMultiArray *from, MLMultiArray *to) {
-  if (from == nil || from.count != to.count) return false;
-  if (from == to) return true;
-  if (@available(macOS 15.0, *)) return [from transferToMultiArray:to], true;
-  for (NSInteger i = 0; i < from.count; ++i) to[i] = from[i];
+std::vector<std::size_t> sizes(NSArray<NSNumber *> *from) {
+  std::vector<std::size_t> to;
+  for (NSNumber *n in from) to.push_back(n.unsignedLongValue);
+  return to;
+}
+
+/// From an array of Core ML, which may have gaps between its rows, into ours, which has none. If the first dimension that is not 1 has
+/// another size, as much as fits; the rest is 0. False if it is something else altogether.
+bool copy(MLMultiArray *from, std::span<std::byte> to, const Tensor &t) {
+  if (from == nil) return false;
+  std::vector<std::size_t> shape = sizes(from.shape);
+  if (shape.size() != t.shape.size()) return false;
+  for (std::size_t i = 0, free = 1; i < shape.size(); ++i) {
+    if (shape[i] != t.shape[i] && free == 0) return false;
+    if (shape[i] != 1 || t.shape[i] != 1) free = 0;
+  }
+  const std::vector<std::size_t> strides = sizes(from.strides);
+  const bool is_double = from.dataType == MLMultiArrayDataTypeDouble;
+  if (!is_double && from.dataType != type_of(t.type)) return false;
+  const std::size_t each = size_of(t.type);
+  const std::size_t given = is_double ? sizeof(double) : each;
+  __block bool ok = true;
+  const auto rows = [&](const std::byte *bytes, std::size_t size) {
+    std::size_t most = 1; // where it is cut off
+    std::size_t copied = 1;
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+      copied *= std::min(shape[i], t.shape[i]);
+      most *= t.shape[i];
+    }
+    if (copied == 0) return true;
+    const std::size_t last = shape.size() - 1;
+    const std::size_t row = std::min(shape[last], t.shape[last]);
+    std::vector<std::size_t> at(shape.size());
+    for (std::size_t done = 0; done < copied; done += row) {
+      std::size_t offset = 0;
+      for (std::size_t i = 0; i < last; ++i) offset += at[i] * strides[i];
+      if ((offset + (row - 1) * strides[last] + 1) * given > size) return false;
+      const std::byte *a = bytes + offset * given;
+      std::byte *b = to.data() + done * each;
+      if (!is_double && strides[last] == 1) {
+        if (a != b) std::memcpy(b, a, row * each);
+      } else {
+        for (std::size_t x = 0; x < row; ++x) {
+          if (is_double) {
+            double d = 0;
+            std::memcpy(&d, a + x * strides[last] * given, sizeof(d));
+            const auto f = static_cast<float>(d);
+            std::memcpy(b + x * each, &f, sizeof(f));
+          } else {
+            std::memcpy(b + x * each, a + x * strides[last] * given, each);
+          }
+        }
+      }
+      for (std::size_t i = last; i-- > 0;) {
+        if (++at[i] < std::min(shape[i], t.shape[i])) break;
+        at[i] = 0;
+      }
+    }
+    if (copied < most) std::memset(to.data() + copied * each, 0, (most - copied) * each);
+    return true;
+  };
+  if (from.count == 0) {
+    std::memset(to.data(), 0, to.size());
+    return true;
+  }
+  const auto &use = rows;
+  [from getBytesWithHandler:^(const void *bytes, NSInteger size) {
+    ok = use(static_cast<const std::byte *>(bytes), static_cast<std::size_t>(size));
+  }];
+  return ok;
+}
+bool copy(CVPixelBufferRef from, std::span<std::byte> to, const Tensor &t) {
+  const std::size_t row = t.shape[1] * (t.shape.size() == 3 ? 4 : 1);
+  if (from == nullptr || CVPixelBufferGetHeight(from) != t.shape[0] || CVPixelBufferGetWidth(from) != t.shape[1]) return false;
+  if (CVPixelBufferGetPixelFormatType(from) != (t.shape.size() == 3 ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_OneComponent8)) return false;
+  if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
+  const auto *a = static_cast<const std::byte *>(CVPixelBufferGetBaseAddress(from));
+  for (std::size_t y = 0; y < t.shape[0]; ++y) std::memcpy(to.data() + y * row, a + y * CVPixelBufferGetBytesPerRow(from), row);
+  CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
   return true;
 }
 
@@ -78,16 +169,21 @@ public:
     if (temporary_) [NSFileManager.defaultManager removeItemAtURL:compiled_ error:nil];
   }
 
-  std::error_code load(Kind kind) {
+  std::error_code load(Kind kind, const FileOptions &options) {
     MLModelConfiguration *how = [MLModelConfiguration new];
     how.computeUnits = kind == Kind::Npu   ? MLComputeUnitsCPUAndNeuralEngine
                        : kind == Kind::Gpu ? MLComputeUnitsCPUAndGPU
                                            : MLComputeUnitsCPUOnly;
-    model_ = [MLModel modelWithContentsOfURL:compiled_ configuration:how error:nil];
-    if (model_ == nil) return std::make_error_code(std::errc::invalid_argument);
-    const bool ok = describe(model_.modelDescription.inputDescriptionsByName, inputs_) &&
-                    describe(model_.modelDescription.outputDescriptionsByName, outputs_);
-    if (!ok) return std::make_error_code(std::errc::not_supported);
+    NSError *error = nil;
+    model_ = [MLModel modelWithContentsOfURL:compiled_ configuration:how error:&error];
+    if (model_ == nil) {
+      say(options, error, "Core ML does not load it");
+      return std::make_error_code(std::errc::invalid_argument);
+    }
+    MLModelDescription *about = model_.modelDescription;
+    for (id label in about.classLabels) labels_.emplace_back([label description].UTF8String);
+    if (!describe_inputs(about, options)) return std::make_error_code(std::errc::not_supported);
+    if (const auto e = try_out(about, options)) return e;
     placement_ = ask_placement(how);
     NSDirectoryEnumerator<NSURL *> *files = [NSFileManager.defaultManager enumeratorAtURL:compiled_ includingPropertiesForKeys:@[ NSURLFileSizeKey ] options:0 errorHandler:nil];
     for (NSURL *f in files) {
@@ -99,19 +195,127 @@ public:
   [[nodiscard]] std::string placement() const override { return placement_; }
 
 private:
-  /// By name, because the dictionary has no order. False if there is something else than arrays.
-  static bool describe(NSDictionary<NSString *, MLFeatureDescription *> *from, std::vector<Tensor> &to) {
+  /// By name, because the dictionary has no order. What may be left out is left out.
+  bool describe_inputs(MLModelDescription *about, const FileOptions &options) {
+    const auto wrong = [&](NSString *name, const char *what) {
+      if (options.why != nullptr) *options.why = std::string("input ") + name.UTF8String + ": " + what;
+      return false;
+    };
+    NSDictionary<NSString *, MLFeatureDescription *> *from = about.inputDescriptionsByName;
     for (NSString *name in [from.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-      MLMultiArrayConstraint *a = from[name].multiArrayConstraint;
-      if (a == nil || a.shape.count == 0) return false;
+      if (from[name].optional) continue;
       Tensor t{.name = name.UTF8String};
-      for (NSNumber *n in a.shape) t.shape.push_back(n.unsignedLongValue);
-      if (a.dataType == MLMultiArrayDataTypeFloat16) t.type = Type::Float16;
-      else if (a.dataType == MLMultiArrayDataTypeInt32) t.type = Type::Int32;
-      else if (a.dataType != MLMultiArrayDataTypeFloat32) return false;
-      to.push_back(std::move(t));
+      const auto wanted = options.shapes.find(t.name);
+      if (MLImageConstraint *image = from[name].imageConstraint; image != nil) {
+        const bool gray = image.pixelFormatType == kCVPixelFormatType_OneComponent8;
+        if (!gray && image.pixelFormatType != kCVPixelFormatType_32BGRA) return wrong(name, "a picture with an unusual kind of pixels");
+        t.type = Type::Uint8;
+        t.picture = true;
+        t.shape = {static_cast<std::size_t>(image.pixelsHigh), static_cast<std::size_t>(image.pixelsWide)};
+        if (!gray) t.shape.push_back(4);
+        if (wanted != options.shapes.end()) {
+          if (wanted->second.size() != t.shape.size() || (!gray && wanted->second[2] != 4)) return wrong(name, "the shape has to be {height, width, 4}, or {height, width} if it is gray");
+          t.shape = wanted->second;
+        }
+      } else if (MLMultiArrayConstraint *a = from[name].multiArrayConstraint; a != nil) {
+        const auto type = type_of(a.dataType);
+        if (!type) return wrong(name, "an unusual type");
+        t.type = *type;
+        t.shape = wanted != options.shapes.end() ? wanted->second : sizes(a.shape);
+      } else {
+        return wrong(name, "neither a picture nor an array");
+      }
+      if (t.shape.empty() || std::ranges::contains(t.shape, 0U)) return wrong(name, "it has no usual size: say which, with FileOptions::shapes");
+      inputs_.push_back(std::move(t));
     }
-    return !to.empty();
+    if (inputs_.empty() && options.why != nullptr) *options.why = "it has no inputs";
+    return !inputs_.empty();
+  }
+
+  /// One run, which tells what the outputs are really like.
+  std::error_code try_out(MLModelDescription *about, const FileOptions &options) {
+    std::vector<Pages> memory;
+    std::vector<std::span<std::byte>> in;
+    for (const Tensor &t : inputs_) in.push_back(memory.emplace_back(t.bytes()).bytes().first(t.bytes()));
+    NSError *error = nil;
+    QbuemAccelInputs *values = values_of(in);
+    id<MLFeatureProvider> result = values != nil ? [model_ predictionFromFeatures:values error:&error] : nil;
+    if (result == nil) {
+      say(options, error, "Core ML does not compute it");
+      return std::make_error_code(std::errc::invalid_argument);
+    }
+    NSDictionary<NSString *, MLFeatureDescription *> *from = about.outputDescriptionsByName;
+    for (NSString *name in [from.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+      Tensor t{.name = name.UTF8String};
+      MLFeatureValue *v = [result featureValueForName:name];
+      if (v.type == MLFeatureTypeMultiArray) {
+        const auto type = type_of(v.multiArrayValue.dataType);
+        if (!type) return refuse(options, t, "an unusual type");
+        t.type = *type;
+        t.shape = sizes(v.multiArrayValue.shape);
+        const std::vector<std::size_t> said = sizes(from[name].multiArrayConstraint.shape);
+        const auto wanted = options.shapes.find(t.name);
+        if (wanted != options.shapes.end()) {
+          if (wanted->second.size() != t.shape.size() || std::ranges::contains(wanted->second, 0U)) return refuse(options, t, "FileOptions::shapes has something else for it");
+          t.shape = wanted->second;
+          t.variable = true;
+          outputs_.push_back(std::move(t));
+          continue;
+        }
+        bool ones = true; // all before it
+        for (std::size_t i = 0; i < t.shape.size(); ++i) {
+          const bool unsaid = i < said.size() && said[i] == 0;
+          // One where nobody has said how many: one picture at a time gives one answer.
+          if (ones && !t.variable && (t.shape[i] == 0 || (unsaid && t.shape[i] != 1))) {
+            t.variable = true;
+            t.shape[i] = std::max({options.most_rows, t.shape[i], std::size_t{1}});
+          } else if (t.shape[i] == 0) {
+            return refuse(options, t, "more than its first size is variable");
+          }
+          ones = ones && t.shape[i] == 1;
+        }
+        if (t.shape.empty()) t.shape = {1};
+      } else if (v.type == MLFeatureTypeImage) {
+        const bool gray = CVPixelBufferGetPixelFormatType(v.imageBufferValue) == kCVPixelFormatType_OneComponent8;
+        if (!gray && CVPixelBufferGetPixelFormatType(v.imageBufferValue) != kCVPixelFormatType_32BGRA) return refuse(options, t, "a picture with an unusual kind of pixels");
+        t.type = Type::Uint8;
+        t.picture = true;
+        t.shape = {CVPixelBufferGetHeight(v.imageBufferValue), CVPixelBufferGetWidth(v.imageBufferValue)};
+        if (!gray) t.shape.push_back(4);
+      } else if (v.type == MLFeatureTypeDictionary && !labels_.empty()) {
+        t.shape = {labels_.size()}; // how likely each class is
+        keys_ = about.classLabels;
+      } else if ([name isEqualToString:about.predictedFeatureName]) {
+        continue; // the name of the most likely one: see labels()
+      } else {
+        return refuse(options, t, "neither a picture nor an array");
+      }
+      outputs_.push_back(std::move(t));
+    }
+    if (outputs_.empty()) return refuse(options, {}, "there is none that is an array");
+    return {};
+  }
+  static std::error_code refuse(const FileOptions &options, const Tensor &t, const char *what) {
+    if (options.why != nullptr) *options.why = "output " + t.name + ": " + what;
+    return std::make_error_code(std::errc::not_supported);
+  }
+
+  /// The inputs with this memory. Nil if that cannot be.
+  QbuemAccelInputs *values_of(std::span<const std::span<std::byte>> in) const {
+    NSMutableDictionary<NSString *, MLFeatureValue *> *all = [NSMutableDictionary new];
+    for (std::size_t i = 0; i < in.size(); ++i) {
+      MLFeatureValue *v = nil;
+      if (inputs_[i].picture) {
+        CVPixelBufferRef p = picture_of(in[i], inputs_[i]);
+        if (p != nullptr) v = [MLFeatureValue featureValueWithPixelBuffer:p];
+        CVPixelBufferRelease(p);
+      } else if (MLMultiArray *a = array_of(in[i], inputs_[i]); a != nil) {
+        v = [MLFeatureValue featureValueWithMultiArray:a];
+      }
+      if (v == nil) return nil;
+      all[@(inputs_[i].name.c_str())] = v;
+    }
+    return [[QbuemAccelInputs alloc] initWithValues:all];
   }
 
   std::string ask_placement(MLModelConfiguration *how) const {
@@ -145,51 +349,63 @@ private:
 
   class CoreMlWork final : public Work {
   public:
-    CoreMlWork(MLModel *model, QbuemAccelInputs *in, NSDictionary<NSString *, MLMultiArray *> *out)
-        : model_(model), in_(in), out_(out), options_([MLPredictionOptions new]) {
-      options_.outputBackings = out;
+    CoreMlWork(const CoreMlModel &model, QbuemAccelInputs *in, std::span<const std::span<std::byte>> out)
+        : model_(model), in_(in), out_(out.begin(), out.end()), options_([MLPredictionOptions new]) {
+      NSMutableDictionary<NSString *, id> *direct = [NSMutableDictionary new];
+      for (std::size_t i = 0; i < out.size(); ++i) {
+        const Tensor &t = model.outputs_[i];
+        names_.push_back(@(t.name.c_str()));
+        MLMultiArrayConstraint *a = model.model_.modelDescription.outputDescriptionsByName[names_[i]].multiArrayConstraint;
+        // It writes to our memory at once where it can, that is if the file says the same about size and type.
+        if (a != nil && !t.variable && a.dataType == type_of(t.type) && sizes(a.shape) == t.shape)
+          if (MLMultiArray *array = array_of(out[i], t); array != nil) direct[names_[i]] = array;
+      }
+      options_.outputBackings = direct;
     }
     void start(Done done) noexcept override {
       @autoreleasepool {
         pending_.put(std::move(done));
         CoreMlWork *const me = this; // is there until `done` is called
-        [model_ predictionFromFeatures:in_
-                               options:options_
-                     completionHandler:^(id<MLFeatureProvider> result, NSError *) { // in a thread of Core ML
-                       const Done finished = me->pending_.take();
-                       bool ok = result != nil;
-                       for (NSString *name in me->out_) ok = ok && copy([result featureValueForName:name].multiArrayValue, me->out_[name]);
-                       finished(ok ? std::error_code{} : std::make_error_code(std::errc::io_error));
-                     }];
+        [model_.model_ predictionFromFeatures:in_
+                                      options:options_
+                            completionHandler:^(id<MLFeatureProvider> result, NSError *) { // in a thread of Core ML
+                              const Done finished = me->pending_.take();
+                              bool ok = result != nil;
+                              for (std::size_t i = 0; ok && i < me->names_.size(); ++i) ok = me->fetch(result, i);
+                              finished(ok ? std::error_code{} : std::make_error_code(std::errc::io_error));
+                            }];
       }
     }
 
   private:
-    MLModel *model_;
+    bool fetch(id<MLFeatureProvider> result, std::size_t i) const {
+      const Tensor &t = model_.outputs_[i];
+      MLFeatureValue *v = [result featureValueForName:names_[i]];
+      if (t.picture) return copy(v.imageBufferValue, out_[i], t);
+      if (v.type == MLFeatureTypeMultiArray) return copy(v.multiArrayValue, out_[i], t);
+      auto *to = reinterpret_cast<float *>(out_[i].data());
+      NSDictionary<id, NSNumber *> *likely = v.dictionaryValue;
+      for (id key in model_.keys_) *to++ = likely[key].floatValue;
+      return likely != nil;
+    }
+
+    const CoreMlModel &model_; ///< The job keeps it.
     QbuemAccelInputs *in_;
-    NSDictionary<NSString *, MLMultiArray *> *out_;
+    std::vector<std::span<std::byte>> out_;
+    std::vector<NSString *> names_;
     MLPredictionOptions *options_;
     Pending pending_;
   };
 
   Result<std::unique_ptr<Work>> make_work(std::span<const std::span<std::byte>> in, std::span<const std::span<std::byte>> out) override {
     @autoreleasepool {
-      NSMutableDictionary<NSString *, MLFeatureValue *> *ins = [NSMutableDictionary new];
-      NSMutableDictionary<NSString *, MLMultiArray *> *outs = [NSMutableDictionary new];
-      for (std::size_t i = 0; i < in.size(); ++i) {
-        MLMultiArray *a = array_of(in[i], inputs_[i]);
-        if (a == nil) return failed(std::errc::invalid_argument);
-        ins[@(inputs_[i].name.c_str())] = [MLFeatureValue featureValueWithMultiArray:a];
-      }
-      for (std::size_t i = 0; i < out.size(); ++i) {
-        MLMultiArray *a = array_of(out[i], outputs_[i]);
-        if (a == nil) return failed(std::errc::invalid_argument);
-        outs[@(outputs_[i].name.c_str())] = a;
-      }
-      return std::make_unique<CoreMlWork>(model_, [[QbuemAccelInputs alloc] initWithValues:ins], outs);
+      QbuemAccelInputs *values = values_of(in);
+      if (values == nil) return failed(std::errc::invalid_argument);
+      return std::make_unique<CoreMlWork>(*this, values, out);
     }
   }
 
+  NSArray *keys_ = nil; ///< Of the probabilities.
   NSURL *compiled_;
   bool temporary_;
   MLModel *model_ = nil;
@@ -197,16 +413,37 @@ private:
 };
 
 /// Returns where the compiled model is, somewhere in the directory for temporary files, or nil.
-API_AVAILABLE(macos(13.0)) NSURL *compile(NSURL *source) {
+API_AVAILABLE(macos(13.0)) NSURL *compile(NSURL *source, const FileOptions &options) {
   __block NSURL *compiled = nil;
+  __block NSError *error = nil;
   const dispatch_semaphore_t over = dispatch_semaphore_create(0);
   [MLModel compileModelAtURL:source
-           completionHandler:^(NSURL *url, NSError *) {
+           completionHandler:^(NSURL *url, NSError *e) {
              compiled = url;
+             error = e;
              dispatch_semaphore_signal(over);
            }];
   dispatch_semaphore_wait(over, DISPATCH_TIME_FOREVER);
+  if (compiled == nil) say(options, error, "Core ML does not compile it");
   return compiled;
+}
+
+/// Where the compiled form of `source` is kept: another name if the file or the system has changed.
+NSURL *place_in_cache(NSURL *source, const std::string &cache) {
+  uint64_t h = 14695981039346656037ULL;
+  const auto add = [&](NSString *s) {
+    for (const char *c = s.UTF8String; *c != 0; ++c) h = (h ^ static_cast<unsigned char>(*c)) * 1099511628211ULL;
+  };
+  const auto look = [&](NSURL *f) {
+    NSDictionary *about = [NSFileManager.defaultManager attributesOfItemAtPath:f.path error:nil];
+    add([NSString stringWithFormat:@"%@ %@ %.6f;", f.path, about[NSFileSize], ((NSDate *)about[NSFileModificationDate]).timeIntervalSince1970]);
+  };
+  add(NSProcessInfo.processInfo.operatingSystemVersionString);
+  look(source);
+  NSArray<NSURL *> *parts = [[NSFileManager.defaultManager enumeratorAtURL:source includingPropertiesForKeys:nil options:0 errorHandler:nil] allObjects];
+  for (NSURL *f in [parts sortedArrayUsingComparator:^(NSURL *a, NSURL *b) { return [a.path compare:b.path]; }]) look(f);
+  NSString *name = [NSString stringWithFormat:@"%@-%016llx.mlmodelc", source.lastPathComponent.stringByDeletingPathExtension, h];
+  return [[NSURL fileURLWithPath:@(cache.c_str())] URLByAppendingPathComponent:name];
 }
 
 class NeuralEngine final : public Device {
@@ -220,29 +457,53 @@ public:
           URLByAppendingPathComponent:[NSString stringWithFormat:@"qbuem-%@.mlmodel", NSUUID.UUID.UUIDString]];
       const std::string content = to_mlmodel(network);
       if (![[NSData dataWithBytes:content.data() length:content.size()] writeToURL:file atomically:NO]) return failed(std::errc::io_error);
-      auto model = load_core_ml(file.path.UTF8String, Kind::Npu);
+      auto model = load_core_ml(file.path.UTF8String, Kind::Npu, {});
       [NSFileManager.defaultManager removeItemAtURL:file error:nil];
       return model;
     }
   }
-  Result<std::shared_ptr<Model>> load_file(const std::string &path) override { return load_core_ml(path, Kind::Npu); }
+
+protected:
+  Result<std::shared_ptr<Model>> read_file(const std::string &path, const FileOptions &options) override { return load_core_ml(path, Kind::Npu, options); }
 };
 
 } // namespace
 
-Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind) {
+Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind, const FileOptions &options) {
   if (@available(macOS 14.0, *)) {
     @autoreleasepool {
-      NSURL *url = [NSURL fileURLWithPath:@(path.c_str())];
-      if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) return failed(std::errc::no_such_file_or_directory);
-      const bool compiled = [url.pathExtension isEqualToString:@"mlmodelc"];
-      if (!compiled) url = compile(url);
-      if (url == nil) return failed(std::errc::invalid_argument);
-      auto model = std::make_shared<CoreMlModel>(url, !compiled);
-      if (const auto error = model->load(kind)) return std::unexpected(error);
-      return model;
+      NSFileManager *files = NSFileManager.defaultManager;
+      NSString *name = @(path.c_str());
+      if (name == nil || ![files fileExistsAtPath:name]) {
+        say(options, nil, "there is no such file");
+        return failed(std::errc::no_such_file_or_directory);
+      }
+      NSURL *source = [NSURL fileURLWithPath:name];
+      if (![@[ @"mlmodel", @"mlpackage", @"mlmodelc" ] containsObject:source.pathExtension]) {
+        say(options, nil, "no file for Core ML; for .onnx call use_onnx() first");
+        return failed(std::errc::not_supported);
+      }
+      const auto load = [&](NSURL *compiled, bool temporary, const FileOptions &o) -> Result<std::shared_ptr<Model>> {
+        auto model = std::make_shared<CoreMlModel>(compiled, temporary);
+        if (const auto error = model->load(kind, o)) return std::unexpected(error);
+        return model;
+      };
+      if ([source.pathExtension isEqualToString:@"mlmodelc"]) return load(source, false, options);
+      NSURL *kept = options.cache.empty() ? nil : place_in_cache(source, options.cache);
+      if (kept != nil && [files fileExistsAtPath:kept.path])
+        if (auto model = load(kept, false, options)) return model; // otherwise it is damaged, perhaps: once more
+      NSURL *compiled = compile(source, options);
+      if (compiled == nil) return failed(std::errc::invalid_argument);
+      if (kept != nil && [files createDirectoryAtURL:kept.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) {
+        // Complete or not at all, also if another process does the same.
+        if ([files fileExistsAtPath:kept.path] ? [files replaceItemAtURL:kept withItemAtURL:compiled backupItemName:nil options:0 resultingItemURL:nil error:nil]
+                                               : [files moveItemAtURL:compiled toURL:kept error:nil])
+          return load(kept, false, options);
+      }
+      return load(compiled, true, options);
     }
   }
+  say(options, nil, "this needs macOS 14");
   return failed(std::errc::not_supported);
 }
 

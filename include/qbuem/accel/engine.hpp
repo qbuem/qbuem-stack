@@ -133,6 +133,8 @@ public:
 
   /// Compute. `timed_out` after the deadline: then this one is busy for as long as the device needs. Take another one.
   Step<Result<void>> run();
+  /// The same for a thread that may wait, however long it takes: the deadline is not looked at. Not in a reactor.
+  Result<void> run_blocking();
 
 private:
   friend class Engine;
@@ -180,6 +182,8 @@ public:
   Result<Verdict> compete(const std::shared_ptr<Model> &challenger, const CompeteOptions &options = {});
 
   [[nodiscard]] std::shared_ptr<Model> model() const;
+  /// How many there are, free or not.
+  [[nodiscard]] std::size_t contexts() const noexcept { return slots_.size(); }
   [[nodiscard]] EngineStats stats() const noexcept;
 
 private:

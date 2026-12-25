@@ -23,7 +23,7 @@
  * | `/dev/video0` | Linux, V4L2 |
  * | `camera:`, `camera:1`, `camera:NAME` | the first one, the second one, or whose name begins like that. macOS and Linux |
  * | `clip.y4m`, or `-` for the standard input, or a named pipe | everywhere. Not compressed: what `ffmpeg -f yuv4mpegpipe` writes |
- * | `clip.mjpeg` | everywhere. JPEG pictures one after the other |
+ * | `clip.mjpeg`, `picture.jpg` | everywhere. JPEG pictures one after the other |
  * | `clip.mp4`, `clip.mov`, `clip.m4v` | macOS, which decodes them |
  * | `shm:NAME` | from another process, see shared.hpp |
  * | `pattern:` | drawn, for trying things without a camera |

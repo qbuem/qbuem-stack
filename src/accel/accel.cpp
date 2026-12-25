@@ -163,7 +163,7 @@ Result<void> Job::run_blocking() {
 Result<Job> Model::bind(std::span<const std::span<std::byte>> inputs, std::span<const std::span<std::byte>> outputs) {
   const auto fits = [](std::span<const std::span<std::byte>> given, const std::vector<Tensor> &wanted) {
     return std::ranges::equal(given, wanted, [](std::span<std::byte> g, const Tensor &t) {
-      return g.size() == t.bytes() && reinterpret_cast<std::uintptr_t>(g.data()) % alignof(float) == 0;
+      return g.size() == t.bytes() && reinterpret_cast<std::uintptr_t>(g.data()) % size_of(t.type) == 0;
     });
   };
   if (!fits(inputs, inputs_) || !fits(outputs, outputs_)) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
@@ -172,9 +172,6 @@ Result<Job> Model::bind(std::span<const std::span<std::byte>> inputs, std::span<
   return Job(shared_from_this(), std::move(*work));
 }
 
-Result<std::shared_ptr<Model>> Device::load_file(const std::string & /*path*/) {
-  return std::unexpected(std::make_error_code(std::errc::not_supported));
-}
 
 std::string_view name_of(Kind kind) noexcept {
   switch (kind) {
@@ -201,8 +198,18 @@ std::size_t Network::bytes() const noexcept {
   return n;
 }
 
+std::size_t size_of(Type type) noexcept {
+  switch (type) {
+  case Type::Uint8: return 1;
+  case Type::Float16: return 2;
+  case Type::Float32:
+  case Type::Int32: return 4;
+  case Type::Int64: return 8;
+  }
+  return 1;
+}
 std::size_t Tensor::bytes() const noexcept {
-  std::size_t n = type == Type::Float16 ? 2 : 4;
+  std::size_t n = size_of(type);
   for (const std::size_t s : shape) n *= s;
   return n;
 }
@@ -224,6 +231,7 @@ namespace {
 struct Backends {
   std::mutex mutex;
   std::vector<Backend> added;
+  std::vector<std::pair<std::string, Loader>> loaders;
 };
 Backends &backends() {
   static Backends b;
@@ -234,6 +242,23 @@ Backends &backends() {
 void add_backend(Backend backend) {
   const std::scoped_lock lock(backends().mutex);
   backends().added.push_back(std::move(backend));
+}
+void add_loader(std::string ending, Loader loader) {
+  const std::scoped_lock lock(backends().mutex);
+  backends().loaders.insert(backends().loaders.begin(), {std::move(ending), std::move(loader)});
+}
+Result<std::shared_ptr<Model>> Device::load_file(const std::string &path, const FileOptions &options) {
+  Loader loader;
+  {
+    const std::scoped_lock lock(backends().mutex);
+    for (const auto &[ending, l] : backends().loaders)
+      if (!loader && path.ends_with(ending)) loader = l;
+  }
+  return loader ? loader(kind(), path, options) : read_file(path, options);
+}
+Result<std::shared_ptr<Model>> Device::read_file(const std::string & /*path*/, const FileOptions &options) {
+  if (options.why != nullptr) *options.why = "nothing here reads such files; for .onnx call use_onnx() first";
+  return std::unexpected(std::make_error_code(std::errc::not_supported));
 }
 std::vector<std::shared_ptr<Device>> devices() {
   std::vector<Backend> added;
@@ -257,16 +282,23 @@ std::shared_ptr<Device> find(Kind kind) {
   return nullptr;
 }
 
-std::vector<Measured> measure(const Network &network, std::span<const std::shared_ptr<Device>> devices, std::chrono::nanoseconds pause,
-                              int runs) {
+namespace {
+std::vector<Measured> compare(std::span<const std::shared_ptr<Device>> devices, std::chrono::nanoseconds pause, int runs,
+                              const std::function<Result<std::shared_ptr<Model>>(Device &)> &load) {
   std::vector<Measured> all;
-  if (!network.valid()) return all;
-  const Pages in(network.inputs * sizeof(float));
-  const Pages out(network.outputs() * sizeof(float));
   for (const auto &d : devices) {
-    const auto model = d->load(network);
+    const auto model = load(*d);
     if (!model) continue;
-    auto job = (*model)->bind(in.bytes().first(network.inputs * sizeof(float)), out.bytes().first(network.outputs() * sizeof(float)));
+    std::vector<Pages> pages;
+    const auto memory = [&](const std::vector<Tensor> &tensors) {
+      std::vector<std::span<std::byte>> spans;
+      spans.reserve(tensors.size());
+      for (const Tensor &t : tensors) spans.push_back(pages.emplace_back(t.bytes()).bytes().first(t.bytes()));
+      return spans;
+    };
+    const auto in = memory((*model)->inputs());
+    const auto out = memory((*model)->outputs());
+    auto job = (*model)->bind(in, out);
     if (!job || !job->run_blocking()) continue; // the first run is much slower
     std::vector<std::chrono::nanoseconds> times;
     bool ok = true;
@@ -282,6 +314,14 @@ std::vector<Measured> measure(const Network &network, std::span<const std::share
   }
   std::ranges::stable_sort(all, {}, &Measured::typical);
   return all;
+}
+} // namespace
+
+std::vector<Measured> measure(const Network &network, std::span<const std::shared_ptr<Device>> devices, std::chrono::nanoseconds pause, int runs) {
+  return compare(devices, pause, runs, [&](Device &d) { return d.load(network); });
+}
+std::vector<Measured> measure(const std::string &path, std::span<const std::shared_ptr<Device>> devices, std::chrono::nanoseconds pause, int runs, const FileOptions &options) {
+  return compare(devices, pause, runs, [&](Device &d) { return d.load_file(path, options); });
 }
 
 } // namespace qbuem::accel

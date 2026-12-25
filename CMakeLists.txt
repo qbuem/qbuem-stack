@@ -288,7 +288,7 @@ endif()
 message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
 
 # ── Neural networks on CPU, GPU and NPU: on its own because of the frameworks of macOS ────────────
-set(_accel src/accel/accel.cpp src/accel/cpu.cpp src/accel/engine.cpp src/accel/mlmodel.cpp)
+set(_accel src/accel/accel.cpp src/accel/cpu.cpp src/accel/engine.cpp src/accel/mlmodel.cpp src/accel/results.cpp)
 if(APPLE)
     enable_language(OBJCXX)
     list(APPEND _accel src/accel/metal.mm src/accel/coreml.mm)
@@ -298,7 +298,7 @@ qbuem_module(accel SOURCES ${_accel} DEPS reactor)
 if(APPLE)
     set_target_properties(qbuem_accel PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
     target_link_libraries(qbuem_accel PRIVATE "-framework Foundation" "-framework Metal"
-        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph" "-framework CoreML")
+        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph" "-framework CoreML" "-framework CoreVideo")
 endif()
 
 # ── Pictures from cameras, files and other processes ─────────────────────────────────────────────
@@ -318,6 +318,9 @@ if(APPLE)
         "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
 endif()
 
+# Things in pictures, with neural networks.
+qbuem_module(video-detect SOURCES src/video/detect.cpp DEPS video accel)
+
 # More codecs and network cameras. Only if asked for: it needs FFmpeg, and has its licence.
 option(QBUEM_FFMPEG "Add qbuem-stack::video-ffmpeg, more codecs and sources for video with FFmpeg" OFF)
 if(QBUEM_FFMPEG)
@@ -326,6 +329,16 @@ if(QBUEM_FFMPEG)
     qbuem_module(video-ffmpeg SOURCES ffmpeg/src/ffmpeg.cpp DEPS video)
     target_include_directories(qbuem_video_ffmpeg PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/ffmpeg/include> PRIVATE src/video)
     target_link_libraries(qbuem_video_ffmpeg PRIVATE PkgConfig::QBUEM_AV)
+endif()
+
+# Neural networks in .onnx files. Only if asked for: it needs ONNX Runtime, 1.24 or later.
+option(QBUEM_ONNX "Add qbuem-stack::accel-onnx, neural networks from .onnx files with ONNX Runtime" OFF)
+if(QBUEM_ONNX)
+    list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+    find_package(OnnxRuntime 1.24 REQUIRED)
+    qbuem_module(accel-onnx SOURCES onnx/src/onnx.cpp DEPS accel)
+    target_include_directories(qbuem_accel_onnx PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/onnx/include> PRIVATE src/accel)
+    target_link_libraries(qbuem_accel_onnx PRIVATE OnnxRuntime::OnnxRuntime)
 endif()
 
 # What needs an App. All of it is in the headers.
@@ -352,6 +365,10 @@ if(QBUEM_INSTALL)
     endif()
     if(QBUEM_FFMPEG)
         install(DIRECTORY ffmpeg/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    endif()
+    if(QBUEM_ONNX)
+        install(DIRECTORY onnx/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+        install(FILES cmake/FindOnnxRuntime.cmake DESTINATION ${_package})
     endif()
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-stack)
     install(EXPORT qbuem-stack-targets NAMESPACE qbuem-stack:: DESTINATION ${_package})

@@ -15,7 +15,7 @@ std::shared_ptr<Device> metal_device();
 /// Null if there is none, or the system is older than macOS 14.
 std::shared_ptr<Device> neural_engine();
 /// With Core ML, where `kind` or the CPU.
-Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind);
+Result<std::shared_ptr<Model>> load_core_ml(const std::string &path, Kind kind, const FileOptions &options);
 #endif
 
 /// Keeps `done` while a system library has the work, so that its callback needs nothing but a pointer to this.

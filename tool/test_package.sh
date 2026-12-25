@@ -10,6 +10,6 @@ cmake -S . -B "$OUT/build" -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON \
   -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_BENCH=OFF -DQBUEM_BUILD_EXAMPLES=OFF "$@"
 cmake --build "$OUT/build" --parallel "$JOBS"
 cmake --install "$OUT/build" --prefix "$OUT/installed"
-cmake -S tests/package -B "$OUT/use" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$OUT/installed"
+cmake -S tests/package -B "$OUT/use" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$OUT/installed" "$@"
 cmake --build "$OUT/use" --parallel "$JOBS"
 ctest --test-dir "$OUT/use" --output-on-failure

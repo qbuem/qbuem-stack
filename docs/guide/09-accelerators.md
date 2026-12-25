@@ -4,12 +4,12 @@ Link to `qbuem-stack::accel`. The same code runs on all of them; what there is o
 
 | Device | Where | Layers given as `Network` | Files |
 |--------|-------|---------------------------|-------|
-| CPU | everywhere | own loops | macOS: Core ML |
-| GPU | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML |
-| NPU | macOS 14 or later, Apple silicon | Core ML | Core ML |
+| CPU | everywhere | own loops | macOS: Core ML; ONNX |
+| GPU | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML; ONNX |
+| NPU | macOS 14 or later, Apple silicon | Core ML | Core ML; ONNX |
 
-There is nothing for the GPUs of Linux yet; see [another device](#another-device). Files are `.mlmodel`, `.mlpackage` and
-`.mlmodelc`. Loading is only tested with small networks of dense layers, not with large models.
+`.mlmodel`, `.mlpackage` and `.mlmodelc` are read by macOS. `.onnx` needs [an option](#onnx). For the GPUs of Linux there is only
+ONNX Runtime with CUDA, which we have not tried, or [a device of your own](#another-device).
 
 Core ML itself decides where it computes a layer, and gives small ones to the CPU although the NPU was asked for.
 `Model::placement()` says what it has planned.
@@ -43,6 +43,94 @@ shared with another process: a camera can write into it, and nobody copies the p
 
 `accel::measure()` tries a network on several devices and gives the fastest first. Do that: to give work to a GPU and get it
 back takes about 0.5 ms on an M1 Pro however little it is, and a small network is done on the CPU long before.
+
+## Models from files
+
+```cpp
+#include <qbuem/accel/accel.hpp>
+
+Result<std::shared_ptr<accel::Model>> get(accel::Device &device) {
+  std::string why;
+  auto model = device.load_file("detector.mlpackage", {.cache = "/var/cache/my_program", .why = &why});
+  if (!model) std::fprintf(stderr, "%s\n", why.c_str());  // what the system says about it
+  return model;
+}
+```
+
+- **Inputs and outputs** are `Tensor`s with a name, a shape and a type. A **picture** for Core ML is `Uint8` with the shape
+  {height, width, 4}: blue, green, red and one byte that nobody looks at. Doubles of Core ML are given as `Float32`. For `Float16` there
+  are `accel::narrow()` and `accel::widen()`. Inputs that may be left out are left out.
+- **Any size?** Then say which: `.shapes = {{"input", {1, 3, 640, 640}}}`. If only the number of items is open, it is one.
+- **Outputs without a fixed size**, such as the boxes that were found, have `variable` and room for `most_rows`; the rest is 0. More is cut off.
+- **`labels()`** has the names of the classes, if the file has them: Core ML's classifiers, and `.onnx` files of Ultralytics.
+- **`cache`**: Core ML compiles a file before it can be used. With a directory it does so once for each file and version of the system.
+- The model is computed once while it is loaded. So the first real run is not the slow one, and a model that does not work here is
+  refused here.
+
+Sequences, dictionaries that are not the scores of classes, and models with a state are `not_supported`.
+
+`accel::measure("detector.mlpackage", accel::devices(), 10ms)` tells on which device this one is the fastest. It differs: see
+[the numbers](#numbers).
+
+### ONNX
+
+Link to `qbuem-stack::accel-onnx`, which is there with `-DQBUEM_ONNX=ON`. It needs [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases)
+1.24 or later; tell CMake with `-DOnnxRuntime_ROOT=DIRECTORY` where its archive has been unpacked.
+
+```cpp
+#include <qbuem/accel/onnx.hpp>
+
+int main() {
+  accel::use_onnx();                                                  // first of all, before there are threads
+  auto model = accel::find(accel::Kind::Cpu)->load_file("yolov8n.onnx", {.threads = 4});
+}
+```
+
+- **It sends nothing home.** The official builds of ONNX Runtime send data about their use to Microsoft unless they are told not to.
+  `use_onnx()` tells them, before anything of it runs, unless you have set `ORT_DISABLE_TELEMETRY` yourself.
+- On macOS `Kind::Gpu` and `Kind::Npu` compute through Core ML, and what that cannot do is done on the CPU. `placement()` says how
+  many operations are where.
+- Other hardware: `.provider = "CUDA"`, `"TensorRT"`, `"ROCM"`, `"OpenVINO"` and so on, if this ONNX Runtime has it. One that does not
+  work is an error; it does not become a slow model without a word. **None of these has been tried by us.**
+- `.spin = true` makes a run on the CPU 10 to 20 % faster, and took up to four times the processor time.
+
+### What is in the picture
+
+`video::Detector` does all of it, from the frame to boxes with names. Link to `qbuem-stack::video-detect`.
+
+```cpp
+#include <qbuem/video/detect.hpp>
+
+Task<void> look(video::Detector &detector, video::Frame frame) {
+  const auto things = co_await detector(frame);
+  if (!things) co_return; // device_or_resource_busy, timed_out, ...
+  for (const video::Thing &t : *things) std::printf("%.*s %.2f at %u, %u\n", int(t.name.size()), t.name.data(), t.score, t.where.x, t.where.y);
+  video::draw_things(frame, *things);
+}
+
+Result<video::Detector> prepare(OffloadPool &threads) {
+  const auto model = accel::find(accel::Kind::Cpu)->load_file("detector.mlpackage");
+  if (!model) return std::unexpected(model.error());
+  const auto engine = accel::Engine::make(*model, {.contexts = 3, .deadline = 50ms});
+  if (!engine) return std::unexpected(engine.error());
+  return video::Detector::make(*engine, threads);
+}
+```
+
+It knows by the outputs which kind of network it is: YOLO 5, 7, 8, 9, 11 and YOLOX, detectors for Core ML with `coordinates` and
+`confidence`, those of TensorFlow, and classifiers. Tried with real files of YOLO 5n, 8n, YOLOX nano, YOLOv3 tiny, MobileNet v2,
+ResNet 50, FastViT and SSD MobileNet. How a network wants its colours no file says: look at its description, and set `mean`, `deviation` and
+`bgr`. If the answers are poor, this is the first thing to check.
+
+For anything else there are the parts: `video::ToTensor` makes the input, and `accel/results.hpp` has `best()`, `softmax()`, `yolo_boxes()`,
+`boxes_of()` and `keep_best()`.
+
+[detector](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/detector/detector_example.cpp) is a complete program:
+`detector_example yolov8n.onnx dog.jpg out=seen.jpg`, or with `camera:`.
+
+Models to begin with: [Apple's](https://developer.apple.com/machine-learning/models/), the
+[ONNX Model Zoo](https://huggingface.co/onnxmodelzoo), [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX/releases). Mind their licences:
+those of Ultralytics (YOLO 5, 8, 11) are under the AGPL.
 
 ## In a pipeline: `Engine`
 

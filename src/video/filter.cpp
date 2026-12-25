@@ -604,37 +604,90 @@ Result<Frame> Chain::operator()(Frame in) {
 
 // ─── ToTensor ─────────────────────────────────────────────────────────────────
 
-ToTensor::ToTensor(const TensorOptions &o) : options_(o), resize_(o.width, o.height), convert_(o.gray ? Pixels::Gray : Pixels::Rgb) {
+ToTensor::ToTensor(const TensorOptions &o) : options_(o), convert_(o.gray ? Pixels::Gray : Pixels::Rgb) {
   for (std::size_t c = 0; c < 3; ++c)
-    for (std::size_t i = 0; i < 256; ++i) table_[c][i] = (static_cast<float>(i) / 255.0F - o.mean[c]) / o.deviation[c];
+    for (std::size_t i = 0; i < 256; ++i) {
+      table_[c][i] = (static_cast<float>(i) / 255.0F - o.mean[c]) / o.deviation[c];
+      bytes_[c][i] = static_cast<uint8_t>(i);
+    }
 }
 
 std::size_t ToTensor::size() const noexcept { return std::size_t{options_.width} * options_.height * (options_.gray ? 1 : 3); }
 
+Rect ToTensor::place(const Format &in) const noexcept {
+  Rect r{.width = options_.width, .height = options_.height};
+  if (!options_.keep_shape || in.width == 0 || in.height == 0) return r;
+  if (uint64_t{in.width} * r.height > uint64_t{in.height} * r.width) r.height = std::max<uint32_t>(1, static_cast<uint32_t>(uint64_t{in.height} * r.width / in.width));
+  else r.width = std::max<uint32_t>(1, static_cast<uint32_t>(uint64_t{in.width} * r.height / in.height));
+  r.x = (options_.width - r.width) / 2;
+  r.y = (options_.height - r.height) / 2;
+  return r;
+}
+Rect ToTensor::back(const Format &in, double x, double y, double width, double height) const noexcept {
+  const Rect p = place(in);
+  const auto turn = [](double v, uint32_t all, uint32_t begin, uint32_t size, uint32_t to) {
+    const double at = (v * all - begin) / size * to;
+    return at > 0 ? std::min(at, static_cast<double>(to)) : 0.0; // also if it is no number
+  };
+  const double x0 = turn(x, options_.width, p.x, p.width, in.width);
+  const double y0 = turn(y, options_.height, p.y, p.height, in.height);
+  const double x1 = turn(x + width, options_.width, p.x, p.width, in.width);
+  const double y1 = turn(y + height, options_.height, p.y, p.height, in.height);
+  return {.x = static_cast<uint32_t>(x0), .y = static_cast<uint32_t>(y0), .width = static_cast<uint32_t>(std::max(0.0, x1 - x0)), .height = static_cast<uint32_t>(std::max(0.0, y1 - y0))};
+}
+
 Result<void> ToTensor::operator()(const Frame &in, std::span<float> out) {
   if (out.size() != size()) return failed(std::errc::invalid_argument);
-  auto f = resize_(in);
+  return fill(in, out, options_.gray ? 1 : 3, table_);
+}
+Result<void> ToTensor::operator()(const Frame &in, std::span<uint8_t> out) {
+  const std::size_t four = std::size_t{options_.width} * options_.height * 4;
+  if (!options_.gray && out.size() == four) return fill(in, out, 4, bytes_);
+  if (out.size() != size()) return failed(std::errc::invalid_argument);
+  return fill(in, out, options_.gray ? 1 : 3, bytes_);
+}
+
+template <typename T>
+Result<void> ToTensor::fill(const Frame &in, std::span<T> out, std::size_t channels, const std::array<std::array<T, 256>, 3> &table) {
+  if (!in) return failed(std::errc::invalid_argument);
+  if (const Rect p = place(in.format()); !resize_ || p != place_) {
+    resize_.emplace(p.width, p.height);
+    place_ = p;
+  }
+  auto f = (*resize_)(in);
   if (f) f = convert_(std::move(*f));
   if (!f) return std::unexpected(f.error());
   const std::size_t w = options_.width;
   const std::size_t all = w * options_.height;
+  const bool planar = (options_.planar && channels == 3) || channels == 1;
   const auto p = f->plane();
+  if (place_.width != options_.width || place_.height != options_.height) {
+    constexpr std::size_t kGray = 114; // what networks are trained with
+    if (planar)
+      for (std::size_t c = 0; c < channels; ++c) std::ranges::fill(out.subspan(c * all, all), table[c][kGray]);
+    else
+      for (std::size_t i = 0; i < out.size(); ++i) out[i] = table[std::min<std::size_t>(i % channels, 2)][kGray];
+  }
   // Gray may be from 16 to 235 still.
   const bool expand = options_.gray && !f->full_range;
   for (uint32_t y = 0; y < p.rows; ++y) {
     const uint8_t *a = p.row(y);
-    float *b = out.data() + y * w * (options_.planar || options_.gray ? 1 : 3);
+    const std::size_t first = (y + place_.y) * w + place_.x;
     if (options_.gray) {
-      for (std::size_t x = 0; x < w; ++x) b[x] = table_[0][expand ? detail::kExpand.y[a[x]] : a[x]];
-    } else {
-      for (std::size_t c = 0; c < 3; ++c) {
-        const auto &table = table_[c];
-        if (options_.planar)
-          for (std::size_t x = 0; x < w; ++x) b[c * all + x] = table[a[3 * x + c]];
-        else
-          for (std::size_t x = 0; x < w; ++x) b[3 * x + c] = table[a[3 * x + c]];
-      }
+      for (std::size_t x = 0; x < place_.width; ++x) out[first + x] = table[0][expand ? detail::kExpand.y[a[x]] : a[x]];
+      continue;
     }
+    for (std::size_t c = 0; c < 3; ++c) {
+      const std::size_t from = options_.bgr ? 2 - c : c;
+      const auto &values = table[from]; // mean and deviation are those of the colour, wherever it goes
+      T *b = out.data() + (planar ? c * all + first : first * channels + c);
+      if (planar)
+        for (std::size_t x = 0; x < place_.width; ++x) b[x] = values[a[3 * x + from]];
+      else
+        for (std::size_t x = 0; x < place_.width; ++x) b[channels * x] = values[a[3 * x + from]];
+    }
+    if (channels == 4)
+      for (std::size_t x = 0; x < place_.width; ++x) out[(first + x) * 4 + 3] = T{255};
   }
   return {};
 }

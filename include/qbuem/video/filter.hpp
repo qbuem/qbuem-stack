@@ -204,24 +204,38 @@ struct TensorOptions {
   uint32_t height = 224;
   bool gray = false;   ///< One channel, otherwise red, green and blue.
   bool planar = true;  ///< All of red first (C, H, W), otherwise the channels of a pixel side by side (H, W, C).
-  /// `(value from 0 to 1 - mean) / deviation`, for each channel.
+  /// `(value from 0 to 1 - mean) / deviation`, for each channel. Only for floats.
   std::array<float, 3> mean{0, 0, 0};
   std::array<float, 3> deviation{1, 1, 1};
+  bool keep_shape = false; ///< Not stretched: in the middle, with gray beside it. See ToTensor::back().
+  bool bgr = false;        ///< Blue first.
 };
 
 /// The input of a neural network, such as Context::input() of accel::Engine. For one thread at a time.
 class ToTensor {
 public:
   explicit ToTensor(const TensorOptions &options);
+  /// Numbers in all: `width * height * channels`.
   [[nodiscard]] std::size_t size() const noexcept;
   /// `invalid_argument` if `out` does not have size() elements.
   Result<void> operator()(const Frame &in, std::span<float> out);
+  /// From 0 to 255. If `out` has room for four channels, not planar, the last one of each pixel is 255: with `bgr` that is a picture for
+  /// Core ML (accel::Tensor::picture).
+  Result<void> operator()(const Frame &in, std::span<uint8_t> out);
+  /// Where something is in a picture of that format that the network has seen at `x`, `y`, `width`, `height`, from 0 to 1. Clipped.
+  [[nodiscard]] Rect back(const Format &in, double x, double y, double width, double height) const noexcept;
 
 private:
+  template <typename T>
+  Result<void> fill(const Frame &in, std::span<T> out, std::size_t channels, const std::array<std::array<T, 256>, 3> &table);
+  /// Where the picture is among the gray.
+  [[nodiscard]] Rect place(const Format &in) const noexcept;
   TensorOptions options_;
-  Resize resize_;
+  std::optional<Resize> resize_;
+  Rect place_{};
   Convert convert_;
   std::array<std::array<float, 256>, 3> table_{};
+  std::array<std::array<uint8_t, 256>, 3> bytes_{};
 };
 
 // ─── What happens ─────────────────────────────────────────────────────────────

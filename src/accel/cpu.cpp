@@ -108,7 +108,7 @@ public:
     return std::make_shared<CpuModel>(network, threads_);
   }
 #ifdef __APPLE__
-  Result<std::shared_ptr<Model>> load_file(const std::string &path) override { return load_core_ml(path, Kind::Cpu); }
+  Result<std::shared_ptr<Model>> read_file(const std::string &path, const FileOptions &options) override { return load_core_ml(path, Kind::Cpu, options); }
 #endif
 
 private:

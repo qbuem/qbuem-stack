@@ -22,9 +22,11 @@
  *
  * | device | where | network | file |
  * |--------|-------|---------|------|
- * | CPU    | everywhere | yes | macOS: Core ML |
- * | GPU    | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML |
- * | NPU    | macOS 14, Apple silicon | Core ML | Core ML |
+ * | CPU    | everywhere | yes | macOS: Core ML; ONNX |
+ * | GPU    | macOS, Apple silicon | Metal Performance Shaders Graph | Core ML; ONNX |
+ * | NPU    | macOS 14, Apple silicon | Core ML | Core ML; ONNX |
+ *
+ * ONNX with `qbuem-stack::accel-onnx`, see onnx.hpp. What the outputs of usual models mean: results.hpp.
  *
  * For another one implement Device, Model and Work, and call add_backend(). `Work::start()` is all that has to do with
  * waiting: begin, and call `done` from wherever the end becomes known.
@@ -40,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -74,13 +77,19 @@ struct Network {
   [[nodiscard]] bool valid() const noexcept;
 };
 
-enum class Type : uint8_t { Float32, Float16, Int32 };
+enum class Type : uint8_t { Float32, Float16, Int32, Uint8, Int64 };
+[[nodiscard]] std::size_t size_of(Type type) noexcept;
 
 /// An input or output of a model.
 struct Tensor {
   std::string name{};
   std::vector<std::size_t> shape{};
   Type type = Type::Float32;
+  /// Its size depends on what is in the input, such as the number of things found. `shape` is the largest: more is cut off, and
+  /// if there are fewer the rest is 0.
+  bool variable = false;
+  /// A picture: Uint8 with the shape {height, width, 4}, which are blue, green, red and nothing; or {height, width}, gray.
+  bool picture = false;
 
   [[nodiscard]] std::size_t bytes() const noexcept;
 };
@@ -188,6 +197,8 @@ public:
 
   [[nodiscard]] const std::vector<Tensor> &inputs() const noexcept { return inputs_; }
   [[nodiscard]] const std::vector<Tensor> &outputs() const noexcept { return outputs_; }
+  /// What the classes are called, in the order of the output, if the file says it.
+  [[nodiscard]] const std::vector<std::string> &labels() const noexcept { return labels_; }
   /// Where it will really be computed, as far as that is known: a system may give an NPU's work to the CPU.
   [[nodiscard]] virtual std::string placement() const = 0;
   /// Bytes that it takes, about: those of its weights. A device may need more.
@@ -208,7 +219,23 @@ protected:
                                                   std::span<const std::span<std::byte>> outputs) = 0;
   std::vector<Tensor> inputs_;
   std::vector<Tensor> outputs_;
+  std::vector<std::string> labels_;
   std::size_t memory_ = 0;
+};
+
+struct FileOptions {
+  /// For inputs that allow several sizes, by their name. Without it: what the file has as usual, and one item at a time.
+  /// For an output, how much room there is for one that Tensor::variable would not be right about: the largest that is wanted.
+  std::map<std::string, std::vector<std::size_t>> shapes{};
+  std::size_t most_rows = 100; ///< Of an output that is Tensor::variable.
+  /// A directory for what the system makes of the file, so that it need not do so each time. Empty: it does. Core ML.
+  std::string cache{};
+  int threads = 0;             ///< For one run on the CPU. 0: as it likes. ONNX.
+  /// ONNX, on the CPU: threads that compute one run together do not sleep between its parts. 10 to 20 % faster, for up to four
+  /// times the processor time, which the rest of the program may need.
+  bool spin = false;
+  std::string provider{};      ///< ONNX: one of its execution providers, such as `TensorRT`. Empty: the usual one for the device.
+  std::string *why = nullptr;  ///< If it fails, what the system says about it.
 };
 
 class Device {
@@ -223,14 +250,25 @@ public:
 
   /// Get ready to compute it, which can take from milliseconds to seconds, and blocks. The network is not needed after it.
   virtual Result<std::shared_ptr<Model>> load(const Network &network) = 0;
-  /// The same with a file in the format of the device: `.mlmodel`, `.mlpackage` or `.mlmodelc` for those of macOS.
-  virtual Result<std::shared_ptr<Model>> load_file(const std::string &path);
+  /**
+   * @brief The same with a file: `.mlmodel`, `.mlpackage` or `.mlmodelc` on macOS, `.onnx` after use_onnx(), or as add_loader() says.
+   *
+   * The model is tried once, so that the first real run is not the slow one, and the sizes of all outputs are known.
+   * `not_supported` if this device does not read such files, or the model has something that is no array.
+   */
+  Result<std::shared_ptr<Model>> load_file(const std::string &path, const FileOptions &options = {});
+
+protected:
+  virtual Result<std::shared_ptr<Model>> read_file(const std::string &path, const FileOptions &options);
 };
 
 /// Gives the devices it finds.
 using Backend = std::function<std::vector<std::shared_ptr<Device>>()>;
 /// For devices that this library does not know. They come before its own.
 void add_backend(Backend backend);
+/// For files whose name ends with `ending`, for all devices. It gets the device for which it is.
+using Loader = std::function<Result<std::shared_ptr<Model>>(Kind kind, const std::string &path, const FileOptions &options)>;
+void add_loader(std::string ending, Loader loader);
 /// All there are. The last one is the CPU.
 [[nodiscard]] std::vector<std::shared_ptr<Device>> devices();
 /// The first one of that kind, or null.
@@ -251,5 +289,8 @@ struct Measured {
  */
 [[nodiscard]] std::vector<Measured> measure(const Network &network, std::span<const std::shared_ptr<Device>> devices,
                                             std::chrono::nanoseconds pause, int runs = 40);
+/// The same with a file. The inputs are 0, which hardly any network computes faster than something else.
+[[nodiscard]] std::vector<Measured> measure(const std::string &path, std::span<const std::shared_ptr<Device>> devices,
+                                            std::chrono::nanoseconds pause, int runs = 40, const FileOptions &options = {});
 
 } // namespace qbuem::accel

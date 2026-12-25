@@ -15,6 +15,10 @@ pre-release internal iteration and is not tracked here.
 - `qbuem-stack::accel`: neural networks on CPU, GPU (Metal) and NPU (Core ML), with an interface for other devices.
   `accel::Engine` adds contexts made in advance, deadlines, models that are replaced or compared while everything runs, and
   a limit for memory. See [the guide](docs/guide/09-accelerators.md).
+- Real models from files: Core ML with pictures as input, classifiers with names, outputs of any size, a cache for what is compiled, and the
+  reason if one is refused. `qbuem-stack::accel-onnx`, optional (`-DQBUEM_ONNX=ON`), reads `.onnx`, on Linux too.
+- `qbuem-stack::video-detect`: `video::Detector`, from a picture to boxes with names, for the usual detectors and classifiers.
+  `accel/results.hpp` has the parts of it. `ToTensor` can keep the shape of the picture and write bytes.
 - `qbuem-stack::video`: pictures from cameras (V4L2, macOS), files, pipes and other processes as the source of a pipeline;
   filters, motion, input for networks, JPEG and live streams; everything can be controlled by text while it runs, and tested
   without a camera. `qbuem-stack::video-web` has the HTTP side. Not tried with a real camera on Linux yet. See
@@ -26,8 +30,8 @@ pre-release internal iteration and is not tracked here.
 - `pipeline/join.hpp`: `Gather` makes one item of what several branches have made of it, `Beside` runs something slow that no item waits
   for. A stage in any pipeline can return `no_result()` when it has nothing to pass on.
 - `qbuem-stack::video-ffmpeg`, optional (`-DQBUEM_FFMPEG=ON`): H.264, H.265, VP8, VP9, AV1, network cameras and more files.
-- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server` and
-  `watch_station`.
+- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server`,
+  `watch_station` and `detector`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 

@@ -69,6 +69,8 @@ float difference(const std::vector<Tensor> &tensors, const std::vector<std::span
   for (std::size_t i = 0; i < tensors.size(); ++i) {
     if (tensors[i].type == Type::Float16) look(i, uint16_t{}, half);
     else if (tensors[i].type == Type::Int32) look(i, int32_t{}, [](int32_t v) { return static_cast<float>(v); });
+    else if (tensors[i].type == Type::Int64) look(i, int64_t{}, [](int64_t v) { return static_cast<float>(v); });
+    else if (tensors[i].type == Type::Uint8) look(i, uint8_t{}, [](uint8_t v) { return static_cast<float>(v); });
     else look(i, float{}, [](float v) { return v; });
   }
   return most;
@@ -392,6 +394,13 @@ Step<Result<void>> Context::run() {
   auto step = slot.user.load(std::memory_order_relaxed)->run();
   if (!step.await_ready()) return Engine::finish(engine_, slot, std::move(step), begin);
   const auto result = step.await_resume();
+  engine_->account(slot, result, Clock::now() - begin);
+  return result;
+}
+Result<void> Context::run_blocking() {
+  Slot &slot = *engine_->slots_[index_];
+  const auto begin = Clock::now();
+  const auto result = slot.user.load(std::memory_order_relaxed)->run_blocking();
   engine_->account(slot, result, Clock::now() - begin);
   return result;
 }
