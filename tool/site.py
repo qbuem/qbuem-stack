@@ -239,7 +239,10 @@ class Page:
                 inner = ""
                 for item in items:
                     b = self.blocks(item)
-                    inner += "<li>" + (re.sub(r"^<p>(.*?)</p>", r"\1", b, count=1, flags=re.S)) + "</li>"
+                    b = re.sub(r"^<p>(.*?)</p>", r"\1", b, count=1, flags=re.S)
+                    task = re.match(r"\[( |x)\] ", b)
+                    if task: b = f'<input type="checkbox" aria-label="done"{" checked" if task[1] == "x" else ""}> ' + b[4:]
+                    inner += ("<li class=task>" if task else "<li>") + b + "</li>"
                 out.append(f"<{tag}>{inner}</{tag}>")
             else:
                 end = i

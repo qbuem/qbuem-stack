@@ -11,6 +11,7 @@ each function are in the comments of its header, and in the reference that Doxyg
 - [Concepts](14-concepts.md): event loops, coroutines, back-pressure, rings without locks, shared memory, explained from the beginning
 - [From the web to the core](13-web-to-worker.md): router, reactor, pipeline and shared memory in one service, step by step
 - [With qbuem-json, qbuem-db and qbuem-auth](15-together.md): JSON, databases and logins in the same service
+- [Designing a system](16-architecture.md): monolith or services, message buses, what to decide beforehand
 
 **Main features**
 

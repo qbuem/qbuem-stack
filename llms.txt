@@ -15,6 +15,7 @@ middlewares in `qbuem::middleware`, cryptography in `qbuem::crypto`, tracing in 
 - [Concepts](docs/guide/14-concepts.md)
 - [From a web request to a pipeline in another process and back](docs/guide/13-web-to-worker.md)
 - [With qbuem-json, qbuem-db and qbuem-auth](docs/guide/15-together.md)
+- [Monolith or services, message buses, what to decide](docs/guide/16-architecture.md)
 - [Tasks and threads](docs/guide/02-core-and-async.md)
 - [Pipelines](docs/guide/03-pipeline.md)
 - [Signals](docs/guide/12-signals.md)

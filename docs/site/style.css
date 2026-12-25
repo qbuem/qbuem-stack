@@ -134,3 +134,7 @@ footer { margin-top: 28px; font-size: 14px; }
   .code button { opacity: 1; }
 }
 @media print { header, nav, aside, .ends, .code button { display: none; } .frame { display: block; } }
+
+/* Lists to tick off */
+li.task { list-style: none; margin-left: -1.3em; }
+li.task input { accent-color: #0d9488; margin-right: .35em; }
