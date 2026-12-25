@@ -65,8 +65,7 @@ public:
       Acceptor *me;
       Reactor *reactor;
       ~End() {
-        me->reactor_.store(nullptr, std::memory_order_release);
-        me->stop_requested_.store(false, std::memory_order_release);
+        me->state_.store(nullptr, std::memory_order_release);
         if (me->fd_ >= 0) (void)reactor->unregister_event(std::exchange(me->fd_, -1), EventType::Read);
       }
     } end{this, reactor};
@@ -74,17 +73,16 @@ public:
       fd_ = -1;
       co_return std::unexpected(r.error());
     }
-    reactor_.store(reactor, std::memory_order_release);
-    if (!stop_requested_.load(std::memory_order_acquire)) co_await Stopped{waiting_.get()};
+    if (void *none = nullptr; state_.compare_exchange_strong(none, reactor, std::memory_order_acq_rel))
+      co_await Stopped{waiting_.get()};
     co_return Result<void>{};
   }
 
   /// End `run()`. From any thread. If `run()` has not begun yet it will return at once.
   void stop() {
-    stop_requested_.store(true, std::memory_order_release);
     // What is posted may run after this object has gone, so it does not refer to it.
-    if (Reactor *r = reactor_.exchange(nullptr, std::memory_order_acq_rel))
-      r->post([waiting = waiting_] {
+    if (void *was = state_.exchange(this, std::memory_order_acq_rel); was != nullptr && was != this)
+      static_cast<Reactor *>(was)->post([waiting = waiting_] {
         if (auto h = std::exchange(*waiting, nullptr)) h.resume();
       });
   }
@@ -127,8 +125,9 @@ private:
   int fd_ = -1;
   bool looks_again_ = false; ///< A timer will.
   std::shared_ptr<std::coroutine_handle<>> waiting_ = std::make_shared<std::coroutine_handle<>>();
-  std::atomic<Reactor *> reactor_{nullptr};
-  std::atomic<bool> stop_requested_{false};
+  // The reactor (a Reactor *) that run() waits on; `this` after stop(); null otherwise. In one, so that a
+  // stop() is for one run() and leaves nothing for the next.
+  std::atomic<void *> state_{nullptr};
   std::atomic<uint16_t> port_{0};
 };
 

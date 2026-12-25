@@ -303,6 +303,9 @@ Before and after on the same machine (Apple M1 Pro, Linux in a virtual machine, 
   buckets in all, 200 µs were reported as 500. Their constants `kBounds`, `kBuckets` and `kBucketBounds` are gone.
 - Fixed: on Linux about one connection in a million was refused, although the server listened. `TCP_DEFER_ACCEPT` is the
   reason, a server of plain sockets does the same with it. `App` no longer sets it; new connections take as long as before.
+- Fixed: `App::listen()` after a `stop()` could end by itself, at once or after the time limit of that `stop()`: if a request
+  or a WebSocket had not come to its end in time, if a handler was still waiting, or after a second `stop()`. A `stop()`
+  between two calls of `listen()` is for the next one, and `stopping()` says so. An `Acceptor` could take one `stop()` for two.
 - Fixed: a handler of a `MessageBus` could be called once more after `Subscription::cancel()`.
 - The programs in `examples/` are run by CI, with requests and with sanitizers. Before, they were only compiled: some
   crashed at the end, leaked, or printed something other than what they claimed, and the events of `game_server` and

@@ -242,7 +242,10 @@ Result<void> StackController::run() {
   if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = nullptr;
   for (const Entry *e : silenced) e->app->handle_signals_ = true;
   const std::scoped_lock lock(mutex_);
-  for (Entry &e : entries_) e.ended = false;
+  for (Entry &e : entries_) {
+    e.ended = false;
+    e.app->forget_stop_in_advance(); // stop() may have come between the end of listen() and `ended`
+  }
   stopping_ = false;
   return result;
 }

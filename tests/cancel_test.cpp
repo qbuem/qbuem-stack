@@ -414,16 +414,18 @@ TEST_P(Cancel, ChannelsWithTimeout) {
 TEST_P(Cancel, NoItemIsLostByATimeout) {
   constexpr int kItems = 20'000;
   AsyncChannel<int> c(8);
+  std::atomic<int> late = 0;
   std::jthread sender([&] {
     for (int i = 1; i <= kItems; ++i) {
+      if (i % 1000 == 0) // however slow the receiver is, it is made to wait
+        for (const int before = late; late == before;) std::this_thread::yield();
       while (!c.try_send(i)) std::this_thread::yield();
       if (i % 16 == 0) std::this_thread::sleep_for(std::chrono::microseconds(i % 97));
     }
     c.close();
   });
-  int late = 0;
   int last = 0;
-  auto t = [](AsyncChannel<int> &ch, int &timeouts, int &n) -> Task<bool> {
+  auto t = [](AsyncChannel<int> &ch, std::atomic<int> &timeouts, int &n) -> Task<bool> {
     while (true) {
       const auto r = co_await with_timeout(ch.recv(), std::chrono::microseconds(1 + n % 60));
       if (!r) ++timeouts;
@@ -437,7 +439,7 @@ TEST_P(Cancel, NoItemIsLostByATimeout) {
   ASSERT_TRUE(t.await_ready());
   EXPECT_TRUE(t.await_resume());
   EXPECT_EQ(last, kItems);
-  EXPECT_GT(late, 0);
+  EXPECT_GE(late, kItems / 1000);
 }
 
 TEST_P(Cancel, WithStop) {
