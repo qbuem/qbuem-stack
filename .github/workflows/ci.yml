@@ -85,6 +85,21 @@ jobs:
           tool/test_package.sh -G Ninja
           tool/test_package.sh -G Ninja -DBUILD_SHARED_LIBS=ON
 
+  # ── With FFmpeg, which is optional ─────────────────────────────────────────
+  ffmpeg:
+    name: FFmpeg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CXX: g++-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_WERROR=ON -DQBUEM_FFMPEG=ON -DQBUEM_SANITIZE=asan -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake --build build --parallel 2 --target qbuem_video_ffmpeg_tests media_server_example
+      - run: ctest --test-dir build --output-on-failure --timeout 300 -R ffmpeg
+      - run: tool/test_package.sh -G Ninja -DQBUEM_FFMPEG=ON
+
   # ── Tests with sanitizers ──────────────────────────────────────────────────
   sanitizers:
     name: ${{ matrix.name }}

@@ -272,7 +272,8 @@ TEST_P(SHMWaiting, WakesQuickly) {
   for (uint64_t i = 0; i < 50; ++i) {
     std::this_thread::sleep_for(2ms); // so that it sleeps
     sent.push_back(Clock::now());
-    ASSERT_TRUE(peer->try_send(Msg::make(0, i)));
+    // It is full only if the receiver has had no CPU for four rounds. A lost wake-up would keep it full.
+    ASSERT_TRUE(eventually([&] { return peer->try_send(Msg::make(0, i)); }));
   }
   peer->close();
   ASSERT_TRUE(eventually([&] { return done.load(); }));

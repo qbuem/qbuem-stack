@@ -11,14 +11,15 @@ give the same `video::Frame`; what comes after them does not know the difference
 | `clip.mp4`, `clip.mov` | macOS, which decodes them |
 | `shm:NAME` | another process on this machine |
 | `pattern:` | a test picture |
+| `rtsp://`, `http://`, `srt://` and others; `mkv`, `webm`, `ts`, `mp4` ... | with FFmpeg, see [Codecs](#codecs) |
 
 **What has been tried.** The V4L2 part is tested against a driver that is made up, which also misbehaves; no real camera on
 Linux has been connected yet. On macOS the built-in camera of a MacBook has been tried, with 640 x 480, 1280 x 720 and
 1920 x 1080 at 30 pictures a second. A picture was about 0.1 s old when it came, and as old with nothing but the functions of
 Apple: that is the camera. macOS asks for permission the first time, and `start()` waits for the answer.
-**What is missing.** H.264 on Linux, RTSP, WebRTC, V4L2 with several planes in separate memory, and colours by BT.709.
-Let another program do it, and read from it: `ffmpeg -i rtsp://... -f yuv4mpegpipe - | your_program`; or give
-`video::add_opener()` a source of your own.
+Reading with FFmpeg is tested with files and over HTTP. The same code opens `rtsp://`, but no RTSP camera has been tried.
+**What is missing.** Sound, recording, WebRTC and RTSP as outputs, encoders on GPUs of Linux (see [Codecs](#codecs)), V4L2 with
+several planes in separate memory, and colours by BT.709. `video::add_opener()` takes a source of your own.
 
 ## In a pipeline
 
@@ -107,8 +108,127 @@ curl -X PUT -d 0.3 http://127.0.0.1:8080/video/controls/picture.light.brightness
 ```
 
 `GET /video/stream` is MJPEG: any browser shows it in an `<img>`, with little delay and a lot of data (640 x 480: about
-16 KiB for each picture). Derive from `video::Encoder` for something smaller; the interface knows pictures that depend on
-others. A viewer that is too slow misses pictures, and holds up nobody.
+16 KiB for each picture). A viewer that is too slow misses pictures, and holds up nobody. For more than a few viewers:
+
+## Live, for many
+
+`video::Live` has the same pictures in several **profiles**, each with its codec, size, rate and bitrate. A viewer gets the best
+one that it can play and that its connection can take, and another one when that changes. A profile that nobody looks at is not
+compressed.
+
+```cpp
+#include <qbuem/video/live.hpp>
+#include <qbuem/video/web_live.hpp>
+
+int main() {
+  video::Live live({{.name = "high", .codec = video::Codec::H265, .height = 1080, .fps = 30, .kbps = 2800, .most_viewers = 200},
+                    {.name = "low", .codec = video::Codec::H265, .height = 360, .fps = 15, .kbps = 350},
+                    {.name = "old", .codec = video::Codec::H264, .height = 720, .kbps = 2000},
+                    {.name = "any", .codec = video::Codec::Jpeg, .height = 480, .fps = 10}},
+                   {.most_mbps = 700}); // or video::usual_profiles(), or profile_of("name=high codec=h265 height=1080 ...")
+  OffloadPool threads(4);
+  video::LiveEncoder encoder(live, threads); // a stage: Frame in, the same Frame out
+
+  App app;
+  video::serve_live(app, "/live", live);     // http://localhost:8080/live/ is a player
+  return 0;                                  // app.listen(8080)
+}
+```
+
+**Which profile?** The player says what it can decode and how many lines it can show. The first profile that it can decode says
+which codec it gets, so put the best codec first. Of the profiles with that codec it begins with the smallest that has enough
+lines, or with a smaller one if there is no room. `join profile=low` asks for one and stays there.
+
+**Slow connections.** The player answers. If answers come 0.4 s later than usual, nothing more is sent until it has caught up,
+and it goes one profile down, always with a key. After 10 s without trouble it tries the one above; if that was too much, the next
+try is after 20 s, and so on up to 160 s. Tried with a connection held at 100 KB/s: from 2 Mbps to 0.5 Mbps after 2.6 s, 30
+pictures a second from then on, and up again 3 s after the limit was gone.
+
+**How many viewers?** `most_viewers` for each profile, and `most_mbps` for all together. When all want more than that, every
+bitrate goes down, to a half at most, and after that nobody else is let in. Count the network, not the processor: 1 Gbit/s, used to
+70 %, is 350 viewers with 2 Mbps or 1400 with 0.5.
+
+**While it runs.** `live.controls()` has `high.kbps`, `high.fps`, `high.on`, `high.most_viewers`, `all.most_mbps` and the measured
+`high.kbps_now`, `high.viewers`; put them into a `Panel`. `live.json()` has all numbers.
+
+**Browsers** decode everything but JPEG with WebCodecs, which they have only for pages from `https:` or from `localhost`.
+From another machine without TLS the player shows the JPEG profile. `web_live.hpp` describes the messages for players of your own.
+
+### Viewers in other processes
+
+```cpp
+#include <qbuem/video/shared_live.hpp>
+#include <qbuem/video/web_live.hpp>
+
+/// Where the camera is. Compresses once for all of them.
+void camera_process(video::Live &live, Dispatcher &d, std::optional<video::SharedLiveOutput> &out) {
+  if (auto o = video::SharedLiveOutput::create("front", live)) d.spawn(out.emplace(std::move(*o)).run());
+}
+/// Each one that serves.
+Task<void> web_process(video::SharedLive &in) { // from video::SharedLive::open("front")
+  // video::serve_live(app, "/live", in.live());
+  if (auto r = co_await in.run(); !r) co_return; // the other one has come back with other profiles: open it again
+}
+```
+
+What the viewers of all processes look at is what gets compressed. If the one with the camera is killed, viewers keep their
+connections and go on when it is back; this was tried with `kill -9`.
+
+### Codecs
+
+`video::make_encoder()` has JPEG everywhere, and H.264 and H.265 on macOS with VideoToolbox. The rest comes with FFmpeg
+(5.1 or newer), in a module that you have to ask for: `-DQBUEM_FFMPEG=ON`, link to `qbuem-stack::video-ffmpeg`.
+
+```cpp
+#include <qbuem/video/ffmpeg.hpp>
+#include <qbuem/video/live.hpp>
+
+int main() {
+  video::use_ffmpeg(); // once: H.264, H.265, VP8, VP9, AV1, network cameras, and more files
+  auto camera = video::open("rtsp://10.0.0.7/stream");
+  auto profiles = video::usual_profiles(video::Codec::Av1);
+  profiles.push_back({.name = "gpu", .codec = video::Codec::H264, .encoder = "h264_nvenc"}); // by its name in FFmpeg: not tried yet
+  return camera ? 0 : 1;
+}
+```
+
+Mind the licence: FFmpeg with x264 or x265 is under the GPL, and then your program is as well. `video::add_encoder()` takes one of
+your own.
+
+Middle of 90 pictures with some noise, each a little different, at 0.5, 2 and 4 Mbps for the three sizes (`bench_video`):
+
+| ms for a picture | 640 x 360 | 1280 x 720 | 1920 x 1080 | |
+|---|---|---|---|---|
+| H.264, VideoToolbox | 3.9 | 8.6 | 5.9 | macOS, M1 Pro |
+| H.265, VideoToolbox | 4.3 | 9.5 | 6.7 | |
+| H.264, x264 | 1.5 | 2.7 | 3.9 | Linux in a virtual machine on the same, |
+| H.265, x265 | 17 | 33 | 58 | 1, 2 and 4 threads |
+| VP8, libvpx | 1.9 | 4.5 | 9.1 | |
+| VP9, libvpx | 1.9 | 4.5 | 5.3 | |
+| AV1, libaom | 4.4 | 8.0 | 8.3 | |
+
+So H.265 without hardware is too slow for 30 pictures a second above 720 lines: pictures are left out then. These are the
+fastest settings of each, for little delay; this says nothing about which one looks best.
+
+### What it takes
+
+`media_server_example` on an M1 Pro, 2 threads for the network, viewers on the same machine, a noisy film with 1280 x 720 and 30
+pictures a second. The age is from when the picture was taken until the viewer had all of it, encoding included. Measured over 4 s:
+
+| Viewers | | Sent | Processor | Age p50, p99 | Pictures |
+|---|---|---|---|---|---|
+| 1 | H.264, 2 Mbps | 2 Mbps | | 9, 9 ms | all |
+| 500 | | 1.0 Gbps | 18 % of a core | 13, 17 ms | all |
+| 2000 | | 4.0 Gbps | 67 % | 16 to 19, 25 to 46 ms | all |
+| 2500, and 1500 refused | `most_mbps=2500`, 1 Mbps each | 2.5 Gbps | 87 % | 20, 34 ms | all |
+| 4000 | H.264, 0.5 Mbps | 2.0 Gbps | 121 % | 27, 51 to 146 ms | 96 to 99 % |
+| 300 | JPEG, 480 lines | 2.3 Gbps | 25 % | 6, 11 ms | 99 % |
+
+**Set `most_mbps`** to what your network can take. Without it, 4000 viewers who all began with 2 Mbps were too much for the network
+memory of this machine, which the viewers were on as well. Most went down to 0.5 Mbps, but they got only 12 to 20 pictures a second,
+and that had not become better after 30 s.
+
+Memory: 42 MB with one viewer, encoder included, and about 8 KB for each more. A process that only passes pictures on had 15 MB.
 
 ## To another process
 
@@ -177,4 +297,5 @@ memory, 1920 x 1080 written in place, one every 2 ms: p50 48 µs and p99 1.1 ms 
 and p99 43 µs with `set_busy_poll()`. We have not compared this with other libraries. All of it is computed by the CPU; for
 large pictures at high rates a hardware encoder will do better.
 
-A complete program: [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/video_station/video_station_example.cpp).
+Complete programs: [media_server](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/media_server/media_server_example.cpp),
+live for many, and [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/video_station/video_station_example.cpp).

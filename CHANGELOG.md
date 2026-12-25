@@ -19,8 +19,12 @@ pre-release internal iteration and is not tracked here.
   filters, motion, input for networks, JPEG and live streams; everything can be controlled by text while it runs, and tested
   without a camera. `qbuem-stack::video-web` has the HTTP side. Not tried with a real camera on Linux yet. See
   [the guide](docs/guide/10-video.md).
-- Examples: `async_sensors`, `fusion_station`, `vision`, `perception` and `video_station`.
+- `video::Live`: the pictures in several profiles, each with its codec, size and bitrate. Viewers get what their connection can
+  take, with limits for viewers and bandwidth, a player for browsers, and viewers in other processes (`SharedLive`).
+- `qbuem-stack::video-ffmpeg`, optional (`-DQBUEM_FFMPEG=ON`): H.264, H.265, VP8, VP9, AV1, network cameras and more files.
+- Examples: `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station` and `media_server`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
+- Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 
 ## [3.0.0] — Correct first, then fast
 

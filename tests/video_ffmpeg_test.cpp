@@ -174,6 +174,19 @@ TEST_P(VideoFfmpeg, OtherSizesAndPixels) {
   EXPECT_FALSE(e->encode(Frame(), p));
 }
 
+// Large ones have more threads, and must not come later for that.
+TEST_P(VideoFfmpeg, EachOneAtOnce) {
+  for (const uint32_t height : {720U, 1080U}) {
+    auto e = *video::ffmpeg_encoder(GetParam());
+    for (uint64_t i = 0; i < 6; ++i) {
+      video::Packet p;
+      const auto r = e->encode(drawn(i, height * 16 / 9, height), p);
+      ASSERT_TRUE(r) << height << ' ' << i << ' ' << r.error().message();
+      EXPECT_EQ(p.key, i == 0);
+    }
+  }
+}
+
 // The whole way: profiles, an encoder for each, a viewer.
 TEST_P(VideoFfmpeg, Live) {
   OffloadPool threads(2);

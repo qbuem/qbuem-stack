@@ -6,6 +6,9 @@
 #include <qbuem/video/shared.hpp>
 #include <qbuem/video/stream.hpp>
 #include <qbuem/video/testing.hpp>
+#ifdef WITH_FFMPEG
+#include <qbuem/video/ffmpeg.hpp>
+#endif
 
 #include <qbuem/compat/print.hpp>
 
@@ -104,6 +107,29 @@ int main() {
     work("and back", n, [&] { (void)video::decode_jpeg(jpeg, out); });
     std::println("  {} KiB", jpeg.size() / 1024);
   }
+#ifdef WITH_FFMPEG
+  video::use_ffmpeg();
+#endif
+  std::println("\nLive encoders, 30 pictures a second and each one different:");
+  for (const auto codec : {video::Codec::H264, video::Codec::H265, video::Codec::Vp8, video::Codec::Vp9, video::Codec::Av1})
+    for (const Format f : {Format{.width = 640, .height = 360, .pixels = Pixels::Nv12}, Format{.width = 1280, .height = 720, .pixels = Pixels::Nv12},
+                           Format{.width = 1920, .height = 1080, .pixels = Pixels::Nv12}}) {
+      const double kbps = f.height == 360 ? 500 : f.height == 720 ? 2000 : 4000;
+      auto encoder = video::make_encoder(codec, {.kbps = kbps});
+      if (!encoder) continue;
+      std::vector<Frame> all; // the ground goes past, with the same noise of a camera
+      const Frame wide = scene({.width = f.width + 256, .height = f.height + 64, .pixels = Pixels::Nv12});
+      for (uint32_t i = 0; i < 16; ++i) all.push_back(*wide.crop({.x = i * 8, .y = i * 2, .width = f.width, .height = f.height}));
+      video::Packet packet;
+      std::size_t bytes = 0;
+      int n = 0;
+      work(std::string(video::name_of(codec)) + ", " + std::to_string(f.height) + " lines", 90, [&] {
+        Frame p = all[static_cast<std::size_t>(n % 32 < 16 ? n % 32 : 31 - n % 32)];
+        p.taken = Clock::time_point(1h + n * 33'333us);
+        if ((*encoder)->encode(p, packet) && ++n > 30) bytes += packet.bytes.size();
+      });
+      std::println("  {:.0f} kbps", static_cast<double>(bytes) * 8 / 1000 / 2);
+    }
   std::println("\nThrough shared memory to another thread, one picture of 1920 x 1080 every 2 ms, from when it is there:");
   for (const bool busy : {false, true}) {
     const std::string name = "bench" + std::to_string(::getpid());

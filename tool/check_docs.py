@@ -33,7 +33,7 @@ args.add_argument("files", nargs="*")
 opt = args.parse_args()
 
 cxx = os.environ.get("CXX", "c++")
-flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include")]
+flags = ["-std=c++23", "-fsyntax-only", "-Wall", "-Wno-unused", "-I", str(ROOT / "include"), "-I", str(ROOT / "ffmpeg" / "include")]
 if opt.json:
     flags += ["-I", opt.json]
 if "clang" in cxx or sys.platform == "darwin" and cxx == "c++":

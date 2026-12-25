@@ -66,12 +66,13 @@ struct Known {
   std::array<std::array<const char *, 2>, 7> options;
 };
 /// x265 has `sao=1` because it loses 190 KB each time that it is closed otherwise (seen with 3.5).
+/// An option that a version does not take is left out, so the second `cpu-used` is for those that know it.
 constexpr std::array<Known, 5> kKnown{{
     {Codec::H264, "libx264", true, {{{"preset", "veryfast"}, {"tune", "zerolatency"}, {"forced-idr", "1"}, {"sc_threshold", "0"}}}},
-    {Codec::H265, "libx265", false, {{{"preset", "ultrafast"}, {"tune", "zerolatency"}, {"forced-idr", "1"}, {"x265-params", "scenecut=0:sao=1:log-level=error"}}}},
+    {Codec::H265, "libx265", false, {{{"preset", "ultrafast"}, {"tune", "zerolatency"}, {"forced-idr", "1"}, {"x265-params", "frame-threads=1:scenecut=0:sao=1:log-level=error"}}}},
     {Codec::Vp8, "libvpx", false, {{{"deadline", "realtime"}, {"cpu-used", "8"}, {"lag-in-frames", "0"}, {"auto-alt-ref", "0"}}}},
     {Codec::Vp9, "libvpx-vp9", false, {{{"deadline", "realtime"}, {"cpu-used", "8"}, {"lag-in-frames", "0"}, {"auto-alt-ref", "0"}, {"row-mt", "1"}, {"tile-columns", "2"}}}},
-    {Codec::Av1, "libaom-av1", false, {{{"usage", "realtime"}, {"cpu-used", "9"}, {"lag-in-frames", "0"}, {"row-mt", "1"}, {"tile-columns", "1"}}}},
+    {Codec::Av1, "libaom-av1", false, {{{"usage", "realtime"}, {"cpu-used", "8"}, {"cpu-used", "9"}, {"lag-in-frames", "0"}, {"row-mt", "1"}, {"tile-columns", "1"}}}},
 }};
 
 class FfmpegEncoder final : public Encoder {
@@ -180,7 +181,11 @@ private:
     rate(c);
     if (known_ != nullptr)
       for (const auto &[name, value] : known_->options)
-        if (name != nullptr) (void)av_opt_set(c.priv_data, name, value, 0); // older ones do not have all of them
+        if (name != nullptr) (void)av_opt_set(c.priv_data, name, value, 0);
+    if (known_ != nullptr && known_->codec == Codec::H265) { // for FFmpeg these are pictures at the same time, which come later then
+      (void)av_opt_set(c.priv_data, "x265-params", ("pools=" + std::to_string(c.thread_count) + ":" + known_->options[3][1]).c_str(), 0);
+      c.thread_count = 1;
+    }
     if (const int e = avcodec_open2(context_.get(), av_, nullptr); e < 0) return broken(e);
     return {};
   }

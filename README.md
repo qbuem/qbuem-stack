@@ -147,9 +147,12 @@ With `qbuem-stack::video`. Tested with files, between processes, with the camera
 
 | | Use it for | Measured (1920 x 1080, one thread) | Mind |
 | :-- | :-- | :-- | :-- |
-| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | H.264 files only on macOS; no RTSP |
+| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | MP4 only on macOS or with FFmpeg; no RTSP camera tried yet |
 | `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
 | `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
+| `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, else with FFmpeg; browsers want HTTPS for them |
+| `video::SharedLive` | those viewers in other processes, which may crash | compressed only once | same machine |
+| `use_ffmpeg()` | VP8, VP9, AV1 and network sources | 1080 lines: 4 to 9 ms, H.265 58 ms | optional module; mind the licence of FFmpeg |
 | `video::Panel`, `serve()` | changing everything from a console or browser | | no login of its own |
 | `video::SharedOutput` | pictures for another process | p50 48 µs, 3.5 µs with busy polling | one receiver |
 
