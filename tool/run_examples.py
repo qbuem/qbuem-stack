@@ -39,6 +39,7 @@ PRINTS = {
     "sensor_fusion_example": [r"ALL OK"],
     "spatial_fusion_example": [r"any_in_box\(150\.\.170, 90\.\.110, z=25\.\.40\): HIT", r"z=28\.\.63\): clear", r"column is empty"],
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
+    "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
     "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
     "windowed_action_example": [r"SlidingWindow result count: 3", r"SessionWindow result count: 2",
                                 r"\[Session\] user=bob count=3"],

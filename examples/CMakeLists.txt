@@ -51,6 +51,7 @@ set(programs
     08-observability/tracing/tracing_example.cpp
     09-database/smart_cache/smart_cache_example.cpp
     11-advanced-apps/autonomous_driving/autonomous_driving_fusion.cpp
+    11-advanced-apps/fusion_station/fusion_station_example.cpp
     11-advanced-apps/hft_matching/hft_matching.cpp
     11-advanced-apps/io_metrics_dashboard/io_metrics_dashboard.cpp
     11-advanced-apps/open_world/open_world_example.cpp
