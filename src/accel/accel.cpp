@@ -18,15 +18,16 @@ namespace detail {
 /// Of a job, for all its runs, so that a run allocates nothing here.
 struct RunState {
   // One word, so that the end of a run is one step: who sees the result can begin the next run.
-  enum : uint8_t {
+  enum : uint32_t {
     Over = 1,    ///< The device does not use the memory.
-    Awaited = 2, ///< `waiter` is there.
-    Device = 4,  ///< The device has something to tell, or what it posted has not run.
-    User = 8,    ///< Somebody wants the result.
+    Awaited = 2, ///< `waiter` is there, and has not been told.
+    User = 4,    ///< Somebody wants the result.
+    Bits = 7,
+    Run = 8, ///< The rest is the number of the run. What comes late from one before does nothing.
   };
-  std::atomic<uint8_t> word{Over};
+  std::atomic<uint32_t> word{Over};
   std::error_code error;
-  // Written before `Awaited` is set, read after that.
+  // Written before `Awaited` is set, read after that and before `Over`.
   std::coroutine_handle<> waiter;
   decltype(std::declval<Reactor &>().link()) reactor;
 
@@ -35,47 +36,53 @@ struct RunState {
 
 namespace {
 
-/// One of the bits Device and User.
+/// The bit User.
 class Hold {
 public:
-  Hold(std::shared_ptr<RunState> s, uint8_t bit) noexcept : state(std::move(s)), bit_(bit) {}
+  explicit Hold(std::shared_ptr<RunState> s) noexcept : state(std::move(s)) {}
   Hold(Hold &&) noexcept = default;
   Hold(const Hold &) = delete;
   Hold &operator=(const Hold &) = delete;
   Hold &operator=(Hold &&) = delete;
   ~Hold() { drop(); }
   void drop() noexcept {
-    if (const auto s = std::exchange(state, nullptr)) s->word.fetch_and(static_cast<uint8_t>(~(bit_ | (bit_ == RunState::Device ? RunState::Awaited : 0))), std::memory_order_acq_rel);
+    if (const auto s = std::exchange(state, nullptr)) s->word.fetch_and(~uint32_t{RunState::User}, std::memory_order_acq_rel);
   }
   std::shared_ptr<RunState> state;
-
-private:
-  uint8_t bit_;
 };
 
 struct Wait {
   Hold &mine;
 
   ~Wait() {
-    if (mine.state) mine.state->waiter = nullptr; // destroyed while it waits
+    // Destroyed while it waits: nobody is to be told, and the job is free as soon as the device is done.
+    if (mine.state) mine.state->word.fetch_and(~uint32_t{RunState::Awaited}, std::memory_order_acq_rel);
   }
   [[nodiscard]] bool await_ready() const noexcept { return mine.state->over(); }
   [[nodiscard]] bool await_suspend(std::coroutine_handle<> h) const {
     RunState &s = *mine.state;
     s.waiter = h;
     s.reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr;
-    uint8_t now = s.word.load(std::memory_order_acquire);
+    uint32_t now = s.word.load(std::memory_order_acquire);
     while ((now & RunState::Over) == 0)
       if (s.word.compare_exchange_weak(now, now | RunState::Awaited, std::memory_order_acq_rel)) return true;
     return false;
   }
   [[nodiscard]] std::error_code await_resume() const noexcept {
     const auto error = mine.state->error;
-    mine.state->waiter = nullptr;
     mine.drop();
     return error;
   }
 };
+
+/// Tells the one who waits for this run, if it still does. In its thread, so it cannot go away meanwhile.
+void tell(RunState &s, uint32_t run, std::coroutine_handle<> waiter) {
+  uint32_t now = s.word.load(std::memory_order_acquire);
+  do {
+    if (now / RunState::Run != run || (now & RunState::Awaited) == 0) return;
+  } while (!s.word.compare_exchange_weak(now, now & ~uint32_t{RunState::Awaited}, std::memory_order_acq_rel));
+  waiter.resume();
+}
 
 Result<void> result_of(std::error_code error) {
   if (error) return std::unexpected(error);
@@ -91,28 +98,21 @@ using detail::RunState;
 void Done::operator()(std::error_code error) const noexcept {
   const std::shared_ptr<RunState> s = state_; // the job may go away as soon as it is over
   s->error = error;
-  uint8_t now = s->word.load(std::memory_order_acquire);
-  uint8_t next = 0;
+  std::coroutine_handle<> waiter;
+  decltype(s->reactor) reactor;
+  uint32_t now = s->word.load(std::memory_order_acquire);
   do {
-    next = now | RunState::Over;
-    if ((now & RunState::Awaited) == 0) next &= static_cast<uint8_t>(~RunState::Device);
-  } while (!s->word.compare_exchange_weak(now, next, std::memory_order_acq_rel));
+    if ((now & RunState::Awaited) != 0 && !waiter) { // afterwards they may be those of the next run
+      waiter = s->waiter;
+      reactor = std::move(s->reactor);
+    }
+  } while (!s->word.compare_exchange_weak(now, now | RunState::Over, std::memory_order_acq_rel));
   s->word.notify_all();
   if ((now & RunState::Awaited) == 0) return;
 
-  // It is still held here, so there is no next run that could change the waiter.
-  detail::Hold device(s, RunState::Device);
-  if (const auto reactor = std::move(s->reactor)) {
-    (void)reactor->post([held = std::move(device)]() mutable {
-      const auto waiter = held.state->waiter;
-      held.drop();
-      if (waiter) waiter.resume();
-    });
-    return;
-  }
-  const auto waiter = s->waiter;
-  device.drop();
-  waiter.resume();
+  const uint32_t run = now / RunState::Run;
+  if (reactor) (void)reactor->post([s, run, waiter] { detail::tell(*s, run, waiter); });
+  else detail::tell(*s, run, waiter);
 }
 
 // ─── Job ──────────────────────────────────────────────────────────────────────
@@ -134,26 +134,28 @@ Job::~Job() {
 }
 void Job::wait() const noexcept {
   if (!state_) return;
-  for (uint8_t now = state_->word.load(std::memory_order_acquire); (now & RunState::Over) == 0; now = state_->word.load(std::memory_order_acquire))
+  for (uint32_t now = state_->word.load(std::memory_order_acquire); (now & RunState::Over) == 0; now = state_->word.load(std::memory_order_acquire))
     state_->word.wait(now, std::memory_order_acquire);
 }
-bool Job::busy() const noexcept { return state_->word.load(std::memory_order_acquire) != RunState::Over; }
+bool Job::busy() const noexcept { return (state_->word.load(std::memory_order_acquire) & RunState::Bits) != RunState::Over; }
 
 bool Job::begin() {
-  uint8_t free = RunState::Over;
-  if (!state_->word.compare_exchange_strong(free, RunState::Device | RunState::User, std::memory_order_acq_rel)) return false;
+  uint32_t now = state_->word.load(std::memory_order_acquire);
+  do {
+    if ((now & RunState::Bits) != RunState::Over) return false;
+  } while (!state_->word.compare_exchange_weak(now, (now | RunState::Bits) + 1 + RunState::User, std::memory_order_acq_rel));
   work_->start(Done(state_));
   return true;
 }
 Step<Result<void>> Job::run() {
   if (!begin()) return Result<void>(std::unexpected(std::make_error_code(std::errc::device_or_resource_busy)));
-  detail::Hold mine(state_, RunState::User);
+  detail::Hold mine(state_);
   if (state_->over()) return detail::result_of(state_->error);
   return detail::result(std::move(mine));
 }
 Result<void> Job::run_blocking() {
   if (!begin()) return std::unexpected(std::make_error_code(std::errc::device_or_resource_busy));
-  const detail::Hold mine(state_, RunState::User);
+  const detail::Hold mine(state_);
   wait();
   return detail::result_of(state_->error);
 }

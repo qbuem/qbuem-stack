@@ -326,6 +326,54 @@ TEST(AccelJob, WaitsForTheDeviceBeforeItGoes) {
   EXPECT_EQ(m.alive, 0);
 }
 
+/// Nobody wants the result any more, and the reactor will not run again: the device is done all the same.
+TEST(AccelJob, IsFreeAlthoughTheReactorHasStopped) {
+  Manual m;
+  auto job = m.job();
+  Dispatcher d(1);
+  d.spawn([](accel::Job &j, Dispatcher &loop) -> Task<void> {
+    {
+      const auto waits = [](accel::Job &one) -> Task<void> { (void)co_await one.run(); }(j);
+      waits.start();
+    }
+    loop.stop();
+    co_return;
+  }(job, d));
+  d.run();
+  EXPECT_TRUE(job.busy());
+  m.finish();
+  EXPECT_FALSE(job.busy());
+}
+
+/// The news of the first run is still on its way when the second begins, and must not disturb it.
+TEST(AccelJob, LateNewsOfTheRunBefore) {
+  Manual m;
+  in_reactor([&]() -> Task<void> {
+    auto job = m.job();
+    int went_on = 0;
+    const auto waits = [](accel::Job &one, int &on) -> Task<void> {
+      (void)co_await one.run();
+      ++on;
+    };
+    {
+      const auto first = waits(job, went_on);
+      first.start();
+      m.finish(); // it is told in the next round of the reactor
+      EXPECT_TRUE(job.busy());
+    }
+    EXPECT_FALSE(job.busy()) << "nobody waits any more";
+    const auto second = waits(job, went_on);
+    second.start();
+    co_await sleep(2ms);
+    EXPECT_EQ(went_on, 0) << "the second run is not over";
+    EXPECT_TRUE(job.busy());
+    m.finish();
+    co_await sleep(2ms);
+    EXPECT_EQ(went_on, 1);
+    EXPECT_FALSE(job.busy());
+  });
+}
+
 TEST(AccelJob, DoneRacesWithTheOneWhoWaits) {
   Manual m;
   std::atomic<bool> stop{false};

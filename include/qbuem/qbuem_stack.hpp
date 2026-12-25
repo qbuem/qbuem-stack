@@ -537,7 +537,7 @@ private:
   void begin_run();
   void end_run();
   void forget_stop_in_advance();
-  Result<void> serve(const std::vector<int> &listen_fds);
+  Result<void> serve(const std::vector<int> &listen_fds, const std::string &where);
   void one_less_alive();
 
   // The dispatcher runs what is still posted when it is destroyed, so it goes first.

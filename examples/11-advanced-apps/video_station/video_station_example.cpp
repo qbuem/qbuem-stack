@@ -243,7 +243,7 @@ int main(int argc, char **argv) {
 
   live.close();
   source->stop();
-  d.stop();
+  (void)d.drain(2s); // the pipeline ends by itself, then the loop
   work.join();
   const auto s = source->stats();
   println("{} pictures, {} lost by the source, {} not shown since the encoder was busy", pictures.load(), s.dropped, streamer.skipped());

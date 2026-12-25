@@ -2064,8 +2064,7 @@ Result<void> App::listen(int port, bool ipv6) {
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
-  announce(std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(workers_.size()) + " threads)");
-  return serve(fds);
+  return serve(fds, std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(workers_.size()) + " threads)");
 }
 
 Result<void> App::listen_unix(std::string_view path) {
@@ -2075,17 +2074,16 @@ Result<void> App::listen_unix(std::string_view path) {
   const std::string name(path);
   struct stat ours{};
   const bool is_file = ::lstat(name.c_str(), &ours) == 0;
-  announce("unix:" + name);
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
-  auto r = serve({socket->release()});
+  auto r = serve({socket->release()}, "unix:" + name);
   struct stat now{}; // another server may have put its own there meanwhile
   if (is_file && ::lstat(name.c_str(), &now) == 0 && now.st_ino == ours.st_ino && now.st_dev == ours.st_dev)
     ::unlink(name.c_str());
   return r;
 }
 
-Result<void> App::serve(const std::vector<int> &fds) {
+Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
   start_time_ = std::chrono::steady_clock::now();
   // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
   std::signal(SIGPIPE, SIG_IGN);
@@ -2122,7 +2120,10 @@ Result<void> App::serve(const std::vector<int> &fds) {
     result = w->reactor->register_event(w->listen_fd, EventType::Read, [p = w.get()](int) { p->accept_all(); });
     if (!result) break;
   }
-  if (result) dispatcher_.run();
+  if (result) {
+    announce(where); // now a signal ends it in an orderly way
+    dispatcher_.run();
+  }
   end_run();
 
   // The threads have ended. Close what is left; only handlers that still wait for something

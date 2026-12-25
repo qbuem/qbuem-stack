@@ -50,6 +50,7 @@ pre-release internal iteration and is not tracked here.
   stream the whole program ended.
 - Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
 - Every public class, function and value has a description. `doxygen` makes pages of them, and CI finds what has none.
+- Fixed: a signal that came right after `App` had said that it listens ended the program at once, without letting requests finish.
 - `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new
   tests let system calls and memory allocations fail on purpose.
 - Fixed, found that way, all of it in the parts that are new here: `SharedLiveOutput` silenced the one that had taken its place;

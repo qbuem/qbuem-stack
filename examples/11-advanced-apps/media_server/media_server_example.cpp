@@ -120,7 +120,7 @@ int relay(const Wishes &w) {
   const int result = serve(shared->live(), w);
   shared->live().close();
   shared->stop();
-  d.stop();
+  (void)d.drain(2s);
   work.join();
   println("{} pieces lost", shared->lost());
   return result;
@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
   live.close();
   if (shared) shared->stop();
   (*source)->stop();
-  d.stop();
+  (void)d.drain(2s); // the pipeline ends by itself, then the loop
   work.join();
   println("{} pictures taken", (*source)->stats().frames);
   if (const auto e = encoder.error()) println("the last trouble with an encoder: {}", e.message());
