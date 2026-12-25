@@ -301,7 +301,22 @@ if(APPLE)
         "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph" "-framework CoreML")
 endif()
 
+# ── Pictures from cameras, files and other processes ─────────────────────────────────────────────
+set(_video src/video/control.cpp src/video/file.cpp src/video/filter.cpp src/video/frame.cpp src/video/jpeg.cpp
+           src/video/open.cpp src/video/shared.cpp src/video/stream.cpp src/video/v4l2.cpp)
+if(APPLE)
+    list(APPEND _video src/video/camera.mm src/video/movie.mm)
+    set_source_files_properties(src/video/camera.mm src/video/movie.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+qbuem_module(video SOURCES ${_video} DEPS pipeline)
+if(APPLE)
+    set_target_properties(qbuem_video PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    target_link_libraries(qbuem_video PRIVATE "-framework Foundation" "-framework AVFoundation"
+        "-framework CoreMedia" "-framework CoreVideo")
+endif()
+
 # What needs an App. All of it is in the headers.
+qbuem_module(video-web   DEPS video qbuem)
 qbuem_module(http-server DEPS qbuem)
 qbuem_module(ws          DEPS qbuem)
 qbuem_module(http2       DEPS qbuem)

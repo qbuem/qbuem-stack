@@ -93,3 +93,6 @@ foreach(source IN ITEMS
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem-stack::accel)
 endforeach()
+
+add_executable(video_station_example 11-advanced-apps/video_station/video_station_example.cpp)
+target_link_libraries(video_station_example PRIVATE qbuem-stack::video-web)

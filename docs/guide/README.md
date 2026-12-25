@@ -13,6 +13,7 @@ each function are in the comments of its header.
 7. [Memory, containers, codecs](07-buffers-codecs-middleware.md)
 8. [Settings, databases, tracing](08-db-tracing-config.md)
 9. [Neural networks on CPU, GPU and NPU](09-accelerators.md)
+10. [Pictures and video](10-video.md): cameras, files, filters, control and streams
 
 And: [Performance](../performance.md), measured and with the cases where it is not good.
 [Before production](../production-checklist.md).

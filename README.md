@@ -141,6 +141,18 @@ With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an 
 | `accel::Engine` | models in a pipeline: limits of time and memory, models replaced and compared while it runs | adds about 0.1 µs to a run, also while models are replaced | a deadline ends the waiting, not the work of the device |
 | `accel::race()` | a second device if the first one is slow | | both compute |
 
+### Pictures and video · [Guide](docs/guide/10-video.md)
+
+With `qbuem-stack::video`. Tested with files, a made-up V4L2 driver and between processes; not with a real camera yet.
+
+| | Use it for | Measured (1920 x 1080, one thread) | Mind |
+| :-- | :-- | :-- | :-- |
+| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | H.264 files only on macOS; no RTSP |
+| `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
+| `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
+| `video::Panel`, `serve()` | changing everything from a console or browser | | no login of its own |
+| `video::SharedOutput` | pictures for another process | p50 48 µs, 3.5 µs with busy polling | one receiver |
+
 ### Security · [Guide](docs/guide/05-crypto-and-security.md)
 
 | | Use it for | Measured | Mind |

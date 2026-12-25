@@ -15,7 +15,12 @@ pre-release internal iteration and is not tracked here.
 - `qbuem-stack::accel`: neural networks on CPU, GPU (Metal) and NPU (Core ML), with an interface for other devices.
   `accel::Engine` adds contexts made in advance, deadlines, models that are replaced or compared while everything runs, and
   a limit for memory. See [the guide](docs/guide/09-accelerators.md).
-- Examples: `async_sensors`, `fusion_station`, `vision` and `perception`.
+- `qbuem-stack::video`: pictures from cameras (V4L2, macOS), files, pipes and other processes as the source of a pipeline;
+  filters, motion, input for networks, JPEG and live streams; everything can be controlled by text while it runs, and tested
+  without a camera. `qbuem-stack::video-web` has the HTTP side. No real camera has been tried yet. See
+  [the guide](docs/guide/10-video.md).
+- Examples: `async_sensors`, `fusion_station`, `vision`, `perception` and `video_station`.
+- Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
 
 ## [3.0.0] — Correct first, then fast
 

@@ -34,6 +34,12 @@ core_src() {
   echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
 }
 
+mac_video() {
+  [ "$(uname)" = Darwin ] || return 0
+  echo "$(ls src/video/*.mm) -fobjc-arc -Wno-unused-command-line-argument"
+  for f in AVFoundation CoreMedia CoreVideo Foundation; do echo "-framework $f"; done
+}
+
 # target name -> extra source files (http parser needs its .cpp implementation).
 extra_src() {
   case "$1" in
@@ -46,6 +52,7 @@ extra_src() {
     hpack) echo "src/http/hpack.cpp" ;;
     http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
     grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;
+    video_*) echo "$(ls src/video/*.cpp) $(core_src) $(mac_video)" ;;
     *) echo "" ;;
   esac
 }

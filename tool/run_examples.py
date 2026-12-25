@@ -41,6 +41,7 @@ PRINTS = {
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
     "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
+    "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],
     "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
     "windowed_action_example": [r"SlidingWindow result count: 3", r"SessionWindow result count: 2",
                                 r"\[Session\] user=bob count=3"],
@@ -269,6 +270,26 @@ def game(_):
     curl(api + "admin/toggle", *admin, "-d", '{"stage":"none","enabled":false}', status=404)
 
 
+def video(_):
+    here = "http://127.0.0.1:8080/video/"
+    expect(b"/video/stream" in curl("http://127.0.0.1:8080/"), "the page")
+    names = {c["name"]: c for c in json.loads(curl(here + "controls"))}
+    expect(names["picture.light.brightness"]["value"] == 0, names)
+    put = ("-X", "PUT", "-d")
+    curl(here + "controls/picture.light.brightness", *put, "0.5", status=204)
+    curl(here + "controls/picture.light.brightness", *put, "5", status=400)
+    curl(here + "controls/picture.nothing", *put, "5", status=404)
+    names = {c["name"]: c for c in json.loads(curl(here + "controls"))}
+    expect(names["picture.light.brightness"]["value"] == 0.5, names)
+    picture = curl(here + "snapshot")
+    expect(picture[:2] == b"\xff\xd8" and picture[-2:] == b"\xff\xd9", "a JPEG picture")
+    curl(here + "controls/stream.quality", *put, "10", status=204)
+    time.sleep(0.2)
+    expect(len(curl(here + "snapshot")) < len(picture), "less quality is smaller")
+    p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "stream"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "the stream")
+
+
 # Name: port, what is asked, whether the program ends by itself.
 SERVERS = {
     "async_timer": (8080, async_timer, False),
@@ -279,6 +300,7 @@ SERVERS = {
     "http2_server_example": (8080, http2, False),
     "tcp_echo_server": (18080, echo, True),
     "trading_platform": (8080, trading, False),
+    "video_station_example": (8080, video, False),
     "ws_game_server": (9001, ws_lobby, False),
 }
 
