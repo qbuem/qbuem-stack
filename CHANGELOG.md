@@ -13,7 +13,7 @@ pre-release internal iteration and is not tracked here.
 ## [4.0.0] — No other library, networks and video
 
 - A website, made by `tool/site.py` from the guide, with a search, diagrams, and the reference of all classes behind their names. New chapters: how it is
-  built, [concepts](docs/guide/14-concepts.md), [with qbuem-json, qbuem-db and qbuem-auth](docs/guide/15-together.md), [monolith or services](docs/guide/16-architecture.md), and [a whole service](docs/guide/13-web-to-worker.md) from the router through shared memory into a pipeline
+  built, [concepts](docs/guide/14-concepts.md), [with qbuem-json, qbuem-db and qbuem-auth](docs/guide/15-together.md), [monolith or services](docs/guide/16-architecture.md), [modules that send each other events](docs/guide/17-modules.md), [is it enough for your project?](docs/guide/18-fit.md), and [a whole service](docs/guide/13-web-to-worker.md) from the router through shared memory into a pipeline
   and back, with the program `order_service`.
 - **Nothing depends on another library any more, not even optionally**, and nothing is downloaded, also not for tests and examples.
   - io_uring is used by system calls, without liburing. The reactor is there whenever the headers of the system know it.

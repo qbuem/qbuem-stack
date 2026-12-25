@@ -51,7 +51,7 @@ int main() {
 - a framework that many others have run for years. This one is young, few people use it, and nobody outside the
   project has audited it
 - Windows
-- a stable interface: version 3 has changed much, see [CHANGELOG.md](CHANGELOG.md)
+- a stable interface: versions 3 and 4 have changed much, see [CHANGELOG.md](CHANGELOG.md)
 - maximum speed on macOS: a round trip takes 24 µs there
 
 ## What is in it, what it is for, what it costs

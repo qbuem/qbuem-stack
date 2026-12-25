@@ -26,6 +26,7 @@ int main() {
 
 [Getting started](../guide/01-getting-started.md) · [Concepts](../guide/14-concepts.md) · [A whole service](../guide/13-web-to-worker.md) ·
 [Monolith or services](../guide/16-architecture.md) ·
+[Is it enough for you?](../guide/18-fit.md) ·
 [Which part for which task](../guide/00-architecture.md#which-part-for-which-task) ·
 [All classes and functions](api/)
 
