@@ -79,13 +79,16 @@ struct Scene {
   video::Motion::Seen motion{};
 };
 
+/// Less of the picture than this is the noise of the camera.
+constexpr double kMoving = 0.002;
+
 /// Tells when something begins and ends. Your own rules would be here.
 Task<void> tell(StaticPipeline<Frame, Scene> &pipeline, std::atomic<uint64_t> &pictures) {
   bool moving = false;
   while (auto item = co_await pipeline.output()->recv()) {
     const Scene &s = item->value;
     ++pictures;
-    if ((s.motion.share > 0) == moving) continue;
+    if ((s.motion.share > kMoving) == moving) continue;
     moving = !moving;
     println(R"({{"picture":{},"moving":{},"share":{:.3f},"x":{},"y":{},"age_us":{}}})", s.frame.number, moving, s.motion.share, s.motion.where.x,
             s.motion.where.y, std::chrono::duration_cast<std::chrono::microseconds>(Frame::Clock::now() - s.frame.taken).count());
@@ -190,7 +193,7 @@ int main(int argc, char **argv) {
   };
   const auto show = [&](Scene s) {
     if (live.viewers() == 0) return s;
-    if (s.motion.share == 0 || show_motion == 0) {
+    if (s.motion.share <= kMoving || show_motion == 0) {
       (void)streamer(s.frame);
       return s;
     }

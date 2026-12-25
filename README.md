@@ -143,7 +143,7 @@ With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an 
 
 ### Pictures and video · [Guide](docs/guide/10-video.md)
 
-With `qbuem-stack::video`. Tested with files, a made-up V4L2 driver and between processes; not with a real camera yet.
+With `qbuem-stack::video`. Tested with files, between processes, with the camera of a MacBook, and for Linux with a made-up V4L2 driver, not with a real camera.
 
 | | Use it for | Measured (1920 x 1080, one thread) | Mind |
 | :-- | :-- | :-- | :-- |

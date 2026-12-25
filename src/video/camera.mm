@@ -122,7 +122,9 @@ public:
                                  completionHandler:^(BOOL) {
                                    dispatch_semaphore_signal(answered);
                                  }];
-        dispatch_semaphore_wait(answered, DISPATCH_TIME_FOREVER);
+        // Whoever is asked may take any time, or not be there.
+        while (dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0)
+          if (stopped_.load()) return failed(std::errc::operation_canceled);
       }
       if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] != AVAuthorizationStatusAuthorized) return failed(std::errc::permission_denied);
       // A session changes the format of the camera when it starts, unless it is locked meanwhile.

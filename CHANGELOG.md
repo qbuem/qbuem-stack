@@ -17,7 +17,7 @@ pre-release internal iteration and is not tracked here.
   a limit for memory. See [the guide](docs/guide/09-accelerators.md).
 - `qbuem-stack::video`: pictures from cameras (V4L2, macOS), files, pipes and other processes as the source of a pipeline;
   filters, motion, input for networks, JPEG and live streams; everything can be controlled by text while it runs, and tested
-  without a camera. `qbuem-stack::video-web` has the HTTP side. No real camera has been tried yet. See
+  without a camera. `qbuem-stack::video-web` has the HTTP side. Not tried with a real camera on Linux yet. See
   [the guide](docs/guide/10-video.md).
 - Examples: `async_sensors`, `fusion_station`, `vision`, `perception` and `video_station`.
 - Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.

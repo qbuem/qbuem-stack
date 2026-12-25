@@ -13,7 +13,9 @@ give the same `video::Frame`; what comes after them does not know the difference
 | `pattern:` | a test picture |
 
 **What has been tried.** The V4L2 part is tested against a driver that is made up, which also misbehaves; no real camera on
-Linux has been connected yet. The camera part for macOS is compiled, and has not been tried with pictures either.
+Linux has been connected yet. On macOS the built-in camera of a MacBook has been tried, with 640 x 480, 1280 x 720 and
+1920 x 1080 at 30 pictures a second. A picture was about 0.1 s old when it came, and as old with nothing but the functions of
+Apple: that is the camera. macOS asks for permission the first time, and `start()` waits for the answer.
 **What is missing.** H.264 on Linux, RTSP, WebRTC, V4L2 with several planes in separate memory, and colours by BT.709.
 Let another program do it, and read from it: `ffmpeg -i rtsp://... -f yuv4mpegpipe - | your_program`; or give
 `video::add_opener()` a source of your own.
@@ -57,6 +59,7 @@ int main() {
 - A `Frame` is a handle. To copy it, or to give it to two branches, copies no pixels. Its memory goes back when the last
   handle is gone, so a stage that keeps pictures takes them from the camera: see `Options::buffers`.
 - To change a picture, it must be `unique()`. Filters look at that themselves, and take other memory if it is not.
+- `Motion` also sees the noise of a camera, as single spots: ignore a very small `share`.
 - Keep the channels short. What waits in them gets old. By default a camera gives only its newest picture.
 - For a neural network there is `video::ToTensor`, which writes into the input of an
   [`accel::Engine`](09-accelerators.md).
