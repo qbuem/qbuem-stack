@@ -68,6 +68,7 @@ public:
     for (auto &b : buckets_) b.val.store(0, std::memory_order_relaxed);
   }
 
+  /// The same with a vector.
   explicit HistogramMetrics(std::vector<uint64_t> upper_bounds)
       : bounds_(std::move(upper_bounds)), buckets_(bounds_.size() + 1) {
     for (auto &b : buckets_) b.val.store(0, std::memory_order_relaxed);
@@ -282,8 +283,8 @@ public:
    * @param action_name Name of the action being processed.
    * @param item_id     Unique identifier of the item.
    */
-  virtual void on_item_start(std::string_view /*action_name*/,
-                              uint64_t /*item_id*/) {}
+  virtual void on_item_start([[maybe_unused]] std::string_view action_name,
+                              [[maybe_unused]] uint64_t item_id) {}
 
   /**
    * @brief Called when item processing completes.
@@ -292,9 +293,9 @@ public:
    * @param item_id     Unique identifier of the item.
    * @param latency_us  Processing time in microseconds.
    */
-  virtual void on_item_done(std::string_view /*action_name*/,
-                             uint64_t /*item_id*/,
-                             uint64_t /*latency_us*/) {}
+  virtual void on_item_done([[maybe_unused]] std::string_view action_name,
+                             [[maybe_unused]] uint64_t item_id,
+                             [[maybe_unused]] uint64_t latency_us) {}
 
   /**
    * @brief Called when an error occurs during processing.
@@ -302,8 +303,8 @@ public:
    * @param action_name Name of the action where the error occurred.
    * @param ec          Error code.
    */
-  virtual void on_error(std::string_view /*action_name*/,
-                         std::error_code /*ec*/) {}
+  virtual void on_error([[maybe_unused]] std::string_view action_name,
+                         [[maybe_unused]] std::error_code ec) {}
 
   /**
    * @brief Called when a worker scale event occurs.
@@ -312,9 +313,9 @@ public:
    * @param old_workers  Worker count before the change.
    * @param new_workers  Worker count after the change.
    */
-  virtual void on_scale_event(std::string_view /*action_name*/,
-                               size_t /*old_workers*/,
-                               size_t /*new_workers*/) {}
+  virtual void on_scale_event([[maybe_unused]] std::string_view action_name,
+                               [[maybe_unused]] size_t old_workers,
+                               [[maybe_unused]] size_t new_workers) {}
 
   /**
    * @brief Called when the pipeline transitions between states.
@@ -323,9 +324,9 @@ public:
    * @param old_state     Previous state name.
    * @param new_state     New state name.
    */
-  virtual void on_state_change(std::string_view /*pipeline_name*/,
-                                std::string_view /*old_state*/,
-                                std::string_view /*new_state*/) {}
+  virtual void on_state_change([[maybe_unused]] std::string_view pipeline_name,
+                                [[maybe_unused]] std::string_view old_state,
+                                [[maybe_unused]] std::string_view new_state) {}
 
   /**
    * @brief Called when an item is moved to the DLQ.
@@ -333,22 +334,22 @@ public:
    * @param action_name Name of the action that triggered the DLQ transfer.
    * @param ec          Error code describing the failure cause.
    */
-  virtual void on_dlq_item(std::string_view /*action_name*/,
-                            std::error_code /*ec*/) {}
+  virtual void on_dlq_item([[maybe_unused]] std::string_view action_name,
+                            [[maybe_unused]] std::error_code ec) {}
 
   /**
    * @brief Called when the circuit breaker opens.
    *
    * @param action_name Name of the action whose circuit opened.
    */
-  virtual void on_circuit_open(std::string_view /*action_name*/) {}
+  virtual void on_circuit_open([[maybe_unused]] std::string_view action_name) {}
 
   /**
    * @brief Called when the circuit breaker closes.
    *
    * @param action_name Name of the action whose circuit closed.
    */
-  virtual void on_circuit_close(std::string_view /*action_name*/) {}
+  virtual void on_circuit_close([[maybe_unused]] std::string_view action_name) {}
 };
 
 // ─── LoggingObserver ──────────────────────────────────────────────────────────

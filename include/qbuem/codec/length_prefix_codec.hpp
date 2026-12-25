@@ -31,11 +31,12 @@ namespace qbuem::codec {
 /** @brief A frame with memory of its own. */
 struct LengthPrefixedFrame {
   uint32_t length = 0; ///< Size of the payload. Set by `decode()`; `encode()` goes by the payload.
-  std::vector<std::byte> payload;
+  std::vector<std::byte> payload; ///< What came after the length.
 };
 
 /** @brief A frame that refers to the receive buffer. */
 struct LengthPrefixedView {
+  /// What came after the length. Points into the buffer that was decoded.
   std::span<const std::byte> payload;
 };
 

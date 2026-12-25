@@ -39,10 +39,14 @@ namespace qbuem {
 template <typename Fn>
 class BasicTimerWheel {
 public:
+  /// What is called when the time is over.
   using Callback = Fn;
+  /// To cancel a timer.
   using TimerId = uint64_t;
 
+  /// Wheels: each turns 256 times as slowly as the one before.
   static constexpr size_t LEVELS = 4;
+  /// Of each wheel.
   static constexpr size_t SLOTS_PER_LEVEL = 256;
   /** @brief Never returned for a scheduled timer. */
   static constexpr TimerId kInvalid = 0;

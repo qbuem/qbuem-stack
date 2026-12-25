@@ -2,7 +2,8 @@
  * @file examples/middleware_example.cpp
  * @brief Middleware chain example — CORS, RateLimit, RequestID, SSE, TokenAuth
  */
-#include <qbuem_json/qbuem_json.hpp>
+#include "../../json.hpp"
+
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/middleware/cors.hpp>
 #include <qbuem/middleware/rate_limit.hpp>
@@ -15,10 +16,10 @@
 #include <string>
 
 struct PublicResponse    { std::string message; };
-QBUEM_JSON_FIELDS(PublicResponse, message)
+JSON_FIELDS(PublicResponse, message)
 
 struct ProtectedResponse { std::string user; };
-QBUEM_JSON_FIELDS(ProtectedResponse, user)
+JSON_FIELDS(ProtectedResponse, user)
 
 using namespace qbuem;
 using namespace qbuem::middleware;
@@ -75,7 +76,7 @@ void setup_app(App& app) {
     app.get("/public", [](const Request&, Response& res) {
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(PublicResponse{"public"}));
+           .body(to_json(PublicResponse{"public"}));
     });
 
     // GET /sse — Server-Sent Events stream
@@ -93,7 +94,7 @@ void setup_app(App& app) {
         auto sub = req.attribute("X-Auth-Sub");
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(ProtectedResponse{std::string(sub)}));
+           .body(to_json(ProtectedResponse{std::string(sub)}));
     });
 }
 

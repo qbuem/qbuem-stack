@@ -4,6 +4,8 @@
  *        memory that somebody else has written to.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
@@ -14,8 +16,6 @@
 #include <fcntl.h>
 #include <future>
 #include <sys/resource.h>
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -272,7 +272,8 @@ TEST_P(SHMWaiting, WakesQuickly) {
   for (uint64_t i = 0; i < 50; ++i) {
     std::this_thread::sleep_for(2ms); // so that it sleeps
     sent.push_back(Clock::now());
-    ASSERT_TRUE(peer->try_send(Msg::make(0, i)));
+    // It is full only if the receiver has had no CPU for four rounds. A lost wake-up would keep it full.
+    ASSERT_TRUE(eventually([&] { return peer->try_send(Msg::make(0, i)); }));
   }
   peer->close();
   ASSERT_TRUE(eventually([&] { return done.load(); }));
@@ -491,7 +492,7 @@ TEST(SHMChannel, WithoutAReactorTheThreadWaits) {
 
 namespace {
 
-// In the child: no gtest, no exit handlers.
+// In the child: no checks, no exit handlers.
 template <typename F>
 pid_t in_child(F f) {
   const pid_t p = ::fork();

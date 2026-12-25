@@ -37,13 +37,18 @@ namespace qbuem {
 /// 64 bits, can be passed around freely. One that is default constructed refers to nothing.
 class GenerationHandle {
 public:
+  /// The number of a handle that refers to nothing.
   static constexpr uint64_t kNull = UINT64_MAX;
 
   GenerationHandle() noexcept = default;
+  /// For the slot with that index in that generation.
   GenerationHandle(uint32_t index, uint32_t gen) noexcept : raw_(uint64_t{gen} << 32 | index) {}
 
+  /// The number of the slot.
   [[nodiscard]] uint32_t index() const noexcept { return static_cast<uint32_t>(raw_); }
+  /// Which use of the slot is meant.
   [[nodiscard]] uint32_t gen() const noexcept { return static_cast<uint32_t>(raw_ >> 32); }
+  /// Does it refer to anything? The object may be gone all the same, see GenerationPool::resolve().
   [[nodiscard]] bool valid() const noexcept { return raw_ != kNull; }
 
   bool operator==(const GenerationHandle &) const noexcept = default;
@@ -52,11 +57,15 @@ private:
   uint64_t raw_ = kNull;
 };
 
+/// A fixed number of slots for objects, whose handles notice when the object is gone. See the top of this file.
 template <typename T>
 class GenerationPool {
 public:
+  /// A new object and its handle.
   struct AcquireResult {
+    /// To find it again, or to release it.
     GenerationHandle handle;
+    /// The object itself, valid until it is released.
     T *ptr;
   };
 
@@ -130,6 +139,7 @@ public:
     }
   }
 
+  /// Slots in total.
   [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
 
 private:

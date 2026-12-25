@@ -119,22 +119,6 @@ How late `co_await sleep(1)` is:
 The third line is the virtual machine: a plain `clock_nanosleep()` is just as late there. On a machine of your own
 measure with `bench_io`; we had none with Linux.
 
-### TLS
-
-`bench/bench_tls`: `TlsTransport` and `FetchClient` against a server that is nothing but OpenSSL 3.0 in a thread, on the
-same CPU, Linux with epoll. Medians of three runs. TLS 1.3, a P-256 certificate. All times include the work of the server.
-
-| | p50 | p99 | Allocations of the client |
-| :-- | --: | --: | --: |
-| 64 bytes there and back | 5.7 µs | 10 µs | 6, of which 4 are OpenSSL's |
-| 4 KiB there and back | 9.3 µs | 13 µs | 6 |
-| 64 KiB there and back | 75 µs | 83 µs | 18 |
-| `FetchClient`, https, a kept connection | 7.3 µs | 8.6 µs | 9 |
-| connect, continue a session, 64 bytes, close | 406 µs | 484 µs | 684 |
-| the same with a new session (`resume = false`) | 611 µs | 756 µs | 1600 |
-
-A new connection costs a hundred times as much as a message: keep connections.
-
 HTTP/2 without TLS on Linux, one server thread, measured with `h2load`:
 
 | Connections × streams | Requests/s |
@@ -167,6 +151,15 @@ There and back, between two reactors in threads of their own, on Linux on two CP
 | `SHMChannel`, one after the other | 24 / 37 µs | 0.8 / 2.3 µs | 9.0 / 22 µs | 0.6 / 6.6 µs |
 | `SHMChannel`, after 2 ms without a message | 110 / 560 µs | 0.6 / 5.8 µs | 81 / 1100 µs | 2.0 / 17 µs |
 | `SHMChannel` with `set_spin(50 µs)` | | 0.17 / 0.21 µs | | 0.46 / 0.83 µs |
+
+The same on a Mac whose 10 CPUs are all kept busy by other threads, `bench/bench_signals`, 1,500 times with 1 ms in between:
+
+| `AsyncChannel`, there and back | p50 | p99 | p99.9 | Longest |
+| :-- | --: | --: | --: | --: |
+| nothing else to do | 5.0 µs | 38 µs | 55 µs | 64 µs |
+| nothing else to do, `set_realtime()` | 4.9 µs | 12 µs | 16 µs | 35 µs |
+| all CPUs busy | 12 µs | 1,300 µs | 11,500 µs | 13,800 µs |
+| all CPUs busy, `set_realtime()` | 6.6 µs | 14 µs | 18 µs | 20 µs |
 
 One item through a `StaticPipeline` that is empty, Linux:
 

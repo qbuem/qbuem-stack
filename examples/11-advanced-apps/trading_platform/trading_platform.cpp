@@ -57,6 +57,8 @@
 
 // ─── Includes ─────────────────────────────────────────────────────────────────
 
+#include "../../json.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 
 #include <qbuem/core/cancel.hpp>
@@ -80,7 +82,6 @@
 #include <qbuem/pipeline/slo.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/qbuem_stack.hpp>
-#include <qbuem_json/qbuem_json.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -102,8 +103,19 @@ using namespace qbuem::middleware;
 using namespace std::chrono_literals;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// §2. Domain Types + HTTP DTO (qbuem-json Nexus engine serialization/deserialization)
+// §2. Domain Types + HTTP DTO
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The body of the request.
+struct OrderBody {
+    std::string account_id;
+    std::string symbol;
+    double      price    = 0.0;
+    int         quantity = 0;
+    std::string type;            ///< "market" | "limit"
+    std::string side = "buy";    ///< "buy" | "sell"
+};
+JSON_FIELDS(OrderBody, account_id, symbol, price, quantity, type, side)
 
 /// Incoming HTTP order command (Pipeline input type).
 struct OrderCmd {
@@ -115,49 +127,18 @@ struct OrderCmd {
     bool        is_market = false;   ///< true=market order, false=limit order
     bool        is_buy    = true;    ///< true=buy, false=sell
 
-    /// Deserialize from HTTP body (JSON) — uses Nexus qbuem::fuse<OrderCmd>().
+    /// From the body of the request.
     /// Returns std::nullopt if required fields are missing.
     static std::optional<OrderCmd> from_json(std::string_view body) {
         try {
-            auto cmd = qbuem::fuse<OrderCmd>(std::string(body));
-            if (cmd.account_id.empty() || cmd.symbol.empty() || cmd.quantity == 0)
+            const auto b = ::from_json<OrderBody>(body);
+            if (b.account_id.empty() || b.symbol.empty() || b.quantity == 0)
                 return std::nullopt;
-            return cmd;
+            return OrderCmd{.account_id = b.account_id, .symbol = b.symbol, .price = b.price, .quantity = b.quantity,
+                            .is_market = b.type == "market", .is_buy = b.side == "buy"};
         } catch (...) { return std::nullopt; }
     }
 };
-
-/// Compile-time FNV-1a (64-bit) hash of a JSON key, for switch-case dispatch.
-/// Self-contained so this example does not depend on any qbuem-json internal
-/// (its `detail::` helpers are not a stable public API).
-constexpr std::uint64_t json_key_hash(std::string_view s) noexcept {
-    std::uint64_t h = 1469598103934665603ULL;            // FNV-1a 64-bit offset basis
-    for (char c : s) { h ^= static_cast<std::uint8_t>(c); h *= 1099511628211ULL; } // FNV prime
-    return h;
-}
-
-/// Nexus Fusion ADL hook — maps JSON "type"/"side" keys to is_market/is_buy.
-/// Used when calling qbuem::fuse<OrderCmd>() (zero-tape direct parsing).
-inline void nexus_pulse(std::string_view key, const char*& p, const char* end, OrderCmd& o) {
-    using namespace qbuem::json::detail;  // from_json_direct / skip_direct
-    switch (json_key_hash(key)) {
-        case json_key_hash("account_id"): from_json_direct(p, end, o.account_id); break;
-        case json_key_hash("symbol"):     from_json_direct(p, end, o.symbol);     break;
-        case json_key_hash("price"):      from_json_direct(p, end, o.price);      break;
-        case json_key_hash("quantity"):   from_json_direct(p, end, o.quantity);   break;
-        case json_key_hash("type"): {
-            std::string s; from_json_direct(p, end, s);
-            o.is_market = (s == "market");
-            break;
-        }
-        case json_key_hash("side"): {
-            std::string s; from_json_direct(p, end, s);
-            o.is_buy = (s == "buy");
-            break;
-        }
-        default: skip_direct(p, end); break;
-    }
-}
 
 /// [Static Stage 1] Validation result.
 struct ValidatedOrder {
@@ -199,7 +180,7 @@ struct OrderRecord {
     std::string created_at;
     std::string reason;                  ///< rejection/cancellation reason
 };
-QBUEM_JSON_FIELDS(OrderRecord, order_id, account_id, symbol, price, quantity,
+JSON_FIELDS(OrderRecord, order_id, account_id, symbol, price, quantity,
                   side, type, status, exec_price, created_at, reason)
 
 /// HTTP response DTO (Pipeline → HTTP handler).
@@ -210,7 +191,7 @@ struct OrderResult {
     std::string message;
     bool        success    = false;
 };
-QBUEM_JSON_FIELDS(OrderResult, order_id, status, exec_price, message, success)
+JSON_FIELDS(OrderResult, order_id, status, exec_price, message, success)
 
 /// MessageBus event (for SSE streaming).
 struct OrderEvent {
@@ -221,7 +202,7 @@ struct OrderEvent {
     double      exec_price = 0.0;
     std::string reason;
 };
-QBUEM_JSON_FIELDS(OrderEvent, order_id, account_id, symbol, status, exec_price, reason)
+JSON_FIELDS(OrderEvent, order_id, account_id, symbol, status, exec_price, reason)
 
 // ─────────────────────────────────────────────────────────────────────────────
 // §3. Context Tags — metadata that passes through all pipeline layers
@@ -241,30 +222,32 @@ struct ScaleRequest {
     std::string stage;
     int         workers = 0;
 
-    static std::optional<ScaleRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<ScaleRequest>(std::string(body));
-            if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
-            return r;
-        } catch (...) { return std::nullopt; }
-    }
+    static std::optional<ScaleRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(ScaleRequest, stage, workers)
+JSON_FIELDS(ScaleRequest, stage, workers)
+inline std::optional<ScaleRequest> ScaleRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<ScaleRequest>(body);
+        if (r.stage.empty() || r.workers <= 0 || r.workers > 64) return std::nullopt;
+        return r;
+    } catch (...) { return std::nullopt; }
+}
 
 /// POST /api/v1/admin/hotswap request.
 struct HotswapRequest {
     std::string stage;
     std::string mode;
 
-    static std::optional<HotswapRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<HotswapRequest>(std::string(body));
-            if (r.stage.empty() || r.mode.empty()) return std::nullopt;
-            return r;
-        } catch (...) { return std::nullopt; }
-    }
+    static std::optional<HotswapRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(HotswapRequest, stage, mode)
+JSON_FIELDS(HotswapRequest, stage, mode)
+inline std::optional<HotswapRequest> HotswapRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<HotswapRequest>(body);
+        if (r.stage.empty() || r.mode.empty()) return std::nullopt;
+        return r;
+    } catch (...) { return std::nullopt; }
+}
 
 /// POST /api/v1/admin/toggle request.
 /// Body: {"stage": "enrich2", "enabled": true|false}
@@ -272,15 +255,16 @@ struct ToggleRequest {
     std::string stage;
     bool        enabled = false;
 
-    static std::optional<ToggleRequest> from_json(std::string_view body) {
-        try {
-            auto r = qbuem::fuse<ToggleRequest>(std::string(body));
-            if (r.stage.empty()) return std::nullopt;
-            return r;
-        } catch (...) { return std::nullopt; }
-    }
+    static std::optional<ToggleRequest> from_json(std::string_view body);
 };
-QBUEM_JSON_FIELDS(ToggleRequest, stage, enabled)
+JSON_FIELDS(ToggleRequest, stage, enabled)
+inline std::optional<ToggleRequest> ToggleRequest::from_json(std::string_view body) {
+    try {
+        auto r = ::from_json<ToggleRequest>(body);
+        if (r.stage.empty()) return std::nullopt;
+        return r;
+    } catch (...) { return std::nullopt; }
+}
 
 // ── HTTP Response DTOs ───────────────────────────────────────────────────────
 
@@ -288,21 +272,21 @@ QBUEM_JSON_FIELDS(ToggleRequest, stage, enabled)
 struct ErrorResponse {
     std::string error;
 };
-QBUEM_JSON_FIELDS(ErrorResponse, error)
+JSON_FIELDS(ErrorResponse, error)
 
 /// DELETE /api/v1/orders/:id response.
 struct CancelResponse {
     uint64_t    order_id = 0;
     std::string status;
 };
-QBUEM_JSON_FIELDS(CancelResponse, order_id, status)
+JSON_FIELDS(CancelResponse, order_id, status)
 
 /// SSE connection confirmation event.
 struct SseConnectedEvent {
     std::string message;
     std::string topic;
 };
-QBUEM_JSON_FIELDS(SseConnectedEvent, message, topic)
+JSON_FIELDS(SseConnectedEvent, message, topic)
 
 /// POST /api/v1/admin/scale response.
 struct ScaleResponse {
@@ -310,7 +294,7 @@ struct ScaleResponse {
     int         workers = 0;
     std::string message;
 };
-QBUEM_JSON_FIELDS(ScaleResponse, stage, workers, message)
+JSON_FIELDS(ScaleResponse, stage, workers, message)
 
 /// POST /api/v1/admin/hotswap response.
 struct HotswapResponse {
@@ -318,7 +302,7 @@ struct HotswapResponse {
     std::string mode;
     bool        success = false;
 };
-QBUEM_JSON_FIELDS(HotswapResponse, stage, mode, success)
+JSON_FIELDS(HotswapResponse, stage, mode, success)
 
 /// POST /api/v1/admin/toggle response.
 struct ToggleResponse {
@@ -326,14 +310,13 @@ struct ToggleResponse {
     bool        enabled = false;
     bool        success = false;
 };
-QBUEM_JSON_FIELDS(ToggleResponse, stage, enabled, success)
+JSON_FIELDS(ToggleResponse, stage, enabled, success)
 
 /// GET /api/v1/orders response (list).
 struct OrderListResponse {
     std::vector<OrderRecord> orders;
 
-    /// Nexus: OrderRecord has QBUEM_JSON_FIELDS so the vector is serialized directly.
-    std::string to_json() const { return qbuem::write(orders); }
+    std::string to_json() const { return ::to_json(orders); }
 };
 
 /// GET /api/v1/stats response.
@@ -349,7 +332,7 @@ struct StatsResponse {
     std::vector<std::string> dyn_stage_names;
     bool                     auto_scale     = false;
 };
-QBUEM_JSON_FIELDS(StatsResponse, submitted, filled, rejected, db_total,
+JSON_FIELDS(StatsResponse, submitted, filled, rejected, db_total,
                   validate_empty, enrich_empty, risk_empty, dyn_stages,
                   dyn_stage_names, auto_scale)
 
@@ -914,7 +897,7 @@ static AsyncHandler make_post_order(TradingPlatform& p) {
         if (!cmd) {
             res.status(400)
                .header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"required: account_id, symbol, quantity, type, side"}));
+               .body(to_json(ErrorResponse{"required: account_id, symbol, quantity, type, side"}));
             co_return;
         }
 
@@ -928,7 +911,7 @@ static AsyncHandler make_post_order(TradingPlatform& p) {
         if (!resp_ch) {
             res.status(503)
                .header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"pipeline overloaded, retry later"}));
+               .body(to_json(ErrorResponse{"pipeline overloaded, retry later"}));
             co_return;
         }
 
@@ -937,13 +920,13 @@ static AsyncHandler make_post_order(TradingPlatform& p) {
         if (!result) {
             res.status(500)
                .header("Content-Type", "application/json")
-               .body(qbuem::write(ErrorResponse{"internal pipeline error"}));
+               .body(to_json(ErrorResponse{"internal pipeline error"}));
             co_return;
         }
 
         res.status(result->success ? 201 : 422)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(*result));
+           .body(to_json(*result));
     };
 }
 
@@ -962,17 +945,17 @@ static Handler make_get_order(TradingPlatform& p) {
         uint64_t id = 0;
         try { id = std::stoull(std::string(req.param("id"))); }
         catch (...) {
-            res.status(400).body(qbuem::write(ErrorResponse{"invalid order id"}));
+            res.status(400).body(to_json(ErrorResponse{"invalid order id"}));
             return;
         }
         auto rec = p.db->get(id);
         if (!rec) {
-            res.status(404).body(qbuem::write(ErrorResponse{"order not found"}));
+            res.status(404).body(to_json(ErrorResponse{"order not found"}));
             return;
         }
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(*rec));
+           .body(to_json(*rec));
     };
 }
 
@@ -981,17 +964,17 @@ static Handler make_cancel_order(TradingPlatform& p) {
     return [&p](const Request& req, Response& res) {
         uint64_t id = 0;
         try { id = std::stoull(std::string(req.param("id"))); } catch (...) {
-            res.status(400).body(qbuem::write(ErrorResponse{"invalid order id"})); return;
+            res.status(400).body(to_json(ErrorResponse{"invalid order id"})); return;
         }
         auto rec = p.db->get(id);
-        if (!rec) { res.status(404).body(qbuem::write(ErrorResponse{"order not found"})); return; }
+        if (!rec) { res.status(404).body(to_json(ErrorResponse{"order not found"})); return; }
         if (rec->status != "filled") {
-            res.status(409).body(qbuem::write(ErrorResponse{"only filled orders can be cancelled"})); return;
+            res.status(409).body(to_json(ErrorResponse{"only filled orders can be cancelled"})); return;
         }
         p.db->update_status(id, "cancelled", "user requested");
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(CancelResponse{id, "cancelled"}));
+           .body(to_json(CancelResponse{id, "cancelled"}));
     };
 }
 
@@ -1002,14 +985,14 @@ static AsyncHandler make_sse_events(TradingPlatform& p, App& app) {
         auto stream = p.bus->subscribe_stream<OrderEvent>("order.completed", 64);
 
         SseStream sse(res);
-        co_await sse.send_async(qbuem::write(SseConnectedEvent{"connected", "order.completed"}), "connected");
+        co_await sse.send_async(to_json(SseConnectedEvent{"connected", "order.completed"}), "connected");
 
         while (sse.is_open()) {
             auto ev = co_await qbuem::with_stop(qbuem::with_timeout(stream->recv(), 15s), app.stopping());
             if (!ev && ev.error() == std::errc::operation_canceled) break; // the server ends
             if (!ev) { co_await sse.heartbeat_async(); continue; } // nothing happened: is anybody there?
             if (!*ev) break;                                       // the bus has been closed
-            co_await sse.send_async(qbuem::write(**ev), "order");
+            co_await sse.send_async(to_json(**ev), "order");
         }
     };
 }
@@ -1031,14 +1014,14 @@ static Handler make_get_stats(TradingPlatform& p) {
 
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(s));
+           .body(to_json(s));
     };
 }
 
 /// The one who asks is known from the middleware. Answers 403 to all others.
 static bool is_admin(const Request& req, Response& res) {
     if (req.attribute("X-Auth-Sub") == "admin") return true;
-    res.status(403).body(qbuem::write(ErrorResponse{"for administrators only"}));
+    res.status(403).body(to_json(ErrorResponse{"for administrators only"}));
     return false;
 }
 
@@ -1049,7 +1032,7 @@ static Handler make_post_scale(TradingPlatform& p) {
         if (!is_admin(req, res)) return;
         auto req_dto = ScaleRequest::from_json(req.body());
         if (!req_dto) {
-            res.status(400).body(qbuem::write(ErrorResponse{"required: stage, workers"})); return;
+            res.status(400).body(to_json(ErrorResponse{"required: stage, workers"})); return;
         }
 
         if (req_dto->stage == "validate") {
@@ -1059,12 +1042,12 @@ static Handler make_post_scale(TradingPlatform& p) {
         } else if (req_dto->stage == "risk") {
             p.risk_act->scale_to(static_cast<size_t>(req_dto->workers), *p.disp);
         } else {
-            res.status(400).body(qbuem::write(ErrorResponse{"stage must be: validate|enrich|risk"})); return;
+            res.status(400).body(to_json(ErrorResponse{"stage must be: validate|enrich|risk"})); return;
         }
 
         res.status(200)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(ScaleResponse{req_dto->stage, req_dto->workers, "scale applied"}));
+           .body(to_json(ScaleResponse{req_dto->stage, req_dto->workers, "scale applied"}));
     };
 }
 
@@ -1075,11 +1058,11 @@ static Handler make_post_hotswap(TradingPlatform& p) {
         if (!is_admin(req, res)) return;
         auto req_dto = HotswapRequest::from_json(req.body());
         if (!req_dto) {
-            res.status(400).body(qbuem::write(ErrorResponse{"required: stage, mode"})); return;
+            res.status(400).body(to_json(ErrorResponse{"required: stage, mode"})); return;
         }
 
         if (req_dto->stage != "persist") {
-            res.status(400).body(qbuem::write(ErrorResponse{"only 'persist' stage supports hotswap"})); return;
+            res.status(400).body(to_json(ErrorResponse{"only 'persist' stage supports hotswap"})); return;
         }
 
         bool ok;
@@ -1090,12 +1073,12 @@ static Handler make_post_hotswap(TradingPlatform& p) {
             ok = p.dyn_pipe->hot_swap("persist", make_persist_stage(p.db));
             std::println("[hotswap] persist → NORMAL mode");
         } else {
-            res.status(400).body(qbuem::write(ErrorResponse{"mode must be: fast|normal"})); return;
+            res.status(400).body(to_json(ErrorResponse{"mode must be: fast|normal"})); return;
         }
 
         res.status(ok ? 200 : 404)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(HotswapResponse{req_dto->stage, req_dto->mode, ok}));
+           .body(to_json(HotswapResponse{req_dto->stage, req_dto->mode, ok}));
     };
 }
 
@@ -1106,7 +1089,7 @@ static Handler make_post_toggle(TradingPlatform& p) {
         if (!is_admin(req, res)) return;
         auto req_dto = ToggleRequest::from_json(req.body());
         if (!req_dto) {
-            res.status(400).body(qbuem::write(ErrorResponse{"required: stage, enabled"})); return;
+            res.status(400).body(to_json(ErrorResponse{"required: stage, enabled"})); return;
         }
 
         bool ok = p.dyn_pipe->set_enabled(req_dto->stage, req_dto->enabled);
@@ -1115,7 +1098,7 @@ static Handler make_post_toggle(TradingPlatform& p) {
 
         res.status(ok ? 200 : 404)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(ToggleResponse{req_dto->stage, req_dto->enabled, ok}));
+           .body(to_json(ToggleResponse{req_dto->stage, req_dto->enabled, ok}));
     };
 }
 
@@ -1337,7 +1320,7 @@ int main() {
             std::string(req.path()), msg);
         res.status(500)
            .header("Content-Type", "application/json")
-           .body(qbuem::write(ErrorResponse{msg}));
+           .body(to_json(ErrorResponse{msg}));
     });
 
     // ── Launch demo simulation coroutine ─────────────────────────────────

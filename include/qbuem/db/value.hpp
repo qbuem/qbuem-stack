@@ -81,6 +81,7 @@ public:
 
     /** @brief A number. */
     constexpr Value(double v) noexcept : type_(Type::Float64), f64_(v) {} // NOLINT
+    /// The same with less precision.
     constexpr Value(float v) noexcept : type_(Type::Float64), f64_(v) {} // NOLINT
 
     /** @brief A boolean, and nothing that merely converts to one, such as a pointer. */
@@ -90,8 +91,10 @@ public:
     /** @brief A text. Not copied. */
     constexpr Value(std::string_view sv) noexcept // NOLINT
         : type_(Type::Text), text_(sv) {}
+    /// The same for a string that ends with a 0.
     constexpr Value(const char *s) noexcept // NOLINT
         : type_(Type::Text), text_(s) {}
+    /// The same for a string, which must stay as long as this.
     Value(const std::string &s) noexcept // NOLINT
         : type_(Type::Text), text_(s) {}
 
@@ -163,6 +166,7 @@ public:
         return false;
     }
 
+    /// Do they differ?
     [[nodiscard]] bool operator!=(const Value& o) const noexcept {
         return !(*this == o);
     }
@@ -185,7 +189,9 @@ static_assert(sizeof(Value) == 24);
 /** @brief Up to N parameters. A plain array of `Value` does the same. */
 template <size_t N = 8>
 struct BoundParams {
+    /// The first `count` of them are parameters.
     std::array<Value, N> values{};
+    /// How many there are.
     size_t count{0};
 
     /** @returns false if there are N already: the query must not be sent then. */
@@ -195,6 +201,7 @@ struct BoundParams {
         return true;
     }
 
+    /// All of them, for a query.
     [[nodiscard]] std::span<const Value> span() const noexcept {
         return {values.data(), count};
     }

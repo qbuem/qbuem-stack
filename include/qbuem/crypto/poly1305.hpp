@@ -21,7 +21,9 @@
 
 namespace qbuem::crypto {
 
+/// For one message only.
 using Poly1305Key = std::array<uint8_t, 32>;
+/// Proves that nobody has changed the message.
 using Poly1305Tag = std::array<uint8_t, 16>;
 
 namespace detail::poly {
@@ -103,8 +105,10 @@ inline void blocks(State &st, const uint8_t *p, size_t n, uint64_t high) noexcep
 /** @brief Poly1305 over a message that comes in parts. */
 class Poly1305 {
 public:
+  /// @param key For this message only.
   explicit Poly1305(const Poly1305Key &key) noexcept { detail::poly::init(st_, key.data()); }
 
+  /// The next part of the message.
   void update(std::span<const uint8_t> data) noexcept {
     if (data.empty())
       return;

@@ -178,6 +178,7 @@ public:
 
   /** @brief Register a GET route. */
   void get(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void get(std::string_view path, Fn &&fn) {
     get(path, make_handler(std::forward<Fn>(fn)));
@@ -185,6 +186,7 @@ public:
 
   /** @brief Register a POST route. */
   void post(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void post(std::string_view path, Fn &&fn) {
     post(path, make_handler(std::forward<Fn>(fn)));
@@ -192,6 +194,7 @@ public:
 
   /** @brief Register a PUT route. */
   void put(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void put(std::string_view path, Fn &&fn) {
     put(path, make_handler(std::forward<Fn>(fn)));
@@ -202,6 +205,7 @@ public:
    * Named del() to avoid collision with the C keyword \c delete.
    */
   void del(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void del(std::string_view path, Fn &&fn) {
     del(path, make_handler(std::forward<Fn>(fn)));
@@ -209,6 +213,7 @@ public:
 
   /** @brief Register a PATCH route. */
   void patch(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void patch(std::string_view path, Fn &&fn) {
     patch(path, make_handler(std::forward<Fn>(fn)));
@@ -222,6 +227,7 @@ public:
    * the response body before sending.
    */
   void head(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void head(std::string_view path, Fn &&fn) {
     head(path, make_handler(std::forward<Fn>(fn)));
@@ -231,6 +237,7 @@ public:
    * @brief Register an OPTIONS route (CORS preflight etc.).
    */
   void options(std::string_view path, HandlerVariant handler);
+  /// The same with a function, see make_handler().
   template <std::invocable<const Request &, Response &> Fn>
   void options(std::string_view path, Fn &&fn) {
     options(path, make_handler(std::forward<Fn>(fn)));
@@ -283,7 +290,7 @@ public:
    * });
    * @endcode
    *
-   * @note **Threading model.** App is multi-reactor (one per core, `SO_REUSEPORT`).
+   * @note **Threading model.** App is multi-reactor (one per core).
    *   Each WS connection is served on the reactor thread that accepted it, and
    *   each reactor owns its own `WsServer` instance for the route — so callbacks
    *   are race-free, but rooms/broadcast are **per-reactor**. For whole-server
@@ -447,7 +454,8 @@ public:
   /**
    * @brief Start listening on a port (blocks until stop() is called).
    *
-   * Every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections.
+   * Linux: every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections. Elsewhere one
+   * thread accepts, and gives them to all in turn.
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
@@ -506,13 +514,20 @@ public:
 
   /// `Reactor::set_busy_poll()` for all threads: lower latency for CPUs that are always busy.
   void set_busy_poll(std::chrono::nanoseconds limit) noexcept { dispatcher_.set_busy_poll(limit); }
+  /// `Dispatcher::set_realtime()` for its threads, before `listen()`: low latency also on a machine that is busy otherwise.
+  void set_realtime(const RealTime &need) noexcept { dispatcher_.set_realtime(need); }
 
   // ── Internal atomic counters (updated by reactor threads) ────────────────
   // Placed on separate 64-byte cache lines to prevent false sharing across cores.
+  /// Bytes between the counters.
   static constexpr size_t kCacheLine = 64;
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_requests_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_errors_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_active_{0};
+  /// For the App itself.
   alignas(kCacheLine) std::atomic<uint64_t> cnt_bytes_sent_{0};
 
 private:
@@ -522,7 +537,7 @@ private:
   void begin_run();
   void end_run();
   void forget_stop_in_advance();
-  Result<void> serve(const std::vector<int> &listen_fds);
+  Result<void> serve(const std::vector<int> &listen_fds, const std::string &where);
   void one_less_alive();
 
   // The dispatcher runs what is still posted when it is destroyed, so it goes first.

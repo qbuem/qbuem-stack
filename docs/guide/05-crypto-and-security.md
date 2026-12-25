@@ -80,6 +80,6 @@ void with_provider(App &app) {
 }
 ```
 
-Fetching the keys is up to you: [with `fetch()`](04-http-and-server.md), which needs `qbuem-stack::tls` for https.
+Fetching the keys is up to you: [with `fetch()`](04-http-and-server.md), which needs a TLS library of your choice for https.
 
 In a pipeline: `require_token<Job>(verifier, &Job::token)`.

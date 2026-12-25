@@ -52,8 +52,12 @@ namespace qbuem::http {
 /** @brief A template that is not well-formed. `line()` counts from 1 in the source or partial named in `what()`. */
 class TemplateError : public std::invalid_argument {
 public:
+  /// @param where The source or partial.
+  /// @param line From 1.
+  /// @param what What is wrong.
   TemplateError(const std::string &where, size_t line, const std::string &what)
       : std::invalid_argument(where + ":" + std::to_string(line) + ": " + what), line_(line) {}
+  /// The line, from 1.
   [[nodiscard]] size_t line() const noexcept { return line_; }
 
 private:

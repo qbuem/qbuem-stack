@@ -14,9 +14,9 @@
  * - SleepAwaiter removal + AsyncSleep replacement check (verified by compilation only)
  */
 
-#include <qbuem/pipeline/canary.hpp>
-#include <gtest/gtest.h>
+#include "test.hpp"
 
+#include <qbuem/pipeline/canary.hpp>
 #include <atomic>
 #include <vector>
 

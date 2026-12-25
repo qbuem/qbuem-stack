@@ -10,9 +10,9 @@
  * - Equality comparison operator
  */
 
-#include <qbuem/db/value.hpp>
-#include <gtest/gtest.h>
+#include "test.hpp"
 
+#include <qbuem/db/value.hpp>
 using namespace qbuem::db;
 
 // ─── Type construction and tags ──────────────────────────────────────────────

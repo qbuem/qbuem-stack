@@ -46,14 +46,18 @@ namespace qbuem {
 
 /// Lets a map with string keys be searched with a string_view.
 struct StringHash {
+  /// For the standard library.
   using is_transparent = void;
+  /// The hash of a text.
   size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
 };
 
+/// Passes messages to all who have subscribed to a topic. From any thread.
 class MessageBus {
   struct Topic;
 
 public:
+  /// A message for handlers that take any type.
   using Msg = std::any;
   /// A coroutine that gives `Task<Result<void>>`, or a function that gives `Result<void>`.
   using Handler = std::function<StageStep<void>(Msg, Context)>;
@@ -82,6 +86,7 @@ public:
     void cancel() {
       if (const auto t = std::exchange(topic_, {}).lock()) t->remove(id_);
     }
+    /// Is it still subscribed?
     [[nodiscard]] bool is_active() const noexcept { return !topic_.expired(); }
 
   private:
@@ -211,6 +216,7 @@ public:
     if (const auto t = find(topic)) t->close();
   }
 
+  /// How many a message would go to.
   [[nodiscard]] size_t subscriber_count(std::string_view topic) const {
     const auto t = find(topic);
     return t ? static_cast<size_t>(std::ranges::count_if(*t->list(), [](const auto &s) { return s->alive(); })) : 0;
@@ -412,9 +418,12 @@ private:
 template <typename In, typename Out>
 class SubpipelineAction {
 public:
+  /// @param pipeline Not started yet.
   explicit SubpipelineAction(StaticPipeline<In, Out> pipeline) : pipeline_(std::move(pipeline)) {}
 
+  /// See StaticPipeline::push().
   StageStep<void> push(In item, Context ctx = {}) { return pipeline_.push(std::move(item), std::move(ctx)); }
+  /// See StaticPipeline::try_push().
   bool try_push(In item, Context ctx = {}) { return pipeline_.try_push(std::move(item), std::move(ctx)); }
 
   /// With `out` the results go there, and it is closed after the last one.
@@ -429,8 +438,11 @@ public:
     }
     return pipeline_.start(dispatcher);
   }
+  /// See StaticPipeline::drain().
   Task<void> drain() { return pipeline_.drain(); }
+  /// See StaticPipeline::stop().
   void stop() { pipeline_.stop(); }
+  /// The results: what start() was given, or else the output of the pipeline.
   [[nodiscard]] std::shared_ptr<AsyncChannel<ContextualItem<Out>>> output() const {
     return out_ ? out_ : pipeline_.output();
   }
@@ -444,17 +456,21 @@ private:
 template <typename T>
 class MessageBusSource {
 public:
+  /// @param cap Messages that can wait.
   MessageBusSource(MessageBus &bus, std::string topic, size_t cap = 256)
       : bus_(&bus), topic_(std::move(topic)), cap_(cap) {}
 
+  /// Subscribes. The pipeline calls it.
   Result<void> init() {
     stream_ = bus_->subscribe_stream<T>(topic_, cap_);
     return {};
   }
+  /// The next message. Valid until the next call.
   Step<std::optional<const T *>> next() {
     if (item_ = stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
     return wait();
   }
+  /// No more messages.
   void close() {
     if (stream_) stream_->close();
   }
@@ -477,8 +493,11 @@ private:
 template <typename T>
 class MessageBusSink {
 public:
+  /// @param topic Where to.
   MessageBusSink(MessageBus &bus, std::string topic) : bus_(&bus), topic_(std::move(topic)) {}
+  /// Does nothing.
   Result<void> init() noexcept { return {}; }
+  /// Publish a message.
   StageStep<void> sink(const T &msg) { return bus_->publish(topic_, msg); }
 
 private:

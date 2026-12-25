@@ -21,9 +21,13 @@
 
 namespace qbuem::crypto {
 
+/// What SHA-512 gives.
 using Sha512Digest = std::array<uint8_t, 64>;
+/// What SHA-384 gives.
 using Sha384Digest = std::array<uint8_t, 48>;
+/// What SHA-512/256 gives.
 using Sha512_256Digest = std::array<uint8_t, 32>;
+/// What SHA-512/224 gives.
 using Sha512_224Digest = std::array<uint8_t, 28>;
 
 namespace detail::sha512 {
@@ -171,7 +175,7 @@ inline void compress(State &state, const uint8_t *p, size_t blocks) noexcept {
   if (has_sha512())
     return compress_hw(state, p, blocks);
 #endif
-  compress_scalar(state, p, blocks);
+  compress_scalar(state, p, blocks); // not covered: processors without the instructions; tested by itself
 }
 
 } // namespace detail::sha512
@@ -179,18 +183,24 @@ inline void compress(State &state, const uint8_t *p, size_t blocks) noexcept {
 /** @brief SHA-512, or one of its shorter variants, over data that comes in parts. */
 class Sha512Context {
 public:
+  /// Bytes that it works on at a time.
   static constexpr size_t kBlockSize = 128;
+  /// Bytes of a SHA-512 digest.
   static constexpr size_t kDigestSize = 64;
+  /// What finalize() gives.
   using DigestType = Sha512Digest;
 
+  /// Which hash it is. The shorter ones begin with other numbers and give fewer bytes.
   enum class Variant : uint8_t { SHA512, SHA384, SHA512_256, SHA512_224 };
 
+  /// Nothing has been hashed yet.
   explicit constexpr Sha512Context(Variant v = Variant::SHA512) noexcept
       : state_(initial(v)), variant_(v) {}
 
   /** @brief Starts again, as the same variant. */
   void reset() noexcept { *this = Sha512Context{variant_}; }
 
+  /// The next part of the message.
   void update(std::span<const uint8_t> data) noexcept {
     if (data.empty())
       return;
@@ -215,13 +225,16 @@ public:
     if (n != 0)
       std::memcpy(buf_.data(), p, n);
   }
+  /// The same for a text.
   void update(std::string_view s) noexcept { update(detail::bytes(s)); }
 
   /** @brief The digest of what came so far. The context is not changed. */
   [[nodiscard]] Sha512Digest finalize() const noexcept { return finish<64>(); }
   /** @brief The digest of a context made with the variant of that name. */
   [[nodiscard]] Sha384Digest finalize_384() const noexcept { return finish<48>(); }
+  /// For Variant::SHA512_256.
   [[nodiscard]] Sha512_256Digest finalize_512_256() const noexcept { return finish<32>(); }
+  /// For Variant::SHA512_224.
   [[nodiscard]] Sha512_224Digest finalize_512_224() const noexcept { return finish<28>(); }
 
   /** @brief The state after whole blocks, for HMAC and PBKDF2. */
@@ -273,6 +286,7 @@ private:
   h.update(data);
   return h.finalize();
 }
+/// The same for a text.
 [[nodiscard]] inline Sha512Digest sha512(std::string_view s) noexcept {
   return sha512(detail::bytes(s));
 }
@@ -283,6 +297,7 @@ private:
   h.update(data);
   return h.finalize_384();
 }
+/// The same for a text.
 [[nodiscard]] inline Sha384Digest sha384(std::string_view s) noexcept {
   return sha384(detail::bytes(s));
 }
@@ -293,6 +308,7 @@ private:
   h.update(data);
   return h.finalize_512_256();
 }
+/// The same for a text.
 [[nodiscard]] inline Sha512_256Digest sha512_256(std::string_view s) noexcept {
   return sha512_256(detail::bytes(s));
 }

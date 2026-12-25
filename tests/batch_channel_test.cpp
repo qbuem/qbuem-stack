@@ -1,6 +1,7 @@
 // Channels and queues with batches: everything arrives once and in order, whatever is mixed.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/async_channel.hpp>

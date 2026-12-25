@@ -208,6 +208,7 @@ template <typename A, typename Rep, typename Period>
 [[nodiscard]] auto with_timeout(A task, std::chrono::duration<Rep, Period> limit) {
   return detail::give_up(detail::to_step(task), detail::in_nanoseconds(limit), {});
 }
+/// The same for what has a limit or a stop token already: both hold.
 template <typename T, typename Rep, typename Period>
 [[nodiscard]] auto with_timeout(detail::GivingUp<T> task, std::chrono::duration<Rep, Period> limit) {
   return std::move(task).within(detail::in_nanoseconds(limit));

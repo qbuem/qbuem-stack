@@ -68,6 +68,7 @@ class StageMetrics {
 
 public:
   // ── To look at ────────────────────────────────────────────────────────────
+  /// A number that can be read like an atomic one.
   using Counter = detail::StripedCounterView<kFirstBucket + detail::LogBuckets::kCount>;
   Counter enqueue_total_{counts_, kEnqueued}; ///< Total items enqueued
   Counter dequeue_total_{counts_, kDequeued}; ///< Total items dequeued (= processed)
@@ -85,6 +86,7 @@ public:
   std::chrono::steady_clock::time_point since_ = std::chrono::steady_clock::now();
 
   // ── Constructor ───────────────────────────────────────────────────────────
+  /// @param capacity Of the channel in front of the stage, for its fill level.
   explicit StageMetrics(uint64_t capacity = 256) noexcept : capacity_(capacity) {}
 
   // Non-copyable (atomics)
@@ -375,6 +377,6 @@ private:
   }
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

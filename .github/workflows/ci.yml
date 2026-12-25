@@ -21,16 +21,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: include/ and src/ use the standard library and the system only
-        run: |
-          if grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(openssl|zlib|boost|nlohmann|rapidjson|fmt/|spdlog|brotli|zstd|lz4|snappy|curl|absl/|google/|grpc|gtest|benchmark/|eigen|tbb/)' include/ src/; then
-            echo "::error::Third-party header in include/ or src/."
-            exit 1
-          fi
+      - name: Nothing but the standard library and the system, also in tests and examples
+        run: python3 tool/check_dependencies.py
       - name: No capturing coroutine lambda is started and dropped
         run: bash tool/check_coro_spawn.sh
       - name: No co_await behind && in the condition of a loop, which GCC gets wrong
         run: python3 tool/check_coro_loops.py
+      - name: Everything public has a description that Doxygen understands
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends doxygen
+          python3 tool/check_api_docs.py
 
   # ── Build and test, warnings are errors ────────────────────────────────────
   test:
@@ -57,14 +57,14 @@ jobs:
           xcode-version: latest-stable
       - name: Install packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev ninja-build
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} ninja-build
       - name: Install packages
         if: runner.os == 'macOS'
-        run: brew install -q ninja openssl@3
+        run: brew install -q ninja
       - name: Every header compiles on its own
         run: tool/check_headers.sh $CXXFLAGS
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON -DQBUEM_TLS=ON
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_WERROR=ON
       # The largest translation units take 3 GB: more than two of them at once and the runner is out of memory.
       - name: Build libraries, tests, examples and benchmarks
         run: cmake --build build --parallel 2
@@ -74,12 +74,12 @@ jobs:
       # How exact timers are cannot be measured that way.
       - name: Test again, five times and overloaded
         env:
-          GTEST_FILTER: "-*TimersAreExact*"
+          TEST_FILTER: "-*TimersAreExact*"
         run: ctest --test-dir build --output-on-failure --timeout 300 -j12 --repeat until-fail:5
       - name: The programs in examples/ do what they should, and the servers answer
         run: python3 tool/run_examples.py build/examples --jobs 2
       - name: The examples in the documentation compile
-        run: python3 tool/check_docs.py --jobs 2 --json build/_deps/qbuem_json-src/include
+        run: python3 tool/check_docs.py --jobs 2
       - name: Install it and use it, static and shared
         run: |
           tool/test_package.sh -G Ninja
@@ -103,7 +103,7 @@ jobs:
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build
       - name: TSan needs its shadow memory at a fixed place
         run: sudo sysctl vm.mmap_rnd_bits=28
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DQBUEM_SANITIZE=${{ matrix.preset }} -DQBUEM_BUILD_BENCH=OFF
@@ -120,7 +120,7 @@ jobs:
       CXX: g++-14
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build nghttp2-client
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build nghttp2-client
       - run: |
           curl -sSfL -o h2spec.tar.gz https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
           echo "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318  h2spec.tar.gz" | sha256sum -c
@@ -132,6 +132,53 @@ jobs:
       - name: io_uring
         run: tests/conformance/run.sh build/tests/conformance/qbuem_conformance_server uring
 
+  # ── Which lines the tests run. No system runs all of them, so both are put together. ──
+  measure:
+    name: Coverage / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-24.04-arm, cxx: clang++-18, flags: "-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" }
+          - { name: macos, os: macos-15,         cxx: clang++ }
+    env:
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select latest Xcode
+        if: runner.os == 'macOS'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 llvm-18 ninja-build
+        if: runner.os == 'Linux'
+      - run: brew install -q ninja
+        if: runner.os == 'macOS'
+      - run: cmake -B build -G Ninja -DQBUEM_COVERAGE=ON -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+      - run: cmake --build build --parallel 2
+      - run: python3 tool/coverage.py run build ${{ matrix.name }}.json --jobs 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.name }}
+          path: ${{ matrix.name }}.json
+
+  # Less than 100: the shared Macs have no camera, no neural processor, and not always an encoder for video.
+  coverage:
+    name: Coverage
+    needs: measure
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+      - run: python3 tool/coverage.py report --lines --least 98 linux.json macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash # with pipefail
+
   # ── Fuzzing, a short time each ─────────────────────────────────────────────
   fuzz:
     name: Fuzz
@@ -139,7 +186,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-18 liburing-dev libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18
       - run: CXX=clang++-18 TIME=30 JOBS=4 bash fuzz/run_fuzz.sh
       - uses: actions/upload-artifact@v4 # what a target has stumbled over
         if: failure()
@@ -153,7 +200,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18
       - run: cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
       - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
 
@@ -168,7 +215,7 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 liburing-dev libssl-dev ninja-build
+      - run: sudo apt-get update -q && sudo apt-get install -y g++-14 ninja-build
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF
       - run: cmake --build build --parallel 2
       - name: Run

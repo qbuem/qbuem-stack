@@ -16,11 +16,6 @@ check() {
 export -f check
 # kqueue is not there on Linux.
 find include -name '*.hpp' | { [ "$(uname)" = Linux ] && grep -v kqueue_reactor || cat; } | sort | xargs -P "${JOBS:-4}" -I{} bash -c 'check {}'
-# TLS needs OpenSSL.
-if [ -n "${OPENSSL_INCLUDE:-}" ]; then
-  FLAGS="$FLAGS -Itls/include -isystem $OPENSSL_INCLUDE"
-  (cd tls/include && find qbuem -name '*.hpp') | xargs -I{} bash -c 'check {}'
-fi
 # And all of them together: names must not clash.
 (cd include && find qbuem -name '*.hpp' | grep -v '_reactor\.hpp' | sort | sed 's/.*/#include <&>/') > "$OUT/all.cpp"
 # shellcheck disable=SC2086

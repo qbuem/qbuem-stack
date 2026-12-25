@@ -41,6 +41,7 @@
 
 namespace qbuem {
 
+/// A hash map for any number of threads. See the top of this file.
 template <typename K, typename V, typename Hash = std::hash<K>, typename Equal = std::equal_to<K>>
 class ConcurrentHashMap {
   static_assert(std::is_nothrow_move_constructible_v<K> && std::is_nothrow_move_constructible_v<V>);
@@ -51,6 +52,7 @@ public:
                                             sizeof(K) <= 8 && std::is_same_v<Equal, std::equal_to<K>> &&
                                             std::is_trivially_copyable_v<V> && sizeof(V) <= 64;
 
+  /// @param expected About so many fit without growing.
   explicit ConcurrentHashMap(size_t expected = 0) {
     if (expected != 0)
       for (Part &p : parts_) p.resize(std::bit_ceil(expected / kParts * 2 + 8));
@@ -60,10 +62,12 @@ public:
 
   /// Insert or replace. True if the key is new: only then it is copied.
   bool put(const K &key, V value) { return put_as(key, std::move(value)); }
+  /// @overload
   bool put(K &&key, V value) { return put_as(std::move(key), std::move(value)); }
 
   /// Insert unless the key is there. True if inserted: only then the key is copied.
   bool try_put(const K &key, V value) { return try_put_as(key, std::move(value)); }
+  /// @overload
   bool try_put(K &&key, V value) { return try_put_as(std::move(key), std::move(value)); }
 
   /// A copy of the value.

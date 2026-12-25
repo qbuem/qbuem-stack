@@ -32,6 +32,7 @@ namespace qbuem {
 /** @brief Writes events into a response. The response must live longer. */
 class SseStream {
 public:
+  /// Sets the status and the header.
   explicit SseStream(Response &res) : res_(res) {
     res_.status(200)
         .header("Content-Type", "text/event-stream; charset=utf-8")

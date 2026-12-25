@@ -11,10 +11,9 @@
  *
  * ## Design principles
  *
- * AsyncChannel<T> uses heap slots based on new/delete. For reactor-local
- * communication (between coroutines on the same thread), this allocation is
- * unnecessary. ArenaChannel replaces slot allocation/deallocation with O(1)
- * free-list operations via FixedPoolResource, eliminating malloc cache misses.
+ * AsyncChannel<T> is made for several threads, and pays for that with atomic operations. Between
+ * coroutines of one thread they are unnecessary. ArenaChannel keeps its items in a linked list whose
+ * nodes come from a FixedPoolResource: O(1), and no allocation after the constructor.
  *
  * ### Usage requirements
  * - Safe only between producers and consumers **within the same reactor (thread)**.
@@ -46,11 +45,10 @@
  * ## Comparison with AsyncChannel
  * | Property          | AsyncChannel<T>    | ArenaChannel<T>         |
  * |-------------------|--------------------|-------------------------|
- * | Allocation        | new/delete (heap)  | FixedPoolResource (pool)|
+ * | Memory            | ring, once         | FixedPoolResource, once |
  * | Thread safety     | MPMC (atomic CAS)  | single reactor (no lock)|
  * | co_await support  | ✅                 | ❌ (sync only)          |
  * | Use case          | cross-reactor      | within same reactor     |
- * | Allocation cost   | O(1) amortized     | O(1) always             |
  *
  * @{
  */
@@ -236,6 +234,6 @@ private:
   size_t  size_{0};
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

@@ -32,6 +32,7 @@ class UniqueFunction<R(Args...), Inline, Heap> {
 
 public:
   UniqueFunction() noexcept = default;
+  /// No function.
   UniqueFunction(std::nullptr_t) noexcept {} // NOLINT(google-explicit-constructor)
 
   /** @brief Wrap a callable. An empty `std::function` or null pointer gives an empty object. */
@@ -59,11 +60,13 @@ public:
   UniqueFunction &operator=(const UniqueFunction &) = delete;
   ~UniqueFunction() { reset(); }
 
+  /// Is there a function?
   [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
 
   /** @pre The object is not empty. */
   R operator()(Args... args) { return ops_->call(buf_, std::forward<Args>(args)...); }
 
+  /// Destroy the function.
   void reset() noexcept {
     if (const Ops *ops = std::exchange(ops_, nullptr)) ops->destroy(buf_);
   }

@@ -107,6 +107,7 @@ public:
    */
   [[nodiscard]] uint64_t percentile(double p) const noexcept { return detail::LogBuckets::percentile(counts_, p); }
 
+  /// Forget everything.
   void reset() noexcept {
     for (auto& c : counts_) c.store(0, std::memory_order_relaxed);
   }
@@ -127,8 +128,12 @@ struct TickStats {
   uint64_t backlog_events = 0;   ///< Wakeups that hit the max_catchup cap (falling behind).
   uint64_t max_lateness_ns = 0;  ///< Worst scheduled-vs-fire lateness seen.
   uint64_t max_work_ns = 0;      ///< Worst callback duration seen.
-  uint64_t jitter_p50_ns = 0, jitter_p99_ns = 0, jitter_p999_ns = 0;
-  uint64_t work_p50_ns = 0, work_p99_ns = 0, work_p999_ns = 0;
+  uint64_t jitter_p50_ns = 0;    ///< How late ticks began: the median.
+  uint64_t jitter_p99_ns = 0;    ///< 99 % were not later than this.
+  uint64_t jitter_p999_ns = 0;   ///< 99.9 % were not later than this.
+  uint64_t work_p50_ns = 0;      ///< How long the work of a tick took: the median.
+  uint64_t work_p99_ns = 0;      ///< 99 % took no longer.
+  uint64_t work_p999_ns = 0;     ///< 99.9 % took no longer.
   double   load = 0.0;           ///< EWMA(work / interval); ≥ 1.0 ⇒ cannot keep up.
 };
 
@@ -163,8 +168,10 @@ struct TickConfig {
  */
 class TickLoop {
 public:
+  /// The clock it goes by.
   using Clock = std::chrono::steady_clock;
 
+  /// Does not start anything.
   explicit TickLoop(TickConfig cfg) noexcept
       : cfg_(cfg),
         interval_(cfg.interval <= std::chrono::nanoseconds::zero()
@@ -235,7 +242,7 @@ public:
     return fired;
   }
 
-  /** @overload Uses `Clock::now()`. */
+  /** @brief The same with the time as it is now. */
   template <std::invocable<TickInfo> F>
   uint32_t advance(F&& fn) {
     return advance(Clock::now(), std::forward<F>(fn));
@@ -246,6 +253,7 @@ public:
     if (!started_) return interval_;
     return std::max<std::chrono::nanoseconds>(next_deadline_ - now, std::chrono::nanoseconds::zero());
   }
+  /// The same with the time as it is now.
   [[nodiscard]] std::chrono::nanoseconds next_sleep() const noexcept { return next_sleep(Clock::now()); }
 
   /**
@@ -259,7 +267,7 @@ public:
     if (rem <= std::chrono::nanoseconds::zero()) return 0;
     return rounded_ms(rem);
   }
-  /** @overload Uses `Clock::now()`. */
+  /** @brief The same with the time as it is now. */
   [[nodiscard]] int next_sleep_ms() const noexcept {
     return next_sleep_ms(Clock::now());
   }
@@ -273,7 +281,7 @@ public:
                static_cast<uint64_t>(interval_.count()) +
            1;
   }
-  /** @overload Uses `Clock::now()`. */
+  /** @brief The same with the time as it is now. */
   [[nodiscard]] uint64_t behind() const noexcept { return behind(Clock::now()); }
 
   /**
@@ -293,6 +301,7 @@ public:
   /** @brief End `run_pinned()`, from any thread or signal handler. If it has not begun yet, it will
    *  return at once. */
   void stop() noexcept { switch_.stop(); }
+  /// Is run() under way?
   [[nodiscard]] bool running() const noexcept { return switch_.running(); }
 
   /**
@@ -323,15 +332,19 @@ public:
     return s;
   }
 
+  /// Ticks so far.
   [[nodiscard]] uint64_t tick_count() const noexcept {
     return ticks_.load(std::memory_order_relaxed);
   }
+  /// From one tick to the next.
   [[nodiscard]] std::chrono::nanoseconds interval() const noexcept {
     return interval_;
   }
+  /// How late the ticks began.
   [[nodiscard]] const TickHistogram& jitter_histogram() const noexcept {
     return hist_jitter_;
   }
+  /// How long their work took.
   [[nodiscard]] const TickHistogram& work_histogram() const noexcept {
     return hist_work_;
   }

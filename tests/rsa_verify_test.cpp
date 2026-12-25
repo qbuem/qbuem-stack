@@ -9,10 +9,11 @@
  * at build/run time) — it validates qbuem's own zero-dependency verifier.
  */
 
+#include "test.hpp"
+
 #include <qbuem/crypto/rsa.hpp>
 
 #include <cstdint>
-#include <gtest/gtest.h>
 #include <string>
 #include <string_view>
 #include <vector>

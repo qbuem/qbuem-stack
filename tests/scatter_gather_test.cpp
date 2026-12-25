@@ -11,10 +11,10 @@
  * - ThrottleAction Config: rate_per_sec / burst / channel_cap
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/event_actions.hpp>
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <atomic>
 #include <future>

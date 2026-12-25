@@ -40,18 +40,23 @@
 namespace qbuem::tracing {
 
 using qbuem::level_str;
+/// The levels are those of the other loggers.
 using qbuem::LogLevel;
 
+/// A message as it waits for the thread that writes.
 struct TraceLogRecord {
+  /// Bytes of the longest message.
   static constexpr size_t kMsgLen = 256;
 
   uint64_t timestamp_ns = 0; ///< Since 1970
-  TraceContext context;
-  LogLevel level = LogLevel::Info;
+  TraceContext context; ///< The trace and span that it belongs to.
+  LogLevel level = LogLevel::Info; ///< How important it is.
+  /// Bytes in `msg`.
   uint16_t size = 0;
   std::array<char, 16> service{}; ///< Ends with a 0
-  std::array<char, kMsgLen> msg{};
+  std::array<char, kMsgLen> msg{}; ///< The text. The first `size` bytes are valid.
 
+  /// The text.
   [[nodiscard]] std::string_view message() const noexcept { return {msg.data(), size}; }
   /** @brief What is longer than kMsgLen is cut off. */
   void set_message(std::string_view m) noexcept {
@@ -65,6 +70,7 @@ static_assert(std::is_trivially_copyable_v<TraceLogRecord>);
 class ILogSink {
 public:
   virtual ~ILogSink() = default;
+  /// One message.
   virtual void write(const TraceLogRecord &rec) noexcept = 0;
   /** @brief There are no more for now. */
   virtual void flush() noexcept {}
@@ -73,7 +79,9 @@ public:
 /** @brief Lines as above, to stderr or another open file. */
 class StderrLogSink final : public ILogSink {
 public:
+  /// @param out Not closed by this.
   explicit StderrLogSink(std::FILE *out = stderr) noexcept : out_(out) {}
+  /// Adds a line, which flush() writes.
   void write(const TraceLogRecord &r) noexcept override {
     buffer_ += '[';
     times_.append(buffer_, std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
@@ -135,13 +143,18 @@ public:
     });
   }
 
+  /// A message, if @p level is high enough. Never waits: if the queue is full it is dropped and counted.
   void log(LogLevel level, const TraceContext &ctx, std::string_view msg) noexcept {
     if (level < min_level_) return;
     push(level, ctx, [msg](TraceLogRecord &r) { r.set_message(msg); });
   }
+  /// log() with LogLevel::Debug.
   void debug(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Debug, ctx, msg); }
+  /// log() with LogLevel::Info.
   void info(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Info, ctx, msg); }
+  /// log() with LogLevel::Warn.
   void warn(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Warn, ctx, msg); }
+  /// log() with LogLevel::Error.
   void error(const TraceContext &ctx, std::string_view msg) noexcept { log(LogLevel::Error, ctx, msg); }
 
   /** @brief With `std::format`, by the calling thread, but without allocating anything. */
@@ -157,23 +170,28 @@ public:
       }
     });
   }
+  /// logf() with LogLevel::Debug.
   template <typename... Args>
   void debugf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
     logf(LogLevel::Debug, ctx, fmt, std::forward<Args>(args)...);
   }
+  /// logf() with LogLevel::Info.
   template <typename... Args>
   void infof(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
     logf(LogLevel::Info, ctx, fmt, std::forward<Args>(args)...);
   }
+  /// logf() with LogLevel::Warn.
   template <typename... Args>
   void warnf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
     logf(LogLevel::Warn, ctx, fmt, std::forward<Args>(args)...);
   }
+  /// logf() with LogLevel::Error.
   template <typename... Args>
   void errorf(const TraceContext &ctx, std::format_string<Args...> fmt, Args &&...args) noexcept {
     logf(LogLevel::Error, ctx, fmt, std::forward<Args>(args)...);
   }
 
+  /// Messages that have been dropped because the queue was full.
   [[nodiscard]] uint64_t dropped() const noexcept { return queue_.dropped(); }
 
 private:

@@ -33,21 +33,30 @@
 
 namespace qbuem {
 
+/// Closed: everything passes. Open: nothing does. HalfOpen: a few pass to see whether it works again.
 enum class CircuitBreakerState { Closed, Open, HalfOpen };
 
+/// Settings of a CircuitBreaker.
 struct CircuitBreakerConfig {
+  /// So many failures in a row open it.
   size_t failure_threshold = 5;
+  /// So many that work close it again, and so many are let through to try.
   size_t success_threshold = 2;
+  /// How long it stays open before something is tried.
   std::chrono::milliseconds timeout{30000};
   /// Called with (from, to), by the thread whose call made the change. Must not throw.
   std::function<void(CircuitBreakerState, CircuitBreakerState)> on_state_change = nullptr;
 };
 
+/// Stops asking for something that keeps failing, and tries again after a while. From any thread.
 class CircuitBreaker {
 public:
+  /// Closed, open or half-open.
   using State = CircuitBreakerState;
+  /// Its settings.
   using Config = CircuitBreakerConfig;
 
+  /// It is closed at first.
   explicit CircuitBreaker(Config cfg = {}) : cfg_(std::move(cfg)) {
     cfg_.failure_threshold = std::max<size_t>(cfg_.failure_threshold, 1);
     cfg_.success_threshold = std::max<size_t>(cfg_.success_threshold, 1);
@@ -76,6 +85,7 @@ public:
     return allowed;
   }
 
+  /// What was allowed has worked.
   void record_success() noexcept {
     if (state_.load(std::memory_order_acquire) == State::Closed) {
       // Only write if it changes something: the counter is shared by all threads.
@@ -90,6 +100,7 @@ public:
     tell(change);
   }
 
+  /// What was allowed has failed.
   void record_failure() noexcept {
     if (state_.load(std::memory_order_acquire) == State::Closed &&
         failures_.fetch_add(1, std::memory_order_relaxed) + 1 < cfg_.failure_threshold)
@@ -102,6 +113,7 @@ public:
     tell(change);
   }
 
+  /// What it is at the moment.
   [[nodiscard]] State state() const noexcept { return state_.load(std::memory_order_acquire); }
   /// In a row, while it is closed.
   [[nodiscard]] size_t failure_count() const noexcept { return failures_.load(std::memory_order_relaxed); }
@@ -148,8 +160,11 @@ private:
 template <typename In, typename Out>
 class CircuitBreakerAction {
 public:
+  /// The function behind it.
   using InnerFn = StageFn<In, Out>;
 
+  /// @param cb Can be shared with other stages.
+  /// @param fn A stage's function.
   template <typename FnT>
     requires ActionFn<FnT, In, Out>
   CircuitBreakerAction(std::shared_ptr<CircuitBreaker> cb, FnT fn)
@@ -168,6 +183,7 @@ public:
     }
   }
 
+  /// The breaker.
   [[nodiscard]] const CircuitBreaker &breaker() const { return *cb_; }
 
 private:

@@ -41,6 +41,7 @@
 
 namespace qbuem {
 
+/// Settings of a DynamicPipeline.
 struct DynamicPipelineConfig {
   size_t default_channel_cap = 256;    ///< Per stage, unless add_stage() says otherwise; and the output.
   size_t default_workers = 2;          ///< Per stage. More than one gives up the order of the items.
@@ -48,14 +49,18 @@ struct DynamicPipelineConfig {
   ItemErrorFn on_error;                ///< A stage failed; the item is lost.
 };
 
+/// Stages for one type of item that can be added, removed and exchanged while items pass. From any thread.
 template <typename T>
 class DynamicPipeline {
   using Channel = AsyncChannel<ContextualItem<T>>;
 
 public:
+  /// Its settings.
   using Config = DynamicPipelineConfig;
+  /// What a stage does.
   using StageFn = qbuem::StageFn<T, T>;
 
+  /// Without stages.
   explicit DynamicPipeline(Config cfg = {}) : shared_(std::make_shared<Shared>(std::move(cfg))) {}
   DynamicPipeline(const DynamicPipeline &) = delete;
   DynamicPipeline &operator=(const DynamicPipeline &) = delete;
@@ -143,6 +148,7 @@ public:
     return first && first->channel->try_send(ContextualItem<T>{std::move(item), std::move(ctx)});
   }
 
+  /// Start all stages; those that are added later start at once. Only the first call does something.
   void start(Dispatcher &dispatcher) {
     const std::lock_guard lock(shared_->mu);
     if (shared_->dispatcher != nullptr) return;
@@ -180,6 +186,7 @@ public:
     return shared_->stages.empty() && shared_->to_output ? nullptr : shared_->output;
   }
 
+  /// In their order.
   [[nodiscard]] std::vector<std::string> stage_names() const {
     const std::lock_guard lock(shared_->mu);
     std::vector<std::string> names;
@@ -187,6 +194,7 @@ public:
     for (const auto &s : shared_->stages) names.push_back(s->name);
     return names;
   }
+  /// How many there are.
   [[nodiscard]] size_t stage_count() const {
     const std::lock_guard lock(shared_->mu);
     return shared_->stages.size();
@@ -312,7 +320,7 @@ private:
         result.emplace(unexpected(detail::error_of(std::current_exception())));
       }
       if (*result) (void)co_await plan.next->channel->send(ContextualItem<T>{std::move(**result), std::move(env.ctx)});
-      else if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+      else detail::tell(cfg.on_error, result->error(), env.ctx);
     }
     plan = {};
     if (stage->running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage->change([](Plan &p) { p.next.reset(); });

@@ -4,7 +4,6 @@
  * @file qbuem/net/socket_addr.hpp
  * @brief Platform-independent socket address value type definition.
  * @defgroup qbuem_net Network Primitives
- * @ingroup qbuem_net
  *
  * Provides a value type that represents IPv4, IPv6, and Unix domain socket
  * addresses without heap allocation.
@@ -74,8 +73,8 @@ struct SocketAddr {
   union {
     in_addr  ipv4_;         ///< IPv4 address storage
     in6_addr ipv6_;         ///< IPv6 address storage
-    char     unix_[108];    // NOLINT(modernize-avoid-c-arrays) ///< Unix domain socket path (max sun_path size)
-  } addr_{};
+    char     unix_[108]; ///< Unix domain socket path (max sun_path size) NOLINT(modernize-avoid-c-arrays)
+  } addr_{}; ///< The address, by `family_`.
 
   // ─── Factory Methods ────────────────────────────────────────────────────────
 

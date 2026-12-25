@@ -1,7 +1,7 @@
 // What several threads use at once: channels, pools, the hash map. Meant to be run under
 // ThreadSanitizer and AddressSanitizer as well.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/buf/concurrent_hash_map.hpp>
 #include <qbuem/buf/generation_pool.hpp>

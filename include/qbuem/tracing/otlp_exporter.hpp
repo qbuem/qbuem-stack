@@ -125,14 +125,18 @@ public:
   /** @brief Brings a body to the collector. May wait. Throws if it failed. Called by one thread at a time. */
   using Transport = std::function<void(std::string_view json_body)>;
 
+  /// Settings.
   struct Config {
+    /// `service.name` in what is sent.
     std::string service_name = "qbuem-service";
     std::chrono::milliseconds flush_interval = std::chrono::milliseconds{1000}; ///< Longest wait of a span.
     size_t max_queue = 4096;                                                    ///< Spans that can wait.
     size_t max_batch = 512; ///< Spans per body. So many that wait are sent at once.
   };
 
+  /// With the usual settings.
   explicit OtlpHttpExporter(Transport transport) : OtlpHttpExporter(std::move(transport), Config{}) {}
+  /// Starts the thread.
   OtlpHttpExporter(Transport transport, Config cfg) : transport_(std::move(transport)), cfg_(std::move(cfg)) {
     cfg_.max_batch = std::max<size_t>(cfg_.max_batch, 1);
     worker_ = Thread([this] { run(); });
@@ -141,6 +145,7 @@ public:
   OtlpHttpExporter(const OtlpHttpExporter &) = delete;
   OtlpHttpExporter &operator=(const OtlpHttpExporter &) = delete;
 
+  /// The same as take_span(), with a copy.
   void export_span(const SpanData &span) override { take_span(SpanData(span)); }
 
   void take_span(SpanData &&span) override {

@@ -48,8 +48,11 @@ namespace qbuem {
 
 /** @brief The process at the other end, as it was when it connected. */
 struct UnixPeer {
+  /// Its user.
   uid_t uid;
+  /// Its group.
   gid_t gid;
+  /// The process.
   pid_t pid;
 };
 
@@ -147,7 +150,7 @@ public:
   /** @brief What `recv_fds()` got. The fds belong to the caller, who has to close them. */
   struct Received {
     size_t bytes = 0; ///< 0: the other side has closed.
-    size_t fds = 0;
+    size_t fds = 0; ///< How many have come.
   };
 
   /**

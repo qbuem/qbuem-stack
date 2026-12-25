@@ -31,16 +31,20 @@
 
 namespace qbuem {
 
+/// What the CPU has done for a piece of code, on Linux. See the top of this file.
 class PerfCounters {
 public:
   /** @brief A counter that is not available is 0. */
   struct Snapshot {
+    /// Of the CPU.
     uint64_t cycles = 0;
+    /// That were finished.
     uint64_t instructions = 0;
     uint64_t llc_misses = 0; ///< Of the last cache before memory
-    uint64_t branch_misses = 0;
+    uint64_t branch_misses = 0; ///< Jumps that the CPU had expected to go elsewhere.
     uint64_t cpu_time_ns = 0; ///< Counted by the kernel, so it is there even without a hardware counter
 
+    /// Instructions per cycle, 0 if it is not known.
     [[nodiscard]] double ipc() const noexcept {
       return cycles == 0 ? 0.0 : static_cast<double>(instructions) / static_cast<double>(cycles);
     }
@@ -86,6 +90,7 @@ public:
       if (fd >= 0) ::ioctl(fd, PERF_EVENT_IOC_ENABLE, 0);
 #endif
   }
+  /// End, and give what was counted since start().
   [[nodiscard]] Snapshot stop() noexcept {
     std::array<uint64_t, kCount> v{};
 #ifdef __linux__

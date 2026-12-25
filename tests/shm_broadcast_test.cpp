@@ -3,14 +3,14 @@
  * @brief SHMPublisher and SHMSubscriber: what arrives, what is reported as lost, processes that are killed.
  */
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/shm/shm_broadcast.hpp>
 #include <qbuem/shm/shm_bus.hpp>
-
-#include <gtest/gtest.h>
 
 #include <array>
 #include <atomic>

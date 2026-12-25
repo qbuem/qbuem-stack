@@ -6,9 +6,9 @@
  * @defgroup qbuem_transport Transport
  * @ingroup qbuem_core
  *
- * For protocols that should run over plain TCP and over TLS. There is TLS for clients in
- * tls_transport.hpp, which needs OpenSSL; `fetch()` can use it. The servers have no TLS: put a
- * proxy that ends it in front of them.
+ * For protocols that should run over plain TCP and over TLS. There is no TLS in this library, because it depends on
+ * no other: derive from this class with the one of your choice, and `fetch()` can use it. The servers have none
+ * either: put a proxy that ends it in front of them.
  * @{
  */
 

@@ -1,7 +1,8 @@
 // The spatial structures, the list and the erasure coder against plain models with random input.
 
+#include "test.hpp"
+
 #include <array>
-#include <gtest/gtest.h>
 #include <qbuem/buf/grid_bitset.hpp>
 #include <qbuem/buf/intrusive_list.hpp>
 #include <qbuem/buf/simd_erasure.hpp>

@@ -49,16 +49,18 @@
 
 namespace qbuem::shm {
 
+/// First bytes of the memory, "QBUEMYB1". Another layout has another number.
 inline constexpr uint64_t kSHMBytesMagic = 0x3142594D45554251; // "QBUEMYB1": changes with the layout
 
 /** @brief Start of the memory. The bytes follow it. */
 struct SHMBytesHeader {
   std::atomic<uint64_t> magic; ///< Written last.
   uint64_t capacity;           ///< Bytes, a power of two.
-  std::atomic<uint32_t> closed;
+  std::atomic<uint32_t> closed; ///< Not 0: nothing more will come.
   std::atomic<uint32_t> receiver_waits; ///< Asleep, and no byte has been sent for it yet.
-  std::atomic<uint32_t> sender_waits;
-  detail::User sender;
+  std::atomic<uint32_t> sender_waits; ///< The sender sleeps and must be woken.
+  detail::User sender; ///< Who sends.
+  /// Who receives.
   detail::User receiver;
   alignas(kCacheLineSize) std::atomic<uint64_t> tail; ///< Up to here there are messages, or a few more.
   alignas(kCacheLineSize) std::atomic<uint64_t> head; ///< Up to here they have been read.
@@ -156,6 +158,7 @@ inline void wake_if(std::atomic<uint32_t> &waits, const WakeFifo &fifo) noexcept
 /** @brief The one that sends. For one thread at a time, except for `stop()` and `close()`. */
 class SHMSender : public Waitable {
 public:
+  /// How create() gives it.
   using Ptr = std::unique_ptr<SHMSender>;
 
   /**
@@ -234,6 +237,7 @@ public:
     commit(msg.size());
     return true;
   }
+  /// The same for a text.
   bool try_send(std::string_view msg) noexcept { return try_send(std::as_bytes(std::span(msg))); }
 
   /**
@@ -242,6 +246,7 @@ public:
    * `message_size` if it is longer than max_size(), `broken_pipe` if it is closed. The bytes must stay until then.
    */
   auto send(std::span<const std::byte> msg) noexcept { return detail::ShmWait<SHMSender, Sending>(*this, Sending{.msg = msg}); }
+  /// The same for a text.
   auto send(std::string_view msg) noexcept { return send(std::as_bytes(std::span(msg))); }
 
   /** @brief That was all. The receiver gets what is left, and then the end. */
@@ -249,6 +254,7 @@ public:
     ring_.header->closed.store(1);
     detail::wake_if(ring_.header->receiver_waits, to_receiver_);
   }
+  /// Has nobody closed the channel?
   [[nodiscard]] bool is_open() const noexcept { return ring_.header->closed.load() == 0; }
 
 private:
@@ -309,6 +315,7 @@ private:
 /** @brief The one that receives. For one thread at a time, except for `stop()`. */
 class SHMReceiver : public Waitable {
 public:
+  /// How open() gives it.
   using Ptr = std::unique_ptr<SHMReceiver>;
 
   /** @brief A message where it lies. Its room is free when this is destroyed: before the next one is received. */
@@ -327,10 +334,13 @@ public:
     ~Message() {
       if (from_ != nullptr) from_->release(end_);
     }
+    /// The bytes. Valid until this is destroyed.
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; }
+    /// The bytes as a text.
     [[nodiscard]] std::string_view text() const noexcept {
       return {reinterpret_cast<const char *>(bytes_.data()), bytes_.size()};
     }
+    /// How many bytes.
     [[nodiscard]] size_t size() const noexcept { return bytes_.size(); }
 
   private:
@@ -388,6 +398,7 @@ public:
    */
   auto recv() noexcept { return detail::ShmWait<SHMReceiver, Receiving>(*this, Receiving{}); }
 
+  /// Has nobody closed the channel?
   [[nodiscard]] bool is_open() const noexcept { return ring_.header->closed.load() == 0; }
 
 private:

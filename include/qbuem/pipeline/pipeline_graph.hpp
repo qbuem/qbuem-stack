@@ -17,7 +17,8 @@
  *
  * A node's result goes to every successor whose condition holds, as a copy, and to output() if
  * the node is a sink. A node with several predecessors gets the items of all of them; its input
- * ends when all of them have ended. A result that no edge takes is dropped.
+ * ends when all of them have ended. A result that no edge takes is dropped. To make one item of what the branches have made
+ * of the same one see Gather in join.hpp.
  *
  * The dispatcher has to outlive the graph: declare it first.
  * @{
@@ -42,6 +43,7 @@
 
 namespace qbuem {
 
+/// Stages for one type of item with any connections between them that do not go round in a circle.
 template <typename T>
 class PipelineGraph {
   using Channel = AsyncChannel<ContextualItem<T>>;
@@ -89,6 +91,7 @@ public:
     return *this;
   }
 
+  /// From one stage to another, for all items. Several from one stage give each a copy.
   PipelineGraph &edge(std::string from, std::string to) { return edge_if(std::move(from), std::move(to), nullptr); }
 
   /// Only for results for which `predicate` is true. The workers of `from` call it at the same time.
@@ -189,6 +192,7 @@ public:
     shared_->output->close();
   }
 
+  /// The results of the nodes that sink() has named.
   [[nodiscard]] std::shared_ptr<Channel> output() const { return shared_->output; }
 
   // ─── Description ──────────────────────────────────────────────────────────
@@ -233,8 +237,11 @@ private:
   };
 
   struct Node {
+    /// An edge.
     struct Next {
+      /// Where to.
       std::shared_ptr<Node> node;
+      /// Null: always.
       std::function<bool(const T &)> when;
     };
     std::string name;
@@ -284,7 +291,7 @@ private:
           result.emplace(unexpected(detail::error_of(std::current_exception())));
         }
         if (!*result) {
-          if (sh->on_error) sh->on_error(result->error(), env.ctx);
+          detail::tell(sh->on_error, result->error(), env.ctx);
           continue;
         }
         T &value = **result;

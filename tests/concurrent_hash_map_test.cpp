@@ -3,9 +3,9 @@
  * @brief ConcurrentHashMap: against a plain map, and with readers and writers at the same time.
  */
 
-#include <qbuem/buf/concurrent_hash_map.hpp>
+#include "test.hpp"
 
-#include <gtest/gtest.h>
+#include <qbuem/buf/concurrent_hash_map.hpp>
 
 #include <array>
 #include <atomic>

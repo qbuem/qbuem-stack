@@ -108,6 +108,20 @@ Task<Result<ProcessedItem>> my_process(RawItem item, std::stop_token st) {
 - Do not call `child_span()` for unsampled items — check the Sampler result first
 - Access via `Reactor::get_current_trace_context()` inside processing functions
 
+### Coverage
+
+Every line of `include/` and `src/` should be run by a test. No system runs all of them, so measure on macOS and on Linux, with Clang:
+
+```bash
+cmake -B build-cov -G Ninja -DQBUEM_COVERAGE=ON -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
+cmake --build build-cov
+python3 tool/coverage.py run build-cov macos.json            # and linux.json there
+python3 tool/coverage.py report --lines macos.json linux.json
+```
+
+A line that no test can run gets its reason: `// not covered: only with a processor that ...`. `tests/faults.hpp` makes system calls and
+allocations fail. A line that was run is not proven to be right, and templates that no test uses do not show up at all.
+
 ### Test Requirements
 
 Pipeline components must test all of the following:
@@ -165,7 +179,7 @@ Full rule tables: `CLAUDE.md` §Review Pass/Fail Criteria.
 - **C++23**: concepts, coroutines, `std::span`, `std::format`,
   `std::print`/`std::println`, `std::expected`, `std::unreachable()`,
   `std::jthread`, `std::to_underlying`.
-- No external dependencies in `include/` (OS syscalls only).
+- No dependencies anywhere, also not in tests and examples: the standard library and the system.
 - `alignas(64)` on all shared mutable data structures (Pillar H4).
 - `[[nodiscard]]` on all functions returning `std::expected`, `Task`, or error codes.
 - `[[likely]]` / `[[unlikely]]` on hot-path branches only — do not overuse.

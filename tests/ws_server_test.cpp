@@ -20,6 +20,8 @@
  * sends Close / closes the socket) before the server is destroyed.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
@@ -34,7 +36,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <future>
 #include <mutex>
 #include <random>
@@ -311,6 +312,99 @@ TEST(WsServer, HandshakeEchoFragmentationControlClose) {
 
 // The connection may end in the middle of on_message(): the message has to stay readable. It
 // arrives in two parts, so that it is in a buffer of the connection.
+TEST(WsServer, AnswersSomebodyWhoHasGone) {
+  std::array<int, 2> sv{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv.data()), 0);
+  std::atomic<bool> gone{false};
+  std::atomic<bool> closed{false};
+  std::atomic<int> errors{0};
+  Dispatcher disp(1);
+  WsServer<> server({.on_message =
+                         [&](auto c, WsMessage m) {
+                           while (!gone) std::this_thread::sleep_for(1ms);
+                           c->send_text(m.text());
+                         },
+                     .on_close = [&](auto, uint16_t code) {
+                       EXPECT_EQ(code, kWsAbnormalClosure);
+                       closed = true;
+                     },
+                     .on_error = [&](auto, std::error_code) { ++errors; }});
+  disp.spawn(serve_on_reactor(&server, sv[0], make_upgrade_request()));
+  std::jthread client([&] {
+    BlockingWsClient c(sv[1]);
+    std::string hs;
+    EXPECT_TRUE(c.read_handshake(hs));
+    c.send(WsFrame::Opcode::Text, "hello");
+    ::close(sv[1]);
+    gone = true;
+  });
+  EXPECT_TRUE(run_until(disp, closed, 10s));
+  EXPECT_EQ(errors, 1);
+}
+
+/// The rest of a message waits until the client reads, and it never will.
+TEST(WsServer, SendsToSomebodyWhoStopsReading) {
+  std::array<int, 2> sv{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv.data()), 0);
+  std::atomic<bool> sent{false};
+  std::atomic<bool> closed{false};
+  std::atomic<int> errors{0};
+  Dispatcher disp(1);
+  WsServer<> server({.on_message =
+                         [&](auto c, WsMessage) {
+                           EXPECT_TRUE(c->send_text(std::string(4'000'000, 'x')));
+                           sent = true;
+                         },
+                     .on_close = [&](auto, uint16_t code) {
+                       EXPECT_EQ(code, kWsAbnormalClosure);
+                       closed = true;
+                     },
+                     .on_error = [&](auto, std::error_code) { ++errors; }});
+  disp.spawn(serve_on_reactor(&server, sv[0], make_upgrade_request()));
+  std::jthread client([&] {
+    BlockingWsClient c(sv[1]);
+    std::string hs;
+    EXPECT_TRUE(c.read_handshake(hs));
+    c.send(WsFrame::Opcode::Text, "hello");
+    while (!sent) std::this_thread::sleep_for(1ms);
+    ::shutdown(sv[1], SHUT_RD);
+    std::array<char, 65536> rest{}; // some systems tell the other end only when there is room again
+    while (blocking_read(sv[1], rest.data(), rest.size()) > 0) {}
+    const auto end = std::chrono::steady_clock::now() + 1s; // and macOS only when the other end is closed
+    while (!closed && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+    ::close(sv[1]);
+  });
+  EXPECT_TRUE(run_until(disp, closed, 10s));
+  EXPECT_EQ(errors, 1);
+}
+
+/// Others get their turn although one has a lot to say.
+TEST(WsServer, MuchThatIsThereAtOnce) {
+  std::array<int, 2> sv{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv.data()), 0);
+  const int large = 3 << 20; // some systems give less: then it comes in parts
+  (void)::setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &large, sizeof(large));
+  (void)::setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &large, sizeof(large));
+  std::atomic<size_t> got{0};
+  std::atomic<bool> closed{false};
+  Dispatcher disp(1);
+  WsServer<> server({.on_message = [&](auto, WsMessage m) { got += m.bytes().size(); }, .on_close = [&](auto, uint16_t) { closed = true; }});
+  std::jthread client([&] {
+    BlockingWsClient c(sv[1]);
+    c.send(WsFrame::Opcode::Binary, std::string(2U << 20U, 'x')); // before the server begins
+    c.send(WsFrame::Opcode::Close, "");
+    std::string hs;
+    EXPECT_TRUE(c.read_handshake(hs));
+    WsFrame f;
+    EXPECT_TRUE(c.recv(f));
+    ::close(sv[1]);
+  });
+  std::this_thread::sleep_for(100ms);
+  disp.spawn(serve_on_reactor(&server, sv[0], make_upgrade_request()));
+  EXPECT_TRUE(run_until(disp, closed, 10s));
+  EXPECT_EQ(got, 2U << 20U);
+}
+
 TEST(WsServer, MessageOutlivesItsConnection) {
   int sv[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
@@ -903,6 +997,40 @@ TEST_F(WsStrain, SilentClientsAreDropped) {
   EXPECT_EQ(code, kWsAbnormalClosure);
   EXPECT_EQ(errors, 1);
   ::close(fd);
+}
+
+// The last handle closes the socket. The reactor must be done with its number by then: for ThreadSanitizer.
+TEST_F(WsStrain, LastHandleGoesInAnotherThread) {
+  std::mutex mu;
+  std::vector<std::shared_ptr<WsConnection<>>> over;
+  std::atomic<int> closed{0};
+  start({.on_close = [&](auto c, uint16_t) {
+    const std::lock_guard lock(mu);
+    over.push_back(std::move(c));
+    ++closed;
+  }});
+  std::atomic<bool> stop{false};
+  std::thread other([&] {
+    while (!stop) {
+      const std::lock_guard lock(mu);
+      over.clear();
+    }
+  });
+  constexpr int kTimes = 300;
+  for (int i = 0; i < kTimes; ++i) {
+    const int fd = dial();
+    put(fd, hello());
+    BlockingWsClient reader(fd);
+    std::string head;
+    EXPECT_TRUE(reader.read_handshake(head));
+    const linger now{.l_onoff = 1, .l_linger = 0};
+    if (i % 2 == 0) ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    ::close(fd);
+  }
+  for (int i = 0; i < 3000 && closed < kTimes; ++i) std::this_thread::sleep_for(1ms);
+  stop = true;
+  other.join();
+  EXPECT_EQ(closed, kTimes);
 }
 
 // Clients that send, vanish, send garbage; messages and closes from other threads.

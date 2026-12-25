@@ -3,10 +3,10 @@
  * @brief HMAC-SHA-256 and HS256 tokens: whatever has been changed must be refused.
  */
 
+#include "test.hpp"
+
 #include <qbuem/crypto/hmac.hpp>
 #include <qbuem/crypto/jwt.hpp>
-
-#include <gtest/gtest.h>
 
 #include <string>
 #include <string_view>

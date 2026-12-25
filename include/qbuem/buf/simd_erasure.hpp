@@ -46,6 +46,7 @@ namespace qbuem {
 /** @brief Arithmetic with bytes in which every number but 0 has an inverse. Addition is XOR. */
 namespace gf256 {
 
+/// The product in this field.
 [[nodiscard]] constexpr uint8_t mul(uint8_t a, uint8_t b) noexcept {
   unsigned r = 0;
   for (unsigned x = a; b != 0; b >>= 1U, x = (x << 1U) ^ ((x & 0x80U) != 0 ? 0x11DU : 0U))
@@ -60,6 +61,7 @@ inline constexpr auto kExp = [] {
   for (size_t i = 0; i < 255; ++i, x = mul(x, 2)) t[i] = t[i + 255] = x;
   return t;
 }();
+/// The logarithm of each number but 0, see kExp.
 inline constexpr auto kLog = [] {
   std::array<uint8_t, 256> t{};
   for (size_t i = 0; i < 255; ++i) t[kExp[i]] = static_cast<uint8_t>(i);
@@ -165,6 +167,7 @@ inline void gf_sum(const GfTable *tables, const uint8_t *const *from, size_t cou
 
 } // namespace detail
 
+/// Adds pieces to data so that any `k` of them are enough to get it back. See the top of this file.
 class ErasureCoder {
 public:
   /**
@@ -180,8 +183,11 @@ public:
     for (int i = 0; i < n(); ++i) (i < k ? data_shards_ : parity_shards_).push_back(i);
   }
 
+  /// Pieces of data.
   [[nodiscard]] int k() const noexcept { return k_; }
+  /// Pieces that are added.
   [[nodiscard]] int m() const noexcept { return m_; }
+  /// Both together.
   [[nodiscard]] int n() const noexcept { return k_ + m_; }
 
   /**

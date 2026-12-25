@@ -14,7 +14,7 @@
 // All errors are std::expected (Result<T>) — value and error paths are tested.
 // Deterministic, single-process, no real network / no servers.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/config/config_manager.hpp>
 #include <qbuem/tracing/trace_context.hpp>
@@ -469,6 +469,7 @@ TEST(Span, ExportsOnDestruction) {
         tr::Span s = tracer.start_span("op", "pipeline", "action");
         s.set_status(tr::SpanStatus::Ok);
         s.set_attribute("k", "v");
+        EXPECT_EQ(s.data().action_name, "action");
     }  // destructor exports here
     ASSERT_EQ(exp->count, 1);
     EXPECT_EQ(exp->names[0], "op");

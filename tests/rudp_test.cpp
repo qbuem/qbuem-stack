@@ -1,6 +1,8 @@
 // The protocol over a simulated network that loses, repeats, delays and mixes up datagrams, in
 // simulated time; then the sockets over the real loopback.
 
+#include "test.hpp"
+
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/cancel.hpp>
@@ -8,7 +10,6 @@
 #include <cerrno>
 #include <dlfcn.h>
 #include <sys/socket.h>
-#include <gtest/gtest.h>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/net/rudp_socket.hpp>
 #include <qbuem/net/udp_socket.hpp>

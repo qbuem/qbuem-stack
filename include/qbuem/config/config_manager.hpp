@@ -26,6 +26,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/number.hpp>
 #include <qbuem/crypto/secure_zero.hpp>
 
 #include <cerrno>
@@ -47,10 +48,8 @@
 #include <utility>
 #include <variant>
 
-#include <locale.h> // NOLINT(modernize-deprecated-headers) newlocale
 #if defined(__APPLE__)
 #  include <crt_externs.h>
-#  include <xlocale.h>
 #else
 #  include <unistd.h>
 #endif
@@ -86,6 +85,7 @@ public:
   explicit Secret(T &&value) noexcept(std::is_nothrow_move_constructible_v<T>) : value_(std::move(value)) {
     detail::wipe(value); // NOLINT(bugprone-use-after-move) short strings stay in the source
   }
+  /// Keep a copy of it.
   explicit Secret(const T &value) : value_(value) {}
 
   Secret(const Secret &) = delete;
@@ -113,17 +113,21 @@ private:
 /** @brief One setting: a number, a yes or no, or text. Text is overwritten when it goes. */
 class ConfigValue {
 public:
+  /// What it holds.
   enum class Type : uint8_t { Unset, Int, Double, Bool, String };
 
   ConfigValue() = default;
   /// Settings are written as they are: `set("port", 8080)`, `set("name", "x")`.
   template <std::same_as<bool> B>
   ConfigValue(B v) noexcept : v_(v) {}
+  /// From any whole number that surely fits into `int64_t`.
   template <std::integral I>
     requires(!std::same_as<I, bool> && (std::is_signed_v<I> || sizeof(I) < sizeof(int64_t)))
   ConfigValue(I v) noexcept : v_(static_cast<int64_t>(v)) {}
+  /// From any number with a point.
   template <std::floating_point F>
   ConfigValue(F v) noexcept : v_(static_cast<double>(v)) {}
+  /// From a text, which is copied.
   template <typename S>
     requires std::convertible_to<const S &, std::string_view>
   ConfigValue(const S &v) : v_(std::string(std::string_view(v))) {}
@@ -137,13 +141,18 @@ public:
   }
   ~ConfigValue() { wipe(); }
 
+  /// What it holds at the moment.
   [[nodiscard]] Type type() const noexcept { return static_cast<Type>(v_.index()); }
+  /// Does it hold anything?
   [[nodiscard]] bool is_set() const noexcept { return type() != Type::Unset; }
 
   /** @brief The value if it is of this type, otherwise 0, false or empty. No conversion. */
   [[nodiscard]] int64_t as_int() const noexcept { return held<int64_t>(); }
+  /// The number, 0 if it is something else. Whole numbers are not converted.
   [[nodiscard]] double as_double() const noexcept { return held<double>(); }
+  /// False also if it is something else.
   [[nodiscard]] bool as_bool() const noexcept { return held<bool>(); }
+  /// The text, empty if it is something else. Valid as long as this value is there.
   [[nodiscard]] std::string_view as_string() const noexcept {
     const auto *s = std::get_if<std::string>(&v_);
     return s != nullptr ? std::string_view(*s) : std::string_view{};
@@ -175,7 +184,7 @@ public:
       if (const auto *d = std::get_if<double>(&v_)) return static_cast<T>(*d);
       if (const auto *i = std::get_if<int64_t>(&v_)) return static_cast<T>(*i);
       if (text != nullptr) {
-        const Result<double> d = parse_double(trim(*text));
+        const Result<double> d = qbuem::detail::parse_double(trim(*text));
         if (!d) return std::unexpected(d.error());
         return static_cast<T>(*d);
       }
@@ -217,18 +226,6 @@ private:
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec == std::errc::result_out_of_range) return error(ec);
     if (ec != std::errc{} || end != s.data() + s.size()) return error(std::errc::invalid_argument);
-    return v;
-  }
-  static Result<double> parse_double(std::string_view s) {
-    // from_chars() for double is missing in some libraries, strtod() follows the locale.
-    static const locale_t c_locale = ::newlocale(LC_ALL_MASK, "C", nullptr);
-    if (s.empty() || s.find_first_not_of("0123456789+-.eE") != std::string_view::npos) return error(std::errc::invalid_argument);
-    const std::string text(s);
-    char *end = nullptr;
-    const double v = ::strtod_l(text.c_str(), &end, c_locale);
-    if (end != text.c_str() + text.size()) return error(std::errc::invalid_argument);
-    if (v > std::numeric_limits<double>::max() || v < std::numeric_limits<double>::lowest())
-      return error(std::errc::result_out_of_range);
     return v;
   }
 
@@ -350,6 +347,7 @@ public:
     Result<T> r = get<T>(key);
     return r ? *std::move(r) : std::move(otherwise);
   }
+  /// The text of that key, or `otherwise` if there is none.
   [[nodiscard]] std::string_view get_or(std::string_view key, const char *otherwise) const {
     return get_or<std::string_view>(key, otherwise);
   }
@@ -361,6 +359,7 @@ public:
     return Secret<std::string>(*std::move(r));
   }
 
+  /// Is there a value with that key?
   [[nodiscard]] bool contains(std::string_view key) const { return values_.contains(key); }
 
   /** @brief Remove the value of @p key, wherever it came from. */
@@ -368,6 +367,7 @@ public:
     if (const auto it = values_.find(key); it != values_.end()) values_.erase(it);
   }
 
+  /// How many values there are.
   [[nodiscard]] size_t size() const noexcept { return values_.size(); }
 
 private:
@@ -421,8 +421,10 @@ private:
 
 } // namespace qbuem::config
 
+/// So that a secret in a message for a log does not become public.
 template <typename T>
 struct std::formatter<qbuem::config::Secret<T>> : std::formatter<std::string_view> {
+  /// Writes a placeholder instead of the value.
   template <typename Context>
   auto format(const qbuem::config::Secret<T> &, Context &ctx) const {
     return std::formatter<std::string_view>::format("[REDACTED]", ctx);

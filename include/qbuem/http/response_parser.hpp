@@ -23,6 +23,7 @@ namespace qbuem {
 /** @brief The response to a request made with `fetch()`. */
 class FetchResponse {
 public:
+  /// Such as 200.
   [[nodiscard]] int status() const noexcept { return status_; }
   /** @brief Whether the status is 2xx. */
   [[nodiscard]] bool ok() const noexcept { return status_ >= 200 && status_ < 300; }
@@ -32,6 +33,7 @@ public:
   /** @brief All fields as `{name, value}`, in their order. There may be several `Set-Cookie`. */
   [[nodiscard]] std::vector<std::pair<std::string_view, std::string_view>> headers() const;
 
+  /// The body. Valid as long as this object.
   [[nodiscard]] std::string_view body() const noexcept { return rest(where_.body); }
   /** @brief The body as a string of its own. The fields are gone then. */
   [[nodiscard]] std::string take_body() && noexcept {
@@ -103,7 +105,9 @@ public:
   /** @brief The server has closed the connection. `errc::connection_reset` if something is missing. */
   std::error_code end() noexcept;
 
+  /// Has anything arrived?
   [[nodiscard]] bool started() const noexcept { return started_; }
+  /// Is the whole response there?
   [[nodiscard]] bool complete() const noexcept { return state_ == State::Complete; }
   /** @brief When complete: whether the connection can be used for another request. */
   [[nodiscard]] bool reusable() const noexcept { return complete() && reusable_; }

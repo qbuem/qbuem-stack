@@ -2,57 +2,33 @@
 
 /**
  * @file qbuem/entity/entity_router.hpp
- * @brief Reusable, extensible entity framework — type-tagged serialization +
- *        dispatch for game / web-server entities, built on qbuem-json.
- * @ingroup qbuem_entity
+ * @brief Messages of many types in one stream: written with the name of their type, given to the handler of it.
+ * @ingroup qbuem_core
  *
- * An **entity** here is just any plain struct registered with
- * `QBUEM_JSON_FIELDS(T, ...)` (so it already gets JSON via `qbuem::read/write`
- * and binary CBOR via `qbuem::cbor::encode/decode`). There is **no base class
- * and no vtable** — a game's `Weapon`/`Monster` or a web `User`/`Order` stays a
- * cache-friendly POD-ish struct. qbuem-json owns serialization; this header adds
- * only the cross-project **reuse layer** that both games and web servers want:
- *
- *  - **Extensible registry:** each project registers its own entity types by
- *    name with `on<T>(name, handler)` — adding a new entity type never touches a
- *    central enum/variant.
- *  - **Self-describing envelope:** `encode<T>()` wraps an entity as
- *    `[u16 name_len][name][CBOR payload]` — a heterogeneous, transport-friendly
- *    byte string you can put on a socket, an `SHMChannel` (as bytes), a save
- *    file, or a DB blob.
- *  - **Typed dispatch:** `dispatch(bytes)` reads the tag and routes to the
- *    correct typed handler.
- *
- * For human-readable / single-type I/O use qbuem-json directly
- * (`qbuem::write(e)` / `qbuem::read<T>(json)`); this layer is for tagged,
- * polymorphic entity *streams*.
- *
- * The header is empty if qbuem-json cannot be included.
+ * The types are plain structs, without a base class. How one becomes bytes is up to the `Format`, because this library has no
+ * JSON or other format of its own for your types:
  *
  * @code
- * struct Weapon  { std::string name; int damage; float range; };
- * struct Monster { std::string id; int hp; std::vector<std::string> drops; };
- * QBUEM_JSON_FIELDS(Weapon,  name, damage, range)
- * QBUEM_JSON_FIELDS(Monster, id, hp, drops)
+ * struct Weapon  { std::string name; int damage; };
+ * struct Monster { std::string id; std::vector<std::string> drops; };
  *
- * qbuem::entity::EntityRouter r;
- * r.on<Weapon>("weapon",  [](const Weapon& w)  { equip(w); });
- * r.on<Monster>("monster",[](const Monster& m) { spawn(m); });
+ * struct Json { // with qbuem-json, or anything else
+ *   template <typename T> static void write(std::string &out, const T &v) { out += qbuem::write(v); }
+ *   template <typename T> static bool read(std::string_view bytes, T &v);   // false if they are damaged
+ * };
  *
- * std::string wire = r.encode(Weapon{"Excalibur", 120, 2.5f}); // send over socket/SHM
- * r.dispatch(wire);                                            // → calls equip(w)
+ * qbuem::entity::EntityRouter<Json> r;
+ * r.on<Weapon>("weapon",   [](const Weapon &w)  { equip(w); });
+ * r.on<Monster>("monster", [](const Monster &m) { spawn(m); });
+ *
+ * std::string wire = r.encode(Weapon{"Excalibur", 120}); // for a socket, an SHMByteChannel, a file
+ * r.dispatch(wire);                                      // calls equip()
  * @endcode
  */
 
-#if __has_include(<qbuem_json/qbuem_json.hpp>)
-
-#include <qbuem_json/qbuem_json.hpp>
-
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -70,7 +46,9 @@ enum class EntityId : std::uint64_t {};
  * @brief Writes entities together with the name of their type and gives them to the handler of it.
  *
  * Register all types first. After that any number of threads may encode and dispatch.
+ * @tparam Format Has `write(std::string &out, const T &)`, which appends, and `bool read(std::string_view, T &)`, both static.
  */
+template <typename Format>
 class EntityRouter {
 public:
   /**
@@ -78,7 +56,7 @@ public:
    *
    * A name belongs to one type and a type is written under one name: the last registration of
    * either counts. What arrives under an earlier name of the type still finds its handler.
-   * @tparam T A type with `QBUEM_JSON_FIELDS(T, ...)`.
+   * @tparam T A type that the format knows, and that can be made without arguments.
    * @throws std::length_error if the name is longer than 65535 bytes.
    */
   template <typename T>
@@ -89,19 +67,13 @@ public:
     names_.insert_or_assign(std::type_index(typeid(T)), type_name);
     handlers_.insert_or_assign(std::move(type_name), [h = std::move(handler)](std::string_view payload) {
       T entity{};
-      try {
-        qbuem::cbor::decode_into(payload, entity);
-      } catch (const std::bad_alloc &) {
-        throw;
-      } catch (const std::exception &) {
-        return false;
-      }
+      if (!Format::read(payload, entity)) return false;
       h(entity);
       return true;
     });
   }
 
-  /** @brief @p e as `[u16 name_len][name][CBOR]`. Empty if its type is not registered. */
+  /** @brief @p e as `[u16 name_len][name][what the format writes]`. Empty if its type is not registered. */
   template <typename T>
   [[nodiscard]] std::string encode(const T &e) const {
     const std::string_view name = type_name<T>();
@@ -111,7 +83,7 @@ public:
     out.push_back(static_cast<char>(name.size() >> 8));
     out.push_back(static_cast<char>(name.size() & 0xFF));
     out.append(name);
-    qbuem::cbor::encode_to(out, e);
+    Format::write(out, e);
     return out;
   }
 
@@ -152,5 +124,3 @@ private:
 };
 
 } // namespace qbuem::entity
-
-#endif // __has_include(<qbuem_json/qbuem_json.hpp>)

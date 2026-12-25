@@ -14,6 +14,7 @@
 
 namespace qbuem {
 
+/// The parts of an `http` or `https` URL.
 struct ParsedUrl {
   std::string scheme;  ///< "http" or "https"
   std::string host;    ///< Name or address, lower case. An IPv6 address has no brackets here.
@@ -39,6 +40,7 @@ struct ParsedUrl {
   /** @brief The same at the end of `out`. */
   void append_authority(std::string &out) const;
 
+  /// Are scheme, host and port the same?
   [[nodiscard]] bool same_origin(const ParsedUrl &other) const noexcept {
     return scheme == other.scheme && host == other.host && port == other.port;
   }

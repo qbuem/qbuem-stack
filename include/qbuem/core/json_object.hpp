@@ -5,7 +5,7 @@
  * @brief Reads the members of small JSON objects, such as the parts of a JWT.
  * @ingroup qbuem_core
  *
- * Not a JSON library: use qbuem-json for data of your own. This is for the few places
+ * Not a JSON library: take one for data of your own. This is for the few places
  * where qbuem-stack has to look into JSON itself, some of them before it knows who
  * sent it. It checks all of the text by RFC 8259 and only then lets anybody act on it,
  * and it knows the members of the object from those of objects inside it.

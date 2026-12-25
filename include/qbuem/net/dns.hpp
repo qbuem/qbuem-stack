@@ -53,6 +53,7 @@ inline const std::error_category &dns_category() noexcept {
   return category;
 }
 
+/// Finds the addresses of a host with `getaddrinfo()`, in threads, so that no reactor waits.
 class DnsResolver {
 public:
   /** @brief Lookups that can run at the same time in this process. */
@@ -117,12 +118,18 @@ private:
 
   struct Cache {
     static constexpr size_t kMost = 1024;
+    /// Lets the cache be searched with a string_view.
     struct Hash {
+      /// For the standard library.
       using is_transparent = void;
+      /// The hash of a name.
       size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
     };
+    /// What is known about a host.
     struct Known {
+      /// Its addresses.
       std::vector<SocketAddr> addresses;
+      /// Not used any more after that.
       std::chrono::steady_clock::time_point until;
     };
     std::optional<std::vector<SocketAddr>> find(std::string_view host) {
@@ -213,7 +220,9 @@ private:
                                       std::chrono::milliseconds patience) {
       std::error_code first;
       while (true) {
-        auto s = i + 1 < all.size() ? co_await with_timeout(std::move(attempt), patience) : co_await attempt;
+        Result<TcpStream> s = std::unexpected(std::error_code{});
+        if (i + 1 < all.size()) s = co_await with_timeout(std::move(attempt), patience);
+        else s = co_await attempt;
         if (s) co_return std::move(*s);
         if (!first) first = s.error();
         if (++i == all.size()) co_return std::unexpected(first);

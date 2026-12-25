@@ -366,9 +366,13 @@ class GridBitset {
         (D == 64u) ? ~uint64_t{0} : ((uint64_t{1} << D) - 1u);
 
 public:
+    /// Cells from left to right.
     static constexpr uint32_t kWidth  = W;
+    /// Cells from top to bottom.
     static constexpr uint32_t kHeight = H;
+    /// Layers above each other, a bit each.
     static constexpr uint32_t kLayers = D;
+    /// Cells of a layer.
     static constexpr size_t   kCells  = static_cast<size_t>(W) * H;
 
     // ── Construction ─────────────────────────────────────────────────────────
@@ -943,7 +947,9 @@ class GridBitset2D {
     static constexpr size_t kSBCount = static_cast<size_t>(kSBW) * kSBH;
 
 public:
+    /// Cells from left to right.
     static constexpr uint32_t kWidth  = W;
+    /// Cells from top to bottom.
     static constexpr uint32_t kHeight = H;
 
     // ── Construction ─────────────────────────────────────────────────────────

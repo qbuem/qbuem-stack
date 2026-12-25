@@ -63,6 +63,7 @@ protected:
           if (n.value < 0) return std::unexpected(Status(Code::InvalidArgument, "negative"));
           if (n.value == 13) throw std::runtime_error("secret");
           if (n.value == 14) return std::unexpected(Status{});
+          if (n.value == 15) throw 42; // NOLINT(hicpp-exception-baseclass)
           if (n.value == 99) std::this_thread::sleep_for(60ms);
           call.add_metadata("x-seen", call.metadata("x-sent"));
           return Number{n.value * 2};
@@ -148,6 +149,7 @@ TEST_P(Grpc, Unary) {
 }
 
 TEST_P(Grpc, BadMessages) {
+  EXPECT_EQ(call("DoubleNow", message("15")), "2 the method has failed|");
   EXPECT_EQ(call("Double", message("x")), "13 message cannot be decoded|");
   EXPECT_EQ(call("Double", message("33333")), "13 message cannot be encoded|");
   EXPECT_EQ(call("Double", message("1") + message("2")), "13 more than one request message|");

@@ -10,6 +10,55 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+- **Nothing depends on another library any more, not even optionally**, and nothing is downloaded, also not for tests and examples.
+  - io_uring is used by system calls, without liburing. The reactor is there whenever the headers of the system know it.
+  - **Breaking:** `qbuem-stack::tls`, TLS for clients with OpenSSL, is gone. `FetchClient::set_tls()` and `ITransport` stay, for a TLS library of
+    your choice. The code is in [3.0.0](https://github.com/qbuem/qbuem-stack/tree/v3.0.0/tls).
+  - **Breaking:** `EntityRouter<Format>` has a format of your choice, where it had the CBOR of qbuem-json.
+  - The tests have a small header of their own instead of GoogleTest, `tests/test.hpp`.
+- `qbuem-stack::accel`: neural networks on CPU, GPU (Metal) and NPU (Core ML), with an interface for other devices.
+  `accel::Engine` adds contexts made in advance, deadlines, models that are replaced or compared while everything runs, and
+  a limit for memory. See [the guide](docs/guide/09-accelerators.md).
+- Real models from files: Core ML with pictures as input, classifiers with names, outputs of any size, a cache for what is compiled, and the
+  reason if one is refused. `accel::add_loader()` is for other files.
+- `qbuem-stack::video-detect`: `video::Detector`, from a picture to boxes with names, for the usual detectors and classifiers.
+  `accel/results.hpp` has the parts of it. `ToTensor` can keep the shape of the picture and write bytes.
+- `qbuem-stack::video`: pictures from cameras (V4L2, macOS), files, pipes and other processes as the source of a pipeline;
+  filters, motion, input for networks, JPEG and live streams; everything can be controlled by text while it runs, and tested
+  without a camera. `qbuem-stack::video-web` has the HTTP side. Not tried with a real camera on Linux yet. See
+  [the guide](docs/guide/10-video.md).
+- `video::Live`: the pictures in several profiles, each with its codec, size and bitrate. Viewers get what their connection can
+  take, with limits for viewers and bandwidth, a player for browsers, and viewers in other processes (`SharedLive`).
+- `video::Recorder`: MP4 files of a profile, all the time or around an event, with the seconds before it. They can be played even if the
+  program dies. `video::Mp4File`, `draw_text()`, `fill_rect()`.
+- `pipeline/join.hpp`: `Gather` makes one item of what several branches have made of it, `Beside` runs something slow that no item waits
+  for. A stage in any pipeline can return `no_result()` when it has nothing to pass on.
+- `pipeline/signals.hpp`, for signals with rates of their own: `stream_align()` and `Align` find the values that belong to the same moment,
+  `SignalWatch` tells when a signal falls silent and when it is back, `Replay` gives a recording to a pipeline at its pace or faster.
+- `set_realtime()` of `Dispatcher` and `App`, and `Thread::set_current_realtime()`: threads that run at once although others keep all CPUs busy.
+- `core/time_source.hpp`: `TimeSource` and `ManualClock`, which were part of `video`. Also for `DebounceAction`, `ThrottleAction`, `BatchAction` and
+  `WindowedAction`: their `time` lets a test pass an hour at once.
+- `FileCheckpointStore`: checkpoints that are still there after a crash or a power failure.
+- `SerialPort`: devices at a serial line. Not tried with a real one yet.
+- Examples: `record_replay`, `async_sensors`, `fusion_station`, `vision`, `perception`, `video_station`, `media_server`,
+  `watch_station` and `detector`.
+- Fixed: the reactor could still refer to the socket of a WebSocket connection that had ended, while another thread closed it.
+- Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
+- Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
+  stream the whole program ended.
+- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
+- Every public class, function and value has a description. `doxygen` makes pages of them, and CI finds what has none.
+- Fixed: a signal that came right after `App` had said that it listens ended the program at once, without letting requests finish.
+- `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new
+  tests let system calls and memory allocations fail on purpose.
+- Fixed, found that way, all of it in the parts that are new here: `SharedLiveOutput` silenced the one that had taken its place;
+  a picture sent twice through shared memory could be taken back too early; an exception of `on_file` ended a recording; without
+  memory a movie on macOS released a picture that it did not own; outputs of Core ML models with sizes that vary were refused.
+- **Breaking:** removed, since nothing used them: `rudp::Link::unconfirmed()`, `rudp::Endpoint::reactor()`,
+  `Http2Session::wants_to_send()` and `is_receiving()`, and the `StringMap` of `http/request.hpp`.
+
 ## [3.0.0] — Correct first, then fast
 
 Nearly every module was checked against what its documentation promised, and much of it was wrong: data races, lost

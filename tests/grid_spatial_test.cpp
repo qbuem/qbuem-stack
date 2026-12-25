@@ -8,7 +8,7 @@
  *                 evict_empty_tiles, coordinate helpers
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/buf/grid_bitset.hpp>
 #include <qbuem/buf/tiled_bitset.hpp>

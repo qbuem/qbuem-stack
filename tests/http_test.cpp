@@ -1,3 +1,5 @@
+#include "test.hpp"
+
 #include <qbuem/crypto.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/http/parser.hpp>
@@ -6,8 +8,6 @@
 #include <qbuem/middleware/request_id.hpp>
 #include <qbuem/middleware/security.hpp>
 #include <qbuem/middleware/static_files.hpp>
-#include <gtest/gtest.h>
-
 #include <fstream>
 
 using namespace qbuem;
@@ -715,9 +715,4 @@ TEST(RemoteAddrTest, IPv6Address) {
   Request req;
   req.set_remote_addr("::1");
   EXPECT_EQ(req.remote_addr(), "::1");
-}
-
-int main(int argc, char **argv) {
-  ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
 }

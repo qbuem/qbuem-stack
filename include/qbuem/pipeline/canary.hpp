@@ -58,16 +58,22 @@ class CanaryMetrics {
   detail::StripedCounters<kCounters> counts_; // each thread has its own
 
 public:
+  /// A number that can be read like an atomic one.
   using Counter = detail::StripedCounterView<kCounters>;
+  /// Items that have been counted.
   Counter total{counts_, kTotal};
+  /// Items that have failed.
   Counter errors{counts_, kErrors};
+  /// Time of all that have worked, in microseconds.
   Counter latency_sum_us{counts_, kLatency}; // cumulative latency (µs)
+  /// Items that have worked.
   Counter latency_count{counts_, kSuccesses};
 
   CanaryMetrics() = default;
   CanaryMetrics(const CanaryMetrics &) = delete;
   CanaryMetrics &operator=(const CanaryMetrics &) = delete;
 
+  /// One has worked.
   void record_success(uint64_t latency_us) {
     const auto counts = counts_.own();
     counts.add(kTotal);
@@ -75,22 +81,26 @@ public:
     counts.add(kLatency, latency_us);
   }
 
+  /// One has failed.
   void record_error() {
     const auto counts = counts_.own();
     counts.add(kTotal);
     counts.add(kErrors);
   }
 
+  /// Share of those that have failed, 0 to 1. 0 if there was none.
   [[nodiscard]] double error_rate() const noexcept {
     uint64_t t = total.load(std::memory_order_relaxed);
     return (t == 0) ? 0.0 : static_cast<double>(errors.load()) / t;
   }
 
+  /// Mean of those that have worked, in microseconds. 0 if there was none.
   [[nodiscard]] uint64_t avg_latency_us() const noexcept {
     uint64_t c = latency_count.load(std::memory_order_relaxed);
     return (c == 0) ? 0 : latency_sum_us.load() / c;
   }
 
+  /// From 0 again.
   void reset() {
     counts_.reset();
   }
@@ -140,6 +150,7 @@ public:
   };
 
   // Pipeline push interface
+  /// Gives an item to a pipeline. False if there is no room.
   using PushFn = std::function<bool(T)>;  // try_push wrapper
 
   // -------------------------------------------------------------------------
@@ -261,6 +272,7 @@ public:
     canary_pct_.store(std::min(pct, 100u), std::memory_order_relaxed);
   }
 
+  /// Share of the items that goes to the new version at the moment.
   [[nodiscard]] uint32_t canary_percent() const noexcept {
     return canary_pct_.load(std::memory_order_relaxed);
   }
@@ -269,7 +281,9 @@ public:
   // Metric accessors
   // -------------------------------------------------------------------------
 
+  /// Of the old version.
   [[nodiscard]] const CanaryMetrics &stable_metrics() const noexcept { return stable_metrics_; }
+  /// Of the new version.
   [[nodiscard]] const CanaryMetrics &canary_metrics() const noexcept { return canary_metrics_; }
 
 private:
@@ -309,6 +323,6 @@ private:
   RolloutConfig       cfg_;
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

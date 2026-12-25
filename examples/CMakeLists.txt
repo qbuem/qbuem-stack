@@ -24,6 +24,8 @@ set(programs
     04-codec-security/security_middleware/security_middleware_example.cpp
     04-codec-security/transport_codec/transport_codec_example.cpp
     04-codec-security/transport_plain/transport_plain_example.cpp
+    05-pipeline/async_sensors/async_sensors_example.cpp
+    05-pipeline/record_replay/record_replay_example.cpp
     05-pipeline/backpressure_monitor/backpressure_monitor_example.cpp
     05-pipeline/dynamic_hotswap/pipeline_dynamic_hotswap.cpp
     05-pipeline/dynamic_router/dynamic_router_example.cpp
@@ -50,6 +52,7 @@ set(programs
     08-observability/tracing/tracing_example.cpp
     09-database/smart_cache/smart_cache_example.cpp
     11-advanced-apps/autonomous_driving/autonomous_driving_fusion.cpp
+    11-advanced-apps/fusion_station/fusion_station_example.cpp
     11-advanced-apps/hft_matching/hft_matching.cpp
     11-advanced-apps/io_metrics_dashboard/io_metrics_dashboard.cpp
     11-advanced-apps/open_world/open_world_example.cpp
@@ -58,6 +61,13 @@ set(programs
     12-saas/otlp_export/otlp_export_example.cpp
     12-saas/quota/quota_example.cpp
     12-saas/rs256_auth/rs256_auth_example.cpp
+    # with json.hpp
+    09-database/coro_json/coro_json.cpp
+    09-database/db_session/db_session_example.cpp
+    11-advanced-apps/game_server/game_server.cpp
+    11-advanced-apps/middleware/middleware_example.cpp
+    11-advanced-apps/trading_platform/trading_platform.cpp
+    12-saas/entity/entity_example.cpp
 )
 if(APPLE)
     list(APPEND programs 10-hardware/kqueue_sophistication/kqueue_sophistication.cpp)
@@ -68,16 +78,22 @@ foreach(source IN LISTS programs)
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem)
 endforeach()
 
-# These use qbuem-json too.
+# With a neural network, on whatever there is.
 foreach(source IN ITEMS
-    09-database/coro_json/coro_json.cpp
-    09-database/db_session/db_session_example.cpp
-    11-advanced-apps/game_server/game_server.cpp
-    11-advanced-apps/middleware/middleware_example.cpp
-    11-advanced-apps/trading_platform/trading_platform.cpp
-    12-saas/entity/entity_example.cpp
+    11-advanced-apps/perception/perception_example.cpp
+    11-advanced-apps/vision/vision_example.cpp
 )
     get_filename_component(name ${source} NAME_WE)
     add_executable(${name} ${source})
-    target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem_json::qbuem_json)
+    target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem-stack::accel)
 endforeach()
+
+add_executable(video_station_example 11-advanced-apps/video_station/video_station_example.cpp)
+target_link_libraries(video_station_example PRIVATE qbuem-stack::video-web)
+
+add_executable(watch_station_example 11-advanced-apps/watch_station/watch_station_example.cpp)
+target_link_libraries(watch_station_example PRIVATE qbuem-stack::video-web qbuem-stack::accel)
+add_executable(detector_example 11-advanced-apps/detector/detector_example.cpp)
+target_link_libraries(detector_example PRIVATE qbuem-stack::video-detect)
+add_executable(media_server_example 11-advanced-apps/media_server/media_server_example.cpp)
+target_link_libraries(media_server_example PRIVATE qbuem-stack::video-web)

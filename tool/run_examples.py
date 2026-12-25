@@ -27,6 +27,7 @@ REPORT = re.compile(r"ERROR: \w+Sanitizer|WARNING: ThreadSanitizer|runtime error
 
 # Lines that have to be there (regular expressions), for programs that could end with 0 all the same.
 PRINTS = {
+    "async_sensors_example": [r"nothing lost, everything in order", r"the GPS is back"],
     "backpressure_monitor_example": [r"parse: depth=220 .*saturated=YES", r"parse after reset: depth=0"],
     "canary_example": [],
     "hft_matching": [r"Orders submitted: +80000"],
@@ -38,6 +39,13 @@ PRINTS = {
     "sensor_fusion_example": [r"ALL OK"],
     "spatial_fusion_example": [r"any_in_box\(150\.\.170, 90\.\.110, z=25\.\.40\): HIT", r"z=28\.\.63\): clear", r"column is empty"],
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
+    "detector_example": [r"detector_example MODEL"],
+    "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
+    "media_server_example": [r"[1-9]\d* pictures taken"],
+    "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
+    "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],
+    "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
+    "watch_station_example": [r"[1-9]\d* with an answer", r" 0 wrong, 0 out of order", r"all is well"],
     "windowed_action_example": [r"SlidingWindow result count: 3", r"SessionWindow result count: 2",
                                 r"\[Session\] user=bob count=3"],
 }
@@ -265,6 +273,50 @@ def game(_):
     curl(api + "admin/toggle", *admin, "-d", '{"stage":"none","enabled":false}', status=404)
 
 
+def video(_):
+    here = "http://127.0.0.1:8080/video/"
+    expect(b"/video/stream" in curl("http://127.0.0.1:8080/"), "the page")
+    names = {c["name"]: c for c in json.loads(curl(here + "controls"))}
+    expect(names["picture.light.brightness"]["value"] == 0, names)
+    put = ("-X", "PUT", "-d")
+    curl(here + "controls/picture.light.brightness", *put, "0.5", status=204)
+    curl(here + "controls/picture.light.brightness", *put, "5", status=400)
+    curl(here + "controls/picture.nothing", *put, "5", status=404)
+    names = {c["name"]: c for c in json.loads(curl(here + "controls"))}
+    expect(names["picture.light.brightness"]["value"] == 0.5, names)
+    picture = curl(here + "snapshot")
+    expect(picture[:2] == b"\xff\xd8" and picture[-2:] == b"\xff\xd9", "a JPEG picture")
+    curl(here + "controls/stream.quality", *put, "10", status=204)
+    time.sleep(0.2)
+    expect(len(curl(here + "snapshot")) < len(picture), "less quality is smaller")
+    p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "stream"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "the stream")
+
+
+def media(_):
+    here = "http://127.0.0.1:8080/live/"
+    expect(b"VideoDecoder" in curl(here), "the player")
+    for _ in range(3):  # each one comes and goes
+        p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "mjpeg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "pictures")
+    time.sleep(0.5)
+    now = json.loads(curl(here + "profiles"))
+    expect(now["viewers"] == 0 and any(p["pictures"] > 0 for p in now["profiles"]), now)
+    controls = "http://127.0.0.1:8080/video/controls/live."
+    curl(controls + "mjpeg.most_viewers", "-X", "PUT", "-d", "0", status=204)
+    curl(here + "mjpeg", status=503)
+
+
+def watch(_):
+    here = "http://127.0.0.1:8080/"
+    for on in "0", "1":
+        curl(here + "video/controls/station.draw", "-X", "PUT", "-d", on, status=204)
+        p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "live/mjpeg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "pictures")
+    curl(here + "video/controls/recorder.trigger", "-X", "PUT", "-d", "1", status=204)
+    time.sleep(1)
+
+
 # Name: port, what is asked, whether the program ends by itself.
 SERVERS = {
     "async_timer": (8080, async_timer, False),
@@ -273,8 +325,11 @@ SERVERS = {
     "grpc_example": (50051, grpc, False),
     "hello_world": (8080, hello_world, False),
     "http2_server_example": (8080, http2, False),
+    "media_server_example": (8080, media, False),
     "tcp_echo_server": (18080, echo, True),
     "trading_platform": (8080, trading, False),
+    "video_station_example": (8080, video, False),
+    "watch_station_example": (8080, watch, False),
     "ws_game_server": (9001, ws_lobby, False),
 }
 

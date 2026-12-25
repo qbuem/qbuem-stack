@@ -62,6 +62,7 @@ private:
  */
 class HttpParser {
 public:
+  /// What it is waiting for, or how it has ended.
   enum class State : uint8_t { Head, Body, Complete, Error };
 
   /// Default limit of the body size: 1 MiB.
@@ -70,6 +71,7 @@ public:
   static constexpr size_t MAX_HEADER_SIZE = 8u * 1024u;
 
   HttpParser() = default;
+  /// @param max_body_size More is an error, with status 413.
   explicit HttpParser(size_t max_body_size) noexcept : max_body_(max_body_size) {}
 
   /**
@@ -84,7 +86,9 @@ public:
   /** @brief Get ready for another request, keeping memory for its body. */
   void reset() noexcept;
 
+  /// Is the whole request there?
   [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
+  /// How far it is.
   [[nodiscard]] State state()      const noexcept { return state_; }
 
   /** @brief True once the header has been read. Time to answer `Expect: 100-continue`. */
@@ -113,6 +117,7 @@ public:
   [[nodiscard]] HttpBodyReader body_reader() const noexcept {
     return chunked_ ? HttpBodyReader::chunked() : HttpBodyReader(body_length_);
   }
+  /// Bytes of request line and header, with the empty line.
   [[nodiscard]] size_t head_size() const noexcept { return head_size_; }
 
   /** @brief Take the body of a chunked request, for a Request that outlives the parser. */

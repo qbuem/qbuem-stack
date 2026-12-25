@@ -1,6 +1,7 @@
 // AsyncLogger, TraceLogger, and the queue below them.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/async_logger.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/tracing/trace_logger.hpp>

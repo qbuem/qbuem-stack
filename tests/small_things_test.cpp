@@ -1,6 +1,7 @@
 // Helpers that others are built of, and small classes: each against the plain way to do the same.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/buf/grid_bitset.hpp>
 #include <qbuem/buf/simd_erasure.hpp>
 #include <qbuem/core/arena.hpp>
@@ -709,7 +710,7 @@ TEST(Watching, VariablesOfTemplates) {
 }
 
 TEST(Watching, ObserversWriteALineForEachEvent) {
-  testing::internal::CaptureStderr();
+  testing::capture_stderr();
   LoggingObserver log;
   NoopObserver nothing;
   const auto io = std::make_error_code(std::errc::io_error);
@@ -723,7 +724,7 @@ TEST(Watching, ObserversWriteALineForEachEvent) {
     o->on_circuit_open("a");
     o->on_circuit_close("a");
   }
-  const std::string text = testing::internal::GetCapturedStderr();
+  const std::string text = testing::captured_stderr();
   EXPECT_NE(text.find("item_done: action=a id=1 latency=2us\n"), std::string::npos);
   EXPECT_NE(text.find("scale: action=a 1 -> 2 workers\n"), std::string::npos);
   EXPECT_NE(text.find("state: pipeline=p x -> y\n"), std::string::npos);

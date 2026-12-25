@@ -352,6 +352,8 @@ bool Http2Session::end_of_block() {
   }
   nuisance_ -= std::min(nuisance_, 4U);
   if (!s.complete) ++receiving_;
+  // Room for all of them, because release() must not fail.
+  if (const size_t all = released_.size() + streams_.size() + 1; released_.capacity() < all) released_.reserve(2 * all);
   streams_.push_back(std::move(fresh));
   events_.on_header(s);
   return true;

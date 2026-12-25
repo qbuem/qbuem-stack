@@ -18,6 +18,8 @@
  * reactor, avoiding cross-reactor resume hazards.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_addr.hpp>
@@ -29,7 +31,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
-#include <gtest/gtest.h>
 #include <string>
 #include <string_view>
 #include <thread>

@@ -3,9 +3,9 @@
  * @brief Enhancement: LockFreeConnectionPool basic tests.
  */
 
-#include <gtest/gtest.h>
-
 // ── Enhancement headers ───────────────────────────────────────────────────────
+#include "test.hpp"
+
 #include <qbuem/db/connection_pool.hpp>
 
 #include <cstring>

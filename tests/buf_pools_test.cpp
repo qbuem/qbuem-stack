@@ -20,7 +20,7 @@
  * therefore focuses on the three buf-area types above.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/buf/generation_pool.hpp>
 #include <qbuem/buf/concurrent_hash_map.hpp>

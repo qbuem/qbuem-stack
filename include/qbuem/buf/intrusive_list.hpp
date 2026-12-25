@@ -51,7 +51,9 @@ namespace qbuem {
  * The pointers are null when the node is not in any list.
  */
 struct IntrusiveNode {
+    /// The one before, null if it is in no list.
     IntrusiveNode* prev{nullptr};
+    /// The one after, null if it is in no list.
     IntrusiveNode* next{nullptr};
 
     IntrusiveNode() noexcept = default;
@@ -106,7 +108,9 @@ public:
 
     // ── Capacity ─────────────────────────────────────────────────────────────
 
+    /// Is nothing in it?
     [[nodiscard]] bool   empty() const noexcept { return head_.next == &head_; }
+    /// Counts them, so the time grows with the length.
     [[nodiscard]] size_t size()  const noexcept {
         size_t n = 0;
         for (auto* p = head_.next; p != &head_; p = p->next) ++n;
@@ -115,19 +119,23 @@ public:
 
     // ── Access ───────────────────────────────────────────────────────────────
 
+    /// The first one. The list must not be empty.
     [[nodiscard]] T* front() noexcept {
         assert(!empty());
         return static_cast<T*>(head_.next);
     }
+    /// @overload
     [[nodiscard]] const T* front() const noexcept {
         assert(!empty());
         return static_cast<const T*>(head_.next);
     }
 
+    /// The last one. The list must not be empty.
     [[nodiscard]] T* back() noexcept {
         assert(!empty());
         return static_cast<T*>(head_.prev);
     }
+    /// @overload
     [[nodiscard]] const T* back() const noexcept {
         assert(!empty());
         return static_cast<const T*>(head_.prev);
@@ -189,21 +197,33 @@ public:
 
     // ── Iterator ─────────────────────────────────────────────────────────────
 
+    /// Goes through the objects. Stays valid when others are taken out.
     struct Iterator {
+        /// For the standard library.
         using iterator_category = std::bidirectional_iterator_tag;
         using value_type        = T;
+        /// For the standard library.
         using difference_type   = std::ptrdiff_t;
+        /// For the standard library.
         using pointer           = T*;
+        /// For the standard library.
         using reference         = T&;
 
+        /// Where it is.
         IntrusiveNode* node;
 
+        /// The object.
         T& operator*()  const noexcept { return *static_cast<T*>(node); }
+        /// The object.
         T* operator->() const noexcept { return  static_cast<T*>(node); }
 
+        /// To the next.
         Iterator& operator++() noexcept { node = node->next; return *this; }
+        /// To the next, and gives where it was.
         Iterator  operator++(int) noexcept { auto tmp = *this; ++*this; return tmp; }
+        /// To the one before.
         Iterator& operator--() noexcept { node = node->prev; return *this; }
+        /// To the one before, and gives where it was.
         Iterator  operator--(int) noexcept { auto tmp = *this; --*this; return tmp; }
 
         bool operator==(const Iterator&) const noexcept = default;
@@ -212,21 +232,33 @@ public:
     [[nodiscard]] Iterator begin() noexcept { return {head_.next}; }
     [[nodiscard]] Iterator end()   noexcept { return {&head_}; }
 
+    /// The same for a list that must not change.
     struct ConstIterator {
+        /// For the standard library.
         using iterator_category = std::bidirectional_iterator_tag;
         using value_type        = const T;
+        /// For the standard library.
         using difference_type   = std::ptrdiff_t;
+        /// For the standard library.
         using pointer           = const T*;
+        /// For the standard library.
         using reference         = const T&;
 
+        /// Where it is.
         const IntrusiveNode* node;
 
+        /// The object.
         const T& operator*()  const noexcept { return *static_cast<const T*>(node); }
+        /// The object.
         const T* operator->() const noexcept { return  static_cast<const T*>(node); }
 
+        /// To the next.
         ConstIterator& operator++() noexcept { node = node->next; return *this; }
+        /// To the next, and gives where it was.
         ConstIterator  operator++(int) noexcept { auto tmp = *this; ++*this; return tmp; }
+        /// To the one before.
         ConstIterator& operator--() noexcept { node = node->prev; return *this; }
+        /// To the one before, and gives where it was.
         ConstIterator  operator--(int) noexcept { auto tmp = *this; --*this; return tmp; }
 
         bool operator==(const ConstIterator&) const noexcept = default;
@@ -234,7 +266,9 @@ public:
 
     [[nodiscard]] ConstIterator begin()  const noexcept { return {head_.next}; }
     [[nodiscard]] ConstIterator end()    const noexcept { return {&head_}; }
+    /// The first, for reading.
     [[nodiscard]] ConstIterator cbegin() const noexcept { return begin(); }
+    /// Behind the last, for reading.
     [[nodiscard]] ConstIterator cend()   const noexcept { return end(); }
 
 private:

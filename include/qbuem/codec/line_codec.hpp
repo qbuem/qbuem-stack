@@ -27,6 +27,7 @@ namespace qbuem::codec {
 
 /** @brief A line without its end. Valid as long as the bytes given to `decode()`. */
 struct Line {
+  /// Without its end. Points into the buffer that was decoded.
   std::string_view data;
 };
 

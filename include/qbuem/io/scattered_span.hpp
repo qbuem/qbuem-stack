@@ -83,42 +83,62 @@ public:
      * This is a proxy iterator — `operator*` returns by value (no dangling reference).
      */
     struct iterator {
+        /// For the standard library.
         using iterator_category = std::random_access_iterator_tag;
         using value_type        = std::span<const std::byte>;
+        /// For the standard library.
         using difference_type   = std::ptrdiff_t;
+        /// For the standard library. There is no address: the elements are made when they are asked for.
         using pointer           = void; // proxy iterator has no addressable element
+        /// For the standard library.
         using reference         = value_type;
 
+        /// The part it is at.
         [[nodiscard]] value_type operator*() const noexcept {
             return {static_cast<const std::byte*>(ptr_->iov_base), ptr_->iov_len};
         }
 
+        /// The part @p n further on.
         [[nodiscard]] value_type operator[](difference_type n) const noexcept {
             return {static_cast<const std::byte*>(ptr_[n].iov_base), ptr_[n].iov_len};
         }
 
+        /// The next part.
         iterator& operator++()    noexcept { ++ptr_; return *this; }
+        /// The next part.
         iterator  operator++(int) noexcept { auto t = *this; ++ptr_; return t; }
+        /// The part before.
         iterator& operator--()    noexcept { --ptr_; return *this; }
+        /// The part before.
         iterator  operator--(int) noexcept { auto t = *this; --ptr_; return t; }
 
+        /// @p n parts on.
         iterator& operator+=(difference_type n) noexcept { ptr_ += n; return *this; }
+        /// @p n parts back.
         iterator& operator-=(difference_type n) noexcept { ptr_ -= n; return *this; }
 
+        /// @p n parts on.
         [[nodiscard]] friend iterator operator+(iterator it, difference_type n) noexcept { it += n; return it; }
+        /// @p n parts on.
         [[nodiscard]] friend iterator operator+(difference_type n, iterator it) noexcept { it += n; return it; }
+        /// @p n parts back.
         [[nodiscard]] friend iterator operator-(iterator it, difference_type n) noexcept { it -= n; return it; }
+        /// How many parts lie between them.
         [[nodiscard]] friend difference_type operator-(iterator a, iterator b) noexcept { return a.ptr_ - b.ptr_; }
 
         [[nodiscard]] bool operator==(const iterator&)  const noexcept = default;
         [[nodiscard]] auto operator<=>(const iterator&) const noexcept = default;
 
+        /// Where it is.
         const iovec* ptr_{nullptr};
     };
 
     using value_type      = std::span<const std::byte>;
+    /// For the standard library.
     using size_type       = std::size_t;
+    /// For the standard library.
     using difference_type = std::ptrdiff_t;
+    /// The parts can only be read in any case.
     using const_iterator  = iterator;
 
     // ─── Construction ──────────────────────────────────────────────────────────
@@ -245,7 +265,9 @@ public:
     [[nodiscard]] iterator begin() const noexcept { return {iovs_.data()}; }
     [[nodiscard]] iterator end()   const noexcept { return {iovs_.data() + iovs_.size()}; }
 
+    /// The first part.
     [[nodiscard]] iterator cbegin() const noexcept { return begin(); }
+    /// After the last part.
     [[nodiscard]] iterator cend()   const noexcept { return end(); }
 
     // ─── Subrange ─────────────────────────────────────────────────────────────

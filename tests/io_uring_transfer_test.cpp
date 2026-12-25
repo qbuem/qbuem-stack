@@ -1,6 +1,7 @@
 // What only the reactor with io_uring has: transfers with registered buffers, and with groups of them.
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/platform_reactor.hpp>
 
 #ifdef QBUEM_HAS_IOURING
@@ -32,7 +33,7 @@ protected:
     try {
       r = std::make_unique<IOUringReactor>();
     } catch (const std::system_error &e) {
-      GTEST_SKIP() << "io_uring is not available here: " << e.what();
+      SKIP_TEST() << "io_uring is not available here: " << e.what();
     }
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, s.data()), 0);
   }
@@ -338,5 +339,5 @@ TEST_F(Uring, MovesToAnotherThread) {
 } // namespace
 
 #else
-TEST(Uring, IsNotPartOfThisBuild) { GTEST_SKIP(); }
+TEST(Uring, IsNotPartOfThisBuild) { SKIP_TEST(); }
 #endif

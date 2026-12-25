@@ -7,9 +7,11 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/ticks.hpp>
+#include <qbuem/core/time_source.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
@@ -23,8 +25,10 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <stop_token>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -34,9 +38,40 @@ namespace qbuem {
 using ItemErrorFn = std::function<void(std::error_code, const Context &)>;
 
 namespace detail {
+class NoResult final : public std::error_category {
+public:
+  [[nodiscard]] const char *name() const noexcept override { return "qbuem.no_result"; }
+  [[nodiscard]] std::string message(int /*value*/) const override { return "nothing to pass on"; }
+};
+} // namespace detail
+
+/**
+ * @brief What a stage gives when it has nothing to pass on for this item: `return no_result();`
+ *
+ * The item ends here. That is not a failure, so `on_error` does not hear of it. For a function that gives a `Result`, or a
+ * `Task` of one, in any kind of pipeline.
+ */
+[[nodiscard]] inline std::unexpected<std::error_code> no_result() noexcept {
+  static const detail::NoResult kind;
+  return std::unexpected(std::error_code(1, kind));
+}
+/// Is it what a stage says that has no result for this item? Not an error.
+[[nodiscard]] inline bool is_no_result(const std::error_code &e) noexcept { return e.value() == 1 && e.category() == no_result().error().category(); }
+
+namespace detail {
 
 template <typename T>
 using ItemChannel = AsyncChannel<ContextualItem<T>>;
+
+/// AsyncChannel::recv_until() by a clock that a test moves. It looks once per millisecond.
+template <typename Channel>
+Task<std::optional<typename Channel::value_type>> recv_until(Channel &from, TimeSource &time, TimeSource::TimePoint until) {
+  for (;;) {
+    const bool is_last = from.is_closed() || time.now() >= until;
+    if (auto item = from.try_recv(); item || is_last) co_return item;
+    (void)co_await with_timeout(time.sleep_until(until), std::chrono::milliseconds(1));
+  }
+}
 
 /// Asks to stop when another does. Workers copy their token for every item; with one of its own
 /// each they do not fight for a single reference count.
@@ -112,6 +147,10 @@ private:
   size_t first_ = 0;
   size_t last_ = 0;
 };
+inline void tell(const ItemErrorFn &on_error, const std::error_code &error, const Context &ctx) {
+  if (on_error && !is_no_result(error)) on_error(error, ctx);
+}
+
 /// The largest group of such items: they lie in the frame of the worker.
 template <typename T>
 inline constexpr size_t kGroup = std::clamp<size_t>(1024 / sizeof(T), 1, 16);

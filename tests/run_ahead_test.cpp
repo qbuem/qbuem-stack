@@ -3,6 +3,8 @@
  * @brief Whatever wraps something that seldom waits: at once and without memory if it does not have
  *        to wait, and right if it has to, also when it goes on in another thread, fails or throws.
  */
+#include "test.hpp"
+
 #include "elsewhere.hpp"
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -17,8 +19,6 @@
 #include <qbuem/pipeline/retry_policy.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 #include <qbuem/transport/plain_transport.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <cstdlib>
@@ -440,7 +440,9 @@ TEST_F(RunAhead, BufferedReaderFindsEverything) {
       in.text += "rest";
       BufferedReader reader(in, 1 + rng() % 64);
       for (const auto &[line, s] : parts) {
-        const auto got = line ? co_await reader.read_line() : co_await reader.read_exact(s.size());
+        Result<std::string_view> got;
+        if (line) got = co_await reader.read_line();
+        else got = co_await reader.read_exact(s.size());
         EXPECT_TRUE(got);
         if (!got) co_return;
         EXPECT_EQ(*got, s);

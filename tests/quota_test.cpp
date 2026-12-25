@@ -3,11 +3,12 @@
  * @brief Tests for the per-tenant fixed-window quota middleware.
  */
 
+#include "test.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/middleware/quota.hpp>
 
 #include <chrono>
-#include <gtest/gtest.h>
 #include <memory>
 #include <string>
 #include <thread>

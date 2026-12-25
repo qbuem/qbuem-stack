@@ -53,7 +53,7 @@ struct Alphabet {
   alignas(64) std::array<char, 64> chars{};
   alignas(64) std::array<uint8_t, 256> values{}; ///< 0xFF for what is not in it
 
-  constexpr Alphabet(char c62, char c63) noexcept {
+  consteval Alphabet(char c62, char c63) noexcept {
     for (size_t i = 0; i < 26; ++i) {
       chars[i] = static_cast<char>('A' + i);
       chars[26 + i] = static_cast<char>('a' + i);
@@ -360,6 +360,7 @@ inline void append(std::string &out, std::span<const uint8_t> data, const Alphab
 [[nodiscard]] inline std::string base64_encode(std::span<const uint8_t> data) {
   return detail::b64::encode_string(data, detail::b64::kStd, true);
 }
+/// The same for the characters of a text.
 [[nodiscard]] inline std::string base64_encode(std::string_view s) {
   return base64_encode(detail::bytes(s));
 }
@@ -381,6 +382,7 @@ inline void append(std::string &out, std::span<const uint8_t> data, const Alphab
                                                   bool padding = false) {
   return detail::b64::encode_string(data, detail::b64::kUrl, padding);
 }
+/// The same for the characters of a text.
 [[nodiscard]] inline std::string base64url_encode(std::string_view s, bool padding = false) {
   return base64url_encode(detail::bytes(s), padding);
 }
@@ -403,6 +405,7 @@ inline void append(std::string &out, std::span<const uint8_t> data, const Alphab
                                                   std::span<uint8_t> out) noexcept {
   return detail::b64::decode_into(text, out, detail::b64::kStd);
 }
+/// The same for Base64url.
 [[nodiscard]] inline Result<size_t> base64url_decode(std::string_view text,
                                                      std::span<uint8_t> out) noexcept {
   return detail::b64::decode_into(text, out, detail::b64::kUrl);

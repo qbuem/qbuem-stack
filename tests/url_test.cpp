@@ -3,7 +3,8 @@
  * @brief Unit tests for qbuem URL utility functions (url_encode / url_decode).
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/url.hpp>
 
 using namespace qbuem;

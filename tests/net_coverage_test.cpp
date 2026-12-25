@@ -16,6 +16,8 @@
  * correctness; the only datagrams sent stay on 127.0.0.1 / a local socketpair.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/dns.hpp>
@@ -29,7 +31,6 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <gtest/gtest.h>
 #include <span>
 #include <string>
 #include <sys/socket.h>

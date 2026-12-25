@@ -11,6 +11,7 @@
 
 namespace qbuem {
 
+/// How important a message is, from the least to the most.
 enum class LogLevel : uint8_t { Trace, Debug, Info, Warn, Error, Fatal };
 
 /** @brief Five characters. */

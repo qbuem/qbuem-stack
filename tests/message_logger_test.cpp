@@ -3,9 +3,9 @@
  * @brief Logger: every kind of argument, many threads, full rings, ends of threads and loggers, rotating files.
  */
 
-#include <qbuem/core/logger.hpp>
+#include "test.hpp"
 
-#include <gtest/gtest.h>
+#include <qbuem/core/logger.hpp>
 
 #include <array>
 #include <atomic>

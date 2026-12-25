@@ -1,12 +1,12 @@
 // What a stage's function may look like, chain(), and that plain functions allocate nothing.
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/pipeline/circuit_breaker.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
 #include <qbuem/pipeline/pipeline_graph.hpp>
 #include <qbuem/pipeline/retry_policy.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <future>

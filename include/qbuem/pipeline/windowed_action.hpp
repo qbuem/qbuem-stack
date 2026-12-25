@@ -40,13 +40,16 @@ using std::chrono::system_clock;
 
 /// All events up to `ts` have arrived.
 struct Watermark {
+  /// The time.
   system_clock::time_point ts;
 };
 
+/// Tumbling: one after the other. Sliding: they overlap. Session: as long as items follow each other closely.
 enum class WindowType { Tumbling, Sliding, Session };
 
 /// From `start` up to but not including `end`.
 struct WindowDesc {
+  /// Its beginning.
   system_clock::time_point start;
   system_clock::time_point end;
   bool operator==(const WindowDesc &) const = default;
@@ -61,18 +64,25 @@ inline system_clock::time_point floor_to(system_clock::time_point t, millisecond
 }
 } // namespace detail
 
+/// Windows of the same size, one after the other.
 struct TumblingWindow {
+  /// Of each.
   milliseconds size;
 
+  /// The one that a time belongs to.
   [[nodiscard]] WindowDesc window_for(system_clock::time_point event_time) const {
     const auto start = detail::floor_to(event_time, size);
     return {start, start + size};
   }
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return size; }
 };
 
+/// Windows of the same size that begin at regular intervals.
 struct SlidingWindow {
+  /// Of each.
   milliseconds size;
+  /// From the beginning of one to that of the next.
   milliseconds step;
 
   /// Earliest first.
@@ -83,29 +93,43 @@ struct SlidingWindow {
     std::ranges::reverse(result);
     return result;
   }
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return step; }
 };
 
+/// Windows that end when nothing has come for a while.
 struct SessionWindow {
+  /// How long that is.
   milliseconds gap;
+  /// How often to look whether one is over.
   [[nodiscard]] milliseconds tick_interval() const { return std::max(gap / 2, milliseconds{1}); }
 };
 
+/// Settings of a WindowedAction.
 template <typename T, typename Key, typename Acc, typename Out>
 struct WindowedActionConfig {
+  /// What kind of windows.
   WindowType type = WindowType::Tumbling;
   milliseconds size{1000}; ///< Tumbling and sliding. At least 1 ms, like the others.
   milliseconds step{500};  ///< Sliding.
   milliseconds gap{5000};  ///< Session.
-  std::function<Key(const T &)> key_fn;
+  std::function<Key(const T &)> key_fn; ///< Each key has windows of its own.
   std::function<void(Acc &, const T &)> acc_fn;                      ///< Add an item.
   std::function<Out(Key, Acc, system_clock::time_point)> emit_fn; ///< The result; the time is the window's start.
-  Acc init_acc{};
-  size_t channel_cap = 256;
+  Acc init_acc{}; ///< What each window begins with.
+  size_t channel_cap = 256; ///< Items that the input has room for.
+  /**
+   * @brief For tests, see ManualClock. Null: the real time.
+   *
+   * Items without an event time belong to its time then, counted from its own beginning and not from 1970.
+   */
+  std::shared_ptr<TimeSource> time{};
 };
 
+/// What a WindowedAction shares with its worker.
 template <typename T, typename Key, typename Acc, typename Out>
 struct WindowedActionState : detail::StageState<T, Out> {
+  /// The settings.
   WindowedActionConfig<T, Key, Acc, Out> cfg;
   std::atomic<int64_t> watermark{INT64_MIN}; ///< Of advance_watermark(), as a system_clock count.
 };
@@ -119,11 +143,16 @@ class WindowedAction
   using Time = system_clock::time_point;
 
 public:
+  /// See the settings.
   using KeyFn = std::function<Key(const T &)>;
+  /// See the settings.
   using AccFn = std::function<void(Acc &, const T &)>;
+  /// See the settings.
   using EmitFn = std::function<Out(Key, Acc, Time)>;
+  /// Its settings.
   using Config = WindowedActionConfig<T, Key, Acc, Out>;
 
+  /// Does nothing before start().
   explicit WindowedAction(Config cfg) : Handle(std::make_shared<State>()) {
     State &st = *this->state_;
     st.cfg = std::move(cfg);
@@ -131,6 +160,8 @@ public:
     st.in = std::make_shared<AsyncChannel<ContextualItem<T>>>(st.cfg.channel_cap);
   }
 
+  /// Begin.
+  /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->enter();
@@ -212,21 +243,26 @@ private:
   }
 
   static Task<void> run(std::shared_ptr<State> st) {
-    using Clock = std::chrono::steady_clock;
     const Config &cfg = st->cfg;
+    const auto clock = [&cfg] { return cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(); };
+    const auto today = [&cfg] {
+      return cfg.time ? Time(std::chrono::duration_cast<Time::duration>(cfg.time->now().time_since_epoch())) : system_clock::now();
+    };
     const milliseconds interval = cfg.type == WindowType::Tumbling  ? cfg.size
                                   : cfg.type == WindowType::Sliding ? cfg.step
                                                                     : SessionWindow{cfg.gap}.tick_interval();
     Windows windows(cfg);
     Time watermark = Time::min();
     bool by_clock = false; // the last item had no event time
-    auto next_look = Clock::now() + interval;
+    auto next_look = clock() + interval;
     for (;;) {
       auto item = st->in->try_recv();
       if (!item) {
         if (windows.empty()) {
           item = co_await st->in->recv();
-          next_look = std::max(next_look, Clock::now()); // an item may have waited for nothing long
+          next_look = std::max(next_look, clock()); // an item may have waited for nothing long
+        } else if (cfg.time) {
+          item = co_await detail::recv_until(*st->in, *cfg.time, next_look);
         } else {
           item = co_await st->in->recv_until(next_look);
         }
@@ -239,13 +275,13 @@ private:
       if (item) {
         const auto *event = item->ctx.template get_ptr<EventTime>();
         by_clock = event == nullptr;
-        const Time at = by_clock ? system_clock::now() : event->at;
+        const Time at = by_clock ? today() : event->at;
         windows.add(item->value, at);
         watermark = std::max(watermark, at);
       }
-      if (Clock::now() < next_look) continue;
-      next_look = Clock::now() + interval;
-      if (by_clock) watermark = std::max(watermark, system_clock::now());
+      if (clock() < next_look) continue;
+      next_look = clock() + interval;
+      if (by_clock) watermark = std::max(watermark, today());
       watermark = std::max(watermark, Time(Time::duration(st->watermark.load(std::memory_order_relaxed))));
       if (auto done = windows.take_until(watermark); !done.empty()) co_await emit(*st, std::move(done));
     }

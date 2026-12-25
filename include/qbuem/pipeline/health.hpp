@@ -18,7 +18,7 @@
  * Use `PipelineVersion` + `set_version()` / `compatible_with()` to manage schema changes safely.
  *
  * ## Topology export
- * `to_json()` — JSON, `to_dot()` — Graphviz DOT, `to_mermaid()` — Mermaid diagram.
+ * `GraphTopologyExporter::to_json()` for JSON. `PipelineGraph` itself has `to_dot()` for Graphviz and `to_mermaid()`.
  * @{
  */
 
@@ -67,8 +67,11 @@ inline std::string quoted_json(std::string_view s) {
  * `compatible_with(other)` treats matching major versions as compatible.
  */
 struct PipelineVersion {
+  /// Changes when others have to be changed.
   uint32_t major{0};
+  /// Changes with new functions.
   uint32_t minor{0};
+  /// Changes with corrections.
   uint32_t patch{0};
 
   /// @brief Return version string (e.g. "1.2.3").
@@ -92,21 +95,27 @@ struct PipelineVersion {
  * @brief Real-time health metrics for a single action.
  */
 struct ActionHealth {
+  /// The stage.
   std::string name;
 
   // Circuit breaker state: "CLOSED" / "OPEN" / "HALF_OPEN"
+  /// "CLOSED", "OPEN" or "HALF_OPEN".
   std::string circuit_state{"CLOSED"};
 
   // Error rate over the last 1 minute (0.0 – 1.0)
+  /// Share of errors, 0 to 1.
   double error_rate_1m{0.0};
 
   // p99 latency (µs)
+  /// The latency that 99 of 100 items do not exceed, in microseconds.
   uint64_t p99_us{0};
 
   // Number of items currently queued
+  /// Items that wait.
   size_t queue_depth{0};
 
   // Total items processed
+  /// Items so far.
   uint64_t items_processed{0};
 
   /// @brief Serialize to a JSON string.
@@ -128,6 +137,7 @@ struct ActionHealth {
  */
 enum class HealthStatus { HEALTHY, DEGRADED, UNHEALTHY };
 
+/// The name as in the code.
 inline std::string_view to_string(HealthStatus s) noexcept {
   switch (s) {
     case HealthStatus::HEALTHY:   return "HEALTHY";
@@ -141,11 +151,15 @@ inline std::string_view to_string(HealthStatus s) noexcept {
  * @brief Pipeline-level health aggregate.
  */
 struct PipelineHealth {
+  /// The pipeline.
   std::string    name;
+  /// See recompute().
   HealthStatus   status{HealthStatus::HEALTHY};
+  /// Its stages.
   std::vector<ActionHealth> actions;
 
   // Recompute pipeline status from action states.
+  /// Set `status`: unhealthy if the circuit breakers of all stages are open, degraded if some are.
   void recompute() {
     size_t open_count = 0;
     for (const auto &a : actions) {
@@ -234,16 +248,19 @@ private:
  */
 class PipelineVersionRegistry {
 public:
+  /// The one of the program.
   static PipelineVersionRegistry &global() {
     static PipelineVersionRegistry instance;
     return instance;
   }
 
+  /// Set the version of a pipeline.
   void set_version(std::string_view name, PipelineVersion ver) {
     std::unique_lock lock(mtx_);
     versions_[std::string(name)] = ver;
   }
 
+  /// The version of a pipeline, if somebody has set it.
   [[nodiscard]] std::optional<PipelineVersion> get(std::string_view name) const {
     std::shared_lock lock(mtx_);
     auto it = versions_.find(name);
@@ -251,6 +268,7 @@ public:
     return it->second;
   }
 
+  /// Has the pipeline a version, with the major version that is needed?
   [[nodiscard]] bool compatible_with(std::string_view name,
                                      const PipelineVersion &required) const {
     auto ver = get(name);
@@ -268,6 +286,7 @@ private:
 
 /// The nodes and edges of a PipelineGraph as JSON: `{"nodes":["a","b"],"edges":[["a","b"]]}`.
 struct GraphTopologyExporter {
+  /// The JSON.
   template <typename Graph>
   static std::string to_json(const Graph &graph) {
     std::string nodes;
@@ -282,6 +301,6 @@ struct GraphTopologyExporter {
   }
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

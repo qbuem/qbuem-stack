@@ -3,7 +3,8 @@
  * @brief Unit tests for SocketAddr (IPv4/IPv6/Unix) and WsFrame opcodes.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/server/websocket_handler.hpp>
 

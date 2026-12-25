@@ -17,7 +17,7 @@
  * and inspecting the Response proves WHICH handler was selected.
  *
  * Linking note: the mandated standalone self-verify command compiles ONLY this
- * translation unit plus the gtest archives — it does NOT link libqbuem_http.
+ * translation unit plus the test library — it does NOT link libqbuem_http.
  * Router / RadixTree / Response member functions are out-of-line (in src/http/).
  * To keep the standalone command self-contained we #include those .cpp sources
  * directly into this TU. When built through the project's CMake (which links
@@ -25,7 +25,8 @@
  * and avoid duplicate symbols.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/http/router.hpp>
 
 #ifndef QBUEM_ROUTER_TEST_LINK_LIB

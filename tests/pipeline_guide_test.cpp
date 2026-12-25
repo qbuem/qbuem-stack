@@ -15,7 +15,7 @@
  * §7    Periodic Polling Source  — while(true) + co_await sleep
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
@@ -44,7 +44,7 @@ using namespace std::chrono_literals;
 
 // ─── Common helpers ───────────────────────────────────────────────────────────
 
-/// RAII wrapper that safely runs and stops a Dispatcher in a GTest environment.
+/// RAII wrapper that safely runs and stops a Dispatcher in a test.
 struct RunGuard {
     Dispatcher dispatcher;
     std::jthread thread;

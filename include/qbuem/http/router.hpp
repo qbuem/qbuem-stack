@@ -26,6 +26,7 @@ using Handler = std::function<void(const Request &, Response &)>;
 using AsyncHandler = std::function<Step<void>(const Request &, Response &)>;
 /** @brief A handler that starts before the body of the request is there, see `Request::read()`. */
 struct StreamHandler {
+  /// The handler.
   AsyncHandler run;
 };
 using HandlerVariant = std::variant<std::monostate, Handler, AsyncHandler, StreamHandler>;
@@ -99,7 +100,9 @@ struct RouteParams {
   /// Routes with more parameters are refused by `Router::add_route()`.
   static constexpr size_t kMax = 16;
 
+  /// Names and values. The first `count` are valid.
   std::array<std::pair<std::string_view, std::string_view>, kMax> items;
+  /// How many there are.
   size_t count = 0;
 
   [[nodiscard]] auto begin() const noexcept { return items.begin(); }
@@ -140,6 +143,7 @@ private:
  */
 class Router {
 public:
+  /// Add a route. `:name` in the path is a parameter.
   void add_route(Method method, std::string_view path, HandlerVariant handler);
 
   /**
@@ -154,6 +158,7 @@ public:
   /** @brief Methods that have a handler for the path, as the value of `Allow`. Empty for none. */
   [[nodiscard]] std::string allowed_methods(std::string_view path) const;
 
+  /// The same for a handler that reads the body while it arrives.
   void add_route(Method method, std::string_view path, StreamHandler handler) {
     add_route(method, path, HandlerVariant(std::move(handler)));
   }
@@ -171,6 +176,7 @@ public:
   /** @brief Add a next()-based asynchronous middleware to the chain. */
   void use_async(AsyncMiddleware mw);
 
+  /// The same as find(), with copies of the handler and the parameters. An empty handler if there is none.
   HandlerVariant
   match(Method method, std::string_view path,
         std::unordered_map<std::string, std::string> &params) const;
@@ -193,6 +199,7 @@ public:
    */
   [[nodiscard]] bool path_exists(std::string_view path) const;
 
+  /// In the order in which they run.
   [[nodiscard]] const std::vector<AnyMiddleware> &middlewares() const { return middlewares_; }
 
   /** @brief Returns true if at least one async middleware is registered. */

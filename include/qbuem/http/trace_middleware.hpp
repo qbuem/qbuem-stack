@@ -36,6 +36,7 @@
 
 namespace qbuem::http {
 
+/// Settings of the tracing middleware.
 struct TraceMiddlewareConfig {
   /// Asked before the sampler of the tracer. nullptr: only that one is asked.
   std::shared_ptr<tracing::Sampler> sampler;

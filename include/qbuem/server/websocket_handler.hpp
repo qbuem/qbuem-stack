@@ -166,6 +166,7 @@ public:
    */
   static constexpr size_t kMaxHeaderBytes = 14;
 
+  /// Write a header to @p out, which has room for kMaxHeaderBytes.
   static size_t encode_header(uint8_t* out, WsFrame::Opcode opcode,
                               uint64_t payload_len, bool fin = true,
                               bool mask = false,
@@ -197,11 +198,13 @@ public:
 
   /// The beginning of a frame.
   struct Header {
+    /// What kind of frame it is.
     WsFrame::Opcode opcode{};
+    /// Last frame of its message.
     bool fin = false;
     uint8_t rsv = 0;                  ///< The three reserved bits; 0 unless an extension is in use.
-    bool masked = false;
-    std::array<uint8_t, 4> key{};
+    bool masked = false; ///< Has it a key? Frames from clients must have one.
+    std::array<uint8_t, 4> key{}; ///< The key.
     size_t size = 0;                  ///< Bytes before the payload.
     uint64_t payload = 0;             ///< Bytes of the payload.
   };

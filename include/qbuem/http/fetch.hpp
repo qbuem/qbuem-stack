@@ -23,7 +23,7 @@
  *
  * What it does not do:
  * - **https** by itself: that is `errc::protocol_not_supported`, until `set_tls()` was called with
- *   something that makes such connections. There is one in tls_transport.hpp, for OpenSSL.
+ *   something that makes such connections: an `ITransport` of yours with the TLS library of your choice.
  * - HTTP/2, compression, cookies, proxies.
  * - Bodies in parts: request and response are completely in memory, see `max_body()`.
  * @{
@@ -146,6 +146,7 @@ using FetchCall = detail::GivingUp<Result<FetchResponse>>;
  */
 class FetchRequest {
 public:
+  /// For FetchClient and fetch(). A wrong URL is reported by send().
   FetchRequest(std::string_view url, FetchOptions options, std::shared_ptr<detail::FetchPool> pool)
       : data_(std::make_shared<detail::FetchData>(ParsedUrl::parse(url))), pool_(std::move(pool)) {
     data_->options = options;
@@ -158,11 +159,17 @@ public:
 
   /** @brief GET if nothing is said. */
   FetchRequest &method(Method m) { return data_->method = m, *this; }
+  /// GET.
   FetchRequest &get() { return method(Method::Get); }
+  /// POST.
   FetchRequest &post() { return method(Method::Post); }
+  /// PUT.
   FetchRequest &put() { return method(Method::Put); }
+  /// DELETE.
   FetchRequest &del() { return method(Method::Delete); }
+  /// PATCH.
   FetchRequest &patch() { return method(Method::Patch); }
+  /// HEAD: the response has no body.
   FetchRequest &head() { return method(Method::Head); }
 
   /**
@@ -172,11 +179,14 @@ public:
    * the fields that the client sets itself: Content-Length, Transfer-Encoding and Connection.
    */
   FetchRequest &header(std::string_view name, std::string_view value);
+  /// Set the body.
   FetchRequest &body(std::string bytes) { return data_->body = std::move(bytes), *this; }
 
   /** @brief See `FetchOptions`. */
   FetchRequest &timeout(std::chrono::milliseconds limit) { return data_->options.timeout = limit, *this; }
+  /// See `FetchOptions`.
   FetchRequest &max_redirects(int n) { return data_->options.max_redirects = n, *this; }
+  /// See `FetchOptions`.
   FetchRequest &max_body(size_t bytes) { return data_->options.max_body = bytes, *this; }
 
   /**
@@ -210,15 +220,18 @@ private:
  */
 class FetchClient {
 public:
+  /// @param options For all requests that do not say otherwise.
   explicit FetchClient(FetchOptions options = {}) : options_(options) {}
 
+  /// A request to be sent through the connections of this client.
   [[nodiscard]] FetchRequest request(std::string_view url) const { return {url, options_, pool_}; }
 
   /** @brief For the requests made from now on. */
   void set_timeout(std::chrono::milliseconds limit) noexcept { options_.timeout = limit; }
+  /// For requests made from now on. See `FetchOptions`.
   void set_max_redirects(int n) noexcept { options_.max_redirects = n; }
 
-  /** @brief How to connect for https: `tls_connector()` of tls_transport.hpp, or one of your own. */
+  /** @brief How to connect for https. Check the certificate and the name of the server in it. */
   void set_tls(TlsConnector connect) { pool_->tls = std::move(connect); }
 
   /** @brief Connections to keep for a host and port. There can be more in use at the same time. */
@@ -227,6 +240,7 @@ public:
   void set_idle_timeout(std::chrono::milliseconds t) noexcept { pool_->idle_timeout = t; }
   /** @brief Close those that are not in use. */
   void clear_pool() noexcept { pool_->clear(); }
+  /// Connections that are open and wait for a request.
   [[nodiscard]] size_t idle_count() const noexcept { return pool_->size(); }
 
 private:

@@ -27,6 +27,8 @@
  * wall-clock-dependent correctness.
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cpu_hints.hpp>
@@ -37,8 +39,6 @@
 #include <qbuem/core/huge_pages.hpp>
 #include <qbuem/core/numa.hpp>
 #include <qbuem/core/dispatcher.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

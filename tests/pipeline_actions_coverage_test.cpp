@@ -19,6 +19,8 @@
  * proven RunGuard pattern (free-function coroutine spawn, co_await Yield).
  */
 
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
@@ -32,8 +34,6 @@
 #include <qbuem/pipeline/service_registry.hpp>
 #include <qbuem/pipeline/spsc_channel.hpp>
 #include <qbuem/pipeline/windowed_action.hpp>
-
-#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>

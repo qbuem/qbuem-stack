@@ -73,13 +73,16 @@ public:
   virtual Step<std::optional<const T *>> recv() = 0;
   /** @brief The next message if there is one. Valid until the next call. */
   virtual std::optional<const T *> try_recv() = 0;
+  /// Its name.
   [[nodiscard]] virtual std::string_view topic() const noexcept = 0;
+  /// Who can see it.
   [[nodiscard]] virtual TopicScope scope() const noexcept = 0;
 };
 
 /** @brief See the top of this file. All functions may be called from any thread. */
 class SHMBus {
 public:
+  /// Topics that there can be.
   static constexpr size_t kMaxTopics = 64;
 
   SHMBus() = default;
@@ -161,7 +164,9 @@ public:
     local<T>(*t).close();
   }
 
+  /// How many there are.
   [[nodiscard]] size_t topic_count() const noexcept { return count_.load(std::memory_order_acquire); }
+  /// Has it been declared?
   [[nodiscard]] bool has_topic(std::string_view name) const noexcept { return find(name) != nullptr; }
 
 private:
@@ -236,8 +241,10 @@ private:
 template <typename T>
 class SHMSource {
 public:
+  /// @param channel Its name. Somebody must have created it before the pipeline starts.
   explicit SHMSource(std::string_view channel) : name_(channel) {}
 
+  /// Opens the channel. The pipeline calls it.
   Result<void> init() {
     auto r = SHMChannel<T>::open(name_);
     if (!r) return std::unexpected(r.error());
@@ -260,15 +267,19 @@ private:
 template <typename T>
 class SHMBroadcastSource {
 public:
+  /// @param name As the publisher has it. It must exist before the pipeline starts.
   explicit SHMBroadcastSource(std::string_view name) : name_(name) {}
 
+  /// Subscribes. The pipeline calls it.
   Result<void> init() {
     auto r = SHMSubscriber<T>::open(name_);
     if (!r) return std::unexpected(r.error());
     subscriber_ = std::move(*r);
     return {};
   }
+  /// The next message.
   auto next() { return subscriber_->recv(); }
+  /// Stop reading.
   void close() {
     if (subscriber_) subscriber_->stop();
   }
@@ -282,14 +293,18 @@ private:
 template <typename T>
 class SHMBroadcastSink {
 public:
+  /// @param name For the subscribers.
+  /// @param capacity Messages that the ring keeps for those who are slow.
   explicit SHMBroadcastSink(std::string_view name, size_t capacity = 1024) : name_(name), capacity_(capacity) {}
 
+  /// Creates the ring. The pipeline calls it.
   Result<void> init() {
     auto r = SHMPublisher<T>::create(name_, capacity_);
     if (!r) return std::unexpected(r.error());
     publisher_ = std::move(*r);
     return {};
   }
+  /// Publish a message. Does not wait for subscribers.
   Step<Result<void>> sink(const T &msg) {
     publisher_->publish(msg);
     return Result<void>{};
@@ -305,8 +320,11 @@ private:
 template <typename T>
 class SHMSink {
 public:
+  /// @param channel Its name.
+  /// @param capacity Messages that it has room for.
   explicit SHMSink(std::string_view channel, size_t capacity = 1024) : name_(channel), capacity_(capacity) {}
 
+  /// Creates the channel. The pipeline calls it.
   Result<void> init() {
     auto r = SHMChannel<T>::open_or_create(name_, capacity_);
     if (!r) return std::unexpected(r.error());
@@ -332,18 +350,22 @@ private:
  */
 class SHMBytesSource {
 public:
+  /// @param name As the sender has it. It must exist before the pipeline starts.
   explicit SHMBytesSource(std::string_view name) : name_(name) {}
 
+  /// Opens the channel. The pipeline calls it.
   Result<void> init() {
     auto r = SHMReceiver::open(name_);
     if (!r) return std::unexpected(r.error());
     receiver_ = std::move(*r);
     return {};
   }
+  /// The next message, as a copy.
   Step<std::optional<std::string>> next() {
     if (const auto msg = receiver_->try_recv()) return std::optional<std::string>(msg->text());
     return wait(*receiver_);
   }
+  /// Stop reading.
   void close() {
     if (receiver_) receiver_->stop();
   }
@@ -361,8 +383,11 @@ private:
 /** @brief End of a pipeline: sends text, or whatever becomes a `std::string_view`, to an SHMReceiver. */
 class SHMBytesSink {
 public:
+  /// @param name For the receiver.
+  /// @param capacity Bytes that it has room for.
   explicit SHMBytesSink(std::string_view name, size_t capacity = size_t{1} << 20U) : name_(name), capacity_(capacity) {}
 
+  /// Creates the channel. The pipeline calls it.
   Result<void> init() {
     auto r = SHMSender::create(name_, capacity_);
     if (!r) return std::unexpected(r.error());

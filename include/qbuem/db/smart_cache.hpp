@@ -47,8 +47,11 @@ namespace qbuem {
 
 /** @brief What has happened in a `SmartCache` so far. */
 struct SmartCacheStats {
+  /// Found, and still valid.
   uint64_t hits = 0;
+  /// Not found, or no longer valid.
   uint64_t misses = 0;
+  /// Entries stored.
   uint64_t writes = 0;
   uint64_t evictions = 0;     ///< Entries that had to make way for another.
   uint64_t invalidations = 0; ///< Entries removed by `invalidate()` and `invalidate_all()`.
@@ -66,6 +69,7 @@ class SmartCache {
   static constexpr size_t kSets = (Capacity + kWays - 1) / kWays;
 
 public:
+  /// Entries that it has room for.
   static constexpr size_t kCapacity = kSets * kWays;
 
   SmartCache() : sets_(std::make_unique<Set[]>(kSets)) {} // NOLINT(modernize-avoid-c-arrays)
@@ -144,6 +148,7 @@ public:
     return true;
   }
 
+  /// Remove all entries.
   void invalidate_all() noexcept {
     for (size_t i = 0; i < kSets; ++i) {
       const Lock lock(sets_[i]);
@@ -162,6 +167,7 @@ public:
     return n;
   }
 
+  /// The numbers so far. Other threads may be changing them.
   [[nodiscard]] SmartCacheStats stats() const noexcept {
     SmartCacheStats s;
     for (const Counters &c : counters_) {

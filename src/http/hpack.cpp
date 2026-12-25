@@ -40,7 +40,7 @@ struct Huffman {
   std::array<uint16_t, kLongest + 1> place{}; ///< ... and where its symbol is in `symbols`.
   std::array<uint16_t, kSymbols> symbols{};
 
-  constexpr Huffman() {
+  consteval Huffman() {
     for (const uint8_t l : kLengths) ++count[l];
     uint32_t code = 0;
     uint16_t n = 0;

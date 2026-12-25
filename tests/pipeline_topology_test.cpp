@@ -5,8 +5,10 @@
  *        and composition (two pipelines merged into one consumer).
  *
  * Every case drives data through and ASSERTS the result — this is the
- * "build a pipeline and run it" (ffmpeg-style) contract under test.
+ * "build a pipeline and run it" contract under test.
  */
+#include "test.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action_env.hpp>
@@ -15,8 +17,6 @@
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
 #include <qbuem/pipeline/pipeline_graph.hpp>
-#include <gtest/gtest.h>
-
 #include <atomic>
 #include <chrono>
 #include <memory>

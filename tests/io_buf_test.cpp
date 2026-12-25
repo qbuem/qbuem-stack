@@ -3,7 +3,8 @@
  * @brief Unit tests for IOSlice, MutableIOSlice, ReadBuf<N>, WriteBuf, IOVec<N>.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/io/io_slice.hpp>
 #include <qbuem/io/iovec.hpp>
 #include <qbuem/io/read_buf.hpp>

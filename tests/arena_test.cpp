@@ -3,7 +3,8 @@
  * @brief Unit tests for Arena (bump-pointer) and FixedPoolResource (free-list pool).
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/core/arena.hpp>
 
 #include <cstring>

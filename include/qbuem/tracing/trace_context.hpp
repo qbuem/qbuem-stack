@@ -34,8 +34,10 @@ namespace qbuem::tracing {
 /** @brief @p N random bytes that name something. All zero means that there is no name. */
 template <size_t N>
 struct TraceName {
+  /// As they are sent, the first one first.
   std::array<uint8_t, N> bytes{};
 
+  /// Is one of the bytes not 0?
   [[nodiscard]] bool is_valid() const noexcept {
     return std::ranges::any_of(bytes, [](uint8_t b) { return b != 0; });
   }
@@ -55,6 +57,7 @@ struct TraceName {
     *buf = '\0';
     return 2 * N;
   }
+  /// In hexadecimal, lower case.
   [[nodiscard]] std::string to_string() const {
     std::array<char, 2 * N + 1> buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
     return {buf.data(), to_chars(buf.data(), buf.size())};
@@ -101,6 +104,7 @@ struct SpanId : TraceName<8> {
 
 /** @brief What one span tells the next: the trace, itself, and whether the trace is recorded. */
 struct TraceContext {
+  /// The trace.
   TraceId trace_id;
   SpanId parent_span_id; ///< The span this context belongs to: the parent of those that get it.
   uint8_t flags = 1;     ///< Bit 0: the trace is recorded.
@@ -111,6 +115,7 @@ struct TraceContext {
   /** @brief The same trace with a new span. */
   [[nodiscard]] TraceContext child_span() const { return {trace_id, SpanId::generate(), flags}; }
 
+  /// Does the caller record this trace?
   [[nodiscard]] bool is_sampled() const noexcept { return (flags & 1) != 0; }
 
   /** @brief The header, e.g. `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`. */

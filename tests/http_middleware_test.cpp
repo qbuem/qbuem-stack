@@ -3,7 +3,8 @@
  * @brief Unit tests for HTTP middleware: CORS, RateLimit, RequestID, TokenAuth.
  */
 
-#include <gtest/gtest.h>
+#include "test.hpp"
+
 #include <qbuem/http/parser.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>

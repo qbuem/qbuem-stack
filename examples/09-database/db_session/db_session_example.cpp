@@ -18,7 +18,8 @@
  * - ISessionStore::touch()     — TTL renewal
  */
 
-#include <qbuem_json/qbuem_json.hpp>
+#include "../../json.hpp"
+
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/session_store.hpp>
 #include <qbuem/core/task.hpp>
@@ -39,13 +40,12 @@ struct SessionData {
     int         user_id = 0;
     std::string role;
 };
-QBUEM_JSON_FIELDS(SessionData, user_id, role)
+JSON_FIELDS(SessionData, user_id, role)
 
 using namespace qbuem;
 using namespace qbuem::db;
 using namespace std::chrono_literals;
 
-// Prevent name collision between qbuem::Value (JSON) and qbuem::db::Value
 using DbValue = qbuem::db::Value;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -301,7 +301,7 @@ static Task<void> demo_session_store_task() {
 
     // Create session
     auto set_r = co_await store.set(
-        "sess-001", qbuem::write(SessionData{42, "admin"}), 3600s);
+        "sess-001", to_json(SessionData{42, "admin"}), 3600s);
     std::println("  set(sess-001): {}",
                 set_r ? "ok" : set_r.error().message());
 
@@ -322,7 +322,7 @@ static Task<void> demo_session_store_task() {
     std::println("  touch(sess-001): {}", touch_r ? "ok" : "failed");
 
     // Create second session
-    co_await store.set("sess-002", qbuem::write(SessionData{7, "user"}), 1800s);
+    co_await store.set("sess-002", to_json(SessionData{7, "user"}), 1800s);
 
     // Check session count
     std::println("  session count: {}", store.count());

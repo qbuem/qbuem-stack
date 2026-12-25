@@ -22,8 +22,11 @@
 
 namespace qbuem::crypto {
 
+/// A key: 256 random bits.
 using AeadKey = ChaCha20Key;     // 32 bytes
+/// Never use one twice with the same key.
 using AeadNonce = ChaCha20Nonce; // 12 bytes
+/// Proves that nobody has changed the message.
 using AeadTag = Poly1305Tag;     // 16 bytes
 
 namespace detail::aead {

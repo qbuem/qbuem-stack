@@ -218,7 +218,9 @@ public:
    */
   virtual Result<void> unregister_timer(int timer_id) = 0;
 
+  /// Call `callback(sig)` on the thread of the reactor when that signal comes, instead of what would happen otherwise.
   virtual Result<void> register_signal(int sig, EventCallback callback) = 0;
+  /// Not any more: the signal does again what it did before.
   virtual Result<void> unregister_signal(int sig) = 0;
 
   /**
@@ -334,6 +336,7 @@ public:
     Soon *next_ = nullptr;
     Soon *before_ = nullptr;
   };
+  /// Run it soon on this thread, without memory for it. Only on the thread of the reactor.
   virtual void run_soon(Soon *s) {
     post([this, s] {
       if (!was_cancelled(s)) s->run_(s);
@@ -350,6 +353,7 @@ public:
   /// On the thread of the reactor, after one of the three has returned and before it has run.
   virtual void cancel_soon(Soon *s) noexcept { cancel_posted(s); }
 
+  /// Ask it for work in each round, until remove_poller(). On the thread of the reactor.
   virtual void add_poller(Poller *p) noexcept = 0;
   /// Is it better to look for something that another thread will do than to be told? If the reactor
   /// polls anyway, and does not have to look at much already.
@@ -360,6 +364,7 @@ public:
   /** @brief `post()` for threads that do not know whether the reactor still exists. */
   class Link {
   public:
+    /// Made by link().
     explicit Link(Reactor *r) noexcept : reactor_(r) {}
     /** @returns false if the reactor is gone; `fn` is destroyed then. */
     bool post(PostCallback fn) {
@@ -435,6 +440,7 @@ public:
    * `was_cancelled()` before it touches anything.
    */
   void cancel_posted(const void *who) { cancelled_.push_back(who); }
+  /// Asks for a callback that `who` has posted, and forgets it: true once for each cancel_posted().
   [[nodiscard]] bool was_cancelled(const void *who) noexcept {
     if (cancelled_.empty()) [[likely]] return false;
     const auto it = std::find(cancelled_.begin(), cancelled_.end(), who);

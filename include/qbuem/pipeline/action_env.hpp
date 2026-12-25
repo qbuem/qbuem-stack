@@ -113,11 +113,13 @@ public:
     return slots_[worker_idx].value;
   }
 
+  /// The value of a worker.
   const T &operator[](size_t worker_idx) const {
     assert(worker_idx < slots_.size());
     return slots_[worker_idx].value;
   }
 
+  /// For how many workers.
   [[nodiscard]] size_t size() const noexcept { return slots_.size(); }
 
 private:

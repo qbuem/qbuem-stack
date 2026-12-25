@@ -60,7 +60,7 @@ where the speed comes from: keep the data of a connection on its thread.
 | :-- | :-- | :-- |
 | macOS, BSD | kqueue | |
 | Linux | epoll | the default |
-| Linux with liburing | io_uring | `make_reactor(ReactorKind::IoUring)`, `App(threads, ReactorKind::IoUring)`. Used for readiness. Faster than epoll with many small requests at once in our tests, not with few. Containers often forbid it. |
+| Linux, on request | io_uring | `make_reactor(ReactorKind::IoUring)`, `App(threads, ReactorKind::IoUring)`. Used for readiness. Faster than epoll with many small requests at once in our tests, not with few. Containers often forbid it. |
 
 The same tests run on all of them.
 
@@ -78,6 +78,18 @@ threads.set_busy_poll(std::chrono::milliseconds{1});
 
 `App` and `Reactor` have `set_busy_poll()` as well. Never with more such threads than CPUs: they would keep each
 other waiting. [Numbers](../performance.md#first-where-the-threads-are).
+
+If other programs keep the CPUs busy, a thread that is woken has to wait until one of them is stopped, which can take
+milliseconds. `set_realtime()` puts the threads of a `Dispatcher` or `App` before all ordinary ones:
+
+<!-- cpp: Dispatcher threads(2); -->
+```cpp
+threads.set_realtime({.period = 1ms, .work = 200us, .within = 1ms}); // before run()
+```
+
+On a Mac whose CPUs were all busy the p99 between two threads went from 1300 to 14 µs. Use it for threads that sleep most of
+the time, and not together with `set_busy_poll()`. Linux only allows it with `CAP_SYS_NICE` or a limit for `rtprio`; `realtime_error()` says
+whether it worked. For threads of your own there is `Thread::set_current_realtime()`.
 
 Functions that seldom wait, like `Response::flush()`, `Request::read()` or `push()` of a pipeline, return a
 `Step<T>`: the value if it is there, or a `Task`. `co_await` it like a task. Return one from your own functions, and

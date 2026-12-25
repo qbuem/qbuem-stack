@@ -29,7 +29,6 @@ endif()
 
 include(CMakePackageConfigHelpers)
 include(CheckCXXCompilerFlag)
-include(FetchContent)
 include(GNUInstallDirs)
 
 # ── Options ──────────────────────────────────────────────────────────────────
@@ -45,8 +44,7 @@ option(QBUEM_BUILD_EXAMPLES "Build the examples"        ${QBUEM_TOP_LEVEL})
 option(QBUEM_BUILD_BENCH    "Build the benchmarks"      ${QBUEM_TOP_LEVEL})
 option(QBUEM_INSTALL        "Generate install rules"    ${QBUEM_TOP_LEVEL})
 option(QBUEM_WERROR         "Treat warnings as errors"  OFF)
-option(QBUEM_IOURING        "Linux: add the io_uring reactor if liburing is there" ON)
-set(QBUEM_JSON_TAG "v2.0.0" CACHE STRING "qbuem-json, for tests, examples and benchmarks only")
+option(QBUEM_IOURING        "Linux: add the io_uring reactor" ON)
 
 option(QBUEM_ENABLE_LTO "Link-time optimization of the libraries" OFF)
 if(QBUEM_ENABLE_LTO)
@@ -121,14 +119,17 @@ elseif(QBUEM_SANITIZE STREQUAL "msan")
     add_link_options(-fsanitize=memory)
 endif()
 
-# ── Coverage (gcov/lcov) ──────────────────────────────────────────────────────
-# cmake -DQBUEM_COVERAGE=ON
-option(QBUEM_COVERAGE "Enable gcov coverage instrumentation" OFF)
-
+# ── Coverage: tool/coverage.py uses it ───────────────────────────────────────
+option(QBUEM_COVERAGE "Count which lines run" OFF)
 if(QBUEM_COVERAGE)
-    message(STATUS "[qbuem-stack] Coverage: gcov/lcov enabled")
-    add_compile_options(-g -O0 --coverage -fprofile-arcs -ftest-coverage)
-    add_link_options(--coverage)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Counters in a mapped file: those of children that end with _exit() or a signal count as well.
+        add_compile_options(-g -O0 -fprofile-instr-generate -fcoverage-mapping "SHELL:-mllvm -runtime-counter-relocation")
+        add_link_options(-fprofile-instr-generate)
+    else()
+        add_compile_options(-g -O0 --coverage -fprofile-update=atomic)
+        add_link_options(--coverage)
+    endif()
 endif()
 
 # ── Hardware crypto ──────────────────────────────────────────────────────────
@@ -222,14 +223,16 @@ qbuem_module(buf    DEPS result)
 # The reactors: kqueue, or epoll and maybe io_uring
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
-set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp)
+set(_reactor src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/thread.cpp)
 set(QBUEM_HAS_IOURING OFF)
 if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
     list(APPEND _reactor src/core/epoll_reactor.cpp)
-    if(QBUEM_IOURING)
-        find_path(LIBURING_INCLUDE_DIR liburing.h)
-        find_library(LIBURING_LIB NAMES uring)
-        if(LIBURING_INCLUDE_DIR AND LIBURING_LIB)
+    if(QBUEM_IOURING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # By system calls, src/core/uring.hpp. The headers of the system have to know what it uses: those of Linux 6.1 do.
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("#include <linux/io_uring.h>
+            int main() { io_uring_buf_reg r{}; return r.bgid + IORING_REGISTER_PBUF_RING + IORING_SETUP_DEFER_TASKRUN; }" QBUEM_IOURING_HEADERS)
+        if(QBUEM_IOURING_HEADERS)
             set(QBUEM_HAS_IOURING ON)
             list(APPEND _reactor src/core/io_uring_reactor.cpp)
         endif()
@@ -241,9 +244,6 @@ endif()
 qbuem_module(reactor SOURCES ${_reactor} DEPS task arena crypto Threads::Threads)
 if(QBUEM_HAS_IOURING)
     target_compile_definitions(qbuem_reactor PUBLIC QBUEM_HAS_IOURING)
-    target_include_directories(qbuem_reactor PRIVATE ${LIBURING_INCLUDE_DIR})
-    # By name in the installed package: there the library may be somewhere else.
-    target_link_libraries(qbuem_reactor PUBLIC $<BUILD_INTERFACE:${LIBURING_LIB}> $<INSTALL_INTERFACE:uring>)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(qbuem_reactor PUBLIC rt) # shm_open() with glibc before 2.34
@@ -276,18 +276,42 @@ qbuem_module(qbuem
     SOURCES src/qbuem_stack.cpp src/http/server.cpp
     DEPS http server-base pipeline-graph resilience metrics)
 
-# ── TLS for clients: the only part that needs another library, so it is on its own ───────────────
-# OFF if OpenSSL is not there. Nothing else changes with it.
-find_package(OpenSSL 3.0 QUIET)
-option(QBUEM_TLS "Add qbuem-stack::tls, TLS for clients with OpenSSL" ${OPENSSL_FOUND})
-if(QBUEM_TLS)
-    find_package(OpenSSL 3.0 REQUIRED)
-    qbuem_module(tls DEPS net OpenSSL::SSL OpenSSL::Crypto)
-    target_include_directories(qbuem_tls INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tls/include>)
+# ── Neural networks on CPU, GPU and NPU: on its own because of the frameworks of macOS ────────────
+set(_accel src/accel/accel.cpp src/accel/cpu.cpp src/accel/engine.cpp src/accel/mlmodel.cpp src/accel/results.cpp)
+if(APPLE)
+    enable_language(OBJCXX)
+    list(APPEND _accel src/accel/metal.mm src/accel/coreml.mm)
+    set_source_files_properties(src/accel/metal.mm src/accel/coreml.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 endif()
-message(STATUS "[qbuem-stack] TLS for clients: ${QBUEM_TLS}")
+qbuem_module(accel SOURCES ${_accel} DEPS reactor)
+if(APPLE)
+    set_target_properties(qbuem_accel PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    target_link_libraries(qbuem_accel PRIVATE "-framework Foundation" "-framework Metal"
+        "-framework MetalPerformanceShaders" "-framework MetalPerformanceShadersGraph" "-framework CoreML" "-framework CoreVideo")
+endif()
+
+# ── Pictures from cameras, files and other processes ─────────────────────────────────────────────
+set(_video src/video/codec.cpp src/video/control.cpp src/video/file.cpp src/video/filter.cpp src/video/frame.cpp src/video/jpeg.cpp src/video/live.cpp
+           src/video/mp4.cpp src/video/open.cpp src/video/record.cpp src/video/shared.cpp src/video/shared_live.cpp src/video/stream.cpp src/video/v4l2.cpp)
+if(APPLE)
+    list(APPEND _video src/video/camera.mm src/video/toolbox.mm src/video/movie.mm)
+    set_source_files_properties(src/video/camera.mm src/video/toolbox.mm src/video/movie.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+qbuem_module(video SOURCES ${_video} DEPS pipeline)
+if(QBUEM_SANITIZE STREQUAL "tsan" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(qbuem_video PRIVATE -Wno-tsan) # it does not know fences, and says so for each
+endif()
+if(APPLE)
+    set_target_properties(qbuem_video PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    target_link_libraries(qbuem_video PRIVATE "-framework Foundation" "-framework AVFoundation"
+        "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
+endif()
+
+# Things in pictures, with neural networks.
+qbuem_module(video-detect SOURCES src/video/detect.cpp DEPS video accel)
 
 # What needs an App. All of it is in the headers.
+qbuem_module(video-web   DEPS video qbuem)
 qbuem_module(http-server DEPS qbuem)
 qbuem_module(ws          DEPS qbuem)
 qbuem_module(http2       DEPS qbuem)
@@ -305,9 +329,6 @@ if(QBUEM_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-    if(QBUEM_TLS)
-        install(DIRECTORY tls/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
-    endif()
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-stack)
     install(EXPORT qbuem-stack-targets NAMESPACE qbuem-stack:: DESTINATION ${_package})
     configure_package_config_file(cmake/qbuem-stack-config.cmake.in
@@ -321,25 +342,8 @@ if(QBUEM_INSTALL)
 endif()
 
 # ── Tests, benchmarks, examples ──────────────────────────────────────────────
-if((QBUEM_BUILD_TESTS OR QBUEM_BUILD_EXAMPLES OR QBUEM_BUILD_BENCH) AND NOT TARGET qbuem_json::qbuem_json)
-    # Only its headers: its own CMakeLists.txt would add itself to our installation.
-    FetchContent_Declare(qbuem_json
-        GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git
-        GIT_TAG        ${QBUEM_JSON_TAG}
-        SOURCE_SUBDIR  include/headers-only)
-    FetchContent_MakeAvailable(qbuem_json)
-    add_library(qbuem_json::qbuem_json INTERFACE IMPORTED GLOBAL)
-    target_include_directories(qbuem_json::qbuem_json INTERFACE ${qbuem_json_SOURCE_DIR}/include)
-endif()
-
 if(QBUEM_BUILD_TESTS)
     enable_testing()
-    FetchContent_Declare(googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.14.0
-    )
-    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-    FetchContent_MakeAvailable(googletest)
     add_subdirectory(tests)
 endif()
 

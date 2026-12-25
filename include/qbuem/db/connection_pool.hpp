@@ -50,6 +50,7 @@ class ConnectionPool final : public IConnectionPool {
   using Connection = std::unique_ptr<IConnection>;
 
 public:
+  /// Opens a connection.
   using ConnFactory = std::function<Task<Result<Connection>>()>;
 
   /** @param factory Makes a connection. It has to keep to `connect_timeout_ms` by itself. */
@@ -426,6 +427,7 @@ using LockFreeConnectionPool = ConnectionPool;
 class PooledConnection {
 public:
   PooledConnection() = default;
+  /// @param pool Gets the connection back.
   PooledConnection(std::unique_ptr<IConnection> conn, IConnectionPool *pool) noexcept : conn_(std::move(conn)), pool_(pool) {}
   PooledConnection(PooledConnection &&) noexcept = default;
   PooledConnection &operator=(PooledConnection &&o) noexcept {
@@ -438,6 +440,7 @@ public:
   }
   ~PooledConnection() { release(); }
 
+  /// The same as `IConnectionPool::acquire()`, with a result of this type.
   static Step<Result<PooledConnection>> acquire(IConnectionPool &pool) {
     auto step = pool.acquire();
     if (step.await_ready()) return of(step.await_resume(), pool);
@@ -446,9 +449,13 @@ public:
     }(std::move(step), pool);
   }
 
+  /// The connection. There must be one: see valid().
   [[nodiscard]] IConnection &get() noexcept { return *conn_; }
+  /// The connection. There must be one: see valid().
   [[nodiscard]] const IConnection &get() const noexcept { return *conn_; }
+  /// The connection.
   [[nodiscard]] IConnection *operator->() noexcept { return conn_.get(); }
+  /// Is there a connection? Not after release().
   [[nodiscard]] bool valid() const noexcept { return conn_ != nullptr; }
   /** @brief Give it back now. */
   void release() noexcept {

@@ -43,8 +43,6 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev
       - name: Build, install, use, pack
         run: |
           shared=$([ "${{ matrix.kind }}" = shared ] && echo ON || echo OFF)
@@ -83,7 +81,7 @@ jobs:
 
           ### Packages
 
-          Built with GCC 13 on Ubuntu 24.04 (glibc 2.39 or later, liburing) and with Apple clang on macOS 15.
+          Built with GCC 13 on Ubuntu 24.04 (glibc 2.39 or later) and with Apple clang on macOS 15.
           Unpack one and give its directory to CMake as \`CMAKE_PREFIX_PATH\`:
 
           \`\`\`cmake

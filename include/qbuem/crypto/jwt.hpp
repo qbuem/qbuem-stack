@@ -33,8 +33,11 @@ namespace qbuem::crypto {
 
 /** @brief The parts of a token, still in Base64url. They point into it. */
 struct JwtParts {
+  /// The first part, still in Base64url.
   std::string_view header;
+  /// The second part, still in Base64url.
   std::string_view payload;
+  /// The third part, still in Base64url.
   std::string_view signature;
   std::string_view signing_input; ///< `header.payload`, what the signature is for
 };
@@ -69,6 +72,7 @@ auto with_base64url(std::string_view text, Use use) -> decltype(use(std::string_
 
 /** @brief What the header of a token says. */
 struct JwtHeader {
+  /// How it was signed, such as "HS256".
   std::string alg;
   std::string kid; ///< Empty if there is none.
 };
@@ -112,6 +116,7 @@ struct JwtHeader {
   detail::b64::append(out, mac, detail::b64::kUrl, false);
   return out;
 }
+/// The same with a text as the key.
 [[nodiscard]] inline std::string encode_jwt_hs256(std::string_view payload_json,
                                                   std::string_view key) {
   return encode_jwt_hs256(payload_json, detail::bytes(key));
@@ -147,10 +152,12 @@ struct JwtHeader {
     return detail::fail(std::errc::bad_message);
   return payload;
 }
+/// The same with the key itself.
 [[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token,
                                                           std::span<const uint8_t> key) {
   return verify_jwt_hs256(token, HmacSha256(key));
 }
+/// The same with a text as the key.
 [[nodiscard]] inline Result<std::string> verify_jwt_hs256(std::string_view token,
                                                           std::string_view key) {
   return verify_jwt_hs256(token, HmacSha256(key));

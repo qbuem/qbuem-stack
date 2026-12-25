@@ -52,6 +52,7 @@
 
 namespace qbuem::shm {
 
+/// First bytes of the memory, "QBUEMBC1". Another layout has another number.
 inline constexpr uint64_t kSHMBroadcastMagic = 0x3143424D45554251; // "QBUEMBC1": changes with the layout
 
 /** @brief How many subscribers a publisher can have at a time. */
@@ -61,23 +62,40 @@ inline constexpr size_t kSHMMaxSubscribers = 64;
 struct SHMBroadcastHeader {
   std::atomic<uint64_t> magic; ///< Written last.
   uint64_t capacity;           ///< Number of slots, a power of two.
-  uint32_t slot_size;
-  uint32_t value_size;
+  uint32_t slot_size; ///< Bytes from one slot to the next.
+  uint32_t value_size; ///< Bytes of a message.
+  /// Not 0: nothing more will come.
   std::atomic<uint32_t> closed;
+  /// Who writes.
   detail::User publisher;
   alignas(kCacheLineSize) std::atomic<uint64_t> tail;   ///< Next position to write.
   alignas(kCacheLineSize) std::atomic<uint64_t> asleep; ///< A bit for each subscriber that must be woken.
-  alignas(kCacheLineSize) std::array<detail::User, kSHMMaxSubscribers> subscribers;
+  alignas(kCacheLineSize) std::array<detail::User, kSHMMaxSubscribers> subscribers; ///< Who reads.
 };
 
 namespace detail {
+
+// To copy several words at once is several times faster for large messages. The language has no name for a copy of
+// bytes that may change meanwhile, only for single words. What is read is thrown away if `seq` has changed, and the
+// compiler cannot look through copy(); ThreadSanitizer would report it nevertheless.
+#if defined(__SANITIZE_THREAD__)
+inline constexpr bool kCopyAtOnce = false;
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+inline constexpr bool kCopyAtOnce = false;
+#  else
+inline constexpr bool kCopyAtOnce = true;
+#  endif
+#else
+inline constexpr bool kCopyAtOnce = true;
+#endif
 
 /**
  * One message. `seq` is 2 * position + 1 while it is written, and one more when it is complete.
  * Readers copy it, and see by `seq` whether it was overwritten meanwhile. So its bytes are read
  * while they are written: that has to be done with atomics.
  */
-template <typename T>
+template <typename T, bool AtOnce = kCopyAtOnce && (sizeof(T) > 64)>
 struct alignas(kCacheLineAlign) BroadcastSlot {
   static constexpr size_t kWords = (sizeof(T) + 7) / 8;
   std::atomic<uint64_t> seq;
@@ -85,7 +103,7 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
 
   void write(const T &value) noexcept {
     const auto *from = reinterpret_cast<const char *>(&value);
-    if constexpr (kCopyAtOnce) {
+    if constexpr (AtOnce) {
       copy(&words, from);
       return;
     }
@@ -97,7 +115,7 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
   }
   void read(T &value) const noexcept {
     auto *to = reinterpret_cast<char *>(&value);
-    if constexpr (kCopyAtOnce) {
+    if constexpr (AtOnce) {
       copy(to, &words);
       return;
     }
@@ -108,20 +126,6 @@ struct alignas(kCacheLineAlign) BroadcastSlot {
   }
 
 private:
-  // Several times faster for large messages. The language has no name for a copy of bytes that may
-  // change meanwhile, only for single words. What is read is thrown away if `seq` has changed, and the
-  // compiler cannot look through copy(); ThreadSanitizer would report it nevertheless.
-#if defined(__SANITIZE_THREAD__)
-  static constexpr bool kCopyAtOnce = false;
-#elif defined(__has_feature)
-#  if __has_feature(thread_sanitizer)
-  static constexpr bool kCopyAtOnce = false;
-#  else
-  static constexpr bool kCopyAtOnce = sizeof(T) > 64;
-#  endif
-#else
-  static constexpr bool kCopyAtOnce = sizeof(T) > 64;
-#endif
   static void copy(void *to, const void *from) noexcept {
     __asm__ volatile("" : "+r"(to), "+r"(from) : : "memory");
     std::memcpy(to, from, sizeof(T));
@@ -196,6 +200,7 @@ class SHMPublisher {
   static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>, "messages are copied as bytes");
 
 public:
+  /// How open functions give it.
   using Ptr = std::unique_ptr<SHMPublisher>;
 
   /**
@@ -262,6 +267,7 @@ public:
     wake();
   }
 
+  /// Messages that the ring keeps for those who are slow.
   [[nodiscard]] size_t capacity() const noexcept { return static_cast<size_t>(ring_.mask + 1); }
   /** @brief How many messages there have been, also from publishers before this one. */
   [[nodiscard]] uint64_t count() const noexcept { return next_; }
@@ -316,6 +322,7 @@ class SHMSubscriber : public Waitable {
   static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>, "messages are copied as bytes");
 
 public:
+  /// How open functions give it.
   using Ptr = std::unique_ptr<SHMSubscriber>;
 
   /** @brief With which message to begin. */
@@ -392,12 +399,14 @@ public:
 
   /** @brief How many messages this one has missed because it was too slow. */
   [[nodiscard]] uint64_t lost() const noexcept { return lost_; }
+  /// Is there still a publisher?
   [[nodiscard]] bool is_open() const noexcept { return ring_.header->closed.load() == 0; }
   /** @brief Whether there is a publisher, and its process has not ended. A system call: not for every message. */
   [[nodiscard]] bool has_publisher() const noexcept {
     const auto &p = ring_.header->publisher;
     return p.who.load() != 0 && !detail::user_has_ended(p);
   }
+  /// Messages that the ring keeps for those who are slow.
   [[nodiscard]] size_t capacity() const noexcept { return static_cast<size_t>(ring_.mask + 1); }
 
 private:

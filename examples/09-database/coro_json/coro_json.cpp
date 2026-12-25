@@ -1,10 +1,7 @@
 /**
  * coro_json.cpp — qbuem-stack JSON example
  *
- * JSON library: qbuem-json (https://github.com/qbuem/qbuem-json)
- *   Same API as the former beast-json; only the namespace changed to qbuem::.
- *
- * The qbuem-stack framework core does not depend on any specific JSON library.
+ * qbuem-stack has no JSON library: take the one you like. Here it is a small header of the examples, json.hpp.
  * req.body() is delivered as raw bytes (std::string_view); the application
  * parses it directly.
  *
@@ -18,7 +15,8 @@
  *        -H "Content-Type: application/json" \
  *        -d '{"message":"hello","name":"qbuem"}'
  */
-#include <qbuem_json/qbuem_json.hpp>
+#include "../../json.hpp"
+
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/compat/print.hpp>
@@ -34,14 +32,14 @@ struct UserResponse {
     std::string version;
     std::string user_id;
 };
-QBUEM_JSON_FIELDS(UserResponse, message, status, version, user_id)
+JSON_FIELDS(UserResponse, message, status, version, user_id)
 
 struct EchoResponse {
     std::string echo_message;
     std::string echo_name;
     bool        ok = true;
 };
-QBUEM_JSON_FIELDS(EchoResponse, echo_message, echo_name, ok)
+JSON_FIELDS(EchoResponse, echo_message, echo_name, ok)
 
 // GET /user/:id — async coroutine handler
 Task<void> async_user_handler(const Request& req, Response& res) {
@@ -51,7 +49,7 @@ Task<void> async_user_handler(const Request& req, Response& res) {
 
     res.status(200)
        .header("Content-Type", "application/json")
-       .body(qbuem::write(UserResponse{
+       .body(to_json(UserResponse{
            "Hello from qbuem-stack Async Coroutines!",
            "success",
            std::string(Version::string),
@@ -60,25 +58,25 @@ Task<void> async_user_handler(const Request& req, Response& res) {
     co_return;
 }
 
-// POST /echo — parse request with DOM SafeValue chaining + serialize response with Nexus
+struct EchoRequest {
+    std::string message = "(no message)";
+    std::string name    = "(anonymous)";
+};
+JSON_FIELDS(EchoRequest, message, name)
+
+// POST /echo — what is missing in the request has the defaults above
 Task<void> echo_handler(const Request& req, Response& res) {
-    // Values point into the document, so it has to stay as long as they are used.
-    qbuem::Document doc;
-    qbuem::Value body;
+    EchoRequest in;
     try {
-        body = qbuem::parse(doc, req.body());
+        in = from_json<EchoRequest>(req.body());
     } catch (const std::exception& e) {
         res.status(400).body(e.what());
         co_return;
     }
 
-    // .get("key") | fallback — propagates nullopt when key is missing or type mismatch
-    std::string msg  = body.get("message") | std::string("(no message)");
-    std::string name = body.get("name")    | std::string("(anonymous)");
-
     res.status(200)
        .header("Content-Type", "application/json")
-       .body(qbuem::write(EchoResponse{msg, name, true}));
+       .body(to_json(EchoResponse{in.message, in.name, true}));
     co_return;
 }
 

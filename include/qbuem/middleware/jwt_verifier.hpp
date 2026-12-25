@@ -153,8 +153,10 @@ public:
   }
 
 protected:
+  /// @param leeway_seconds See leeway().
   explicit JwtVerifierBase(int64_t leeway_seconds) { rules_.leeway_seconds = leeway_seconds; }
 
+  /// The claims of a payload whose signature is right, or nothing if the rules do not allow them now.
   [[nodiscard]] std::optional<TokenClaims> claims(std::string_view payload) const {
     return read_jwt_claims(payload, rules_,
                            std::chrono::duration_cast<std::chrono::seconds>(

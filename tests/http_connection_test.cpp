@@ -6,6 +6,8 @@
  * packet boundaries, header spelling and pipelining are under the test's control.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "elsewhere.hpp"
 #include "reactor_kinds.hpp"
@@ -18,7 +20,6 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
-#include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <fcntl.h>
 #include <fstream>
@@ -698,6 +699,16 @@ TEST_P(Server, FlushedByTwoAtOnceAndGivenUp) {
     co_await half(res, 'a');
     co_await other;
   }));
+  app.get("/large", AsyncHandler([](const Request &, Response &res) -> Task<void> {
+    const auto part = [](Response &r, char c) -> Task<void> {
+      r.chunk(std::string(8'000'000, c));
+      co_await r.flush();
+    };
+    auto first = part(res, 'a'); // more than the system takes
+    first.resume();
+    co_await part(res, 'b'); // is sent by the first one
+    co_await first;
+  }));
   app.get("/impatient", AsyncHandler([](const Request &, Response &res) -> Task<void> {
     res.chunk(std::string(8'000'000, 'x'));
     EXPECT_FALSE(co_await with_timeout(res.flush(), 20ms));
@@ -728,6 +739,13 @@ TEST_P(Server, FlushedByTwoAtOnceAndGivenUp) {
     EXPECT_EQ(b, 40U);
     EXPECT_EQ(all.substr(at), "\r\n");
   }
+  const int late = connect(4096);
+  put(late, "GET /large HTTP/1.1\r\nConnection: close\r\n\r\n");
+  std::this_thread::sleep_for(50ms);
+  const std::string large = read_to_end(late);
+  ::close(late);
+  EXPECT_EQ(std::ranges::count(large.substr(large.find("\r\n\r\n")), 'a'), 8'000'000 + 2) << "and in the length, 7a1200, twice";
+  EXPECT_TRUE(large.ends_with("b\r\n0\r\n\r\n"));
   const int slow = connect(4096);
   put(slow, "GET /impatient HTTP/1.1\r\n\r\n");
   std::this_thread::sleep_for(100ms);
@@ -1576,4 +1594,39 @@ TEST_P(Server, Chaos) {
     if (last.empty()) std::this_thread::sleep_for(20ms);
   }
   EXPECT_TRUE(has(last, "hi")) << last;
+}
+
+/// Connections that wait to be taken when the server is stopped are closed, whichever thread they were meant for.
+TEST(ServerStop, ConnectionsOnTheirWay) {
+  for (int round = 0; round < 5; ++round) {
+    App app(2);
+    app.set_signal_handling(false);
+    std::atomic<int> held{0};
+    app.get("/hold", [&](const Request &, Response &res) {
+      ++held;
+      std::this_thread::sleep_for(60ms); // nothing else happens in this thread
+      res.body("x");
+    });
+    std::thread t([&] { EXPECT_TRUE(app.listen(0)); });
+    while (app.port() == 0) std::this_thread::sleep_for(1ms);
+    std::vector<int> fds;
+    const auto dial = [&] {
+      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      a.sin_port = htons(app.port());
+      EXPECT_EQ(::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+      fds.push_back(fd);
+      return fd;
+    };
+    const std::string_view ask = "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n";
+    for (int i = 0; i < 2; ++i) EXPECT_EQ(blocking_write(dial(), ask.data(), ask.size()), static_cast<ssize_t>(ask.size()));
+    for (int i = 0; i < 1000 && held < 2; ++i) std::this_thread::sleep_for(1ms);
+    for (int i = 0; i < 20; ++i) (void)dial();
+    app.stop();
+    t.join();
+    EXPECT_EQ(app.snapshot_metrics().active_connections, 0U);
+    for (const int fd : fds) ::close(fd);
+  }
 }

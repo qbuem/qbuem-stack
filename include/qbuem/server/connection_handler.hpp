@@ -75,11 +75,13 @@ public:
 template <typename Frame, typename HandlerFactory>
 class AcceptLoop {
 public:
+  /// Finds the frames in what arrives.
   using Codec = codec::IFrameCodec<Frame>;
 
+  /// Settings.
   struct Config {
     SocketAddr addr;                                 ///< Port 0: any free one, see `port()`.
-    HandlerFactory factory;
+    HandlerFactory factory; ///< Makes the handler of each connection.
     std::function<std::unique_ptr<Codec>()> codec;   ///< One for each connection.
     Dispatcher *dispatcher = nullptr;                ///< Spread connections over its threads. If null, all stay on this one.
     size_t max_frame_size = 1024 * 1024;             ///< Bytes kept of a frame that is not complete. Codecs that collect frames themselves have a limit of their own.
@@ -87,6 +89,7 @@ public:
     size_t max_connections = 65'536;                 ///< More are closed at once.
   };
 
+  /// Does nothing before run().
   explicit AcceptLoop(Config cfg) : cfg_(std::move(cfg)) {}
 
   /**
@@ -108,7 +111,9 @@ public:
   /// From any thread.
   void stop() { acceptor_.stop(); }
 
+  /// The port in use, 0 before run().
   [[nodiscard]] uint16_t port() const noexcept { return acceptor_.port(); }
+  /// Connections that are open.
   [[nodiscard]] size_t connection_count() const noexcept { return open_.load(std::memory_order_acquire); }
 
 private:

@@ -42,11 +42,14 @@ Dispatcher::~Dispatcher() {
 
 void Dispatcher::run() {
   std::vector<qbuem::Thread> threads;
+  realtime_error_.store(0, std::memory_order_relaxed);
   threads.reserve(reactors_.size());
   for (auto &r : reactors_) {
     threads.emplace_back([this, reactor = r.get()] {
       qbuem::Thread::set_current_name("qbuem-reactor"); // visible in top -H and debuggers
       qbuem::Thread::set_current_timer_slack(std::chrono::nanoseconds(1));
+      if (realtime_)
+        if (const std::error_code e = Thread::set_current_realtime(*realtime_)) realtime_error_.store(e.value(), std::memory_order_release);
       Reactor::set_current(reactor);
       while (!stopped_.load(std::memory_order_acquire)) {
         if (const auto n = reactor->poll(-1); !n) {
@@ -70,9 +73,6 @@ void Dispatcher::stop() {
 
 Result<void> Dispatcher::register_listener(int fd,
                                            EventCallback callback) {
-  if (reactors_.empty()) {
-    return std::unexpected(std::make_error_code(std::errc::no_such_device));
-  }
   return reactors_[0]->register_event(fd, EventType::Read, std::move(callback));
 }
 
@@ -90,8 +90,6 @@ Reactor *Dispatcher::get_worker_reactor(int fd) {
 }
 
 void Dispatcher::post(PostCallback fn) {
-  if (reactors_.empty())
-    return;
   size_t idx = next_post_idx_.fetch_add(1, std::memory_order_relaxed) %
                reactors_.size();
   reactors_[idx]->post(std::move(fn));

@@ -19,7 +19,7 @@
 // halt bool), not exceptions, so every test inspects the Response state and
 // the middleware return value (true = continue chain, false = halt).
 
-#include <gtest/gtest.h>
+#include "test.hpp"
 
 #include <fstream>
 

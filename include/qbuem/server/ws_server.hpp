@@ -95,15 +95,20 @@ inline constexpr uint16_t kWsAbnormalClosure = 1006;
 
 /** @brief A whole message. The bytes are valid during `on_message` only. */
 struct WsMessage {
+  /// Otherwise it is binary.
   bool is_text{false};
+  /// The bytes.
   std::span<const std::byte> data;
 
+  /// The same as `data`.
   [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return data; }
+  /// The bytes as a text.
   [[nodiscard]] std::string_view text() const noexcept {
     return {reinterpret_cast<const char*>(data.data()), data.size()};
   }
 };
 
+/// Settings of a WsServer.
 struct WsServerConfig {
   /** @brief Longer messages end the connection with 1009, as soon as the length is known. */
   size_t max_message_size = 16ull * 1024 * 1024;
@@ -120,6 +125,7 @@ struct WsServerConfig {
   size_t max_connections = 65536;
   /** @brief Check text messages, as the standard demands. */
   bool validate_utf8 = true;
+  /// Send small messages at once.
   bool tcp_nodelay = true;
   /** @brief `listen()` only: time for the request that opens the connection. 0: no limit. */
   int handshake_timeout_ms = 10000;
@@ -136,9 +142,12 @@ template <class Ctx> class WsServer;
 template <class Ctx = std::monostate>
 class WsConnection : public std::enable_shared_from_this<WsConnection<Ctx>> {
 public:
+  /// So that only a WsServer can make connections.
   struct PrivateTag { explicit PrivateTag() = default; };
+  /// How connections are passed on.
   using Self = std::shared_ptr<WsConnection<Ctx>>;
 
+  /// For WsServer.
   WsConnection(PrivateTag, uint64_t id, int fd, Reactor* reactor, WsServer<Ctx>* server,
                SocketAddr remote) noexcept
       : id_(id), fd_(fd), reactor_(reactor), server_(server), remote_(remote) {}
@@ -148,8 +157,11 @@ public:
 
   /** @brief Unique within the server and never used again. */
   [[nodiscard]] uint64_t id() const noexcept { return id_; }
+  /// What the application keeps with it.
   [[nodiscard]] Ctx& context() noexcept { return ctx_; }
+  /// What the application keeps with it.
   [[nodiscard]] const Ctx& context() const noexcept { return ctx_; }
+  /// The client.
   [[nodiscard]] SocketAddr remote() const noexcept { return remote_; }
   /** @brief Can messages be sent? */
   [[nodiscard]] bool is_open() const noexcept { return state_ == State::Open; }
@@ -164,6 +176,7 @@ public:
   bool send_text(std::string_view text) {
     return send(WsFrame::Opcode::Text, std::as_bytes(std::span{text.data(), text.size()}));
   }
+  /// The same for bytes.
   bool send_binary(std::span<const std::byte> data) { return send(WsFrame::Opcode::Binary, data); }
 
   /** @brief Send what is queued, then Close, and end the connection. */
@@ -474,8 +487,10 @@ private:
     if (state_ == State::Closed) return;
     const Self self = this->shared_from_this();
     state_ = State::Closed;
-    (void)reactor_->unregister_event(fd_, EventType::Read);
-    if (std::exchange(waiting_to_write_, false)) (void)reactor_->unregister_event(fd_, EventType::Write);
+    // Not only unregister_event(): whoever has the last handle closes the socket, perhaps in another thread, and the
+    // reactor must not touch its number any more.
+    reactor_->forget(fd_);
+    waiting_to_write_ = false;
     stop_timer();
     ::shutdown(fd_, SHUT_RDWR); // the application may keep this object, and with it the socket
     in_ = {};
@@ -512,14 +527,17 @@ private:
 /** @brief Callbacks, all run on the server's thread. Each is optional. */
 template <class Ctx = std::monostate>
 struct WsHandlers {
+  /// A connection.
   using Conn = std::shared_ptr<WsConnection<Ctx>>;
-  std::function<void(Conn)> on_open;
-  std::function<void(Conn, WsMessage)> on_message;
+  /// A connection has been opened.
+  std::function<void(Conn)> on_open{};
+  /// A message has arrived.
+  std::function<void(Conn, WsMessage)> on_message{};
   /** @brief Last callback of a connection. The code comes from the client, from `close()`, or is
    *         `kWsAbnormalClosure`. */
-  std::function<void(Conn, uint16_t)> on_close;
+  std::function<void(Conn, uint16_t)> on_close{};
   /** @brief A socket error, a full send queue or no answer. `on_close` follows. */
-  std::function<void(Conn, std::error_code)> on_error;
+  std::function<void(Conn, std::error_code)> on_error{};
   /**
    * @brief Decide about a connection. False refuses it with 403.
    *
@@ -527,14 +545,17 @@ struct WsHandlers {
    * on cookies, compare the `Origin` header here. To choose one of the protocols in the request
    * header `Sec-WebSocket-Protocol`, assign it to `protocol`.
    */
-  std::function<bool(const Request& req, std::string& protocol)> on_request;
+  std::function<bool(const Request& req, std::string& protocol)> on_request{};
 };
 
+/// Accepts WebSocket connections and calls the handlers for them. All in one thread, except where a function says otherwise.
 template <class Ctx = std::monostate>
 class WsServer {
 public:
+  /// A connection.
   using Conn = std::shared_ptr<WsConnection<Ctx>>;
 
+  /// Does nothing before listen() or the first connection that it is given.
   explicit WsServer(WsHandlers<Ctx> handlers, WsServerConfig cfg = {})
       : handlers_(std::move(handlers)), cfg_(cfg) {}
   WsServer(const WsServer&)            = delete;
@@ -545,7 +566,9 @@ public:
     for (const Conn& c : everyone()) c->finish(std::to_underlying(WsCloseCode::GoingAway));
   }
 
+  /// The settings.
   [[nodiscard]] const WsServerConfig& config() const noexcept { return cfg_; }
+  /// Connections that are open.
   [[nodiscard]] size_t connection_count() const noexcept { return conns_.size(); }
   /** @brief The connection, or null if it has ended. */
   [[nodiscard]] Conn find(uint64_t id) const {
@@ -635,15 +658,19 @@ public:
    */
   void stop() { acceptor_.stop(); }
 
+  /// The port of listen(), 0 before that.
   [[nodiscard]] uint16_t port() const noexcept { return acceptor_.port(); }
 
   // ── Sending to many ───────────────────────────────────────────────────────
 
+  /// A text to all connections.
   void broadcast_text(std::string_view msg) {
     send_to(everyone(), WsFrame::Opcode::Text, std::as_bytes(std::span{msg.data(), msg.size()}));
   }
+  /// Bytes to all connections.
   void broadcast_binary(std::span<const std::byte> data) { send_to(everyone(), WsFrame::Opcode::Binary, data); }
 
+  /// Add a connection to a room, which begins to exist with the first. Nothing happens if there is no such connection.
   void join_room(uint64_t conn_id, std::string_view room) {
     const Conn c = find(conn_id);
     if (!c) return;
@@ -652,23 +679,28 @@ public:
     if (it->second.insert(conn_id).second) c->rooms_.emplace_back(room);
   }
 
+  /// Remove a connection from a room.
   void leave_room(uint64_t conn_id, std::string_view room) {
     remove_from(room, conn_id);
     if (const Conn c = find(conn_id)) std::erase(c->rooms_, room);
   }
 
+  /// A text to all in a room.
   void broadcast_room_text(std::string_view room, std::string_view msg) {
     send_to(members(room), WsFrame::Opcode::Text, std::as_bytes(std::span{msg.data(), msg.size()}));
   }
+  /// Bytes to all in a room.
   void broadcast_room_binary(std::string_view room, std::span<const std::byte> data) {
     send_to(members(room), WsFrame::Opcode::Binary, data);
   }
 
+  /// How many are in a room.
   [[nodiscard]] size_t room_size(std::string_view room) const {
     const auto it = rooms_.find(room);
     return it == rooms_.end() ? 0 : it->second.size();
   }
 
+  /// `WsConnection::close()` for all.
   void close_all(WsCloseCode code = WsCloseCode::GoingAway) {
     for (const Conn& c : everyone()) c->close(code);
   }

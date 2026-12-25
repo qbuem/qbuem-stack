@@ -183,17 +183,17 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     if (timed) {
       const auto took = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began);
       if (cfg.observer) {
-        if (*result) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
+        if (*result || is_no_result(result->error())) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
         else cfg.observer->on_error(cfg.name, result->error());
       }
       if (st->slo) {
-        if (*result) st->slo->record_success(took);
+        if (*result || is_no_result(result->error())) st->slo->record_success(took);
         else st->slo->record_error();
         if (id % 1024 == 1023) st->slo->check_slo();
       }
     }
     if (!*result) {
-      if (cfg.on_error) cfg.on_error(result->error(), env.ctx);
+      tell(cfg.on_error, result->error(), env.ctx);
     } else if (st->out && (!waiting.empty() || !results.empty())) {
       results.push(ContextualItem<Out>{std::move(**result), std::move(env.ctx)});
     } else if (st->out) {
@@ -220,12 +220,14 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
 
 } // namespace detail
 
+/// A stage with a channel in front of it and a number of workers that can be changed while it runs.
 template <typename In, typename Out>
 class Action : public detail::StageHandle<detail::ActionState<In, Out>, In, Out> {
   using State = detail::ActionState<In, Out>;
   using Handle = detail::StageHandle<State, In, Out>;
 
 public:
+  /// Its settings.
   using Config = ActionConfig;
 
   /**
@@ -273,6 +275,7 @@ public:
     if (n > st->cfg.min_workers) st->wanted.store(n - 1);
   }
 
+  /// Workers that run at the moment. After scale_in() one of them may still finish an item.
   [[nodiscard]] size_t worker_count() const noexcept { return this->state_->workers.size(); }
   /// Null without `Config::slo`.
   [[nodiscard]] const ErrorBudgetTracker *slo() const noexcept {

@@ -50,6 +50,7 @@
 
 namespace qbuem::shm {
 
+/// First bytes of the memory, "QBUEMRC1". Another layout has another number.
 inline constexpr uint64_t kSHMCallMagic = 0x3143524D45554251; // "QBUEMRC1": changes with the layout
 
 /** @brief What `SHMServer::create()` makes. The memory has room for all of it. */
@@ -218,7 +219,9 @@ struct CallResult<Task<T>> {
 /** @brief The one that answers. For one thread, except for `stop()`. */
 class SHMServer : public Waitable {
 public:
+  /// How create() gives it.
   using Ptr = std::unique_ptr<SHMServer>;
+  /// Its settings.
   using Options = SHMCallOptions;
 
   /**
@@ -490,6 +493,7 @@ private:
 /** @brief One that asks. For one thread, except for `stop()`, but for any number of coroutines at the same time. */
 class SHMClient : public Waitable {
 public:
+  /// How open() gives it.
   using Ptr = std::unique_ptr<SHMClient>;
 
   /** @brief An answer where it lies. It must be gone before the client is, and occupies one of the `calls` until then. */
@@ -508,8 +512,11 @@ public:
     ~Answer() {
       if (from_ != nullptr) from_->give_back(place_);
     }
+    /// The bytes. Valid until this is destroyed.
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; }
+    /// The bytes as a text.
     [[nodiscard]] std::string_view text() const noexcept { return {reinterpret_cast<const char *>(bytes_.data()), bytes_.size()}; }
+    /// How many bytes.
     [[nodiscard]] size_t size() const noexcept { return bytes_.size(); }
 
   private:

@@ -50,23 +50,29 @@ struct RudpConfig {
   size_t window = 256;        ///< Segments that are buffered in each direction, at most 256, a power of two.
   size_t max_message = 1U << 20U; ///< Longest message that is accepted.
   bool ordered = true;        ///< False: a message is delivered as soon as it is complete, even if earlier ones are missing.
-  std::chrono::milliseconds connect_timeout{5000};
+  std::chrono::milliseconds connect_timeout{5000}; ///< How long to try to connect.
   std::chrono::milliseconds keep_alive{5000};     ///< Ask for a sign of life after this much silence.
   std::chrono::milliseconds idle_timeout{20'000}; ///< Give up after this much silence.
 };
 
 namespace rudp {
 
+/// For all times here.
 using Clock = std::chrono::steady_clock;
+/// A message or a datagram.
 using Bytes = std::span<const std::byte>;
 
+/// First byte of each datagram. Others are ignored.
 inline constexpr uint8_t kVersion = 0xB2;
+/// Most bytes of `sack`.
 inline constexpr size_t kMaxSack = 32;
+/// Segments that `sack` can tell about.
 inline constexpr size_t kMaxWindow = kMaxSack * 8;
 inline constexpr uint32_t kFirstSeq = 0xFFFFFF80; ///< Not 0, so that the overflow is an everyday event.
-inline constexpr size_t kMinHeader = 21;
-inline constexpr size_t kMaxHeader = kMinHeader + kMaxSack;
+inline constexpr size_t kMinHeader = 21; ///< Bytes of a header without `sack`.
+inline constexpr size_t kMaxHeader = kMinHeader + kMaxSack; ///< Bytes of the longest header.
 
+/// What a datagram is for. Several can be set.
 enum Flag : uint8_t {
   Syn = 1,   ///< Open. The answer has Syn and Ack, and `from` to be used as `to`.
   Ack = 2,   ///< `ack`, `sack` and `window` are valid.
@@ -78,14 +84,23 @@ enum Flag : uint8_t {
   Rst = 128  ///< There is no such connection.
 };
 
+/// What a datagram begins with.
 struct Header {
+  /// Of Flag.
   uint8_t flags = 0;
+  /// Segments that the sender has room for.
   uint16_t window = 0;
+  /// The connection, as its receiver numbers it.
   uint32_t to = 0;
+  /// The connection, as its sender numbers it.
   uint32_t from = 0;
+  /// Number of the segment.
   uint32_t seq = 0;
+  /// All segments before this one have arrived.
   uint32_t ack = 0;
+  /// Bytes of `sack`.
   uint8_t sack_size = 0;
+  /// A bit for each segment after `ack` that has arrived.
   std::array<uint8_t, kMaxSack> sack{};
 
   /// @param out Room for kMaxHeader bytes. @returns bytes used.
@@ -172,7 +187,9 @@ public:
     o.flags = Fin;
     out_.push_back(std::move(o));
   }
+  /// Has close() been called?
   [[nodiscard]] bool is_closing() const noexcept { return closing_; }
+  /// Bytes of the longest message.
   [[nodiscard]] size_t max_message() const noexcept { return config_.max_message; }
   /** @brief Whether everything has arrived at the other side, `close()` included. */
   [[nodiscard]] bool is_flushed() const noexcept { return out_.empty(); }
@@ -181,12 +198,14 @@ public:
 
   /** @brief The next message, or null. Valid until `pop()`. */
   [[nodiscard]] const std::vector<std::byte> *front() const noexcept { return ready_.empty() ? nullptr : &ready_.front().bytes; }
+  /// Remove the first message. There must be one.
   void pop() {
     waiting_ -= ready_.front().segments;
     ready_.pop_front();
     // Tell the other side when there is a good amount of room again.
     if (told_window_ < config_.window / 2 && window() >= config_.window / 2) ack_due_ = room_due_ = true;
   }
+  /// The first message, which is removed. There must be one.
   [[nodiscard]] std::vector<std::byte> take_front() {
     auto m = std::move(ready_.front().bytes);
     pop();
@@ -260,6 +279,7 @@ public:
     if (!payload.empty()) std::memcpy(out + n, payload.data(), payload.size());
     return n + payload.size();
   }
+  /// Bytes that write() may need.
   [[nodiscard]] size_t max_datagram() const noexcept { return kMaxHeader + config_.max_payload; }
 
   /** @brief When to call `on_time()`, at the latest. */
@@ -271,6 +291,7 @@ public:
     return std::min(t, std::max(heard_, said_) + config_.keep_alive);
   }
 
+  /// To be called at the time that deadline() says.
   void on_time(Clock::time_point now) {
     if (error_) return;
     if (now >= heard_ + config_.idle_timeout) return fail(std::errc::timed_out);
@@ -297,13 +318,14 @@ public:
 
   // ── Numbers ──────────────────────────────────────────────────────────────
 
+  /// The connection, as this side numbers it.
   [[nodiscard]] uint32_t local_id() const noexcept { return local_; }
+  /// The connection, as the other side numbers it.
   [[nodiscard]] uint32_t peer_id() const noexcept { return peer_; }
+  /// Time for a datagram to the other side and back, smoothed. 0 if not known yet.
   [[nodiscard]] std::chrono::microseconds round_trip() const noexcept { return std::chrono::duration_cast<std::chrono::microseconds>(srtt_); }
   /** @brief Segments that had to be sent again. */
   [[nodiscard]] uint64_t retransmits() const noexcept { return retransmits_; }
-  /** @brief Segments that are not confirmed yet, sent or not. */
-  [[nodiscard]] size_t unconfirmed() const noexcept { return out_.size(); }
 
 private:
   struct Out {

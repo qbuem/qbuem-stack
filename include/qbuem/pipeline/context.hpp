@@ -66,6 +66,7 @@ public:
     return Context(std::make_shared<const Holder<T>>(head_, std::move(value)));
   }
 
+  /// The value of type `T`, if there is one.
   template <typename T>
   [[nodiscard]] std::optional<T> get() const {
     const T *p = get_ptr<T>();
@@ -80,6 +81,7 @@ public:
     return nullptr;
   }
 
+  /// Is there nothing in it?
   [[nodiscard]] bool empty() const noexcept { return !head_; }
 
 private:
@@ -107,41 +109,49 @@ struct TraceCtx {
 
 /** @brief Unique HTTP request ID (UUID v4 format recommended). */
 struct RequestId {
+  /// The id.
   std::string value;
 };
 
 /** @brief Authenticated user identifier. */
 struct AuthSubject {
+  /// The user.
   std::string value;
 };
 
 /** @brief Authenticated user role list. */
 struct AuthRoles {
+  /// The roles.
   std::vector<std::string> values;
 };
 
 /** @brief Processing deadline. A cancellation signal is sent via stop_token when exceeded. */
 struct Deadline {
+  /// The time.
   std::chrono::steady_clock::time_point at;
 };
 
 /** @brief Active tracing Span ID (used for creating child spans). */
 struct ActiveSpan {
+  /// The id.
   std::array<uint8_t, 8> span_id{};
 };
 
 /** @brief Original event occurrence timestamp (used for windowing and watermarking). */
 struct EventTime {
+  /// When it happened.
   std::chrono::system_clock::time_point at;
 };
 
 /** @brief Saga distributed transaction identifier. */
 struct SagaId {
+  /// The id.
   std::string value;
 };
 
 /** @brief Idempotency key — used to prevent duplicate processing. */
 struct IdempotencyKey {
+  /// The key.
   std::string value;
 };
 

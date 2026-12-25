@@ -166,6 +166,7 @@ public:
 
   /// Of interest for statistics only: the other thread may be changing it.
   [[nodiscard]] size_t size_approx() const noexcept { return ring_.size(); }
+  /// Items that it has room for.
   [[nodiscard]] size_t capacity() const noexcept { return ring_.capacity(); }
 
 private:
@@ -232,8 +233,11 @@ public:
     senders_.wake_all();
   }
 
+  /// Has close() been called? There may still be items.
   [[nodiscard]] bool is_closed() const noexcept { return closed_.load(std::memory_order_seq_cst); }
+  /// Items in it. The other thread may be changing it.
   [[nodiscard]] size_t size_approx() const noexcept { return ring_.size(); }
+  /// Items that it has room for.
   [[nodiscard]] size_t capacity() const noexcept { return ring_.capacity(); }
 
 private:

@@ -45,8 +45,8 @@ int main() {
 
 **Choose something else if you need**
 
-- **a server with TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client can do
-  https if you link to `qbuem-stack::tls`, which needs OpenSSL
+- **a server with TLS or HTTP/3 in the program itself.** There is neither; put a proxy in front. The HTTP client
+  does https only with a TLS library that you bring
 - a framework that many others have run for years. This one is young, few people use it, and nobody outside the
   project has audited it
 - Windows
@@ -67,6 +67,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `Task`, `Dispatcher` | many things that wait: a thread per CPU instead of one per connection | `spawn()` and run: 56 ns, 1 alloc. | a handler that computes for long delays everything on its thread |
 | epoll, io_uring, kqueue | chosen by the platform | HTTP/1 p50: epoll 3.1, io_uring 3.4 µs | io_uring pays off for HTTP/2 with many streams only |
 | `set_busy_poll()` | answers between threads in about 1 µs | two threads there and back: 20 → 0.8–1.3 µs | occupies a CPU for each such thread; leave it off for ordinary services |
+| `set_realtime()` | answers between threads although other programs keep all CPUs busy | two threads there and back: p99 1300 → 14 µs (macOS) | for threads that sleep most of the time. Linux allows it with `CAP_SYS_NICE` only |
 | `OffloadPool` | files, password hashes, libraries that block | there and back: p50 3.5, p99 26 µs | too much for work below some microseconds |
 | `with_timeout()`, `with_stop()` | giving up on anything that waits | 30–80 ns more | |
 | `sleep()`, `yield()`, `TimerWheel` | timeouts, delays; any number of them | set and cancel: 14 ns, 0 alloc. | `sleep(1)` is late by 30 µs on macOS, and by 1.3 µs with busy polling. In our virtual machine it is 2 ms |
@@ -82,6 +83,10 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `chain()` | short steps in a row | 4 steps: p50 0.08 µs, or 35 ns per item in a stream | one stage: no queue and no worker count for each step |
 | `DynamicPipeline` | exchanging steps while it runs | 4 stages: 0.58 µs, 4 alloc. | |
 | `PipelineGraph` | branches and joins | three nodes: 89 ns per item, 0 alloc. | |
+| `Gather`, `Beside` | one item again of what branches have made; slow work that nobody waits for | `Gather`: 20 ns per part with 8 open | one worker |
+| `stream_align()`, `Align` | values of signals with different rates that belong to the same moment | 4 signals: 8–10 ns per value, 0 alloc. (macOS) | the values must carry the time at which they were measured |
+| `SignalWatch` | noticing that a signal is silent, and that it is back | 7 ns per value (macOS) | |
+| `Replay` | giving a recording to a pipeline once more, at its pace or faster | an item each ms: p50 37, p99 66 µs late (macOS) | |
 | `AsyncChannel` | passing values between coroutines and threads, with back-pressure | send and receive: 7 ns | |
 | `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
@@ -90,6 +95,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `ScatterGatherAction` | asking several services at once | 4 parts: 137 ns, 2 alloc. | it waits for several at a time, it does not compute on several threads |
 | `RetryAction`, `CircuitBreakerAction`, `DlqAction` | calls that can fail | 8–9 ns if all is well, 0 alloc. | |
 | `SagaOrchestrator`, `IdempotencyFilter`, `InMemoryCheckpointStore` | undoing steps, orders that arrive twice, continuing after a stop | 61, 80 and 72 ns | they remember in memory. After a crash you need stores of your own |
+| `FileCheckpointStore` | continuing after a crash or a power failure | on the disk: 9.6 ms; 0.17 ms without waiting for the disk (macOS) | for one process |
 | `CanaryRouter`, `DynamicRouter`, `ErrorBudgetTracker` | trying a new version on a part of the items, routing by content, service levels | 63, 30 and 5 ns | |
 | `TaskGroup` | several tasks, and wait for all | 33 ns per task, 0.1 alloc.; with values 56 ns, 0.5 | |
 
@@ -125,11 +131,39 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `RudpSocket` | games: UDP that sends again | 3.7 µs, 0 alloc. with `recv(message)` | a protocol of our own, both ends need it |
 | `UnixSocket::send_fds()` | giving an open file or connection to another process | 0.7 µs, 0 alloc. | |
 | `AsyncFile` | files without holding up the thread | 4 KB from the cache of the system: 0.58 µs; written: 2.5 µs | what is not in the cache takes as long as the disk |
+| `SerialPort` | sensors and other devices at a serial line | | tested with the terminals of the system, not with a real line |
 | `zero_copy::sendfile()`, `splice()` | large contents from files or sockets into sockets | 64 KB between sockets: 5.5 µs instead of 8.4 with `read()` and `write()` | below some KB `read()` and `write()` are faster. `splice()` is for Linux |
 | `zero_copy::send_zerocopy()` | large pieces from memory over a network card | loopback: 91 µs for 1 MiB, **slower** than `write_all()` with 40 | we could not measure it with a network card |
 | `DnsResolver` | names without holding up the thread | an address 0.1 µs, `localhost` 0.3 µs, 1–2 alloc. | a real name takes as long as your DNS server |
 | `IOVec`, `scattered_span` | sending pieces without joining them | 0.3–1.4 ns | |
 | `BufferedReader`, codecs | protocols of lines or frames | a line: 11 ns; a frame: 0.7–8 ns | |
+
+### Neural networks on CPU, GPU and NPU · [Guide](docs/guide/09-accelerators.md)
+
+With `qbuem-stack::accel`. GPU and NPU on Macs with Apple silicon; others by an interface that you implement.
+
+| | Use it for | Measured | Mind |
+| :-- | :-- | :-- | :-- |
+| `accel::Device`, `Model`, `Job` | computing a network, without holding up the thread | to start a run on the GPU holds the thread for 3 µs (p99 10) | a round trip to the GPU takes about 0.5 ms however small the network: `accel::measure()` tells what is faster |
+| `accel::Engine` | models in a pipeline: limits of time and memory, models replaced and compared while it runs | adds about 0.1 µs to a run, also while models are replaced | a deadline ends the waiting, not the work of the device |
+| `Device::load_file()` | models from files: Core ML on macOS, others with `add_loader()` | as fast as calling Core ML directly, within 0.4 ms | nothing for Linux by itself |
+| `video::Detector` | from a picture to boxes with names, for YOLO, SSD and classifiers | the network takes most of it: see the guide | the colours that a network wants you have to tell it |
+| `accel::race()` | a second device if the first one is slow | | both compute |
+
+### Pictures and video · [Guide](docs/guide/10-video.md)
+
+With `qbuem-stack::video`. Tested with files, between processes, with the camera of a MacBook, and for Linux with a made-up V4L2 driver, not with a real camera.
+
+| | Use it for | Measured (1920 x 1080, one thread) | Mind |
+| :-- | :-- | :-- | :-- |
+| `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | MP4 only on macOS; no RTSP, but pipes from a program that can do it |
+| `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
+| `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
+| `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, elsewhere JPEG or an encoder of yours; browsers want HTTPS for them |
+| `video::Recorder` | MP4 files, all the time or around an event, with the seconds before it | 1.6 µs for a picture of 8 KB, nothing is compressed twice | no sound |
+| `video::SharedLive` | those viewers in other processes, which may crash | compressed only once | same machine |
+| `video::Panel`, `serve()` | changing everything from a console or browser | | no login of its own |
+| `video::SharedOutput` | pictures for another process | p50 48 µs, 3.5 µs with busy polling | one receiver |
 
 ### Security · [Guide](docs/guide/05-crypto-and-security.md)
 
@@ -163,7 +197,7 @@ Nobody outside the project has audited the cryptography. Where that is demanded,
 | `make_trace_middleware()`, OTLP | following a request through several services | a request takes 0.1–0.5 µs longer | record a sample, not everything |
 | Prometheus metrics, health checks | alarms, and what an orchestrator asks | observe a value: 2.5 ns | do not expose them |
 | `ConnectionPool` | databases, with a driver from qbuem-db | get one and give it back: 123 ns, 0 alloc. | there is no driver in this library |
-| `EntityRouter` | JSON messages with a type, needs qbuem-json | read and call: 94 ns, 1 alloc. | |
+| `EntityRouter` | messages of many types in one stream, in a format of your choice | read and call: 94 ns, 2 alloc., with a simple binary format | |
 
 ## Compared with version 2.1
 
@@ -218,7 +252,7 @@ target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 | CMake option | Default | |
 | :-- | :-- | :-- |
 | `QBUEM_BUILD_TESTS`, `QBUEM_BUILD_EXAMPLES`, `QBUEM_BUILD_BENCH`, `QBUEM_INSTALL` | on if built by itself | |
-| `QBUEM_IOURING` | on | the io_uring reactor, if `liburing` is found. Epoll stays the default |
+| `QBUEM_IOURING` | on | the io_uring reactor, by system calls. Epoll stays the default |
 | `QBUEM_ENABLE_LTO` | off | link-time optimization |
 | `QBUEM_ENABLE_NATIVE_CRYPTO` | off | SHA-2 and AES instructions fixed at compile time, for this machine only. Without it they are found at run time |
 
@@ -235,6 +269,8 @@ cmake -B build && cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 cmake -B build-asan -DQBUEM_SANITIZE=asan   # or tsan
 ```
+
+`doxygen` writes a description of every class and function to `docs/api/html`. `tool/check_api_docs.py` finds those that have none.
 
 ## License
 

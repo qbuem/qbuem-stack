@@ -22,35 +22,15 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <unordered_map>
 #include <vector>
 
 namespace qbuem {
 
 // ---------------------------------------------------------------------------
-// Heterogeneous hash/equality for string maps — allows string_view lookup
-// without constructing a std::string key.
-// Used by the lazy query-parameter cache only (cold path).
-// ---------------------------------------------------------------------------
-struct StringViewHash {
-  using is_transparent = void;
-  std::size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-};
-struct StringViewEqual {
-  using is_transparent = void;
-  bool operator()(std::string_view a, std::string_view b) const noexcept {
-    return a == b;
-  }
-};
-using StringMap = std::unordered_map<std::string, std::string,
-                                     StringViewHash, StringViewEqual>;
-
-// ---------------------------------------------------------------------------
 // Header-name / header-token helpers (RFC 9110: field names and most field
 // tokens are case-insensitive). ASCII only, locale-independent, no allocation.
 // ---------------------------------------------------------------------------
+/// Are they the same but for upper and lower case? Only for ASCII letters.
 [[nodiscard]] constexpr bool ascii_iequals(std::string_view a,
                                            std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
@@ -94,8 +74,10 @@ namespace detail {
   return false;
 }
 
+/// The method of a request.
 enum class Method { Get, Post, Put, Delete, Patch, Options, Head, Unknown };
 
+/// `Method::Unknown` if it is none of them. Upper case only.
 inline Method string_to_method(std::string_view m) {
   if (m == "GET")     return Method::Get;
   if (m == "POST")    return Method::Post;
@@ -130,7 +112,9 @@ public:
   RequestStream &operator=(const RequestStream &) = delete;
   virtual ~RequestStream() = default;
 
+  /// The next part of the body, empty at the end. Valid until the next call.
   virtual Step<std::string_view> read() = 0;
+  /// Has the whole body been read?
   [[nodiscard]] virtual bool is_complete() const noexcept = 0;
   /// Whether read() will not wait from here on. May say no if it does not know.
   [[nodiscard]] virtual bool has_arrived() const noexcept { return is_complete(); }
@@ -155,9 +139,13 @@ class Request {
 public:
   Request() = default;
 
+  /// Its method.
   Method           method()        const { return method_; }
+  /// The path without the query, as it came: `%20` is still `%20`.
   std::string_view path()          const { return path_; }
+  /// The body, if it is all there. See read() for one that is still arriving.
   std::string_view body()          const { return body_; }
+  /// What comes after the `?`, still encoded.
   std::string_view query_string()  const { return query_string_; }
 
   /**
@@ -196,6 +184,7 @@ public:
     return {};
   }
 
+  /// The part of the path that a route calls `:key`; empty if there is none.
   std::string_view param(std::string_view key) const noexcept {
     for (uint8_t i = 0; i < param_count_; ++i)
       if (params_flat_[i].first == key)
@@ -285,6 +274,7 @@ public:
 
   // ── Setters used by the parser / router ────────────────────────────────────
 
+  /// Set the method.
   void set_method(Method m) noexcept { method_ = m; }
 
   /** Split the raw request-target at '?'; routing uses only path_. */
@@ -299,7 +289,9 @@ public:
     }
   }
 
+  /// Set the body. It is not copied.
   void set_body(std::string_view b) noexcept { body_ = b; }
+  /// Where read() gets the body from.
   void set_stream(RequestStream *stream) noexcept { stream_ = stream; }
 
   /**
@@ -317,6 +309,7 @@ public:
     return true;
   }
 
+  /// Set a path parameter. Neither text is copied.
   void set_param(std::string_view key, std::string_view value) noexcept {
     if (param_count_ < kMaxInlineParams) [[likely]]
       params_flat_[param_count_++] = {key, value};

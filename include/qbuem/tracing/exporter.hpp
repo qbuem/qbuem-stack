@@ -48,6 +48,7 @@ namespace qbuem::tracing {
 class SpanExporter {
 public:
   virtual ~SpanExporter() = default;
+  /// A span has ended.
   virtual void export_span(const SpanData &span) = 0;
   /** @brief The same, for exporters that keep spans and can take them over without a copy. */
   virtual void take_span(SpanData &&span) { export_span(span); }
@@ -60,6 +61,7 @@ public:
 /** @brief Does nothing. */
 class NoopSpanExporter final : public SpanExporter {
 public:
+  /// Does nothing.
   void export_span(const SpanData &) override {}
   void take_span(SpanData &&) override {}
 };
@@ -67,6 +69,7 @@ public:
 /** @brief Writes a line per span to stderr. For development: the thread waits for the terminal. */
 class LoggingSpanExporter final : public SpanExporter {
 public:
+  /// Writes the line.
   void export_span(const SpanData &span) override {
     const std::string line = format(span);
     (void)std::fwrite(line.data(), 1, line.size(), stderr); // one call, so lines do not mix
@@ -109,6 +112,7 @@ public:
 class Tracer {
 public:
   Tracer() = default;
+  /// @param exporter See set_exporter().
   explicit Tracer(std::shared_ptr<SpanExporter> exporter) { set_exporter(std::move(exporter)); }
   Tracer(const Tracer &) = delete;
   Tracer &operator=(const Tracer &) = delete;
@@ -151,6 +155,7 @@ public:
   void export_span(const SpanData &span) {
     if (SpanExporter *e = exporter_.load(std::memory_order_acquire)) e->export_span(span);
   }
+  /// The same for a span that is not needed any more.
   void take_span(SpanData &&span) {
     if (SpanExporter *e = exporter_.load(std::memory_order_acquire)) e->take_span(std::move(span));
   }
@@ -197,6 +202,7 @@ inline void Span::end() noexcept {
 /** @brief The tracer of the program. */
 class PipelineTracer : public Tracer {
 public:
+  /// Those of Tracer.
   using Tracer::Tracer;
 
   /** @brief The one of `set_global_tracer()`, or one that is always there. */
@@ -239,6 +245,7 @@ namespace qbuem {
  * @endcode
  */
 struct TraceContextSlot {
+  /// The trace and the span.
   tracing::TraceContext value;
 };
 

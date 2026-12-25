@@ -3,6 +3,8 @@
  * @brief What an App offers besides connections: methods, probes, metrics, logs, errors, signals, several Apps at once.
  */
 
+#include "test.hpp"
+
 #include "blocking_io.hpp"
 #include "reactor_kinds.hpp"
 
@@ -15,7 +17,6 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <gtest/gtest.h>
 #include <mutex>
 #include <netinet/in.h>
 #include <string>
@@ -272,7 +273,7 @@ TEST_P(AppTest, Logs) {
 
 TEST(AppLog, ToStderr) {
   const auto output_of = [](void (App::*enable)()) {
-    testing::internal::CaptureStderr();
+    testing::capture_stderr();
     {
       App app(1);
       app.set_signal_handling(false);
@@ -284,7 +285,7 @@ TEST(AppLog, ToStderr) {
       app.stop();
       t.join();
     } // writes the rest
-    return testing::internal::GetCapturedStderr();
+    return testing::captured_stderr();
   };
   const std::string text = output_of(&App::enable_access_log);
   EXPECT_TRUE(has(text, "GET") && has(text, "/hi") && has(text, "200")) << text;
@@ -347,7 +348,7 @@ TEST_P(AppTest, BothFamiliesOnOnePort) {
   app.get("/who", [](const Request &req, Response &res) { res.body(req.remote_addr()); });
   const uint16_t port = run(true);
   const std::string v6 = body_of(ask(port, "GET /who", {}, true));
-  if (v6 == "no connection") GTEST_SKIP() << "no IPv6 here";
+  if (v6 == "no connection") SKIP_TEST() << "no IPv6 here";
   EXPECT_EQ(v6, "::1");
   EXPECT_EQ(body_of(ask(port, "GET /who")), "127.0.0.1") << "not ::ffff:127.0.0.1";
 }
@@ -401,6 +402,25 @@ TEST(App, ThreadsShareAUnixSocket) {
   EXPECT_EQ(ids.size(), 3U);
 }
 
+// Whatever the system does with a port that several sockets have.
+TEST(App, ThreadsShareAPort) {
+  App app(3);
+  app.set_signal_handling(false);
+  std::mutex mutex;
+  std::vector<std::thread::id> ids;
+  app.get("/", [&](const Request &req, Response &res) {
+    const std::scoped_lock lock(mutex);
+    if (std::ranges::find(ids, std::this_thread::get_id()) == ids.end()) ids.push_back(std::this_thread::get_id());
+    res.body(req.remote_addr());
+  });
+  std::thread t([&] { EXPECT_TRUE(app.listen(0)); });
+  while (app.port() == 0) std::this_thread::sleep_for(1ms);
+  for (int i = 0; i < 100; ++i) EXPECT_EQ(body_of(ask(app.port(), "GET /")), "127.0.0.1") << "also in another thread";
+  app.stop();
+  t.join();
+  EXPECT_EQ(ids.size(), 3U);
+}
+
 // On Linux clients wait until there are descriptors again. Meanwhile the server neither spins nor fills the log.
 TEST_P(AppTest, WithoutDescriptors) {
   app.get("/", [](const Request &, Response &res) { res.body("ok"); });
@@ -412,7 +432,7 @@ TEST_P(AppTest, WithoutDescriptors) {
   ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
   const int next = ::dup(0); // the lowest that is free
   ::close(next);
-  testing::internal::CaptureStderr();
+  testing::capture_stderr();
   const rlimit tight{static_cast<rlim_t>(next), before.rlim_max};
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &tight), 0);
   sockaddr_in a{};
@@ -428,7 +448,7 @@ TEST_P(AppTest, WithoutDescriptors) {
   std::this_thread::sleep_for(500ms);
   EXPECT_LT(static_cast<double>(std::clock() - cpu) / CLOCKS_PER_SEC, 0.2);
   ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
-  const std::string log = testing::internal::GetCapturedStderr();
+  const std::string log = testing::captured_stderr();
   for (const int fd : clients) {
 #ifdef __APPLE__
     ::close(fd); // accept() has closed the connection when it failed
@@ -561,4 +581,11 @@ TEST_P(AppTest, StopHasALimit) {
     EXPECT_LT(took, 5s);
     ::close(fd);
   }
+}
+
+// Whether the system allows it or not.
+TEST_P(AppTest, WithThreadsThatGoFirst) {
+  app.set_realtime({});
+  app.get("/", [](const Request &, Response &res) { res.body("here"); });
+  EXPECT_EQ(body_of(ask(run(), "GET /")), "here");
 }
