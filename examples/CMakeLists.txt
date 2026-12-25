@@ -96,3 +96,10 @@ endforeach()
 
 add_executable(video_station_example 11-advanced-apps/video_station/video_station_example.cpp)
 target_link_libraries(video_station_example PRIVATE qbuem-stack::video-web)
+
+add_executable(media_server_example 11-advanced-apps/media_server/media_server_example.cpp)
+target_link_libraries(media_server_example PRIVATE qbuem-stack::video-web)
+if(QBUEM_FFMPEG)
+    target_link_libraries(media_server_example PRIVATE qbuem-stack::video-ffmpeg)
+    target_compile_definitions(media_server_example PRIVATE WITH_FFMPEG)
+endif()

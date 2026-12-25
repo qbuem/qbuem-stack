@@ -128,12 +128,11 @@ Result<std::unique_ptr<Encoder>> make_encoder(Codec codec, const EncoderOptions 
     auto e = (*make)(options);
     if (e || e.error() != std::errc::not_supported) return e;
   }
-  if (codec == Codec::Jpeg) return jpeg_encoder(options.quality);
+  if (codec == Codec::Jpeg && options.name.empty()) return jpeg_encoder(options.quality);
 #ifdef __APPLE__
-  return detail::toolbox_encoder(codec, options);
-#else
-  return failed(std::errc::not_supported);
+  if (options.name.empty() || options.name == "videotoolbox") return detail::toolbox_encoder(codec, options);
 #endif
+  return failed(std::errc::not_supported);
 }
 bool can_encode(Codec codec) { return make_encoder(codec).has_value(); }
 

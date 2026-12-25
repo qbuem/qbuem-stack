@@ -21,7 +21,7 @@
  * | `GET /live/mjpeg?profile=NAME` | for `<img>` and whatever cannot do more. A profile with JPEG; 503 if there is no room |
  *
  * The WebSocket. The client begins with `join profile=auto height=720 codecs=h264,jpeg`, all of it optional, and gets the
- * messages of LiveMessage. It answers with `ack NUMBER` when it has one, at least a few times a second, and can say
+ * messages of LiveMessage. It answers with `ack NUMBER` when it has one, a few times a second; it stands for all before, and can say
  * `profile NAME` at any time. It gets `profile NAME CODEC` when that has changed, with the name that
  * WebCodecs has for the codec, and `error ...` before it is turned away.
  *
@@ -62,29 +62,40 @@ bool number_of(std::string_view text, T &to) {
   return r.ec == std::errc{} && r.ptr == text.data() + text.size();
 }
 
-/// One WebSocket. All of it runs on the thread of the connection.
+/// One WebSocket. All of it runs on the thread of the connection. Ends with it, also if it waits for a picture.
 struct LiveSession {
   using Conn = std::shared_ptr<WsConnection<>>;
   std::optional<Live::Viewer> viewer;
   bool open = true;
+  bool sends = false; ///< In run(), which must not be destroyed then.
+  std::optional<Task<void>> running; // after what it uses
 
-  static Task<void> run(std::shared_ptr<LiveSession> self, Conn conn, Live *live) { // NOLINT(performance-unnecessary-value-param)
+  static Task<void> run(LiveSession *self, WsConnection<> *conn, Live *live) {
     std::size_t profile = SIZE_MAX;
     while (self->open) {
       auto coming = self->viewer->next();
       const auto message = co_await coming;
-      if (!self->open) co_return;
       if (!message) break;
+      self->sends = true;
       if (message->profile() != profile) {
         profile = message->profile();
         conn->send_text("profile " + live->profiles().at(profile).name + " " + codec_text(message->codec(), message->picture())); // it is a key
       }
       conn->send_binary(std::as_bytes(message->bytes()));
+      self->sends = false;
     }
+    self->sends = true;
     if (self->open) conn->close(WsCloseCode::GoingAway, "no more pictures");
+    self->sends = false;
   }
 
-  void hear(const std::shared_ptr<LiveSession> &self, const Conn &conn, Live *live, std::string_view text) {
+  /// The connection has gone.
+  static void end(std::shared_ptr<LiveSession> self) { // NOLINT(performance-unnecessary-value-param)
+    self->open = false;
+    if (self->sends) Reactor::current()->post([self] {}); // the last handle, a little later
+  }
+
+  void hear(const Conn &conn, Live *live, std::string_view text) {
     if (text.starts_with("ack ")) {
       uint64_t n = 0;
       if (viewer && number_of(text.substr(4), n)) viewer->acknowledge(n);
@@ -111,9 +122,8 @@ struct LiveSession {
       return conn->close(WsCloseCode::TryAgainLater, "no room");
     }
     viewer.emplace(std::move(*v));
-    auto task = run(self, conn, live);
-    (void)task.resume();
-    task.detach();
+    running.emplace(run(this, conn.get(), live));
+    (void)running->start();
   }
 };
 
@@ -125,7 +135,7 @@ inline constexpr std::string_view kLivePlayer = R"html(<!doctype html><meta char
 const view = document.getElementById('view'), draw = view.getContext('2d'), now = document.getElementById('now'), choice = document.getElementById('choice');
 // What this browser can play. The server takes the first profile that has one of them.
 const known = {h264: 'avc1.640028', h265: 'hev1.1.6.L120.B0', vp8: 'vp8', vp9: 'vp09.00.40.08', av1: 'av01.0.08M.08'}, codecs = ['jpeg'];
-let decoder, codec = '', configured = '', profile = '', count = 0, bytes = 0, delay = 0, wait = 500;
+let newest, answering = 0, decoder, codec = '', configured = '', profile = '', count = 0, bytes = 0, delay = 0, wait = 500;
 function show(picture, w, h) {
   if (view.width !== w || view.height !== h) { view.width = w; view.height = h; }
   draw.drawImage(picture, 0, 0); picture.close(); count++;
@@ -148,7 +158,9 @@ function connect() {
   socket.onmessage = async e => {
     if (typeof e.data === 'string') { if (e.data.startsWith('profile ')) [, profile, codec] = e.data.split(' '); else now.textContent = e.data; return; }
     const head = new DataView(e.data), taken = Number(head.getBigUint64(16, true)), data = new Uint8Array(e.data, 24);
-    socket.send('ack ' + head.getBigUint64(8, true)); bytes += e.data.byteLength; delay = Date.now() - taken / 1000;
+    newest = head.getBigUint64(8, true); // the last one must be answered as well, or it seems to be under way for ever
+    if (!answering) { const s = socket; answering = setTimeout(() => { answering = 0; if (s.readyState === 1) s.send('ack ' + newest); }, 50); }
+    bytes += e.data.byteLength; delay = Date.now() - taken / 1000;
     if (head.getUint8(2) !== 0) decode(data, head.getUint8(3) & 1, taken);
     else { const p = await createImageBitmap(new Blob([data], {type: 'image/jpeg'})); show(p, p.width, p.height); }
   };
@@ -168,7 +180,7 @@ begin();
 
 } // namespace detail
 
-/// Before `listen()`. `live` must live longer than the App; close() it before the App stops, so that nobody waits any more.
+/// Before `listen()`. `live` must live longer than the App.
 inline void serve_live(App &app, const std::string &prefix, Live &live) {
   const auto page = [](const Request &, Response &res) { res.status(200).header("Content-Type", "text/html; charset=utf-8").body(detail::kLivePlayer); };
   app.get(prefix + "/", page);
@@ -193,16 +205,19 @@ inline void serve_live(App &app, const std::string &prefix, Live &live) {
                               },
                           .on_message =
                               [find, &live](const auto &conn, WsMessage m) {
-                                if (const auto s = find(conn.get()); s && m.is_text) s->hear(s, conn, &live, m.text());
+                                if (const auto s = find(conn.get()); s && m.is_text) s->hear(conn, &live, m.text());
                               },
                           .on_close =
                               [sessions, find](const auto &conn, uint16_t) {
-                                if (const auto s = find(conn.get())) s->open = false;
-                                const std::scoped_lock lock(sessions->mutex);
-                                sessions->all.erase(conn.get());
+                                auto s = find(conn.get());
+                                {
+                                  const std::scoped_lock lock(sessions->mutex);
+                                  sessions->all.erase(conn.get());
+                                }
+                                if (s) detail::LiveSession::end(std::move(s));
                               }});
 
-  app.get(prefix + "/mjpeg", AsyncHandler([&live](const Request &req, Response &res) -> Task<void> {
+  app.get(prefix + "/mjpeg", AsyncHandler([&live, &app](const Request &req, Response &res) -> Task<void> {
             JoinOptions o;
             o.codecs = {Codec::Jpeg};
             if (const auto p = req.query("profile"); !p.empty()) o.profile = p;
@@ -216,7 +231,7 @@ inline void serve_live(App &app, const std::string &prefix, Live &live) {
             }
             res.status(200).header("Content-Type", "multipart/x-mixed-replace; boundary=picture").header("Cache-Control", "no-store").header("X-Accel-Buffering", "no");
             std::string part = "--picture\r\n";
-            while (res.is_stream_open()) {
+            while (res.is_stream_open() && !app.stopping().stop_requested()) {
               const auto message = co_await with_timeout(viewer->next(), std::chrono::seconds(1));
               if (!message) continue; // look whether the client is still there
               if (!*message) break;

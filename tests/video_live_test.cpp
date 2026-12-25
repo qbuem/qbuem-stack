@@ -132,6 +132,22 @@ TEST(VideoLive, ProfilesThatMakeNoSense) {
   const Live usual(video::usual_profiles());
 }
 
+TEST(VideoLive, ProfilesFromText) {
+  const auto p = video::profile_of("name=hd codec=h265  height=1080 fps=25 kbps=3000 most_viewers=50 encoder=hevc_nvenc");
+  ASSERT_TRUE(p);
+  EXPECT_EQ(p->name, "hd");
+  EXPECT_EQ(p->codec, Codec::H265);
+  EXPECT_EQ(p->height, 1080U);
+  EXPECT_EQ(p->fps, 25);
+  EXPECT_EQ(p->kbps, 3000);
+  EXPECT_EQ(p->most_viewers, 50U);
+  EXPECT_EQ(p->encoder, "hevc_nvenc");
+  for (const char *bad : {"", "codec=h264", "name=a codec=h266", "name=a height=-1", "name=a height=1x", "name=a fps=nan", "name=a sound=1", "name=a x", "name=a fps="})
+    EXPECT_FALSE(video::profile_of(bad)) << bad;
+  EXPECT_FALSE(video::make_encoder(Codec::H264, {.name = "none"}));
+  EXPECT_FALSE(video::make_encoder(Codec::Jpeg, {.name = "none"}));
+}
+
 TEST(VideoLive, JoinChoosesWhatFits) {
   Live live(kThree);
   const auto joined = [&](const video::JoinOptions &o) {
@@ -261,6 +277,52 @@ TEST(VideoLive, SlowOnesGoDownAndUpAgain) {
   });
 }
 
+// The key of the other profile comes while the connection is still full.
+TEST(VideoLive, BeginsWithAKeyAlsoWhenLate) {
+  const auto time = std::make_shared<video::ManualClock>();
+  Live live(kThree, {.time = time});
+  auto v = *live.join({.profile = "mid", .acknowledges = true});
+  in_reactor([&]() -> Task<void> {
+    put(live, 1, true);
+    auto first = v.next();
+    const auto m = co_await first;
+    EXPECT_TRUE(m);
+    EXPECT_TRUE(v.choose("low"));
+    time->advance(600ms); // it is late now
+    for (int i = 0; i < 12; ++i) { // more than can wait
+      put(live, 2, i == 0);
+      auto next = v.next();
+      EXPECT_FALSE(co_await with_timeout(std::move(next), 20ms));
+    }
+    EXPECT_TRUE(live.take_key_wish(2)) << "the first key was lost";
+    v.acknowledge(m->number());
+    put(live, 2, false);
+    put(live, 2, true);
+    put(live, 2, false);
+    auto after = v.next();
+    const auto k = co_await after;
+    EXPECT_TRUE(k && k->key() && k->profile() == 2);
+  });
+}
+
+TEST(VideoLive, WhoNeverAnswersHasGone) {
+  const auto time = std::make_shared<video::ManualClock>();
+  Live live(kThree, {.time = time});
+  auto v = *live.join({.profile = "low", .acknowledges = true});
+  in_reactor([&]() -> Task<void> {
+    put(live, 2, true);
+    auto first = v.next();
+    EXPECT_TRUE(co_await first);
+    time->advance(9s);
+    auto second = v.next();
+    EXPECT_FALSE(co_await with_timeout(std::move(second), 250ms)) << "it still waits";
+    time->advance(1100ms);
+    auto third = v.next();
+    const auto end = co_await with_timeout(std::move(third), 2s);
+    EXPECT_TRUE(end && !*end);
+  });
+}
+
 TEST(VideoLive, AProfileThatIsSwitchedOff) {
   Live live(kThree);
   auto automatic = *live.join();
@@ -270,7 +332,7 @@ TEST(VideoLive, AProfileThatIsSwitchedOff) {
     auto end = fixed.next();
     EXPECT_FALSE(co_await end) << "it wanted nothing else";
     std::thread t([&] {
-      while (!live.is_wanted(1)) std::this_thread::sleep_for(1ms);
+      while (!live.take_key_wish(1)) std::this_thread::sleep_for(1ms); // it is counted a little before it listens
       put(live, 1, true);
     });
     auto next = automatic.next();

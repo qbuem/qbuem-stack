@@ -40,6 +40,7 @@ PRINTS = {
     "spatial_fusion_example": [r"any_in_box\(150\.\.170, 90\.\.110, z=25\.\.40\): HIT", r"z=28\.\.63\): clear", r"column is empty"],
     "tick_loop_example": [r"fired 3 ticks", r"sim=20 ai\(every 3\)=7 metrics\(every 10\)=2"],
     "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
+    "media_server_example": [r"[1-9]\d* pictures taken"],
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
     "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],
     "vision_example": [r"500 of 500 frames came exactly once, 0 wrong", r"all is well"],
@@ -290,6 +291,20 @@ def video(_):
     expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "the stream")
 
 
+def media(_):
+    here = "http://127.0.0.1:8080/live/"
+    expect(b"VideoDecoder" in curl(here), "the player")
+    for _ in range(3):  # each one comes and goes
+        p = subprocess.run(["curl", "-sSN", "--max-time", "1", here + "mjpeg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        expect(p.stdout.count(b"Content-Type: image/jpeg") >= 5, "pictures")
+    time.sleep(0.5)
+    now = json.loads(curl(here + "profiles"))
+    expect(now["viewers"] == 0 and any(p["pictures"] > 0 for p in now["profiles"]), now)
+    controls = "http://127.0.0.1:8080/video/controls/live."
+    curl(controls + "mjpeg.most_viewers", "-X", "PUT", "-d", "0", status=204)
+    curl(here + "mjpeg", status=503)
+
+
 # Name: port, what is asked, whether the program ends by itself.
 SERVERS = {
     "async_timer": (8080, async_timer, False),
@@ -298,6 +313,7 @@ SERVERS = {
     "grpc_example": (50051, grpc, False),
     "hello_world": (8080, hello_world, False),
     "http2_server_example": (8080, http2, False),
+    "media_server_example": (8080, media, False),
     "tcp_echo_server": (18080, echo, True),
     "trading_platform": (8080, trading, False),
     "video_station_example": (8080, video, False),

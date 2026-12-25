@@ -309,10 +309,22 @@ if(APPLE)
     set_source_files_properties(src/video/camera.mm src/video/toolbox.mm src/video/movie.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 endif()
 qbuem_module(video SOURCES ${_video} DEPS pipeline)
+if(QBUEM_SANITIZE STREQUAL "tsan" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(qbuem_video PRIVATE -Wno-tsan) # it does not know fences, and says so for each
+endif()
 if(APPLE)
     set_target_properties(qbuem_video PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
     target_link_libraries(qbuem_video PRIVATE "-framework Foundation" "-framework AVFoundation"
         "-framework CoreMedia" "-framework CoreVideo" "-framework VideoToolbox")
+endif()
+
+# More codecs and network cameras. Only if asked for: it needs FFmpeg, and has its licence.
+option(QBUEM_FFMPEG "Add qbuem-stack::video-ffmpeg, more codecs and sources for video with FFmpeg" OFF)
+if(QBUEM_FFMPEG)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(QBUEM_AV REQUIRED IMPORTED_TARGET GLOBAL libavcodec>=59.37 libavformat libavutil libswscale)
+    qbuem_module(video-ffmpeg SOURCES src/video/ffmpeg.cpp DEPS video)
+    target_link_libraries(qbuem_video_ffmpeg PRIVATE PkgConfig::QBUEM_AV)
 endif()
 
 # What needs an App. All of it is in the headers.

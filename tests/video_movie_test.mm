@@ -118,8 +118,10 @@ public:
     const std::size_t size = rest.size();
     CMSampleBufferCreateReady(nullptr, block, format_, 1, 0, nullptr, 1, &size, &sample);
     luma_.clear();
+    turn_ = 1;
     VTDecompressionSessionDecodeFrame(session_, sample, 0, nullptr, nullptr);
     VTDecompressionSessionWaitForAsynchronousFrames(session_);
+    (void)turn_.load();
     CFRelease(sample);
     CFRelease(block);
     return luma_;
@@ -134,13 +136,17 @@ private:
   }
   static void on_output(void *me, void *, OSStatus s, VTDecodeInfoFlags, CVImageBufferRef pixels, CMTime, CMTime) {
     if (s != noErr || pixels == nullptr) return;
+    auto &turn = static_cast<Decoder *>(me)->turn_;
+    (void)turn.load();
     auto &to = static_cast<Decoder *>(me)->luma_;
     CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
     const auto *from = static_cast<const uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixels, 0));
     for (std::size_t y = 0; y < CVPixelBufferGetHeight(pixels); ++y)
       to.insert(to.end(), from + y * CVPixelBufferGetBytesPerRowOfPlane(pixels, 0), from + y * CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) + CVPixelBufferGetWidth(pixels));
     CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+    turn = 2;
   }
+  std::atomic<int> turn_{0}; ///< The callback comes in another thread.
   bool hevc_;
   CMVideoFormatDescriptionRef format_ = nullptr;
   VTDecompressionSessionRef session_ = nullptr;

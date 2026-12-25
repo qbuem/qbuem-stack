@@ -13,6 +13,11 @@ if(@QBUEM_TLS@)
     find_dependency(OpenSSL 3.0) # for qbuem-stack::tls
 endif()
 
+if(@QBUEM_FFMPEG@ AND NOT TARGET PkgConfig::QBUEM_AV) # for qbuem-stack::video-ffmpeg
+    find_dependency(PkgConfig)
+    pkg_check_modules(QBUEM_AV REQUIRED IMPORTED_TARGET GLOBAL libavcodec libavformat libavutil libswscale)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/qbuem-stack-targets.cmake")
 
 foreach(_component IN LISTS qbuem-stack_FIND_COMPONENTS)

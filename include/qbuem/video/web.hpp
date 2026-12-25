@@ -71,11 +71,11 @@ inline void serve(App &app, const std::string &prefix, Panel &panel, Broadcast *
             res.status(200).header("Content-Type", media_type).header("Cache-Control", "no-store");
             res.body(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
           }));
-  app.get(prefix + "/stream", AsyncHandler([live, media_type](const Request &, Response &res) -> Task<void> {
+  app.get(prefix + "/stream", AsyncHandler([live, media_type, &app](const Request &, Response &res) -> Task<void> {
             res.status(200).header("Content-Type", "multipart/x-mixed-replace; boundary=picture").header("Cache-Control", "no-store").header("X-Accel-Buffering", "no");
             auto viewer = live->subscribe();
             std::string part = "--picture\r\n";
-            while (res.is_stream_open()) {
+            while (res.is_stream_open() && !app.stopping().stop_requested()) {
               const auto packet = co_await with_timeout(viewer.next(), std::chrono::seconds(1));
               if (!packet) continue; // look whether the client is still there
               if (!*packet) break;

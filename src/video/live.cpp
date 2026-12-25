@@ -6,6 +6,7 @@
 #include <qbuem/video/filter.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <condition_variable>
 #include <format>
 #include <stdexcept>
@@ -14,6 +15,48 @@ namespace qbuem::video {
 
 using detail::failed;
 using namespace std::chrono_literals;
+
+Result<Profile> profile_of(std::string_view text) {
+  Profile p;
+  p.name.clear();
+  while (!text.empty()) {
+    const std::string_view word = text.substr(0, text.find(' '));
+    text.remove_prefix(std::min(word.size() + 1, text.size()));
+    if (word.empty()) continue;
+    const std::size_t is = word.find('=');
+    if (is == std::string_view::npos) return failed(std::errc::invalid_argument);
+    const std::string_view what = word.substr(0, is);
+    const std::string_view value = word.substr(is + 1);
+    double n = 0;
+    const auto r = std::from_chars(value.data(), value.data() + value.size(), n);
+    const bool number = r.ec == std::errc() && r.ptr == value.data() + value.size() && n >= 0 && n <= 1e6;
+    if (what == "name") {
+      p.name = value;
+    } else if (what == "encoder") {
+      p.encoder = value;
+    } else if (what == "codec") {
+      const auto c = codec_of(value);
+      if (!c) return failed(std::errc::invalid_argument);
+      p.codec = *c;
+    } else if (!number) {
+      return failed(std::errc::invalid_argument);
+    } else if (what == "height") {
+      p.height = static_cast<uint32_t>(n);
+    } else if (what == "fps") {
+      p.fps = n;
+    } else if (what == "kbps") {
+      p.kbps = n;
+    } else if (what == "quality") {
+      p.quality = static_cast<int>(n);
+    } else if (what == "most_viewers") {
+      p.most_viewers = static_cast<std::size_t>(n);
+    } else {
+      return failed(std::errc::invalid_argument);
+    }
+  }
+  if (p.name.empty()) return failed(std::errc::invalid_argument);
+  return p;
+}
 
 std::vector<Profile> usual_profiles(Codec codec) {
   std::vector<Profile> all;
@@ -339,6 +382,7 @@ struct Live::Viewer::Self {
   TimePoint asked{};               ///< Since when.
   uint64_t missed_there = 0;       ///< Of `seat`, as far as it has been looked at.
   uint64_t missed = 0;
+  uint64_t next_missed = 0; ///< Of `next_seat`.
   bool withheld = false; ///< Pictures are missing: only a key makes sense.
   std::deque<Sent> under_way;
   std::optional<std::chrono::nanoseconds> fastest;
@@ -408,6 +452,7 @@ struct Live::Viewer::Self {
     const bool lost = m > missed_there && !(seat->from.is_over());
     if (started) missed += m - missed_there;
     missed_there = m;
+    if (lost) live->lanes[seat->lane]->key_wish = true; // nothing makes sense before the next one
     if (options.profile != "auto" || next_seat) return;
     const std::size_t from = step_of(seat->lane);
     std::size_t to = ladder->update(now, (lost && started) || is_late(now));
@@ -459,11 +504,17 @@ Task<std::optional<LiveMessage>> Live::Viewer::next() {
   Self &s = *self_;
   while (true) {
     const auto now = s.live->time->now();
+    if (s.is_late(now) && now - s.under_way.front().when > s.options.gone) co_return std::nullopt;
     s.adapt(now);
     if (s.next_seat) {
-      if (auto p = s.next_seat->from.try_next(); p && !s.is_late(now)) {
+      // Not while it is late: the key would be taken and then not be given.
+      if (auto p = s.is_late(now) ? std::nullopt : s.next_seat->from.try_next()) {
         s.move();
         co_return s.give(std::move(*p), now);
+      }
+      if (const uint64_t m = s.next_seat->from.missed(); m != s.next_missed) { // the key has gone meanwhile
+        s.next_missed = m;
+        s.live->lanes[s.next_seat->lane]->key_wish = true;
       }
       if (now - s.asked > 5s) { // nobody fills it
         s.next_seat.reset();
@@ -577,7 +628,7 @@ struct LiveEncoder::State {
 
 LiveEncoder::LiveEncoder(Live &live, OffloadPool &threads, Maker maker) : state_(std::make_shared<State>()), live_(live), threads_(threads) {
   state_->maker = maker ? std::move(maker) : [](const Profile &p) -> Result<std::unique_ptr<Encoder>> {
-    return make_encoder(p.codec, {.kbps = p.kbps, .fps = p.fps, .quality = p.quality});
+    return make_encoder(p.codec, {.kbps = p.kbps, .fps = p.fps, .quality = p.quality, .name = p.encoder});
   };
   for (auto &p : live.profiles()) {
     state_->lanes.push_back(std::make_unique<Lane>());

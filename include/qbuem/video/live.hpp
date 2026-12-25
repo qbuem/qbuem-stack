@@ -53,7 +53,11 @@ struct Profile {
   double kbps = 2000;               ///< Aimed at. Jpeg: a guess, until it is measured.
   int quality = 75;                 ///< Jpeg.
   std::size_t most_viewers = 1000;
+  std::string encoder{};            ///< EncoderOptions::name. Empty: the first that can do it.
 };
+/// From words, as in a configuration or on a command line: `name=hd codec=h265 height=1080 fps=30 kbps=3000`. Also `quality`,
+/// `most_viewers` and `encoder`. What is left out is as in Profile. `invalid_argument` for anything else.
+[[nodiscard]] Result<Profile> profile_of(std::string_view text);
 /// `high`, `mid` and `low` with 1080, 720 and 360 lines, and `mjpeg` with 480. Without an encoder for `codec` only that.
 /// To offer several codecs join several lists, with names of their own: who joins gets the first codec that it can play.
 [[nodiscard]] std::vector<Profile> usual_profiles(Codec codec = Codec::H264);
@@ -123,6 +127,8 @@ struct JoinOptions {
   /// on the way are full.
   bool acknowledges = false;
   std::chrono::milliseconds late{400}; ///< An answer that comes so much later than the fastest one is trouble.
+  /// With `acknowledges`: who has not answered for so long has gone, and next() ends. A connection can break without a word.
+  std::chrono::nanoseconds gone = std::chrono::seconds(10);
   LadderOptions ladder{};
 };
 

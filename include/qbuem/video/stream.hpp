@@ -99,6 +99,9 @@ struct EncoderOptions {
   double fps = 30;      ///< What to expect. Control `fps`. Not for Jpeg.
   double key_every = 4; ///< Seconds, at most.
   int quality = 75;     ///< Jpeg only.
+  /// Which one, if there are several: `videotoolbox`, or as FFmpeg calls it, such as `h264_nvenc`. Empty: the first that can do it.
+  std::string name{};
+  int threads = 0;      ///< Of an encoder that uses the CPU. 0: 1, 2 or 4, by the size.
 };
 /**
  * @brief An encoder for live pictures: little delay, none out of order.

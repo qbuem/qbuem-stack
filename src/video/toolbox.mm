@@ -86,9 +86,10 @@ public:
       const auto us = std::chrono::duration_cast<std::chrono::microseconds>(frame.taken.time_since_epoch()).count();
       time_ = std::max<int64_t>(us, time_ + 1);
       const CMTime at = CMTimeMake(time_, 1'000'000);
+      turn_.store(1, std::memory_order_release); // on_output() is called in another thread
       OSStatus s = VTCompressionSessionEncodeFrame(session_, pixels.get(), at, kCMTimeInvalid, (__bridge CFDictionaryRef)how, nullptr, nullptr);
       if (s == noErr) s = VTCompressionSessionCompleteFrames(session_, at); // it is done when this returns
-      if (s == noErr) s = status_;
+      if (turn_.load(std::memory_order_acquire) == 2 && s == noErr) s = status_;
       if (s != noErr || out.bytes.empty()) {
         end(); // a new one can do it perhaps
         return s != noErr ? failed_status(s) : failed(std::errc::resource_unavailable_try_again);
@@ -153,7 +154,9 @@ private:
 
   static void on_output(void *me, void * /*frame*/, OSStatus status, VTEncodeInfoFlags /*flags*/, CMSampleBufferRef sample) {
     auto *self = static_cast<ToolboxEncoder *>(me);
+    (void)self->turn_.load(std::memory_order_acquire);
     self->status_ = status == noErr && sample != nullptr ? self->take(sample) : status;
+    self->turn_.store(2, std::memory_order_release);
   }
 
   /// Lengths before each part become start codes, which have the same size.
@@ -210,6 +213,7 @@ private:
 
   std::vector<uint8_t> *out_ = nullptr; ///< Of the picture that is being encoded.
   OSStatus status_ = noErr;
+  std::atomic<int> turn_{0}; ///< Hands these over: 1 to on_output(), 2 back.
   bool is_key_ = false;
 };
 
