@@ -28,6 +28,9 @@
  * **Too much.** At most `window` messages of a link are on their way to a module or wait before its inbox. Then sending
  * is `no_buffer_space`, as in one process.
  *
+ * **Large data** goes into a `Blob`, see blob.hpp. Over `tcp:` and `unix:` a message with large blobs can arrive after
+ * smaller ones that were sent later: those need not wait for it. All others stay in their order.
+ *
  * **The end of a connection.** Who waits for an answer has `connection_reset` at once, and until there is a new
  * connection sending is `not_connected`. Nothing is kept, and nothing is sent again.
  *
@@ -43,6 +46,7 @@
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random.hpp>
+#include <qbuem/msg/blob.hpp>
 #include <qbuem/msg/connection.hpp>
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/wire.hpp>
@@ -94,8 +98,12 @@ enum class LinkChange : uint8_t {
 
 /** @brief For both ends. They need not be the same there. */
 struct LinkOptions {
-  /// Of a message with all that is in it. With shared memory also less than half of `ring`.
+  /// Of a message with all that is in it but large blobs. The smaller of the two sides counts, and with shared memory also
+  /// less than half of `ring`.
   size_t max_message = size_t{16} << 20U;
+  /// `tcp:` and `unix:` only, bytes: so much of the blobs may wait to be sent, and so much of those that have come may still
+  /// be in use, before no more are taken. The smaller of the two sides counts. With shared memory a `BlobPool` has a limit.
+  size_t max_blobs = size_t{256} << 20U;
   /// Messages that may be on their way to one module, or wait because its inbox is full. The door decides.
   uint32_t window = 256;
   /// Bytes of shared memory for each direction of a connection. The client decides.
@@ -105,7 +113,7 @@ struct LinkOptions {
   /// Refuse a module if anything is not the same on both sides. For tests.
   bool strict = false;
   /// Called on the thread of the link or the door. For a log.
-  std::function<void(LinkChange, std::string_view)> on_change;
+  std::function<void(LinkChange, std::string_view)> on_change{};
 };
 
 namespace msg::detail {
@@ -157,11 +165,14 @@ struct Hello {
   static constexpr uint64_t kMagic = 0x31'47'53'4D'45'55'42'51; // "QBUEMSG1"
   uint64_t magic = kMagic;
   uint32_t version = 1;
-  uint32_t shm = 0;  ///< 1: with shared memory.
-  uint64_t id = 0;   ///< Of the connection, chosen at random by the client. Its rings are called after it.
-  uint64_t ring = 0; ///< Bytes of each.
+  enum : uint32_t { Socket = 0, Shm = 1, Lane = 2 };
+  uint32_t kind = Socket;   ///< Lane: for the blobs of the connection `id`, which there is already.
+  uint64_t id = 0;          ///< Of the connection, chosen at random by the client. Its rings are called after it.
+  uint64_t ring = 0;        ///< Bytes of each.
+  uint64_t max_message = 0; ///< That this side takes.
+  uint64_t max_blobs = 0;
 };
-static_assert(sizeof(Hello) == 32 && std::is_trivially_copyable_v<Hello>);
+static_assert(sizeof(Hello) == 48 && std::is_trivially_copyable_v<Hello>);
 
 inline Task<Result<Hello>> exchange(TcpStream &stream, const Hello &mine) {
   if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
@@ -169,6 +180,14 @@ inline Task<Result<Hello>> exchange(TcpStream &stream, const Hello &mine) {
   if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&other, 1))); !r) co_return std::unexpected(r.error());
   if (other.magic != Hello::kMagic || other.version != mine.version) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
   co_return other;
+}
+inline ConnectionLimits limits_for(size_t max_message, size_t max_blobs, std::chrono::milliseconds dead_after, const Hello &other) {
+  return {.max_message = max_message,
+          .max_message_out = std::min<size_t>(max_message, other.max_message),
+          .max_blobs = max_blobs,
+          .max_blobs_out = std::min<size_t>(max_blobs, other.max_blobs),
+          .max_unsent = max_message + (size_t{1} << 20U),
+          .dead_after = dead_after};
 }
 inline std::string ring_name(uint64_t id, char direction) {
   std::string s = "m";
@@ -219,10 +238,12 @@ inline Result<Schema> schema_from(const std::vector<uint8_t> &bytes) {
 
 template <Message T>
 Result<void> send_message(Connection &c, Frame f, const T &v) {
-  const uint64_t size = size_of(v);
+  const uint64_t size = size_of(v, true);
   if (size > c.max_message()) return std::unexpected(std::make_error_code(std::errc::message_size));
   f.size = static_cast<uint32_t>(size);
-  return c.send(f, [&v](std::byte *to) { write(v, to); });
+  const auto put = [&v](std::byte *to) { write(v, to, true); };
+  if constexpr (has_blob<T>()) return c.send(f, put, attachments_of(v));
+  else return c.send(f, put);
 }
 inline constexpr uint32_t kForEver = ~uint32_t{0};
 inline uint32_t microseconds_until(MsgTime until) {
@@ -237,6 +258,14 @@ template <typename... Ms>
 struct MessagesOf<Protocol<Ms...>> {
   static constexpr size_t count = sizeof...(Ms);
   static_assert(count <= 256, "a module that is reached through a link can have 256 messages at most");
+  /// In a message or an answer.
+  template <typename M>
+  static consteval bool with_blob() {
+    if constexpr (has_blob<M>()) return true;
+    else if constexpr (Question<M>) return has_blob<AnswerBox<typename M::Answer>>();
+    else return false;
+  }
+  static constexpr bool have_blobs = (with_blob<Ms>() || ...);
   /// `f.operator()<I, M>()` for each.
   template <typename F>
   static void each(F &&f) {
@@ -254,7 +283,7 @@ public:
   Session &operator=(const Session &) = delete;
   virtual ~Session() = default;
   /// False: the client does what no client does.
-  virtual bool take(const Frame &f, std::span<const std::byte> bytes) = 0;
+  virtual bool take(const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) = 0;
   /// Gives the inbox what it had no room for.
   virtual Task<Result<void>> forward() = 0;
   virtual void end() = 0;
@@ -297,7 +326,7 @@ private:
 template <typename P>
 class SessionOf final : public Session {
   using Any = typename P::Any;
-  using Decode = std::function<Result<Any>(const Frame &, std::span<const std::byte>, const std::shared_ptr<Connection> &)>;
+  using Decode = std::function<Result<Any>(const Frame &, std::span<const std::byte>, std::span<const Blob>, const std::shared_ptr<Connection> &)>;
 
 public:
   SessionOf(const Address<P> &to, std::shared_ptr<Connection> c, uint8_t number, uint32_t window)
@@ -328,9 +357,9 @@ public:
         if (!reader->ok()) problem = reader->problem();
         differences.insert(differences.end(), reader->differences().begin(), reader->differences().end());
         if constexpr (Question<M>) mine.schema = schema_bytes<AnswerBox<typename M::Answer>>();
-        decode = [reader = std::move(reader)](const Frame &f, std::span<const std::byte> bytes, const std::shared_ptr<Connection> &c) -> Result<Any> {
+        decode = [reader = std::move(reader)](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs, const std::shared_ptr<Connection> &c) -> Result<Any> {
           if ((f.kind == FrameKind::Ask) != Question<M>) return std::unexpected(std::make_error_code(std::errc::bad_message));
-          auto v = reader->read(bytes);
+          auto v = reader->read(bytes, blobs);
           if (!v) return std::unexpected(v.error());
           if constexpr (Question<M>) {
             using A = typename M::Answer;
@@ -347,10 +376,10 @@ public:
     return {};
   }
 
-  bool take(const Frame &f, std::span<const std::byte> bytes) override {
+  bool take(const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) override {
     const size_t message = f.type & 0xFFU;
     if (message >= decoders_.size() || !decoders_[message] || f.priority > 2 || under_way_.fetch_add(1, std::memory_order_relaxed) >= window_) return false;
-    auto any = decoders_[message](f, bytes, connection_);
+    auto any = decoders_[message](f, bytes, blobs, connection_);
     if (!any) return false; // they have agreed on what it is made of, so this is no other version
     const auto priority = static_cast<Priority>(f.priority);
     auto &before = waiting_with_[f.priority];
@@ -450,7 +479,7 @@ public:
     Entry(const Entry &) = delete;
     Entry &operator=(const Entry &) = delete;
     virtual ~Entry() = default;
-    virtual void answer(std::span<const std::byte> bytes) = 0;
+    virtual void answer(std::span<const std::byte> bytes, std::span<const Blob> blobs) = 0;
     virtual void fail(std::error_code e) = 0;
   };
 
@@ -502,8 +531,8 @@ class PendingAnswer final : public Pending::Entry {
 public:
   using Box = AnswerBox<A>;
   PendingAnswer(Reply<A> reply, std::shared_ptr<const Reader<Box>> reader) noexcept : reply_(std::move(reply)), reader_(std::move(reader)) {}
-  void answer(std::span<const std::byte> bytes) override {
-    auto v = reader_->read(bytes);
+  void answer(std::span<const std::byte> bytes, std::span<const Blob> blobs) override {
+    auto v = reader_->read(bytes, blobs);
     if (!v) reply_(std::unexpected(v.error()));
     else if constexpr (std::is_void_v<A>) reply_(Result<void>{});
     else reply_(std::move(v->value));
@@ -561,6 +590,7 @@ public:
     return state_;
   }
   [[nodiscard]] const std::string &module() const noexcept { return module_; }
+  [[nodiscard]] virtual bool needs_lane() const noexcept = 0;
 
 protected:
   [[nodiscard]] virtual OpenRequest wanted() const = 0;
@@ -588,6 +618,7 @@ class FarPort final : public Port<P>, public FarPortBase {
 public:
   using FarPortBase::FarPortBase;
 
+  [[nodiscard]] bool needs_lane() const noexcept override { return MessagesOf<P>::have_blobs; }
   Result<void> push(Any &any, Priority priority) override {
     return std::visit([&](auto &m) { return push_one(m, any.index(), priority); }, any);
   }
@@ -756,6 +787,7 @@ private:
     std::mutex mu;
     std::map<std::string, std::shared_ptr<msg::detail::Module>, std::less<>> modules;
     std::vector<std::shared_ptr<Connection>> connections;
+    std::map<uint64_t, std::weak_ptr<Connection>> by_id; ///< For lanes. Only for the thread of serve().
 
     Core() = default;
     Core(const Core &) = delete;
@@ -807,12 +839,29 @@ private:
     (void)co_await all.join();
   }
 
-  static Task<Result<std::shared_ptr<Connection>>> begin(std::shared_ptr<Core> core, TcpStream stream) {
-    const msg::detail::ConnectionLimits limits{.max_message = core->options.max_message, .max_unsent = core->options.max_message + (size_t{1} << 20U), .dead_after = core->options.dead_after};
+  struct Begun {
+    std::shared_ptr<Connection> connection; ///< None: it was a lane.
+    uint64_t id = 0;
+  };
+  static Task<Result<Begun>> begin(std::shared_ptr<Core> core, TcpStream stream) {
+    using msg::detail::Hello;
+    const Options &options = core->options;
     const auto bad = std::unexpected(std::make_error_code(std::errc::protocol_error));
-    msg::detail::Hello h;
+    Hello h;
     if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&h, 1))); !r) co_return std::unexpected(r.error());
-    if (h.magic != msg::detail::Hello::kMagic || h.version != 1 || (h.shm != 0) != core->is_shm) co_return bad;
+    if (h.magic != Hello::kMagic || h.version != 1 || (h.kind == Hello::Shm) != core->is_shm || h.kind > Hello::Lane) co_return bad;
+    const Hello mine{.kind = h.kind, .id = h.id, .ring = h.ring, .max_message = options.max_message, .max_blobs = options.max_blobs};
+    const auto limits = msg::detail::limits_for(options.max_message, options.max_blobs, options.dead_after, h);
+    if (h.kind == Hello::Lane) {
+      auto it = core->by_id.find(h.id);
+      for (; it == core->by_id.end(); it = core->by_id.find(h.id)) co_await sleep(1); // faster than its connection. Not for ever
+      const auto c = it->second.lock();
+      if (!c) co_return bad;
+      if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
+      c->use_lane(std::move(stream));
+      co_return Begun{};
+    }
+    if (core->by_id.contains(h.id)) co_return bad;
     shm::SHMSender::Ptr out;
     shm::SHMReceiver::Ptr in;
     if (core->is_shm) {
@@ -828,19 +877,21 @@ private:
     } else {
       stream.set_nodelay(true);
     }
-    const msg::detail::Hello mine{.shm = h.shm, .id = h.id, .ring = h.ring};
     if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) {
       if (out) (void)shm::SHMSender::unlink(msg::detail::ring_name(h.id, 'b'));
       co_return std::unexpected(r.error());
     }
-    if (out) co_return std::make_shared<Connection>(std::move(stream), limits, std::move(out), std::move(in));
-    co_return std::make_shared<Connection>(std::move(stream), limits);
+    Begun b{.connection = nullptr, .id = h.id};
+    if (out) b.connection = std::make_shared<Connection>(std::move(stream), limits, std::move(out), std::move(in));
+    else b.connection = std::make_shared<Connection>(std::move(stream), limits);
+    co_return b;
   }
 
   static Task<Result<void>> one(std::shared_ptr<Core> core, TcpStream stream) {
     auto begun = co_await with_stop(with_timeout(begin(core, std::move(stream)), msg::detail::kHelloLimit), core->stop.get_token());
-    if (!begun) co_return Result<void>{};
-    const std::shared_ptr<Connection> c = std::move(*begun);
+    if (!begun || !begun->connection || core->by_id.contains(begun->id)) co_return Result<void>{};
+    const std::shared_ptr<Connection> c = std::move(begun->connection);
+    core->by_id.emplace(begun->id, c);
     {
       const std::lock_guard lock(core->mu);
       core->connections.push_back(c);
@@ -849,12 +900,12 @@ private:
     core->say(LinkChange::Connected, {});
     std::map<uint8_t, std::shared_ptr<msg::detail::Session>> sessions;
     TaskGroup forwarding;
-    co_await c->run([&](const Frame &f, std::span<const std::byte> bytes) {
+    co_await c->run([&](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) {
       const auto module = static_cast<uint8_t>(f.type >> 8U);
       if (f.kind == Kind::Ping) return true;
       if (f.kind == Kind::Tell || f.kind == Kind::Ask) {
         const auto s = sessions.find(module);
-        return s != sessions.end() && s->second->take(f, bytes);
+        return s != sessions.end() && s->second->take(f, bytes, blobs);
       }
       if (f.kind != Kind::Open || sessions.contains(module)) return false;
       const auto wanted = msg::Reader<msg::detail::OpenRequest>().read(bytes);
@@ -864,6 +915,7 @@ private:
       if (s) sessions.emplace(module, std::move(s));
       return true;
     });
+    core->by_id.erase(begun->id);
     for (const auto &[number, s] : sessions) s->end();
     (void)co_await forwarding.join();
     {
@@ -939,6 +991,7 @@ public:
       core_->ports.push_back(port);
       c = core_->connection;
       if (c) port->connected(c);
+      if (port->needs_lane()) (void)core_->lane_needed.try_send(0);
     }
     return Address<P>(std::move(port));
   }
@@ -970,6 +1023,8 @@ private:
     std::mutex mu;
     std::vector<std::shared_ptr<msg::detail::FarPortBase>> ports;
     std::shared_ptr<Connection> connection;
+    uint64_t id = 0; ///< Of the connection.
+    AsyncChannel<char> lane_needed{1};
 
     void close() {
       stop.request_stop();
@@ -1013,27 +1068,30 @@ private:
   static Task<Result<std::shared_ptr<Connection>>> connect(std::shared_ptr<Core> core) {
     using msg::detail::Where;
     const Options &o = core->options;
-    const msg::detail::ConnectionLimits limits{.max_message = o.max_message, .max_unsent = o.max_message + (size_t{1} << 20U), .dead_after = o.dead_after};
+    const auto limits = [&o](const msg::detail::Hello &other) { return msg::detail::limits_for(o.max_message, o.max_blobs, o.dead_after, other); };
     const auto address = co_await core->where.address();
     if (!address) co_return std::unexpected(address.error());
     auto stream = co_await TcpStream::connect(*address);
     if (!stream) co_return std::unexpected(stream.error());
-    msg::detail::Hello mine;
+    msg::detail::Hello mine{.max_message = o.max_message, .max_blobs = o.max_blobs};
     if (const auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&mine.id), sizeof(mine.id)}); !r) co_return std::unexpected(r.error());
+    core->id = mine.id;
     if (core->where.kind != Where::Kind::Shm) {
       if (core->where.kind == Where::Kind::Tcp) stream->set_nodelay(true);
-      if (const auto r = co_await msg::detail::exchange(*stream, mine); !r) co_return std::unexpected(r.error());
-      co_return std::make_shared<Connection>(std::move(*stream), limits);
+      const auto other = co_await msg::detail::exchange(*stream, mine);
+      if (!other) co_return std::unexpected(other.error());
+      co_return std::make_shared<Connection>(std::move(*stream), limits(*other));
     }
-    mine.shm = 1;
+    mine.kind = msg::detail::Hello::Shm;
     mine.ring = o.ring;
     const Rings names(mine.id); // removes them again
     auto out = shm::SHMSender::create(names.out, mine.ring);
     if (!out) co_return std::unexpected(out.error());
-    if (const auto r = co_await msg::detail::exchange(*stream, mine); !r) co_return std::unexpected(r.error());
+    const auto other = co_await msg::detail::exchange(*stream, mine);
+    if (!other) co_return std::unexpected(other.error());
     auto in = shm::SHMReceiver::open(names.in);
     if (!in) co_return std::unexpected(in.error());
-    co_return std::make_shared<Connection>(std::move(*stream), limits, std::move(*out), std::move(*in));
+    co_return std::make_shared<Connection>(std::move(*stream), limits(*other), std::move(*out), std::move(*in));
   }
   struct Rings {
     explicit Rings(uint64_t id) : out(msg::detail::ring_name(id, 'a')), in(msg::detail::ring_name(id, 'b')) {}
@@ -1046,6 +1104,24 @@ private:
     std::string out;
     std::string in;
   };
+
+  /// The second socket of a connection, as soon as a module could need it.
+  static Task<Result<void>> open_lane(std::shared_ptr<Core> core, std::shared_ptr<Connection> c, std::stop_token over) {
+    (void)co_await with_stop(core->lane_needed.recv(), over);
+    if (over.stop_requested()) co_return Result<void>{};
+    auto lane = co_await with_stop(with_timeout(connect_lane(core), msg::detail::kHelloLimit), over);
+    if (lane) c->use_lane(std::move(*lane));
+    else c->end();
+    co_return Result<void>{};
+  }
+  static Task<Result<TcpStream>> connect_lane(std::shared_ptr<Core> core) {
+    const auto address = co_await core->where.address();
+    if (!address) co_return std::unexpected(address.error());
+    auto stream = co_await TcpStream::connect(*address);
+    if (!stream) co_return std::unexpected(stream.error());
+    if (const auto r = co_await msg::detail::exchange(*stream, {.kind = msg::detail::Hello::Lane, .id = core->id}); !r) co_return std::unexpected(r.error());
+    co_return std::move(*stream);
+  }
 
   static Task<void> keep(std::shared_ptr<Core> core) {
     using std::chrono::milliseconds;
@@ -1073,10 +1149,18 @@ private:
     {
       const std::lock_guard lock(core->mu);
       core->connection = c;
-      for (const auto &p : core->ports) p->connected(c);
+      for (const auto &p : core->ports) {
+        p->connected(c);
+        if (p->needs_lane()) (void)core->lane_needed.try_send(0);
+      }
     }
     if (core->stop.stop_requested()) c->end();
-    co_await c->run([&core](const Frame &f, std::span<const std::byte> bytes) { return heard(*core, f, bytes); });
+    TaskGroup lane;
+    std::stop_source over;
+    if (core->where.kind != msg::detail::Where::Kind::Shm) lane.spawn(open_lane(core, c, over.get_token()));
+    co_await c->run([&core](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) { return heard(*core, f, bytes, blobs); });
+    over.request_stop();
+    (void)co_await lane.join();
     {
       const std::lock_guard lock(core->mu);
       core->connection.reset();
@@ -1085,13 +1169,13 @@ private:
     core->pending->fail_all(std::errc::connection_reset);
     core->say(LinkChange::Lost, {});
   }
-  static bool heard(Core &core, const Frame &f, std::span<const std::byte> bytes) {
+  static bool heard(Core &core, const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) {
     switch (f.kind) {
     case Kind::Answer:
     case Kind::Failed: {
       const auto e = core.pending->take(f.call);
       if (!e) return false; // each is answered once
-      if (f.kind == Kind::Answer) e->answer(bytes);
+      if (f.kind == Kind::Answer) e->answer(bytes, blobs);
       else e->fail(msg::detail::error_with(f.value));
       return true;
     }

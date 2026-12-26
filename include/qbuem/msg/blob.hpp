@@ -1,0 +1,567 @@
+#pragma once
+
+/**
+ * @file qbuem/msg/blob.hpp
+ * @brief Large data in a message: pictures, tensors, files. `Blob` and `BlobPool`.
+ * @ingroup qbuem_msg
+ *
+ * A `Blob` is a member of a message like any other. It does not change any more, and copies of it share the bytes.
+ *
+ * | The module is | What happens to the bytes | Copies |
+ * | :-- | :-- | --: |
+ * | in this process | nothing | 0 |
+ * | in another one, `shm:` | it sees the same memory, if they are from a `BlobPool` | 0 |
+ * | | otherwise they are copied into such memory first | 1 |
+ * | behind `tcp:` or `unix:` | they take a connection of their own, so that small messages need not wait for them | |
+ *
+ * @code
+ * struct Frame { int64_t id; int32_t width, height; Blob pixels; };
+ *
+ * BlobPool pool;                                                          // at most 256 MB at a time
+ * auto pixels = pool.make(size, [&](std::span<std::byte> to) { camera.read_into(to); });
+ * if (pixels) (void)viewer.tell(Frame{id, w, h, std::move(*pixels)});     // no_buffer_space: the viewer has not let go of the others
+ *
+ * void on(Frame &f) { show(f.pixels.bytes()); }                           // keep f.pixels as long as you need them
+ * @endcode
+ *
+ * The memory of a pool is used again when nobody has it any more. A process that is killed gives back what it had, and
+ * leaves nothing behind: the memory has no name.
+ * @{
+ */
+
+#include <qbuem/common.hpp>
+#include <qbuem/crypto/random.hpp>
+#include <qbuem/net/socket_compat.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <poll.h>
+#include <span>
+#include <string>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace qbuem {
+
+class Blob;
+class BlobPool;
+
+namespace msg::detail {
+
+/// So that numbers of any kind can be read where they are, also by vector instructions.
+inline constexpr size_t kBlobAlign = 64;
+/// Bytes that nobody has written yet. `then()` is called when they are gone.
+template <typename Then>
+std::shared_ptr<std::byte> new_bytes(size_t n, Then then) {
+  return {static_cast<std::byte *>(::operator new(n, std::align_val_t{kBlobAlign})), [then = std::move(then)](std::byte *p) {
+            ::operator delete(p, std::align_val_t{kBlobAlign});
+            then();
+          }};
+}
+inline std::shared_ptr<std::byte> new_bytes(size_t n) {
+  return new_bytes(n, [] {});
+}
+
+/// An fd that is closed at the end.
+class Fd {
+public:
+  Fd() = default;
+  explicit Fd(int fd) noexcept : fd_(fd) {}
+  Fd(Fd &&o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+  Fd &operator=(Fd &&o) noexcept {
+    std::swap(fd_, o.fd_);
+    return *this;
+  }
+  Fd(const Fd &) = delete;
+  Fd &operator=(const Fd &) = delete;
+  ~Fd() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+  [[nodiscard]] int get() const noexcept { return fd_; }
+
+private:
+  int fd_ = -1;
+};
+
+/// Memory that another process can have as well, if it is given the fd.
+class SharedBlock {
+public:
+  /// So many others can have it at the same time.
+  static constexpr size_t kLeases = 64;
+  /// At its beginning. 1: somebody else has it, who writes 0 when it is not needed any more.
+  struct Head {
+    std::array<std::atomic<uint32_t>, kLeases> lent;
+  };
+  static constexpr size_t kHead = 256;
+  static_assert(sizeof(Head) == kHead);
+
+  static Result<std::unique_ptr<SharedBlock>> create(size_t capacity) {
+    std::string name = "/qb";
+    std::array<uint8_t, 8> r{};
+    if (auto e = crypto::random_fill(r); !e) return std::unexpected(e.error());
+    for (const uint8_t b : r) name += {"0123456789abcdef"[b >> 4U], "0123456789abcdef"[b & 15U]};
+    Fd fd(::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
+    if (fd.get() < 0) return failure();
+    ::shm_unlink(name.c_str()); // from here on it has no name
+    (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+    if (::ftruncate(fd.get(), static_cast<off_t>(kHead + capacity)) != 0) return failure();
+    return map(std::move(fd), kHead + capacity);
+  }
+  /// One that another process has made.
+  static Result<std::unique_ptr<SharedBlock>> open(Fd fd) {
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) return failure();
+    if (st.st_size < static_cast<off_t>(kHead)) return std::unexpected(std::make_error_code(std::errc::bad_message));
+    return map(std::move(fd), static_cast<size_t>(st.st_size));
+  }
+  SharedBlock(const SharedBlock &) = delete;
+  SharedBlock &operator=(const SharedBlock &) = delete;
+  ~SharedBlock() { ::munmap(base_, size_); }
+
+  [[nodiscard]] std::byte *bytes() const noexcept { return static_cast<std::byte *>(base_) + kHead; }
+  [[nodiscard]] size_t capacity() const noexcept { return size_ - kHead; }
+  [[nodiscard]] std::atomic<uint32_t> &lent(size_t i) const noexcept { return static_cast<Head *>(base_)->lent[i]; }
+  [[nodiscard]] int fd() const noexcept { return fd_.get(); }
+  /// The same in all processes, and never used twice.
+  uint64_t id = 0;
+
+private:
+  SharedBlock(Fd fd, void *base, size_t size) noexcept : fd_(std::move(fd)), base_(base), size_(size) {}
+  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
+  static Result<std::unique_ptr<SharedBlock>> map(Fd fd, size_t size) {
+    void *base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+    if (base == MAP_FAILED) return failure();
+    return std::unique_ptr<SharedBlock>(new SharedBlock(std::move(fd), base, size));
+  }
+  Fd fd_;
+  void *base_;
+  size_t size_;
+};
+
+/// Whether the other side of a connection still has blobs: its end of a pipe is open as long as it does.
+class Lease {
+public:
+  explicit Lease(Fd read_end) noexcept : fd_(std::move(read_end)) {}
+  [[nodiscard]] bool is_over() const noexcept {
+    pollfd p{.fd = fd_.get(), .events = POLLIN, .revents = 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLIN | POLLERR)) != 0;
+  }
+
+private:
+  Fd fd_;
+};
+
+/// The blocks of a pool. Outlives it as long as somebody has a blob of it.
+class Blocks {
+public:
+  explicit Blocks(size_t limit) : limit_(limit) {}
+
+  /// A block that nobody has. `no_buffer_space` if that would be too much.
+  Result<SharedBlock *> take(size_t size) {
+    const size_t capacity = std::bit_ceil(std::max<size_t>(size, 4096) + SharedBlock::kHead) - SharedBlock::kHead; // whole pages, with the head
+    const std::lock_guard lock(mu_);
+    collect(false);
+    Entry *found = smallest_free(size);
+    if (found == nullptr) { // perhaps because somebody was killed, but to look for that takes a system call for each
+      collect(true);
+      found = smallest_free(size);
+    }
+    // One that is much too large may be needed for something else.
+    if (found == nullptr || found->block->capacity() / 4 > capacity) {
+      if (used_ + capacity > limit_) drop_free(used_ + capacity - limit_);
+      if (used_ + capacity <= limit_) {
+        auto b = SharedBlock::create(capacity);
+        if (!b) return std::unexpected(b.error());
+        if (auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&(*b)->id), 8}); !r) return std::unexpected(r.error());
+        found = &all_.emplace_back(std::move(*b));
+        used_ += capacity;
+      } else { // some of those that were free may be gone now
+        found = smallest_free(size);
+        if (found == nullptr) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
+      }
+    }
+    found->is_here = true;
+    return found->block.get();
+  }
+  /// Nobody in this process has it any more.
+  void give_back(const SharedBlock *b) noexcept {
+    const std::lock_guard lock(mu_);
+    if (Entry *e = find(b)) e->is_here = false;
+  }
+  /// A place in the head of it, for somebody else. -1: too many have it.
+  int lend(const SharedBlock *b, std::shared_ptr<const Lease> to) {
+    const std::lock_guard lock(mu_);
+    Entry *e = find(b);
+    if (e == nullptr) return -1;
+    for (int round = 0; round < 3; ++round) {
+      for (size_t i = 0; i < SharedBlock::kLeases; ++i) {
+        if (e->to[i]) continue;
+        e->to[i] = std::move(to);
+        ++e->others;
+        b->lent(i).store(1, std::memory_order_relaxed);
+        return static_cast<int>(i);
+      }
+      look_at(*e, round == 1);
+    }
+    return -1;
+  }
+  std::shared_ptr<const SharedBlock> shared(const SharedBlock *b) {
+    const std::lock_guard lock(mu_);
+    const Entry *e = find(b);
+    return e != nullptr ? e->block : nullptr;
+  }
+  static void take_back(const SharedBlock *b, int i) noexcept {
+    b->lent(static_cast<size_t>(i)).store(0, std::memory_order_release);
+  }
+  [[nodiscard]] size_t used() const {
+    const std::lock_guard lock(mu_);
+    return used_;
+  }
+
+private:
+  struct Entry {
+    explicit Entry(std::unique_ptr<SharedBlock> b) noexcept : block(std::move(b)) {}
+    std::shared_ptr<SharedBlock> block;
+    bool is_here = false; ///< Somebody in this process has it.
+    size_t others = 0;
+    std::array<std::shared_ptr<const Lease>, SharedBlock::kLeases> to;
+    [[nodiscard]] bool is_free() const noexcept { return !is_here && others == 0; }
+  };
+  Entry *find(const SharedBlock *b) noexcept {
+    for (Entry &e : all_)
+      if (e.block.get() == b) return &e;
+    return nullptr;
+  }
+  Entry *smallest_free(size_t size) noexcept {
+    Entry *found = nullptr;
+    for (Entry &e : all_)
+      if (e.is_free() && e.block->capacity() >= size && (found == nullptr || e.block->capacity() < found->block->capacity())) found = &e;
+    return found;
+  }
+  static void look_at(Entry &e, bool also_killed) noexcept {
+    for (size_t i = 0; e.others > 0 && i < SharedBlock::kLeases; ++i) {
+      if (!e.to[i] || (e.block->lent(i).load(std::memory_order_acquire) != 0 && (!also_killed || !e.to[i]->is_over()))) continue;
+      e.to[i].reset();
+      --e.others;
+    }
+  }
+  void collect(bool also_killed) noexcept {
+    for (Entry &e : all_) look_at(e, also_killed);
+  }
+  void drop_free(size_t enough) noexcept {
+    for (auto it = all_.begin(); it != all_.end() && enough > 0;) {
+      if (!it->is_free()) {
+        ++it;
+        continue;
+      }
+      const size_t n = it->block->capacity();
+      used_ -= n;
+      enough -= std::min(enough, n);
+      it = all_.erase(it);
+    }
+  }
+
+  mutable std::mutex mu_;
+  std::list<Entry> all_;
+  size_t used_ = 0;
+  const size_t limit_;
+};
+
+struct BlobAccess;
+
+} // namespace msg::detail
+
+/** @brief Bytes that do not change any more, for a message. Copies share them. */
+class Blob {
+public:
+  /// No bytes.
+  Blob() = default;
+  /// These, without a copy.
+  explicit Blob(std::vector<std::byte> bytes) {
+    const auto v = std::make_shared<const std::vector<std::byte>>(std::move(bytes));
+    size_ = v->size();
+    data_ = std::shared_ptr<const std::byte>(v, v->data());
+  }
+  /// A copy of these.
+  static Blob copy_of(std::span<const std::byte> bytes) {
+    Blob b;
+    if (bytes.empty()) return b;
+    const auto to = msg::detail::new_bytes(bytes.size());
+    std::memcpy(to.get(), bytes.data(), bytes.size());
+    b.data_ = to;
+    b.size_ = bytes.size();
+    return b;
+  }
+  /// Those that somebody else has: `owner` is kept as long as they are needed.
+  static Blob part_of(std::shared_ptr<const void> owner, std::span<const std::byte> bytes) {
+    Blob b;
+    b.data_ = std::shared_ptr<const std::byte>(std::move(owner), bytes.data());
+    b.size_ = bytes.size();
+    return b;
+  }
+
+  /// They begin at a multiple of 64, unless you have given them.
+  [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return {data_.get(), size_}; }
+  [[nodiscard]] size_t size() const noexcept { return size_; }
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+
+private:
+  friend class BlobPool;
+  friend struct msg::detail::BlobAccess;
+  struct Origin { ///< In memory that can be shared.
+    std::shared_ptr<msg::detail::Blocks> blocks;
+    const msg::detail::SharedBlock *block = nullptr;
+    Origin(std::shared_ptr<msg::detail::Blocks> b, const msg::detail::SharedBlock *k) noexcept : blocks(std::move(b)), block(k) {}
+    Origin(const Origin &) = delete;
+    Origin &operator=(const Origin &) = delete;
+    ~Origin() { blocks->give_back(block); }
+  };
+  std::shared_ptr<const std::byte> data_;
+  size_t size_ = 0;
+  std::shared_ptr<const Origin> origin_;
+};
+
+/** @brief Memory that processes on this machine can share. For any thread. */
+class BlobPool {
+public:
+  /// @param limit Bytes, of all blobs that somebody has, here or elsewhere. Sizes are rounded up to a power of two.
+  explicit BlobPool(size_t limit = size_t{256} << 20U) : blocks_(std::make_shared<msg::detail::Blocks>(limit)) {}
+
+  /**
+   * @brief A blob of `size` bytes, which `fill(std::span<std::byte>)` writes. What was in them before is anything.
+   *
+   * `no_buffer_space` if too many are still in use: leave this one out, or wait.
+   */
+  template <typename Fill>
+  Result<Blob> make(size_t size, Fill &&fill) {
+    if (size == 0) return Blob();
+    const auto block = blocks_->take(size);
+    if (!block) return std::unexpected(block.error());
+    Blob b;
+    b.origin_ = std::make_shared<const Blob::Origin>(blocks_, *block);
+    std::forward<Fill>(fill)(std::span((*block)->bytes(), size));
+    b.data_ = std::shared_ptr<const std::byte>(b.origin_, (*block)->bytes());
+    b.size_ = size;
+    return b;
+  }
+  /// Bytes that it has from the system. They are kept to be used again.
+  [[nodiscard]] size_t used() const { return blocks_->used(); }
+
+private:
+  std::shared_ptr<msg::detail::Blocks> blocks_;
+};
+
+namespace msg::detail {
+
+/// What is in a message instead of the bytes, if both processes can see the same memory.
+struct BlobPass {
+  uint64_t block;
+  uint64_t size;
+  uint64_t forget; ///< Another block, that will not be in a message any more. 0: none.
+  uint64_t lease;
+};
+static_assert(sizeof(BlobPass) == 32);
+
+struct BlobAccess {
+  static const SharedBlock *block(const Blob &b) noexcept { return b.origin_ ? b.origin_->block : nullptr; }
+  static const std::shared_ptr<Blocks> &blocks(const Blob &b) noexcept { return b.origin_->blocks; }
+};
+
+/// For blobs that are in no pool, and have to go to another process.
+inline BlobPool &pool_for_copies() {
+  static BlobPool &p = *new BlobPool; // NOLINT(cppcoreguidelines-owning-memory): blobs may outlast the end of main()
+  return p;
+}
+
+/// A blob that another process can have as it is, perhaps after a copy.
+inline Result<Blob> in_shared_memory(const Blob &b) {
+  if (BlobAccess::block(b) != nullptr) return b;
+  return pool_for_copies().make(b.size(), [&b](std::span<std::byte> to) { std::memcpy(to.data(), b.bytes().data(), to.size()); });
+}
+
+/// Passes blocks over a Unix socket. One for each connection with shared memory, whose lock is needed for it.
+class BlobSender {
+public:
+  /// Lend all of `blobs`, which are in shared memory, or none.
+  Result<std::vector<BlobPass>> lend(int socket, const std::vector<Blob> &blobs) {
+    std::vector<BlobPass> passes;
+    const auto fail = [&](std::error_code e) {
+      undo(blobs, passes);
+      return std::unexpected(e);
+    };
+    if (!lease_)
+      if (auto r = begin(socket); !r) return fail(r.error());
+    std::erase_if(sent_, [this](const Known &k) { // the pool has given it back to the system: the other side should as well
+      if (!k.block.expired()) return false;
+      to_forget_.push_back(k.id);
+      return true;
+    });
+    for (const Blob &b : blobs) {
+      const SharedBlock *block = BlobAccess::block(b);
+      if (std::ranges::find(sent_, block->id, &Known::id) == sent_.end()) {
+        if (auto r = send_fd(socket, block->id, block->fd()); !r) return fail(r.error());
+        sent_.push_back({.id = block->id, .block = BlobAccess::blocks(b)->shared(block)});
+      }
+      const int i = BlobAccess::blocks(b)->lend(block, lease_);
+      if (i < 0) return fail(std::make_error_code(std::errc::no_buffer_space));
+      BlobPass &p = passes.emplace_back(BlobPass{.block = block->id, .size = b.size(), .forget = 0, .lease = static_cast<uint64_t>(i)});
+      // In a message, and not at once: those before this one may still need it.
+      if (!to_forget_.empty()) {
+        p.forget = to_forget_.back();
+        to_forget_.pop_back();
+      }
+    }
+    return passes;
+  }
+  /// The message was not sent.
+  void undo(const std::vector<Blob> &blobs, const std::vector<BlobPass> &passes) {
+    for (size_t i = 0; i < passes.size(); ++i) {
+      BlobAccess::blocks(blobs[i])->take_back(BlobAccess::block(blobs[i]), static_cast<int>(passes[i].lease));
+      if (passes[i].forget != 0) to_forget_.push_back(passes[i].forget);
+    }
+  }
+
+private:
+  Result<void> begin(int socket) {
+    std::array<int, 2> ends{-1, -1};
+    if (::pipe(ends.data()) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    Fd here(ends[0]);
+    const Fd there(ends[1]);
+    (void)::fcntl(here.get(), F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(there.get(), F_SETFD, FD_CLOEXEC);
+    if (auto r = send_fd(socket, 0, there.get()); !r) return r;
+    lease_ = std::make_shared<const Lease>(std::move(here));
+    return {};
+  }
+  static Result<void> send_fd(int socket, uint64_t id, int fd) {
+    iovec data{.iov_base = &id, .iov_len = sizeof(id)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr m{};
+    m.msg_iov = &data;
+    m.msg_iovlen = 1;
+    m.msg_control = control.data();
+    m.msg_controllen = control.size();
+    cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(c), &fd, sizeof(int));
+#ifdef MSG_NOSIGNAL
+    constexpr int kFlags = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else
+    constexpr int kFlags = MSG_DONTWAIT;
+#endif
+    ssize_t n = 0;
+    do n = ::sendmsg(socket, &m, kFlags);
+    while (n < 0 && errno == EINTR);
+    if (n == static_cast<ssize_t>(sizeof(id))) return {};
+    // Full, because the other side does not read: that is no end.
+    return std::unexpected(std::make_error_code(n >= 0 || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS ? std::errc::no_buffer_space : std::errc::not_connected));
+  }
+  std::shared_ptr<const Lease> lease_;
+  struct Known { ///< By the other side.
+    uint64_t id;
+    std::weak_ptr<const SharedBlock> block;
+  };
+  std::vector<Known> sent_;
+  std::vector<uint64_t> to_forget_;
+};
+
+/// The other end of a BlobSender. For one thread.
+class BlobReceiver {
+public:
+  /// False if it is no blob of the other side.
+  bool take(int socket, const BlobPass &p, Blob &to) {
+    auto b = known(p.block);
+    // They were sent before the message was, so they are there.
+    while (!b && receive_fd(socket)) b = known(p.block);
+    if (!b || p.lease >= SharedBlock::kLeases || p.size > b->capacity() || !alive_) return false;
+    if (p.forget != 0) std::erase_if(blocks_, [&p](const auto &k) { return k->id == p.forget; });
+    struct Borrowed {
+      std::shared_ptr<const SharedBlock> block;
+      std::shared_ptr<const Fd> alive; ///< Closed after the last one: then the other side has all back, whatever happened.
+      uint32_t lease;
+      Borrowed(std::shared_ptr<const SharedBlock> k, std::shared_ptr<const Fd> a, uint32_t l) noexcept : block(std::move(k)), alive(std::move(a)), lease(l) {}
+      Borrowed(const Borrowed &) = delete;
+      Borrowed &operator=(const Borrowed &) = delete;
+      ~Borrowed() { block->lent(lease).store(0, std::memory_order_release); }
+    };
+    const std::byte *at = b->bytes();
+    to = Blob::part_of(std::make_shared<const Borrowed>(std::move(b), alive_, static_cast<uint32_t>(p.lease)), {at, p.size});
+    return true;
+  }
+  /// Also when the socket can be read, for that is how its end is noticed. False if nothing was there, `is_over()` says why.
+  bool receive_fd(int socket) {
+    uint64_t id = 0;
+    iovec data{.iov_base = &id, .iov_len = sizeof(id)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr m{};
+    m.msg_iov = &data;
+    m.msg_iovlen = 1;
+    m.msg_control = control.data();
+    m.msg_controllen = control.size();
+#ifdef MSG_CMSG_CLOEXEC
+    constexpr int kFlags = MSG_DONTWAIT | MSG_CMSG_CLOEXEC;
+#else
+    constexpr int kFlags = MSG_DONTWAIT;
+#endif
+    ssize_t n = 0;
+    do n = ::recvmsg(socket, &m, kFlags);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+    int raw = -1;
+    if (n > 0)
+      if (const cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)))
+        std::memcpy(&raw, CMSG_DATA(c), sizeof(int));
+    Fd fd(raw);
+    if (n != static_cast<ssize_t>(sizeof(id)) || raw < 0) {
+      is_over_ = true;
+      return false;
+    }
+    (void)::fcntl(raw, F_SETFD, FD_CLOEXEC);
+    if (id == 0) {
+      alive_ = std::make_shared<const Fd>(std::move(fd));
+      return true;
+    }
+    auto b = SharedBlock::open(std::move(fd));
+    if (!b) {
+      is_over_ = true;
+      return false;
+    }
+    (*b)->id = id;
+    blocks_.push_back(std::move(*b));
+    return true;
+  }
+  [[nodiscard]] bool is_over() const noexcept { return is_over_; }
+
+private:
+  [[nodiscard]] std::shared_ptr<const SharedBlock> known(uint64_t id) const {
+    const auto it = std::ranges::find_if(blocks_, [id](const auto &b) { return b->id == id; });
+    return it == blocks_.end() ? nullptr : *it;
+  }
+  std::vector<std::shared_ptr<const SharedBlock>> blocks_;
+  std::shared_ptr<const Fd> alive_;
+  bool is_over_ = false;
+};
+
+} // namespace msg::detail
+
+/** @} */
+
+} // namespace qbuem

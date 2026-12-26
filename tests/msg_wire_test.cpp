@@ -394,7 +394,7 @@ TEST(MsgWire, DamagedSchemas) {
   EXPECT_TRUE(readable({9, 1, 1, 'a', 4, 8}));
   EXPECT_FALSE(readable({}));
   EXPECT_FALSE(readable({0}));
-  EXPECT_FALSE(readable({10}));
+  EXPECT_FALSE(readable({11}));
   EXPECT_FALSE(readable({4}));
   EXPECT_FALSE(readable({4, 3}));
   EXPECT_FALSE(readable({4, 16}));

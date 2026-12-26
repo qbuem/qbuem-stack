@@ -36,7 +36,11 @@ struct Reserve {
 struct Restocked {
   int32_t item, quantity;
 };
-using Api = Protocol<Reserve, Restocked>;
+struct Look {
+  using Answer = Left;
+  Blob picture;
+};
+using Api = Protocol<Reserve, Restocked, Look>;
 } // namespace stock
 
 namespace {
@@ -44,14 +48,15 @@ namespace {
 struct Stock {
   Result<stock::Left> on(stock::Reserve &r) { return stock::Left{left -= r.quantity}; }
   void on(stock::Restocked &r) { left += r.quantity; }
+  static Result<stock::Left> on(stock::Look &l) { return stock::Left{std::to_integer<int32_t>(l.picture.bytes().back())}; }
   int32_t left = 1'000'000'000;
 };
 
-constexpr int kRounds = 20000;
+constexpr int kAll = 20000;
 
 template <typename F>
-Task<void> measure(const char *name, F once) {
-  for (int i = 0; i < 2000; ++i) (void)co_await once(i);
+Task<void> measure(const char *name, F once, int kRounds = kAll) {
+  for (int i = 0; i < kRounds / 10; ++i) (void)co_await once(i);
   std::vector<double> us;
   us.reserve(kRounds);
   int failed = 0;
@@ -61,7 +66,7 @@ Task<void> measure(const char *name, F once) {
     us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t).count());
   }
   std::ranges::sort(us);
-  std::printf("%-46s p50 %7.2f  p99 %7.2f us%s\n", name, us[kRounds / 2], us[kRounds * 99 / 100], failed != 0 ? "  FAILED" : "");
+  std::printf("%-46s p50 %7.2f  p99 %7.2f us%s\n", name, us[static_cast<size_t>(kRounds) / 2], us[static_cast<size_t>(kRounds) * 99 / 100], failed != 0 ? "  FAILED" : "");
 }
 template <typename F>
 void run(Dispatcher &d, F f) {
@@ -183,6 +188,42 @@ int main() {
         (void)co_await to.ask(stock::Reserve{0, 7}, 5s);
         std::printf("events, %s: %.2f million per second\n", where.substr(0, where.find(':')).c_str(), kMany / std::chrono::duration<double, std::micro>(Clock::now() - t).count());
       });
+    std::puts("");
+    for (const std::string &where : {"shm:" + n, "unix:/tmp/" + n, "tcp::" + std::to_string(port)})
+      with_link(d, where, [&](const Address<stock::Api> &to) -> Task<void> {
+        const std::string kind = where.substr(0, where.find(':'));
+        BlobPool pool;
+        for (const size_t size : {100'000, 8'000'000}) {
+          // Written here in full, and one byte read there: nobody else touches it.
+          const auto ask = [&](int i) -> Task<Result<stock::Left>> {
+            auto b = pool.make(size, [i](std::span<std::byte> x) { std::memset(x.data(), i & 1, x.size()); });
+            if (!b) co_return std::unexpected(b.error());
+            co_return co_await to.ask(stock::Look{std::move(*b)}, 5s);
+          };
+          co_await measure(("a Blob of " + std::to_string(size / 1000) + " kB, " + kind).c_str(), ask, size > 1'000'000 ? 300 : 3000);
+        }
+        if (kind != "shm") {
+          bool over = false;
+          TaskGroup others;
+          const auto keep_sending = [](const Address<stock::Api> &x, const bool &stop) -> Task<Result<void>> {
+            const Blob b(std::vector<std::byte>(64'000'000));
+            while (!stop) (void)co_await x.ask(stock::Look{b}, 5s);
+            co_return Result<void>{};
+          };
+          others.spawn(keep_sending(to, over));
+          co_await measure(("ask, while blobs of 64 MB go, " + kind).c_str(), [&](int i) { return to.ask(stock::Reserve{i, 7}, 1s); }, 2000);
+          over = true;
+          (void)co_await others.join();
+        }
+      });
+    std::puts("");
+    run(d, [&]() -> Task<void> {
+      BlobPool pool;
+      for (const size_t size : {100'000, 8'000'000})
+        co_await measure(("  only to write " + std::to_string(size / 1000) + " kB into a pool").c_str(), [&](int i) -> Task<bool> {
+          co_return pool.make(size, [i](std::span<std::byte> x) { std::memset(x.data(), i & 1, x.size()); }).has_value();
+        }, 300);
+    });
     std::this_thread::sleep_for(20ms);
     d.stop();
     t.join();

@@ -14,6 +14,7 @@
  * | struct, `std::array` | what is in it | |
  * | `std::string`, `std::vector` | 8 | where its items begin, and how many. They follow the struct |
  * | `std::optional` | 8 | a list of none or one |
+ * | `Blob` | 8 | like a list of bytes. A `Link` sends large ones apart, see blob.hpp |
  *
  * The two sides may be of different versions. Each tells once, in a `Schema`, what its structs are made of. A `Reader`
  * finds the members by their names: those that the sender lacks keep what the struct says, those that the receiver
@@ -32,6 +33,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/msg/blob.hpp>
 #include <qbuem/msg/members.hpp>
 
 #include <algorithm>
@@ -55,7 +57,7 @@ namespace qbuem::msg {
 static_assert(std::endian::native == std::endian::little && sizeof(void *) == 8);
 
 /// What a member is. The numbers go over the network.
-enum class Kind : uint8_t { Bool = 1, Char = 2, Uint = 3, Int = 4, Float = 5, Array = 6, List = 7, Optional = 8, Struct = 9 };
+enum class Kind : uint8_t { Bool = 1, Char = 2, Uint = 3, Int = 4, Float = 5, Array = 6, List = 7, Optional = 8, Struct = 9, Blob = 10 };
 
 namespace detail {
 
@@ -96,6 +98,8 @@ consteval Kind kind_of() {
     return Kind::Bool;
   } else if constexpr (std::is_same_v<T, char>) {
     return Kind::Char; // signed on some systems, and on others not: it is a letter and no number
+  } else if constexpr (std::is_same_v<T, Blob>) {
+    return Kind::Blob;
   } else if constexpr (std::is_arithmetic_v<T>) {
     static_assert(sizeof(T) <= 8 && !std::is_same_v<T, long double> && !std::is_same_v<T, wchar_t>,
                   "long double and wchar_t are not the same on all systems");
@@ -176,6 +180,23 @@ consteval bool has_no_list() {
 template <typename T>
 inline constexpr bool is_flat = has_no_list<T>();
 
+template <typename T>
+consteval bool has_blob() {
+  if constexpr (kind<T> == Kind::Blob) {
+    return true;
+  } else if constexpr (is_number(kind<T>)) {
+    return false;
+  } else if constexpr (kind<T> == Kind::Struct) {
+    return []<size_t... I>(std::index_sequence<I...>) { return (has_blob<Member<T, I>>() || ...); }(std::make_index_sequence<member_count<T>>{});
+  } else {
+    return has_blob<Item<T>>();
+  }
+}
+/// Smaller ones are in the bytes of the message: that takes less than to send them in another way.
+inline constexpr size_t kLeastAttached = size_t{16} * 1024;
+/// Instead of a place in the bytes: it is attached, and what follows is the number of the attachment.
+inline constexpr uint32_t kAttached = ~uint32_t{0};
+
 /// Outside of its lists.
 template <typename T>
 consteval bool has_bool() {
@@ -210,7 +231,7 @@ template <typename T, typename... Above>
 consteval bool is_not_in_itself() {
   if constexpr ((std::is_same_v<T, Above> || ...)) {
     return false;
-  } else if constexpr (is_number(kind<T>)) {
+  } else if constexpr (is_number(kind<T>) || kind<T> == Kind::Blob) {
     return true;
   } else if constexpr (kind<T> != Kind::Struct) {
     return is_not_in_itself<Item<T>, Above...>();
@@ -299,6 +320,7 @@ struct Schema {
     case Kind::Array: return "array of " + std::to_string(count) + " " + parts[0].text();
     case Kind::List: return "list of " + parts[0].text();
     case Kind::Optional: return "optional " + parts[0].text();
+    case Kind::Blob: return "Blob";
     case Kind::Struct: break;
     }
     return "struct";
@@ -313,7 +335,7 @@ private:
       return true;
     };
     size_t n = 0;
-    if (++parts > kMaxParts || depth > kMaxDepth || !byte(n) || n < 1 || n > static_cast<size_t>(Kind::Struct)) return false;
+    if (++parts > kMaxParts || depth > kMaxDepth || !byte(n) || n < 1 || n > static_cast<size_t>(Kind::Blob)) return false;
     s.kind = static_cast<Kind>(n);
     switch (s.kind) {
     case Kind::Bool:
@@ -338,6 +360,10 @@ private:
       s.size = 8;
       s.align = 4;
       return read(in, s.parts.emplace_back(), depth + 1, parts);
+    case Kind::Blob:
+      s.size = 8;
+      s.align = 4;
+      return true;
     case Kind::Struct: break;
     }
     if (!byte(n) || n > detail::kMaxMembers) return false;
@@ -369,7 +395,7 @@ Schema schema_of() {
       s.names.emplace_back(member_name<T, I>);
       s.parts.push_back(schema_of<Member<T, I>>());
     });
-  } else if constexpr (!is_number(kind<T>)) {
+  } else if constexpr (!is_number(kind<T>) && kind<T> != Kind::Blob) {
     if constexpr (kind<T> == Kind::Array) s.count = static_cast<uint32_t>(Items<T>::count);
     s.parts.push_back(schema_of<Item<T>>());
   }
@@ -395,23 +421,31 @@ size_t item_count(const T &list) noexcept {
   else return list.size();
 }
 
-/// `end` moves by what the lists of `v` need.
+struct Output {
+  uint64_t end;          ///< Up to here the message has been written.
+  bool attach;           ///< Large blobs are not in the bytes, see attachments_of().
+  uint32_t attached = 0; ///< So many already.
+};
+
+/// `o.end` moves by what the lists of `v` need.
 template <typename T>
-void measure(const T &v, uint64_t &end) noexcept {
+void measure(const T &v, Output &o) noexcept {
   if constexpr (is_flat<T>) {
     return;
+  } else if constexpr (kind<T> == Kind::Blob) {
+    if (!v.empty() && !(o.attach && v.size() >= kLeastAttached)) o.end = up(o.end, 8) + v.size();
   } else if constexpr (kind<T> == Kind::Struct) {
-    for_members<T>([&]<size_t I>() { measure(std::get<I>(members(v)), end); });
+    for_members<T>([&]<size_t I>() { measure(std::get<I>(members(v)), o); });
   } else if constexpr (kind<T> == Kind::Array) {
-    for (const auto &item : v) measure(item, end);
+    for (const auto &item : v) measure(item, o);
   } else {
     const size_t n = item_count(v);
     if (n == 0) return;
-    end = up(end, room<Item<T>>.align) + n * room<Item<T>>.size;
+    o.end = up(o.end, room<Item<T>>.align) + n * room<Item<T>>.size;
     if constexpr (!is_flat<Item<T>>) {
-      if constexpr (kind<T> == Kind::Optional) measure(*v, end);
+      if constexpr (kind<T> == Kind::Optional) measure(*v, o);
       else
-        for (const auto &item : v) measure(item, end);
+        for (const auto &item : v) measure(item, o);
     }
   }
 }
@@ -436,18 +470,29 @@ void clear_gaps(std::byte *to) noexcept {
 
 /// @param to    Where the bytes of `v` belong.
 /// @param start Of the whole message.
-/// @param end   Up to here the message has been written.
 template <typename T>
-void put(const T &v, std::byte *to, std::byte *start, uint64_t &end) noexcept {
+void put(const T &v, std::byte *to, std::byte *start, Output &o) noexcept {
   if constexpr (is_flat<T>) {
     std::memcpy(to, &v, sizeof(T));
     clear_gaps<T>(to); // what was in this memory before is nobody's business
   } else if constexpr (kind<T> == Kind::Struct) {
     if constexpr (has_gaps<T>) std::memset(to, 0, room<T>.size);
-    for_members<T>([&]<size_t I>() { put(std::get<I>(members(v)), to + offsets<T>[I], start, end); });
+    for_members<T>([&]<size_t I>() { put(std::get<I>(members(v)), to + offsets<T>[I], start, o); });
+  } else if constexpr (kind<T> == Kind::Blob) {
+    std::array<uint32_t, 2> where{0, static_cast<uint32_t>(v.size())};
+    if (o.attach && v.size() >= kLeastAttached) {
+      where = {kAttached, o.attached++};
+    } else if (!v.empty()) {
+      const uint64_t at = up(o.end, 8);
+      std::memset(start + o.end, 0, at - o.end);
+      std::memcpy(start + at, v.bytes().data(), v.size());
+      o.end = at + v.size();
+      where[0] = static_cast<uint32_t>(at);
+    }
+    std::memcpy(to, where.data(), 8);
   } else if constexpr (kind<T> == Kind::Array) {
     for (const auto &item : v) {
-      put(item, to, start, end);
+      put(item, to, start, o);
       to += room<Item<T>>.size;
     }
   } else {
@@ -455,18 +500,18 @@ void put(const T &v, std::byte *to, std::byte *start, uint64_t &end) noexcept {
     const size_t n = item_count(v);
     std::array<uint32_t, 2> where{0, static_cast<uint32_t>(n)};
     if (n > 0) {
-      const uint64_t at = up(end, room<I>.align);
-      std::memset(start + end, 0, at - end);
-      end = at + n * room<I>.size;
+      const uint64_t at = up(o.end, room<I>.align);
+      std::memset(start + o.end, 0, at - o.end);
+      o.end = at + n * room<I>.size;
       where[0] = static_cast<uint32_t>(at);
       std::byte *items = start + at;
       if constexpr (kind<T> == Kind::Optional) {
-        put(*v, items, start, end);
+        put(*v, items, start, o);
       } else if constexpr (is_flat<I> && !has_gaps<I>) {
         std::memcpy(items, v.data(), n * sizeof(I));
       } else {
         for (const auto &item : v) {
-          put(item, items, start, end);
+          put(item, items, start, o);
           items += room<I>.size;
         }
       }
@@ -475,22 +520,45 @@ void put(const T &v, std::byte *to, std::byte *start, uint64_t &end) noexcept {
   }
 }
 
+/// In the order of put().
+template <typename T>
+void collect(const T &v, std::vector<Blob> &to) {
+  if constexpr (!has_blob<T>()) {
+    return;
+  } else if constexpr (kind<T> == Kind::Blob) {
+    if (v.size() >= kLeastAttached) to.push_back(v);
+  } else if constexpr (kind<T> == Kind::Struct) {
+    for_members<T>([&]<size_t I>() { collect(std::get<I>(members(v)), to); });
+  } else if constexpr (kind<T> == Kind::Optional) {
+    if (v) collect(*v, to);
+  } else {
+    for (const auto &item : v) collect(item, to);
+  }
+}
+
 } // namespace detail
 
+/** @brief The large blobs in `v`: what `write(v, out, true)` leaves out, and `Reader::read()` wants to have. */
+template <Message T>
+[[nodiscard]] std::vector<Blob> attachments_of(const T &v) {
+  std::vector<Blob> r;
+  detail::collect(v, r);
+  return r;
+}
 /** @brief So many bytes will `write()` need. */
 template <Message T>
-[[nodiscard]] uint64_t size_of(const T &v) noexcept {
-  uint64_t end = detail::room<T>.size;
-  detail::measure(v, end);
-  return end;
+[[nodiscard]] uint64_t size_of(const T &v, bool attach = false) noexcept {
+  detail::Output o{.end = detail::room<T>.size, .attach = attach};
+  detail::measure(v, o);
+  return o.end;
 }
-/** @brief Write `size_of(v)` bytes to `out`. At most 4 GB. */
+/** @brief Write `size_of(v, attach)` bytes to `out`. At most 4 GB. */
 template <Message T>
-void write(const T &v, std::byte *out) noexcept {
-  uint64_t end = detail::room<T>.size;
-  detail::put(v, out, out, end);
+void write(const T &v, std::byte *out, bool attach = false) noexcept {
+  detail::Output o{.end = detail::room<T>.size, .attach = attach};
+  detail::put(v, out, out, o);
 }
-/** @brief The bytes of `v`. */
+/** @brief The bytes of `v`, also those of its blobs. */
 template <Message T>
 [[nodiscard]] std::vector<std::byte> to_bytes(const T &v) {
   std::vector<std::byte> out(size_of(v));
@@ -538,6 +606,9 @@ Plan plan_for(const Schema &s, const std::string &path, Notes &notes) {
                                               (s.kind == Kind::Uint && k == Kind::Int));
     if (!p.same && !wider) return refuse();
     if (!p.same) notes.differences.push_back(path + ": " + s.text() + " becomes " + detail::schema_of<T>().text());
+  } else if constexpr (k == Kind::Blob) {
+    if (s.kind != k) return refuse();
+    p.same = true;
   } else if constexpr (k != Kind::Struct) {
     if (s.kind != k) return refuse();
     if constexpr (k == Kind::Array)
@@ -605,6 +676,7 @@ struct Input {
   /// Lists may still have so many bytes. Together they cannot have more than there are, so nobody can point at the same
   /// ones again and again to make a small message huge.
   uint64_t left;
+  std::span<const Blob> attached;
 };
 
 template <typename N, typename T>
@@ -635,6 +707,19 @@ bool take(Input &in, uint64_t at, const Plan &p, T &v) {
     if (p.kind == Kind::Float) widen<float>(from, v);
     else if (p.kind == Kind::Int) p.size == 1 ? widen<int8_t>(from, v) : p.size == 2 ? widen<int16_t>(from, v) : widen<int32_t>(from, v);
     else p.size == 1 ? widen<uint8_t>(from, v) : p.size == 2 ? widen<uint16_t>(from, v) : widen<uint32_t>(from, v);
+    return true;
+  } else if constexpr (kind<T> == Kind::Blob) {
+    std::array<uint32_t, 2> where; // NOLINT(cppcoreguidelines-pro-type-member-init): written by the next line
+    std::memcpy(where.data(), from, 8);
+    const auto [first, n] = where;
+    if (first == kAttached) {
+      if (n >= in.attached.size()) return false;
+      v = in.attached[n];
+      return true;
+    }
+    if (n > in.left || uint64_t{first} + n > in.bytes.size()) return false;
+    in.left -= n;
+    v = Blob::copy_of(in.bytes.subspan(first, n));
     return true;
   } else if constexpr (kind<T> == Kind::Struct) {
     if constexpr (is_flat<T>) {
@@ -716,11 +801,13 @@ public:
    *
    * Nothing in the bytes is trusted. Its lists cannot take more than the bytes there are, times how much larger an item
    * is in memory.
+   *
+   * @param attached What `attachments_of()` has given, if it was written without them.
    */
-  [[nodiscard]] Result<T> read(std::span<const std::byte> bytes) const {
+  [[nodiscard]] Result<T> read(std::span<const std::byte> bytes, std::span<const Blob> attached = {}) const {
     Result<T> r(std::in_place);
     if (!ok() || bytes.size() < plan_.size) return unexpected(std::make_error_code(std::errc::bad_message));
-    detail::Input in{.bytes = bytes, .left = bytes.size() - plan_.size};
+    detail::Input in{.bytes = bytes, .left = bytes.size() - plan_.size, .attached = attached};
     if (!detail::take(in, 0, plan_, *r)) return unexpected(std::make_error_code(std::errc::bad_message));
     return r;
   }

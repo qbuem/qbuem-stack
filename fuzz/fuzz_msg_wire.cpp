@@ -29,13 +29,16 @@ struct Order {
   std::vector<Point> path;
   std::optional<double> tip;
   std::vector<std::vector<int16_t>> deep;
+  Blob file;
+  std::vector<Blob> more;
 };
 } // namespace fuzz
 
 using namespace qbuem;
 
 static void read(const msg::Reader<fuzz::Order> &reader, std::span<const std::byte> bytes) {
-  const auto r = reader.read(bytes);
+  static const std::array<Blob, 2> attached{Blob::copy_of(std::array<std::byte, 3>{}), Blob()};
+  const auto r = reader.read(bytes, attached);
   if (!r) return;
   size_t items = r->who.size() + r->items.size() + r->path.size() + r->deep.size();
   for (const auto &i : r->items) items += i.name.size();
