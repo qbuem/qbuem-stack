@@ -12,6 +12,7 @@ each function are in the comments of its header, and in the reference that Doxyg
 - [From the web to the core](13-web-to-worker.md): router, reactor, pipeline and shared memory in one service, step by step
 - [With qbuem-json, qbuem-db and qbuem-auth](15-together.md): JSON, databases and logins in the same service
 - [Designing a system](16-architecture.md): monolith or services, message buses, what to decide beforehand
+- [One shop, three shapes](21-shapes.md): the same program as a monolith, as processes with shared memory, and as services in containers
 - [Modules that send each other events](17-modules.md): tell, ask, broadcast, ask all; one way in; small messages and large data
 - [Requests that take long](19-long-work.md): states, back-pressure, tries, time limits, cancelling, crashes
 - [Orchestration](20-orchestration.md): of steps, and of programs with launchd, systemd, containers, Kubernetes

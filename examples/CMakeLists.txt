@@ -69,6 +69,7 @@ set(programs
     11-advanced-apps/game_server/game_server.cpp
     11-advanced-apps/middleware/middleware_example.cpp
     11-advanced-apps/order_service/order_service_example.cpp
+    11-advanced-apps/shop/shop_example.cpp
     11-advanced-apps/trading_platform/trading_platform.cpp
     12-saas/entity/entity_example.cpp
 )

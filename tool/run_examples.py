@@ -44,6 +44,8 @@ PRINTS = {
     "detector_example": [r"detector_example MODEL"],
     "fusion_station_example": [r"each reading came out exactly once", r"all is well"],
     "media_server_example": [r"[1-9]\d* pictures taken"],
+    "shop_example": [r"ok   %s: %s" % (shape, what) for shape in ("one process", "shared memory", "services") for what in ("150 want the last 100: 100 sold, 50 sold out", "the mail knows all")]
+    + [r"ok   shared memory: stock is back", r"ok   services: stock is back", r"ok   without mail: ends"],
     "order_service_example": [r"the core has ended, a new one begins", r"core: [1-9]\d* orders"],
     "perception_example": [r"version 2 is in use", r"an obstacle", r"all is well"],
     "video_station_example": [r'"moving":true', r"[1-9]\d* pictures, 0 lost by the source"],

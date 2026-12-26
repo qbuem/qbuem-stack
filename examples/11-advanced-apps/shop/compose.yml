@@ -1,0 +1,19 @@
+# The shop as three services. Only the orders can be reached from outside.
+#   docker compose -f examples/11-advanced-apps/shop/compose.yml up --build
+name: shop
+x-shop: &shop
+  image: qbuem-shop
+  build: {context: ../../.., dockerfile: examples/11-advanced-apps/shop/Dockerfile}
+  restart: always
+  stop_grace_period: 20s
+services:
+  stock:
+    <<: *shop
+    command: [stock, "9001"]
+  mail:
+    <<: *shop
+    command: [mail, "9002"]
+  orders:
+    <<: *shop
+    command: [orders, "8080", "http://stock:9001", "http://mail:9002"]
+    ports: ["127.0.0.1:8080:8080"]
