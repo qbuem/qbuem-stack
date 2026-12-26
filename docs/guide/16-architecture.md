@@ -1,6 +1,6 @@
 # Designing a system: monolith or services
 
-How many programs should it be? This library works in all shapes, and the same functions can move from one to another. This chapter is about how to choose, what to think of beforehand, and how the parts talk to each other.
+How many programs should it be? This library works in all shapes, and the same functions can move from one to another. This chapter is about how to choose, what to think of beforehand, and how the parts talk to each other. The next one, [One shop, three shapes](21-shapes.md), is a program that runs in each of them.
 
 **In short:** begin with one program made of modules with clear borders. Take a module out into a process of its own when there is a reason that you can name. Go over the network when one machine is not enough, or when several teams have to deliver independently.
 

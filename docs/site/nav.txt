@@ -8,6 +8,7 @@ Start
   guide/13-web-to-worker.md From the web to the core
   guide/15-together.md With JSON, databases, logins
   guide/16-architecture.md Monolith or services
+  guide/21-shapes.md One shop, three shapes
   guide/17-modules.md Modules and events
   guide/19-long-work.md Requests that take long
   guide/20-orchestration.md Orchestration
