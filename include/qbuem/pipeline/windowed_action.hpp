@@ -256,7 +256,7 @@ private:
     bool by_clock = false; // the last item had no event time
     auto next_look = clock() + interval;
     for (;;) {
-      auto item = st->in->try_recv();
+      auto item = st->in->receiver_goes_on_too_long() ? std::nullopt : st->in->try_recv(); // what follows lets the others go first
       if (!item) {
         if (windows.empty()) {
           item = co_await st->in->recv();

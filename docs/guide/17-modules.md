@@ -37,6 +37,16 @@ flowchart LR
 - **No thread waits.** Who asks is a coroutine that sleeps, and its thread does something else meanwhile.
 - **Messages have types.** Any that the module does not understand does not compile, and nothing has to be parsed.
 
+Where threads meet, and what is safe there:
+
+| | |
+| :-- | :-- |
+| Many threads send to one inbox | safe: each claims its own place in the queue, without a lock |
+| The message | belongs to the module alone, which may change it. What a *pointer* in it leads to is still shared: do not change that after sending |
+| The answer | has a place of its own for each question. If it comes too late it is dropped |
+| `serve(module, 8)`, several at a time | all on one thread, so there is no race. But after a `co_await` another `on()` may have changed the module: look again |
+| One `Reply` | may move to another thread, but two threads must not call it at once |
+
 ## A module from beginning to end
 
 **1. What it understands.** Messages are plain structs. One with an `Answer` is a question, any other is an event:

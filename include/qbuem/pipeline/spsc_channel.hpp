@@ -106,6 +106,9 @@ public:
     return tail > head ? static_cast<size_t>(tail - head) : 0;
   }
   [[nodiscard]] size_t capacity() const noexcept { return mask_ + 1; }
+  /// See Pace.
+  bool sender_goes_on_too_long() noexcept { return sending_.turn_is_over(my_tail_); }
+  bool receiver_goes_on_too_long() noexcept { return receiving_.turn_is_over(my_head_); }
 
 private:
   struct Slot {
@@ -132,8 +135,10 @@ private:
   alignas(kCacheLineSize) std::atomic<uint64_t> head_{0};
   alignas(kCacheLineSize) uint64_t my_tail_ = 0; // only the sender
   uint64_t seen_head_ = 0;
+  Pace sending_;
   alignas(kCacheLineSize) uint64_t my_head_ = 0; // only the receiver
   uint64_t seen_tail_ = 0;
+  Pace receiving_;
 };
 
 } // namespace detail
@@ -258,6 +263,8 @@ private:
   [[nodiscard]] bool next_is_free() const noexcept { return ring_.next_is_free(); }
   detail::WaitList &receivers() noexcept { return receivers_; }
   detail::WaitList &senders() noexcept { return senders_; }
+  bool sender_goes_on_too_long() noexcept { return ring_.sender_goes_on_too_long(); }
+  bool receiver_goes_on_too_long() noexcept { return ring_.receiver_goes_on_too_long(); }
 
   detail::SpscRing<T, true> ring_;
   alignas(kCacheLineSize) std::atomic<bool> closed_{false};

@@ -263,6 +263,10 @@ There and back takes some 5 to 20 µs, so it is not worth it for less than about
 Work that comes in small pieces can stay on the thread: `co_await yield()` after every 100 µs or so lets sockets, timers
 and other coroutines have a turn.
 
+Loops over a channel, a stream, an `Inbox` or a socket do that by themselves: `co_await` lets the others go first after
+about 100 µs, even if the next item is there already. One that only calls `try_recv()` does not, and neither does a single
+item that takes long.
+
 ## Regular work
 
 | | For | Precision |

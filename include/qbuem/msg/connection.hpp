@@ -182,21 +182,24 @@ public:
       home_ = Reactor::current();
     }
     TaskGroup others;
-    others.spawn(flush());
-    if (ring_in_) others.spawn(watch_socket());
-    else {
-      others.spawn(watch_time());
-      others.spawn(send_blobs());
-      others.spawn(receive_blobs(on_frame));
+    others.spawn(part(flush()));
+    if (ring_in_) {
+      others.spawn(part(watch_socket()));
+      others.spawn(part(watch_end()));
+    } else {
+      others.spawn(part(watch_time()));
+      others.spawn(part(send_blobs()));
+      others.spawn(part(receive_blobs(on_frame)));
     }
-    if (ring_in_) co_await receive_from_ring(on_frame);
-    else co_await receive_from_socket(on_frame);
+    (void)co_await part(receive(on_frame));
     end();
     (void)co_await others.join();
+    std::deque<Blob> not_sent; // goes last: whoever has made them may be told, and send something
     const std::lock_guard lock(mu_);
     stream_ = TcpStream();
     lane_ = TcpStream();
-    lane_out_.clear();
+    lane_out_.swap(not_sent);
+    blobs_in_ = {};
     waiting_.clear();
     arrived_.clear();
     ring_out_.reset();
@@ -213,6 +216,7 @@ public:
     const std::lock_guard lock(mu_);
     if (is_over_) return;
     end_when_flushed_ = true;
+    (void)to_end_.try_send(0);
     finish_if_all_sent();
   }
   [[nodiscard]] size_t max_message() const noexcept { return limits_.max_message_out; }
@@ -273,6 +277,7 @@ private:
     if (ring_in_) ring_in_->stop();
     if (lane_.fd() >= 0) (void)::shutdown(lane_.fd(), SHUT_RDWR);
     to_flush_.close();
+    to_end_.close();
     lane_begins_.close();
     lane_to_send_.close();
     in_use_->changed.close();
@@ -280,6 +285,21 @@ private:
     over_.close();
   }
 
+  /// No memory, for example: without one of its parts a connection is none.
+  Task<Result<void>> part(Task<Result<void>> work) {
+    try {
+      (void)co_await std::move(work);
+    } catch (...) {
+      end();
+    }
+    co_return Result<void>{};
+  }
+  template <typename F>
+  Task<Result<void>> receive(F &on_frame) {
+    if (ring_in_) co_await receive_from_ring(on_frame);
+    else co_await receive_from_socket(on_frame);
+    co_return Result<void>{};
+  }
   template <typename F>
   Task<void> receive_from_socket(F &on_frame) {
     std::vector<std::byte> buffer(size_t{64} * 1024);
@@ -470,6 +490,7 @@ private:
       const size_t size = sizeof(Frame) + f.size;
       const auto r = co_await ring_out_->send(left.first(size));
       if (!r) co_return false;
+      ++taken_;
       left = left.subspan(size);
     }
     co_return true;
@@ -483,6 +504,17 @@ private:
       errno = EAGAIN;
       return -1;
     });
+    end();
+    co_return Result<void>{};
+  }
+  /// Who stands still, in a debugger for example, does not keep this side from ending.
+  Task<Result<void>> watch_end() {
+    if (!co_await to_end_.recv()) co_return Result<void>{};
+    for (uint64_t before = taken_;; before = taken_) {
+      (void)co_await over_.recv_until(std::chrono::steady_clock::now() + limits_.dead_after);
+      if (over_.is_closed()) co_return Result<void>{};
+      if (taken_ == before) break;
+    }
     end();
     co_return Result<void>{};
   }
@@ -524,6 +556,7 @@ private:
   bool is_over_ = false;
   AsyncChannel<char> to_flush_{2};
   AsyncChannel<char> over_{2};
+  AsyncChannel<char> to_end_{2};
   AsyncChannel<char> lane_begins_{2};
   AsyncChannel<char> lane_to_send_{2};
   AsyncChannel<char> held_{2}; ///< Something has left `waiting_`.
@@ -539,6 +572,7 @@ private:
   std::deque<Blob> arrived_;
   BlobReceiver blobs_in_;
   bool is_draining_ = false;
+  uint64_t taken_ = 0; ///< Frames that had to wait for room in the ring, and have it now.
   struct InUse { ///< Blobs may be there longer than the connection.
     std::atomic<size_t> bytes{0};
     AsyncChannel<char> changed{2};

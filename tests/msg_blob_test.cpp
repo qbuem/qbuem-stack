@@ -178,8 +178,8 @@ TEST(MsgBlobAlone, APoolHasALimitAndUsesItsMemoryAgain) {
   const auto nothing = [](std::span<std::byte> to) { to[0] = std::byte{1}; };
   std::vector<Blob> all;
   while (auto b = pool.make(100'000, nothing)) all.push_back(*b);
-  EXPECT_EQ(all.size(), 8U); // of 128 KB
-  EXPECT_TRUE(is(pool.make(10, nothing), std::errc::no_buffer_space));
+  EXPECT_EQ(all.size(), 9U); // of 104 KB
+  EXPECT_TRUE(is(pool.make(100'000, nothing), std::errc::no_buffer_space));
   const auto *at = all[3].bytes().data();
   Blob copy = all[3];
   all.erase(all.begin() + 3);

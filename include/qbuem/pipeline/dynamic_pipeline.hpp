@@ -297,7 +297,7 @@ private:
     Plan plan;
     uint64_t version = 0;
     for (;;) {
-      auto item = stage->in->try_recv();
+      auto item = stage->in->receiver_goes_on_too_long() ? std::nullopt : stage->in->try_recv(); // recv() lets the others go first
       if (!item) {
         plan = {}; // whoever removes the next stage waits for this one to let go
         item = co_await stage->in->recv();

@@ -236,7 +236,7 @@ public:
     /// As soon as the version is above `seen`. `timed_out` if nothing has changed for so long.
     Task<Result<Status>> look(uint64_t id, uint64_t seen, std::chrono::nanoseconds limit) const { return to_.ask(Look{id, seen}, limit); }
     /// When it has ended.
-    Task<Result<Status>> wait(uint64_t id, std::chrono::nanoseconds limit) const { return wait_until(to_, id, Clock::now() + limit); }
+    Task<Result<Status>> wait(uint64_t id, std::chrono::nanoseconds limit) const { return wait_until(to_, id, detail::msg_time_after(limit)); }
     /// Give up. If it is running already the answer still says so: it ends when the function has seen it and comes back.
     Task<Result<Status>> cancel(uint64_t id) const { return to_.ask(Cancel{id}, limit_); }
 

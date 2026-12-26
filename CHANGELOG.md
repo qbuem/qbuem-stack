@@ -12,7 +12,7 @@ pre-release internal iteration and is not tracked here.
 
 ## [4.1.0] — Modules that talk to each other, wherever they are
 
-Nothing that was there before has changed: programs for 4.0.0 need no change.
+Programs for 4.0.0 need no change.
 
 - `<qbuem/msg.hpp>`: **modules with an inbox each**. `Protocol` says what a module understands, `Inbox` keeps its messages and calls `on()` for one
   after the other, `Address` is all that others know of it: `tell()`, `send()`, `ask()` with a time limit, `ask_blocking()` for threads without a
@@ -28,6 +28,9 @@ Nothing that was there before has changed: programs for 4.0.0 need no change.
 - A [binary format](docs/design/messaging.md) for structs, without macros, schema files or generated code.
 - `PriorityChannel::try_send_from()`: like `try_send()`, but if there is no room you still have the value.
 - The examples `shop`, `modules` and `jobs` use all that. The three hundred lines with which they did it before are gone.
+- Fixed: **a coroutine that reads a channel which is never empty kept its thread for ever**: no timer, no socket and no other coroutine there had its turn.
+  The same for one that sends into a channel which is never full. That was so for all channels, streams and pipelines. Now it lets the others go first after
+  about 100 µs. That costs about half a nanosecond for each item sent or received with `co_await` (M1 Pro), and nothing with `try_send()` and `try_recv()`.
 
 ---
 

@@ -40,6 +40,8 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/unique_function.hpp>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -62,6 +64,37 @@ enum class EventType { Read, Write, Error };
 namespace detail {
 /// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
 inline thread_local int t_immediate_io = 0;
+
+/// How long this thread has gone on without a look at anything else.
+struct Turn {
+  static constexpr uint64_t kLongest = 100'000; ///< ns
+  uint64_t began = 0;
+  uint64_t looked = 0;
+  bool is_endless = false; ///< At the end of a loop: there will be no other turn.
+};
+inline thread_local Turn t_turn;
+
+/**
+ * For one end of a queue. A queue that is never empty would otherwise keep its reader going for ever, and no timer and no
+ * socket of the thread would have its turn.
+ *
+ * Goes by the position of that end, which has to be read anyway, and is next to it: with a counter of its own, or a
+ * thread_local one, each item would cost 1 to 3 ns more. Several threads may be at the same end; then it is not exact, and
+ * need not be.
+ */
+class Pace {
+public:
+  /// To be asked before each item, with its number. True after about 100 us, until the loop has had its turn.
+  bool turn_is_over(uint64_t position) noexcept {
+    return static_cast<int64_t>(position - look_at_.load(std::memory_order_relaxed)) >= 0 && look(position);
+  }
+
+private:
+  /// Reads the clock, and decides after how many items to do so again.
+  [[gnu::noinline]] bool look(uint64_t position) noexcept;
+  std::atomic<uint64_t> look_at_{0};
+  std::atomic<uint64_t> step_{1};
+};
 } // namespace detail
 
 /** @brief Callback of an event, a timer or a signal. Up to 32 bytes of captures need no allocation. */

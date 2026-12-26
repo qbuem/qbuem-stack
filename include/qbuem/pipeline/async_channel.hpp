@@ -221,6 +221,10 @@ public:
     return tail > head ? static_cast<size_t>(tail - head) : 0;
   }
   [[nodiscard]] size_t capacity() const noexcept { return mask_ + 1; }
+  /// See Pace.
+  bool sender_goes_on_too_long() noexcept { return sending_.turn_is_over(tail_.load(std::memory_order_relaxed)); }
+  bool receiver_goes_on_too_long() noexcept { return receiving_.turn_is_over(received()); }
+  [[nodiscard]] uint64_t received() const noexcept { return head_.load(std::memory_order_relaxed); }
 
 private:
   static constexpr uint64_t kClosed = uint64_t{1} << 63;
@@ -256,7 +260,9 @@ private:
   const uint64_t mask_;
   const std::unique_ptr<Slot[]> slots_; // NOLINT(modernize-avoid-c-arrays)
   alignas(kCacheLineSize) std::atomic<uint64_t> tail_{0};
+  Pace sending_;
   alignas(kCacheLineSize) std::atomic<uint64_t> head_{0};
+  Pace receiving_;
 };
 
 } // namespace detail
@@ -330,6 +336,9 @@ public:
     senders_.wake_all();
   }
 
+  /// For loops of the library that use try_recv(): after about 100 us they shall `co_await recv()`, which lets others go first.
+  bool receiver_goes_on_too_long() noexcept { return ring_.receiver_goes_on_too_long(); }
+
   /// Has close() been called? There may still be items.
   [[nodiscard]] bool is_closed() const noexcept { return ring_.is_closed(); }
   /// Items that it has room for.
@@ -355,6 +364,7 @@ private:
   [[nodiscard]] bool next_is_free() const noexcept { return ring_.next_is_free(); }
   detail::WaitList &receivers() noexcept { return receivers_; }
   detail::WaitList &senders() noexcept { return senders_; }
+  bool sender_goes_on_too_long() noexcept { return ring_.sender_goes_on_too_long(); }
 
   detail::MpmcRing<T> ring_;
   alignas(kCacheLineSize) detail::WaitList receivers_;

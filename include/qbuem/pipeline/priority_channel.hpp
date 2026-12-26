@@ -38,6 +38,7 @@ class PriorityChannel {
     [[nodiscard]] bool may_send() const noexcept { return ring.has_room() || ring.is_closed(); }
     [[nodiscard]] bool next_is_free() const noexcept { return ring.next_is_free(); }
     detail::WaitList &senders() noexcept { return waiting; }
+    bool sender_goes_on_too_long() noexcept { return ring.sender_goes_on_too_long(); }
 
     detail::MpmcRing<T> ring;
     detail::WaitList waiting;
@@ -110,8 +111,14 @@ private:
     return is_closed() || std::ranges::any_of(levels_, [](const Level &l) { return l.ring.has_items(); });
   }
   detail::WaitList &receivers() noexcept { return receivers_; }
+  bool receiver_goes_on_too_long() noexcept {
+    uint64_t all = 0;
+    for (const Level &l : levels_) all += l.ring.received();
+    return pace_.turn_is_over(all);
+  }
 
   std::array<Level, 3> levels_;
+  detail::Pace pace_; ///< Of the receivers.
   detail::WaitList receivers_;
 };
 

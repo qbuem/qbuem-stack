@@ -110,7 +110,9 @@ public:
   }
   Result<A> wait(std::chrono::steady_clock::time_point until) {
     std::unique_lock lock(mu_);
-    if (!there_.wait_until(lock, until, [this] { return answer_.has_value(); })) return msg_error(std::errc::timed_out);
+    const auto has_come = [this] { return answer_.has_value(); };
+    if (until == std::chrono::steady_clock::time_point::max()) there_.wait(lock, has_come); // some libraries add to it
+    else if (!there_.wait_until(lock, until, has_come)) return msg_error(std::errc::timed_out);
     return std::move(*answer_);
   }
 
@@ -164,6 +166,11 @@ class Protocol;
 namespace detail {
 
 using MsgTime = std::chrono::steady_clock::time_point;
+/// From now on. As long as you like: `nanoseconds::max()` is for ever.
+inline MsgTime msg_time_after(std::chrono::nanoseconds limit) noexcept {
+  const MsgTime now = std::chrono::steady_clock::now();
+  return limit > MsgTime::max() - now ? MsgTime::max() : now + limit;
+}
 
 template <typename M>
 struct Envelope {
@@ -259,7 +266,7 @@ public:
   template <Question M>
   Task<Result<typename M::Answer>> ask(M message, std::chrono::nanoseconds limit, Priority priority = Priority::Normal) const {
     check<M>();
-    return ask_at(port_, std::move(message), std::chrono::steady_clock::now() + limit, priority);
+    return ask_at(port_, std::move(message), detail::msg_time_after(limit), priority);
   }
 
   /**
@@ -272,7 +279,7 @@ public:
   Result<typename M::Answer> ask_blocking(M message, std::chrono::nanoseconds limit, Priority priority = Priority::Normal) const {
     check<M>();
     if (Reactor::current() != nullptr) return detail::msg_error(std::errc::resource_deadlock_would_occur);
-    const auto until = std::chrono::steady_clock::now() + limit;
+    const auto until = detail::msg_time_after(limit);
     const auto answer = std::make_shared<detail::AnswerToThread<typename M::Answer>>();
     if (auto r = post(port_, std::move(message), answer, until, priority); !r) return std::unexpected(r.error());
     return answer->wait(until);
@@ -308,7 +315,7 @@ private:
     typename P::Any any(std::in_place_type<detail::Envelope<M>>, std::move(message));
     auto r = port->push(any, priority);
     if (!r && r.error() == std::errc::no_buffer_space)
-      r = co_await port->push_until(std::move(any), priority, std::chrono::steady_clock::now() + limit);
+      r = co_await port->push_until(std::move(any), priority, detail::msg_time_after(limit));
     co_return r;
   }
   template <typename M>
@@ -544,7 +551,7 @@ public:
    */
   template <Question M>
   Task<std::vector<Result<typename M::Answer>>> ask(M message, std::chrono::nanoseconds limit, Priority priority = Priority::Normal) const {
-    return ask_all(list(), std::move(message), std::chrono::steady_clock::now() + limit, priority);
+    return ask_all(list(), std::move(message), detail::msg_time_after(limit), priority);
   }
 
 private:

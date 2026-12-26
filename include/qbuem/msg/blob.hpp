@@ -32,6 +32,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/net/socket_compat.hpp>
+#include <qbuem/shm/shm_segment.hpp>
 
 #include <algorithm>
 #include <array>
@@ -120,7 +121,7 @@ public:
     if (fd.get() < 0) return failure();
     ::shm_unlink(name.c_str()); // from here on it has no name
     (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-    if (::ftruncate(fd.get(), static_cast<off_t>(kHead + capacity)) != 0) return failure();
+    if (!shm::SHMSegment::resize(fd.get(), kHead + capacity)) return failure();
     return map(std::move(fd), kHead + capacity);
   }
   /// One that another process has made.
@@ -174,7 +175,11 @@ public:
 
   /// A block that nobody has. `no_buffer_space` if that would be too much.
   Result<SharedBlock *> take(size_t size) {
-    const size_t capacity = std::bit_ceil(std::max<size_t>(size, 4096) + SharedBlock::kHead) - SharedBlock::kHead; // whole pages, with the head
+    if (size > std::min(limit_, size_t{1} << 62U)) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
+    // Whole pages with the head, and not all sizes there are, so that a block fits the next one as well.
+    const size_t whole = std::max<size_t>(size + SharedBlock::kHead, 8192);
+    const size_t step = std::max<size_t>(std::bit_floor(whole) / 8, 4096);
+    const size_t capacity = (whole + step - 1) / step * step - SharedBlock::kHead;
     const std::lock_guard lock(mu_);
     collect(false);
     Entry *found = smallest_free(size);
@@ -187,7 +192,14 @@ public:
       if (used_ + capacity > limit_) drop_free(used_ + capacity - limit_);
       if (used_ + capacity <= limit_) {
         auto b = SharedBlock::create(capacity);
-        if (!b) return std::unexpected(b.error());
+        if (!b) { // the machine has less than our limit: 64 MB in a container, if nobody has said more
+          drop_free(used_);
+          b = SharedBlock::create(capacity);
+        }
+        if (!b) {
+          const bool is_full = b.error() == std::errc::no_space_on_device || b.error() == std::errc::not_enough_memory;
+          return std::unexpected(is_full ? std::make_error_code(std::errc::no_buffer_space) : b.error());
+        }
         if (auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&(*b)->id), 8}); !r) return std::unexpected(r.error());
         found = &all_.emplace_back(std::move(*b));
         used_ += capacity;
@@ -339,16 +351,20 @@ private:
   std::shared_ptr<const Origin> origin_;
 };
 
-/** @brief Memory that processes on this machine can share. For any thread. */
+/**
+ * @brief Memory that processes on this machine can share. For any thread.
+ *
+ * Each piece of it needs a file descriptor as long as the pool has it, so this is not for thousands of small things.
+ */
 class BlobPool {
 public:
-  /// @param limit Bytes, of all blobs that somebody has, here or elsewhere. Sizes are rounded up to a power of two.
+  /// @param limit Bytes, of all blobs that somebody has, here or elsewhere. Sizes are rounded up, by an eighth at most, and to 8 kB.
   explicit BlobPool(size_t limit = size_t{256} << 20U) : blocks_(std::make_shared<msg::detail::Blocks>(limit)) {}
 
   /**
    * @brief A blob of `size` bytes, which `fill(std::span<std::byte>)` writes. What was in them before is anything.
    *
-   * `no_buffer_space` if too many are still in use: leave this one out, or wait.
+   * `no_buffer_space` if too many are still in use, or if the machine has no more shared memory: leave this one out, or wait.
    */
   template <typename Fill>
   Result<Blob> make(size_t size, Fill &&fill) {

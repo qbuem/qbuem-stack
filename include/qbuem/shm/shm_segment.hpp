@@ -86,6 +86,8 @@ private:
     return s;
   }
 
+public:
+  /// With memory for all of it, so that it is now that there is an error if there is none, and not a signal at the first write.
   static bool resize(int fd, size_t size) noexcept {
 #if defined(__linux__) && !defined(__ANDROID__)
     int e = 0;
@@ -97,6 +99,8 @@ private:
     return ::ftruncate(fd, static_cast<off_t>(size)) == 0;
 #endif
   }
+
+private:
 
   void *base_ = nullptr;
   size_t size_ = 0;

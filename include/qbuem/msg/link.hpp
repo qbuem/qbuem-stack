@@ -108,15 +108,23 @@ struct LinkOptions {
   uint32_t window = 256;
   /// Bytes of shared memory for each direction of a connection. The client decides.
   size_t ring = size_t{1} << 20U;
-  /// `tcp:` and `unix:` only: after so long without a sign of life the connection is lost.
+  /// `tcp:` and `unix:`: after so long without a sign of life the connection is lost. With `shm:` the system says when the
+  /// other process has ended; after `close()` one that takes nothing for so long is not waited for.
   std::chrono::milliseconds dead_after{5000};
   /// Refuse a module if anything is not the same on both sides. For tests.
   bool strict = false;
-  /// Called on the thread of the link or the door. For a log.
+  /// Called on the thread of the link or the door. For a log. What it throws is ignored.
   std::function<void(LinkChange, std::string_view)> on_change{};
 };
 
 namespace msg::detail {
+
+inline void tell_owner(const LinkOptions &options, LinkChange what, std::string_view text) noexcept {
+  try {
+    if (options.on_change) options.on_change(what, text);
+  } catch (...) { // NOLINT(bugprone-empty-catch): the connection goes on, whatever is wrong with the log
+  }
+}
 
 using qbuem::detail::Envelope;
 using qbuem::detail::MsgTime;
@@ -195,6 +203,26 @@ inline std::string ring_name(uint64_t id, char direction) {
   return s + direction;
 }
 inline constexpr std::chrono::seconds kHelloLimit{5};
+
+/// Removes the name of a ring at the end. The client does that as soon as it has it, unless it was killed before.
+class RingName {
+public:
+  RingName() = default;
+  explicit RingName(std::string name) noexcept : name_(std::move(name)) {}
+  RingName(RingName &&o) noexcept : name_(std::exchange(o.name_, {})) {}
+  RingName &operator=(RingName &&o) noexcept {
+    std::swap(name_, o.name_);
+    return *this;
+  }
+  RingName(const RingName &) = delete;
+  RingName &operator=(const RingName &) = delete;
+  ~RingName() {
+    if (!name_.empty()) (void)shm::SHMSender::unlink(name_);
+  }
+
+private:
+  std::string name_;
+};
 
 /// What is asked for when a module is opened, and the answer.
 struct MessageInfo {
@@ -822,7 +850,7 @@ private:
       for (const auto &c : all) c->end_when_sent();
     }
     void say(LinkChange what, std::string_view text) const {
-      if (options.on_change) options.on_change(what, text);
+      msg::detail::tell_owner(options, what, text);
     }
   };
 
@@ -843,6 +871,7 @@ private:
   struct Begun {
     std::shared_ptr<Connection> connection; ///< None: it was a lane.
     uint64_t id = 0;
+    msg::detail::RingName ring{};
   };
   static Task<Result<Begun>> begin(std::shared_ptr<Core> core, TcpStream stream) {
     using msg::detail::Hello;
@@ -863,6 +892,7 @@ private:
       co_return Begun{};
     }
     if (core->by_id.contains(h.id)) co_return bad;
+    Begun b{.connection = nullptr, .id = h.id};
     shm::SHMSender::Ptr out;
     shm::SHMReceiver::Ptr in;
     if (core->is_shm) {
@@ -872,17 +902,14 @@ private:
       if (!i) co_return std::unexpected(i.error());
       auto o = shm::SHMSender::create(msg::detail::ring_name(h.id, 'b'), h.ring);
       if (!o) co_return std::unexpected(o.error());
+      b.ring = msg::detail::RingName(msg::detail::ring_name(h.id, 'b'));
       in = std::move(*i);
       out = std::move(*o);
       (void)shm::SHMSender::unlink(from); // both have it, so nothing is left if we are killed
     } else {
       stream.set_nodelay(true);
     }
-    if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) {
-      if (out) (void)shm::SHMSender::unlink(msg::detail::ring_name(h.id, 'b'));
-      co_return std::unexpected(r.error());
-    }
-    Begun b{.connection = nullptr, .id = h.id};
+    if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
     if (out) b.connection = std::make_shared<Connection>(std::move(stream), limits, std::move(out), std::move(in));
     else b.connection = std::make_shared<Connection>(std::move(stream), limits);
     co_return b;
@@ -1006,7 +1033,7 @@ public:
    *
    * `timed_out` if that takes too long, `protocol_not_supported` if one has been refused: `on_change` has the reason.
    */
-  Task<Result<void>> ready(std::chrono::nanoseconds limit) const { return wait_until_ready(core_, std::chrono::steady_clock::now() + limit); }
+  Task<Result<void>> ready(std::chrono::nanoseconds limit) const { return wait_until_ready(core_, detail::msg_time_after(limit)); }
 
   /** @brief From any thread. Who waits for an answer has `connection_reset`. */
   void close() { core_->close(); }
@@ -1047,7 +1074,7 @@ private:
       return i < ports.size() ? ports[i] : nullptr;
     }
     void say(LinkChange what, std::string_view text) const {
-      if (options.on_change) options.on_change(what, text);
+      msg::detail::tell_owner(options, what, text);
     }
   };
 

@@ -154,7 +154,31 @@ struct Viewer {
 - **Small messages do not wait** for large ones. While 64 MB blobs went through TCP without a pause, a question took 0.12 ms (p50) and 0.22 ms (p99) on an M1 Pro.
 - A message is handed over when all of its blobs are there. So over `tcp:` and `unix:` a message with a large blob can arrive after small ones that were sent later. All others keep their order.
 - 8 MB through shared memory took 0.14 ms, of which 0.13 ms are for writing them. Through a Unix socket it was 0.8 ms, through TCP on one machine 1.3 ms.
+- **A container has 64 MB of shared memory** if you say nothing more (`docker run --shm-size`, `shm_size:` in a compose file), and containers share it only with `--ipc`. If there is none left, `make()` gives `no_buffer_space`.
+- Each piece of a pool needs a file descriptor as long as the pool has it. For thousands of small things take a `std::vector<uint8_t>` in the message.
 - Over sockets, `max_blobs` limits what may be on its way or in use, 256 MB if you say nothing.
+
+### Memory that you have already
+
+A `Blob` is a pointer with a size and a shared owner. So it can point to what is there, without a copy:
+
+<!-- cpp-top: struct Frame { std::vector<uint8_t> pixels; }; void give_back_to_driver(const void *); -->
+```cpp
+Blob of_a_frame(std::shared_ptr<const Frame> frame) {
+  const auto bytes = std::as_bytes(std::span(frame->pixels));
+  return Blob::part_of(std::move(frame), bytes);
+}
+
+// a plain pointer, for example from a driver: say what has to be done at the end
+Blob of_a_driver(const std::byte *data, size_t size) {
+  std::shared_ptr<const void> owner(data, [](const void *p) { give_back_to_driver(p); });
+  return Blob::part_of(std::move(owner), {data, size});
+}
+```
+
+- **Who has it last lets it go**, on whatever thread that is. If a driver wants its memory back on a certain thread, send it there.
+- **Do not change the bytes after that.** Others may be reading them, also on other threads. A `Blob` gives only `const` bytes, but it cannot stop you from writing through a pointer that you have kept.
+- To another process such bytes are copied once. If that may come later, let the camera write into a `BlobPool` from the beginning.
 
 ## What can be in a message
 

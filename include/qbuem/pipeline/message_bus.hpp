@@ -467,7 +467,7 @@ public:
   }
   /// The next message. Valid until the next call.
   Step<std::optional<const T *>> next() {
-    if (item_ = stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
+    if (item_ = stream_->receiver_goes_on_too_long() ? std::nullopt : stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
     return wait();
   }
   /// No more messages.

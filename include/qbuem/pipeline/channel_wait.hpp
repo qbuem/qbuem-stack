@@ -209,11 +209,14 @@ private:
  *   bool glance()         a cheap look for the same, that may miss something, like the end
  *   bool worth_trying()   sequentially consistent look whether attempt() could succeed now
  *   WaitList &list()
+ *   bool turn_is_over()   see Pace
  * and calls cancel() in its destructor.
  */
 template <typename Derived>
 struct ChannelAwaiter : ChannelWaiter, private Reactor::Poller {
-  bool await_ready() { return self().attempt(); }
+  bool await_ready() {
+    return !self().turn_is_over() && self().attempt();
+  }
 
   bool await_suspend(std::coroutine_handle<> h) {
     handle = h;
@@ -224,6 +227,11 @@ struct ChannelAwaiter : ChannelWaiter, private Reactor::Poller {
       me->state_ = State::Waiting;
       if (!me->park()) me->go_on();
     };
+    if (reactor != nullptr && self().turn_is_over()) [[unlikely]] { // the others first, whether there is something or not
+      state_ = State::Found;
+      reactor->run_next_turn(this);
+      return true;
+    }
     if (reactor != nullptr && self().list().is_woken_from_afar() && reactor->prefers_to_look()) {
       state_ = State::Looking;
       reactor->add_poller(this);
@@ -250,6 +258,12 @@ protected:
     if (state_ != State::Looking) return false;
     this->reactor->remove_poller(this);
     return true;
+  }
+  /// Do not wait, but take what is there. @returns false
+  bool too_late() {
+    state_ = State::Idle;
+    (void)self().attempt();
+    return false;
   }
   Derived &self() noexcept { return static_cast<Derived &>(*this); }
 
@@ -290,7 +304,7 @@ private:
     Idle,
     Waiting, ///< In the channel's list, or about to be woken.
     Looking, ///< Asked by the reactor.
-    Found,   ///< There was something, and it will be tried soon.
+    Found,   ///< There was something, or this thread has gone on for long enough: it will be tried soon.
   } state_ = State::Idle;
   uint8_t looks_ = 0;
 };
@@ -323,6 +337,7 @@ public:
   [[nodiscard]] bool glance() const noexcept { return channel_->next_is_there(); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_receive(); }
   WaitList &list() noexcept { return channel_->receivers(); }
+  bool turn_is_over() noexcept { return channel_->receiver_goes_on_too_long(); }
 
 private:
   Channel *channel_;
@@ -349,7 +364,7 @@ public:
   bool await_suspend(std::coroutine_handle<> h) {
     using namespace std::chrono;
     const nanoseconds left = until_ - steady_clock::now();
-    if (left.count() <= 0) return false;
+    if (left.count() <= 0) return this->too_late();
     Reactor *r = Reactor::current();
     if (!Base::await_suspend(h)) return false;
     // What wakes this coroutine is run by this reactor, so not before it is back in its loop.
@@ -379,6 +394,7 @@ public:
   [[nodiscard]] bool glance() const noexcept { return channel_->next_is_there(); }
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_receive(); }
   WaitList &list() noexcept { return channel_->receivers(); }
+  bool turn_is_over() noexcept { return channel_->receiver_goes_on_too_long(); }
 
 private:
   static constexpr int kNoTimer = -1;
@@ -407,6 +423,7 @@ class WorkerCount {
     [[nodiscard]] bool glance() const noexcept { return attempt(); }
     [[nodiscard]] bool worth_trying() const noexcept { return count->size() == 0; }
     [[nodiscard]] WaitList &list() const noexcept { return count->waiting_; }
+    static bool turn_is_over() noexcept { return false; } // that is no loop
   };
 
 public:
@@ -457,6 +474,7 @@ public:
   [[nodiscard]] bool worth_trying() const noexcept { return channel_->may_send(); }
   [[nodiscard]] bool glance() const noexcept { return channel_->next_is_free(); }
   WaitList &list() noexcept { return channel_->senders(); }
+  bool turn_is_over() noexcept { return channel_->sender_goes_on_too_long(); }
 
 private:
   Channel *channel_;

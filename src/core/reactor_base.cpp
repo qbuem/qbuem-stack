@@ -1,5 +1,6 @@
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor_base.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -30,6 +31,35 @@ std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std
 
 } // namespace
 
+bool detail::Pace::look(uint64_t position) noexcept {
+  const auto again_after = [&](uint64_t items) {
+    step_.store(items, std::memory_order_relaxed);
+    look_at_.store(position + items, std::memory_order_relaxed);
+  };
+  Turn &t = t_turn;
+  const uint64_t step = step_.load(std::memory_order_relaxed);
+  if (t.is_endless || Reactor::current() == nullptr) {
+    look_at_.store(position + 1024, std::memory_order_relaxed);
+    return false;
+  }
+  const uint64_t now = Ticks::now();
+  if (t.began == 0) { // the first look in this turn
+    t.began = t.looked = now;
+    again_after(std::min<uint64_t>(step * 2, 64));
+    return false;
+  }
+  const uint64_t all = Ticks::rough_ns(now - t.began);
+  const uint64_t last = std::max<uint64_t>(Ticks::rough_ns(now - t.looked), 1);
+  if (all >= Turn::kLongest) {
+    step_.store(std::clamp<uint64_t>(step * Turn::kLongest / last / 2, 1, step), std::memory_order_relaxed); // asked again, it says the same
+    return true;
+  }
+  // As many as there is time for if they take as long as the last ones, but not many more than those.
+  t.looked = now;
+  again_after(std::clamp<uint64_t>(step * (Turn::kLongest - all) / last, 1, std::min<uint64_t>(step * 4, 1024)));
+  return false;
+}
+
 ReactorBase::ReactorBase(bool keeps_interest) noexcept
     : keeps_interest_(keeps_interest), id_(g_next_id.fetch_add(1, std::memory_order_relaxed)) {}
 
@@ -40,10 +70,12 @@ ReactorBase::~ReactorBase() {
 size_t ReactorBase::run_leftovers() noexcept {
   Reactor *const previous = Reactor::current();
   Reactor::set_current(this);
+  detail::t_turn.is_endless = true;
   size_t n = 0;
   begin_turn();
   while ((soon_ != nullptr || inbox_.load(std::memory_order_relaxed) != nullptr) && n < 4096) n += static_cast<size_t>(run_soon_list());
   n += static_cast<size_t>(run_posted());
+  detail::t_turn.is_endless = false;
   Reactor::set_current(previous);
   return n;
 }
@@ -243,6 +275,7 @@ int ReactorBase::deliver(const Event &e, size_t i) {
   {
     Running run(*w, i, callbacks_);
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
     run.fn(e.fd);
   }
   if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i, true);
@@ -302,6 +335,7 @@ Result<void> ReactorBase::unregister_timer(int timer_id) {
 int ReactorBase::run_timers() {
   if (timers_.count() == 0) return 0;
   detail::t_immediate_io = 0;
+  detail::t_turn.began = 0;
   return static_cast<int>(timers_.tick((now_ns() >> kUnitShift) - timers_.now_ms()));
 }
 
@@ -377,6 +411,7 @@ int ReactorBase::run_soon_list() {
     if (soon_ = s->next_; soon_ == nullptr) soon_last_ = nullptr;
     else soon_->before_ = nullptr;
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
     s->run_(s);
   }
   return n;
@@ -395,6 +430,7 @@ int ReactorBase::run_posted() {
   while (post_next_ < running_posts_.size()) {
     PostCallback fn = std::move(running_posts_[post_next_++]);
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
     if (fn) fn();
     ++n;
   }
