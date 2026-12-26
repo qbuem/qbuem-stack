@@ -72,7 +72,8 @@ concept Question = requires { typename M::Answer; };
 
 /** @brief The module has not begun with it, and never will: it is safe to send it again, also to another one. */
 [[nodiscard]] inline bool surely_not_done(std::error_code e) noexcept {
-  return e == std::errc::not_connected || e == std::errc::no_buffer_space;
+  return e == std::errc::not_connected || e == std::errc::no_buffer_space || e == std::errc::message_size || e == std::errc::not_supported ||
+         e == std::errc::protocol_not_supported;
 }
 
 namespace detail {
@@ -207,6 +208,14 @@ public:
   using Any = std::variant<detail::Envelope<Ms>...>;
 };
 
+template <typename P>
+class Address;
+namespace detail {
+/// Where it leads to. For a door.
+template <typename P>
+const std::shared_ptr<Port<P>> &port_of(const Address<P> &a) noexcept;
+} // namespace detail
+
 // ─── Address ─────────────────────────────────────────────────────────────────
 
 /** @brief Where to send to. Small, can be copied, and used from any thread. It may outlive the inbox: then sending fails. */
@@ -274,6 +283,8 @@ public:
 private:
   template <typename>
   friend class Group;
+  template <typename Q>
+  friend const std::shared_ptr<detail::Port<Q>> &detail::port_of(const Address<Q> &a) noexcept;
   using PortPtr = std::shared_ptr<detail::Port<P>>;
 
   template <typename M>
@@ -307,6 +318,11 @@ private:
 
   PortPtr port_;
 };
+
+template <typename P>
+const std::shared_ptr<detail::Port<P>> &detail::port_of(const Address<P> &a) noexcept {
+  return a.port_;
+}
 
 // ─── Inbox ───────────────────────────────────────────────────────────────────
 

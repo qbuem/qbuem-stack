@@ -1,0 +1,1127 @@
+#pragma once
+
+/**
+ * @file qbuem/msg/link.hpp
+ * @brief Modules in other processes and on other machines: `Door` and `Link`.
+ * @ingroup qbuem_msg
+ *
+ * A `Door` lets others in to some of the inboxes of this process, and a `Link` gives addresses of those behind another
+ * one's door. An `Address` from a link is used like any other, so only `main()` knows where the modules are.
+ *
+ * @code
+ * // The process that has the module
+ * auto door = Door::listen("shm:shop");                 // or "tcp:0.0.0.0:7000", "unix:/run/shop.sock"
+ * door->open("stock", inbox.address());
+ * dispatcher.spawn(door->serve());
+ *
+ * // Another one
+ * auto link = Link::to("shm:shop");                     // or "tcp:stock.internal:7000"
+ * Address<stock::Api> stock = link->address<stock::Api>("stock");
+ * dispatcher.spawn(link->run());                        // connects, and again whenever it was lost
+ * auto left = co_await stock.ask(stock::Reserve{.order = 1, .item = 7}, 300ms);
+ * @endcode
+ *
+ * **Two versions.** When a module is opened both sides compare their structs, see wire.hpp. If something does not fit it
+ * stays closed, and `on_change` says what: "stock::Reserve.order: int64 does not fit into int32". A message that only one
+ * side knows is `not_supported`.
+ *
+ * **Too much.** At most `window` messages of a link are on their way to a module or wait before its inbox. Then sending
+ * is `no_buffer_space`, as in one process.
+ *
+ * **The end of a connection.** Who waits for an answer has `connection_reset` at once, and until there is a new
+ * connection sending is `not_connected`. Nothing is kept, and nothing is sent again.
+ *
+ * **There is no encryption and no login.** `tcp:` is for networks whose computers you trust, or inside of a tunnel. What
+ * arrives is checked, so that nobody can write into this process; but whoever can connect can send.
+ *
+ * A link does its work on the thread of `run()`, and answers go through it. If several threads ask a lot, give each its own.
+ * @{
+ */
+
+#include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cancel.hpp>
+#include <qbuem/core/task.hpp>
+#include <qbuem/crypto/random.hpp>
+#include <qbuem/msg/connection.hpp>
+#include <qbuem/msg/inbox.hpp>
+#include <qbuem/msg/wire.hpp>
+#include <qbuem/net/dns.hpp>
+#include <qbuem/net/socket_addr.hpp>
+#include <qbuem/net/tcp_listener.hpp>
+#include <qbuem/net/tcp_stream.hpp>
+#include <qbuem/pipeline/priority_channel.hpp>
+#include <qbuem/pipeline/task_group.hpp>
+#include <qbuem/shm/shm_byte_channel.hpp>
+#include <qbuem/shm/shm_wait.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace qbuem {
+
+/** @brief What `LinkOptions::on_change` tells of. */
+enum class LinkChange : uint8_t {
+  Connected,
+  Lost,     ///< The connection. A `Link` tries again by itself.
+  Opened,   ///< A module can be sent to. The text is its name.
+  Different, ///< Something is not the same on both sides, and does no harm.
+  Refused   ///< A module cannot be sent to. The text says why.
+};
+
+/** @brief For both ends. They need not be the same there. */
+struct LinkOptions {
+  /// Of a message with all that is in it. With shared memory also less than half of `ring`.
+  size_t max_message = size_t{16} << 20U;
+  /// Messages that may be on their way to one module, or wait because its inbox is full. The door decides.
+  uint32_t window = 256;
+  /// Bytes of shared memory for each direction of a connection. The client decides.
+  size_t ring = size_t{1} << 20U;
+  /// `tcp:` and `unix:` only: after so long without a sign of life the connection is lost.
+  std::chrono::milliseconds dead_after{5000};
+  /// Refuse a module if anything is not the same on both sides. For tests.
+  bool strict = false;
+  /// Called on the thread of the link or the door. For a log.
+  std::function<void(LinkChange, std::string_view)> on_change;
+};
+
+namespace msg::detail {
+
+using qbuem::detail::Envelope;
+using qbuem::detail::MsgTime;
+using qbuem::detail::Port;
+
+// ─── Where ───────────────────────────────────────────────────────────────────
+
+struct Where {
+  enum class Kind : uint8_t { Tcp, Unix, Shm } kind = Kind::Tcp;
+  std::string name; ///< Host, path, or name of the shared memory.
+  uint16_t port = 0;
+
+  static Result<Where> parse(std::string_view s) {
+    const auto bad = std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    const size_t colon = s.find(':');
+    if (colon == std::string_view::npos || colon + 1 == s.size()) return bad;
+    const std::string_view kind = s.substr(0, colon);
+    std::string_view rest = s.substr(colon + 1);
+    Where w;
+    if (kind == "unix" || kind == "shm") {
+      w.kind = kind == "shm" ? Kind::Shm : Kind::Unix;
+      if (kind == "shm" && rest.find('/') != std::string_view::npos) return bad;
+      w.name = kind == "shm" ? shm::detail::fifo_path(rest, "door") : std::string(rest);
+      return w;
+    }
+    const size_t last = rest.rfind(':');
+    if (kind != "tcp" || last == std::string_view::npos) return bad;
+    const std::string_view port = rest.substr(last + 1);
+    const auto [end, ec] = std::from_chars(port.data(), port.data() + port.size(), w.port);
+    if (ec != std::errc{} || end != port.data() + port.size()) return bad;
+    rest = rest.substr(0, last);
+    if (rest.starts_with('[') && rest.ends_with(']')) rest = rest.substr(1, rest.size() - 2);
+    if (rest.empty()) rest = "127.0.0.1"; // not everybody, just because somebody has forgotten to say whom
+    w.name = rest;
+    return w;
+  }
+  [[nodiscard]] Step<Result<SocketAddr>> address() const {
+    if (kind == Kind::Tcp) return DnsResolver::resolve(name, port);
+    return SocketAddr::from_unix(name.c_str());
+  }
+};
+
+// ─── How a connection begins ─────────────────────────────────────────────────
+
+struct Hello {
+  static constexpr uint64_t kMagic = 0x31'47'53'4D'45'55'42'51; // "QBUEMSG1"
+  uint64_t magic = kMagic;
+  uint32_t version = 1;
+  uint32_t shm = 0;  ///< 1: with shared memory.
+  uint64_t id = 0;   ///< Of the connection, chosen at random by the client. Its rings are called after it.
+  uint64_t ring = 0; ///< Bytes of each.
+};
+static_assert(sizeof(Hello) == 32 && std::is_trivially_copyable_v<Hello>);
+
+inline Task<Result<Hello>> exchange(TcpStream &stream, const Hello &mine) {
+  if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
+  Hello other;
+  if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&other, 1))); !r) co_return std::unexpected(r.error());
+  if (other.magic != Hello::kMagic || other.version != mine.version) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+  co_return other;
+}
+inline std::string ring_name(uint64_t id, char direction) {
+  std::string s = "m";
+  for (int i = 60; i >= 0; i -= 4) s += "0123456789abcdef"[id >> static_cast<unsigned>(i) & 15U];
+  return s + direction;
+}
+inline constexpr std::chrono::seconds kHelloLimit{5};
+
+/// What is asked for when a module is opened, and the answer.
+struct MessageInfo {
+  std::string name;
+  bool is_question = false;
+  std::vector<uint8_t> schema; ///< Of the message when it is asked for, of its answer in what comes back.
+  bool is_known = true;        ///< In what comes back.
+};
+struct OpenRequest {
+  std::string module;
+  std::vector<MessageInfo> messages;
+};
+struct OpenAnswer {
+  std::string problem; ///< Empty: it is open.
+  uint32_t window = 0;
+  std::vector<MessageInfo> messages;
+};
+
+/// Answers need not be structs.
+template <typename A>
+struct AnswerBox {
+  static constexpr std::string_view kName = "answer";
+  A value{};
+};
+template <>
+struct AnswerBox<void> {
+  static constexpr std::string_view kName = "answer";
+};
+
+template <Message T>
+std::vector<uint8_t> schema_bytes() {
+  std::vector<std::byte> b;
+  schema_of<T>().write(b);
+  const auto *const p = reinterpret_cast<const uint8_t *>(b.data());
+  return {p, p + b.size()};
+}
+inline Result<Schema> schema_from(const std::vector<uint8_t> &bytes) {
+  auto in = std::as_bytes(std::span(bytes));
+  return Schema::read(in);
+}
+
+template <Message T>
+Result<void> send_message(Connection &c, Frame f, const T &v) {
+  const uint64_t size = size_of(v);
+  if (size > c.max_message()) return std::unexpected(std::make_error_code(std::errc::message_size));
+  f.size = static_cast<uint32_t>(size);
+  return c.send(f, [&v](std::byte *to) { write(v, to); });
+}
+inline constexpr uint32_t kForEver = ~uint32_t{0};
+inline uint32_t microseconds_until(MsgTime until) {
+  if (until == MsgTime::max()) return kForEver;
+  const auto left = std::chrono::duration_cast<std::chrono::microseconds>(until - std::chrono::steady_clock::now()).count();
+  return static_cast<uint32_t>(std::clamp<int64_t>(left, 0, kForEver - 1));
+}
+
+template <typename P>
+struct MessagesOf;
+template <typename... Ms>
+struct MessagesOf<Protocol<Ms...>> {
+  static constexpr size_t count = sizeof...(Ms);
+  static_assert(count <= 256, "a module that is reached through a link can have 256 messages at most");
+  /// `f.operator()<I, M>()` for each.
+  template <typename F>
+  static void each(F &&f) {
+    [&]<size_t... I>(std::index_sequence<I...>) { (f.template operator()<I, Ms>(), ...); }(std::index_sequence_for<Ms...>{});
+  }
+};
+
+// ─── The side that has the modules ───────────────────────────────────────────
+
+/// One module, as one client sees it.
+class Session {
+public:
+  Session() = default;
+  Session(const Session &) = delete;
+  Session &operator=(const Session &) = delete;
+  virtual ~Session() = default;
+  /// False: the client does what no client does.
+  virtual bool take(const Frame &f, std::span<const std::byte> bytes) = 0;
+  /// Gives the inbox what it had no room for.
+  virtual Task<Result<void>> forward() = 0;
+  virtual void end() = 0;
+};
+
+/// A module behind a door.
+class Module {
+public:
+  Module() = default;
+  Module(const Module &) = delete;
+  Module &operator=(const Module &) = delete;
+  virtual ~Module() = default;
+  virtual std::shared_ptr<Session> open(const std::shared_ptr<Connection> &c, uint8_t number, const OpenRequest &wanted, const LinkOptions &options,
+                                        OpenAnswer &answer, std::vector<std::string> &differences) = 0;
+};
+
+template <typename A>
+class AnswerToLink final : public qbuem::detail::AnswerSink<A> {
+public:
+  AnswerToLink(std::shared_ptr<Connection> c, uint32_t call) noexcept : connection_(std::move(c)), call_(call) {}
+  void give(Result<A> answer) override {
+    if (!answer) return failed(answer.error());
+    Result<void> sent;
+    const Frame f{.size = 0, .type = 0, .kind = FrameKind::Answer, .priority = 0, .call = call_, .value = 0};
+    if constexpr (std::is_void_v<A>) sent = send_message(*connection_, f, AnswerBox<void>{});
+    else sent = send_message(*connection_, f, AnswerBox<A>{std::move(*answer)});
+    if (!sent) failed(sent.error());
+  }
+
+private:
+  void failed(std::error_code e) {
+    const Frame f{.size = 0, .type = 0, .kind = FrameKind::Failed, .priority = 0, .call = call_, .value = number_of(e)};
+    // Without this one the client would wait for its whole time, and keep a place for the question: rather no connection.
+    if (const auto r = connection_->send(f); !r && r.error() == std::errc::no_buffer_space) connection_->end();
+  }
+  std::shared_ptr<Connection> connection_;
+  uint32_t call_;
+};
+
+template <typename P>
+class SessionOf final : public Session {
+  using Any = typename P::Any;
+  using Decode = std::function<Result<Any>(const Frame &, std::span<const std::byte>, const std::shared_ptr<Connection> &)>;
+
+public:
+  SessionOf(const Address<P> &to, std::shared_ptr<Connection> c, uint8_t number, uint32_t window)
+      : port_(qbuem::detail::port_of(to)), connection_(std::move(c)), number_(number), window_(window), waiting_(window) {}
+
+  /// @returns What does not fit, or nothing.
+  std::string prepare(const OpenRequest &wanted, OpenAnswer &answer, std::vector<std::string> &differences) {
+    for (const MessageInfo &m : wanted.messages) {
+      MessageInfo &mine = answer.messages.emplace_back();
+      mine.name = m.name;
+      mine.is_known = false;
+      Decode &decode = decoders_.emplace_back();
+      std::string problem;
+      MessagesOf<P>::each([&]<size_t I, typename M>() {
+        if (m.name != name_of<M>()) return;
+        mine.is_known = true;
+        mine.is_question = Question<M>;
+        if (m.is_question != Question<M>) {
+          problem = m.name + ": a question for one side, and an event for the other";
+          return;
+        }
+        const auto schema = schema_from(m.schema);
+        if (!schema) {
+          problem = m.name + ": what it is made of cannot be read";
+          return;
+        }
+        auto reader = std::make_shared<const Reader<M>>(*schema);
+        if (!reader->ok()) problem = reader->problem();
+        differences.insert(differences.end(), reader->differences().begin(), reader->differences().end());
+        if constexpr (Question<M>) mine.schema = schema_bytes<AnswerBox<typename M::Answer>>();
+        decode = [reader = std::move(reader)](const Frame &f, std::span<const std::byte> bytes, const std::shared_ptr<Connection> &c) -> Result<Any> {
+          if ((f.kind == FrameKind::Ask) != Question<M>) return std::unexpected(std::make_error_code(std::errc::bad_message));
+          auto v = reader->read(bytes);
+          if (!v) return std::unexpected(v.error());
+          if constexpr (Question<M>) {
+            using A = typename M::Answer;
+            const auto until = f.value == kForEver ? MsgTime::max() : std::chrono::steady_clock::now() + std::chrono::microseconds(f.value);
+            return Any(std::in_place_type<Envelope<M>>, std::move(*v), Reply<A>(std::make_shared<AnswerToLink<A>>(c, f.call)), until);
+          } else {
+            return Any(std::in_place_type<Envelope<M>>, std::move(*v));
+          }
+        };
+      });
+      if (!problem.empty()) return problem;
+      if (!mine.is_known) differences.push_back(m.name + ": only the client knows it");
+    }
+    return {};
+  }
+
+  bool take(const Frame &f, std::span<const std::byte> bytes) override {
+    const size_t message = f.type & 0xFFU;
+    if (message >= decoders_.size() || !decoders_[message] || f.priority > 2 || under_way_.fetch_add(1, std::memory_order_relaxed) >= window_) return false;
+    auto any = decoders_[message](f, bytes, connection_);
+    if (!any) return false; // they have agreed on what it is made of, so this is no other version
+    const auto priority = static_cast<Priority>(f.priority);
+    auto &before = waiting_with_[f.priority];
+    if (before.load(std::memory_order_acquire) == 0) {
+      const auto r = port_->push(*any, priority);
+      if (r || r.error() != std::errc::no_buffer_space) {
+        if (r) done(1);
+        else gone(*any, r.error());
+        return true;
+      }
+    }
+    before.fetch_add(1, std::memory_order_relaxed);
+    return waiting_.try_send({std::move(*any), priority}, priority); // it has room for a whole window
+  }
+
+  Task<Result<void>> forward() override {
+    while (auto w = co_await waiting_.recv()) {
+      const auto level = static_cast<size_t>(w->priority);
+      const auto r = co_await with_stop(port_->push_until(std::move(w->any), w->priority, MsgTime::max()), stop_.get_token());
+      waiting_with_[level].fetch_sub(1, std::memory_order_release);
+      if (stop_.stop_requested()) break;
+      if (r) done(1);
+      else gone_away();
+    }
+    co_return Result<void>{};
+  }
+  void end() override {
+    stop_.request_stop();
+    waiting_.close();
+  }
+
+private:
+  struct Waiting {
+    Any any;
+    Priority priority;
+  };
+  /// The inbox has them. The client hears of it now and then, long before it has none left.
+  void done(uint32_t n) {
+    under_way_.fetch_sub(n, std::memory_order_relaxed);
+    owed_ += n;
+    if (owed_ < std::max<uint32_t>(window_ / 4, 1)) return;
+    const auto r = connection_->send({.size = 0, .type = number_type(), .kind = FrameKind::Credit, .priority = 0, .call = 0, .value = owed_});
+    if (!r && r.error() == std::errc::no_buffer_space) connection_->end(); // the client does not read what it is sent
+    owed_ = 0;
+  }
+  void gone(Any &any, std::error_code e) {
+    std::visit([e](auto &m) {
+      if constexpr (requires { m.reply; }) m.reply(std::unexpected(e));
+    }, any);
+    gone_away();
+  }
+  void gone_away() {
+    done(1);
+    if (!std::exchange(said_gone_, true))
+      (void)connection_->send({.size = 0, .type = number_type(), .kind = FrameKind::Gone, .priority = 0, .call = 0, .value = 0});
+  }
+  [[nodiscard]] uint16_t number_type() const noexcept { return static_cast<uint16_t>(number_ << 8U); }
+
+  std::shared_ptr<Port<P>> port_;
+  std::shared_ptr<Connection> connection_;
+  uint8_t number_;
+  uint32_t window_;
+  std::vector<Decode> decoders_; ///< For each message of the client.
+  std::atomic<uint32_t> under_way_{0};
+  uint32_t owed_ = 0;
+  bool said_gone_ = false;
+  PriorityChannel<Waiting> waiting_;
+  std::array<std::atomic<uint32_t>, 3> waiting_with_{};
+  std::stop_source stop_;
+};
+
+template <typename P>
+class ModuleOf final : public Module {
+public:
+  explicit ModuleOf(Address<P> a) noexcept : address_(std::move(a)) {}
+  std::shared_ptr<Session> open(const std::shared_ptr<Connection> &c, uint8_t number, const OpenRequest &wanted, const LinkOptions &options,
+                                OpenAnswer &answer, std::vector<std::string> &differences) override {
+    auto s = std::make_shared<SessionOf<P>>(address_, c, number, options.window);
+    answer.window = options.window;
+    answer.problem = s->prepare(wanted, answer, differences);
+    if (!answer.problem.empty()) return nullptr;
+    return s;
+  }
+
+private:
+  Address<P> address_;
+};
+
+// ─── The side that sends ─────────────────────────────────────────────────────
+
+/// Questions that wait for an answer from the other side.
+class Pending {
+public:
+  class Entry {
+  public:
+    Entry() = default;
+    Entry(const Entry &) = delete;
+    Entry &operator=(const Entry &) = delete;
+    virtual ~Entry() = default;
+    virtual void answer(std::span<const std::byte> bytes) = 0;
+    virtual void fail(std::error_code e) = 0;
+  };
+
+  std::optional<uint32_t> add(std::unique_ptr<Entry> e) {
+    const std::lock_guard lock(mu_);
+    if (free_.empty()) {
+      if (all_.size() > 0xFFFF) return std::nullopt;
+      free_.push_back(static_cast<uint16_t>(all_.size()));
+      all_.emplace_back();
+    }
+    const uint16_t i = free_.back();
+    free_.pop_back();
+    all_[i].entry = std::move(e);
+    return static_cast<uint32_t>(all_[i].round) << 16U | i;
+  }
+  std::unique_ptr<Entry> take(uint32_t call) {
+    const std::lock_guard lock(mu_);
+    const size_t i = call & 0xFFFFU;
+    if (i >= all_.size() || all_[i].round != call >> 16U || !all_[i].entry) return nullptr;
+    return take_at(i);
+  }
+  void fail_all(std::errc e) {
+    std::vector<std::unique_ptr<Entry>> failed;
+    {
+      const std::lock_guard lock(mu_);
+      for (size_t i = 0; i < all_.size(); ++i)
+        if (all_[i].entry) failed.push_back(take_at(i));
+    }
+    for (const auto &f : failed) f->fail(std::make_error_code(e));
+  }
+
+private:
+  struct Place {
+    std::unique_ptr<Entry> entry;
+    uint16_t round = 0; ///< So that a late answer is not taken for that of the next question here.
+  };
+  std::unique_ptr<Entry> take_at(size_t i) {
+    ++all_[i].round;
+    free_.push_back(static_cast<uint16_t>(i));
+    return std::move(all_[i].entry);
+  }
+  std::mutex mu_;
+  std::vector<Place> all_;
+  std::vector<uint16_t> free_;
+};
+
+template <typename A>
+class PendingAnswer final : public Pending::Entry {
+public:
+  using Box = AnswerBox<A>;
+  PendingAnswer(Reply<A> reply, std::shared_ptr<const Reader<Box>> reader) noexcept : reply_(std::move(reply)), reader_(std::move(reader)) {}
+  void answer(std::span<const std::byte> bytes) override {
+    auto v = reader_->read(bytes);
+    if (!v) reply_(std::unexpected(v.error()));
+    else if constexpr (std::is_void_v<A>) reply_(Result<void>{});
+    else reply_(std::move(v->value));
+  }
+  void fail(std::error_code e) override { reply_(std::unexpected(e)); }
+  Reply<A> give_back() noexcept { return std::move(reply_); }
+
+private:
+  Reply<A> reply_;
+  std::shared_ptr<const Reader<Box>> reader_;
+};
+
+/// A module behind another's door, without its type.
+class FarPortBase {
+public:
+  enum class State : uint8_t { Closed, Opening, Open, Refused };
+  FarPortBase(std::string module, uint8_t number, std::shared_ptr<Pending> pending) : module_(std::move(module)), number_(number), pending_(std::move(pending)) {}
+  FarPortBase(const FarPortBase &) = delete;
+  FarPortBase &operator=(const FarPortBase &) = delete;
+  virtual ~FarPortBase() = default;
+
+  void connected(const std::shared_ptr<Connection> &c) {
+    {
+      const std::lock_guard lock(mu_);
+      connection_ = c;
+      state_ = State::Opening;
+    }
+    (void)send_message(*c, {.size = 0, .type = type_of(0), .kind = FrameKind::Open, .priority = 0, .call = 0, .value = 0}, wanted());
+  }
+  void lost() {
+    const std::lock_guard lock(mu_);
+    connection_.reset();
+    state_ = State::Closed;
+    wake(1);
+  }
+  /// @returns What does not fit, or nothing.
+  std::string opened(const OpenAnswer &a, bool strict, std::vector<std::string> &differences) {
+    std::string problem = a.problem;
+    const std::lock_guard lock(mu_);
+    if (state_ != State::Opening) return {};
+    if (problem.empty()) problem = understand(a, differences);
+    if (problem.empty() && strict && !differences.empty()) problem = differences.front();
+    state_ = problem.empty() ? State::Open : State::Refused;
+    room_ = a.window;
+    wake(a.window);
+    return problem;
+  }
+  void credit(uint32_t n) {
+    const std::lock_guard lock(mu_);
+    room_ += n;
+    wake(n);
+  }
+  [[nodiscard]] State state() const {
+    const std::lock_guard lock(mu_);
+    return state_;
+  }
+  [[nodiscard]] const std::string &module() const noexcept { return module_; }
+
+protected:
+  [[nodiscard]] virtual OpenRequest wanted() const = 0;
+  virtual std::string understand(const OpenAnswer &a, std::vector<std::string> &differences) = 0;
+  [[nodiscard]] uint16_t type_of(size_t message) const noexcept { return static_cast<uint16_t>(number_ << 8U | message); }
+  void wake(uint32_t n) {
+    for (uint32_t i = 0; i < n && has_room_.try_send(0); ++i) {}
+  }
+
+  mutable std::mutex mu_; ///< Of what follows. Whoever has it may take that of the connection or of `pending_`, and not the other way round.
+  std::shared_ptr<Connection> connection_;
+  State state_ = State::Closed;
+  uint32_t room_ = 0;
+  AsyncChannel<char> has_room_{64}; ///< Something in it: those who wait shall look again.
+
+  const std::string module_;
+  const uint8_t number_;
+  const std::shared_ptr<Pending> pending_;
+};
+
+template <typename P>
+class FarPort final : public Port<P>, public FarPortBase {
+  using Any = typename P::Any;
+
+public:
+  using FarPortBase::FarPortBase;
+
+  Result<void> push(Any &any, Priority priority) override {
+    return std::visit([&](auto &m) { return push_one(m, any.index(), priority); }, any);
+  }
+  Task<Result<void>> push_until(Any any, Priority priority, MsgTime until) override {
+    for (;;) {
+      const auto r = push(any, priority);
+      if (r || r.error() != std::errc::no_buffer_space) co_return r;
+      // The connection may have no room though the module has, and nobody says when that changes.
+      const auto soon = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+      (void)co_await has_room_.recv_until(std::min(until, soon));
+      if (std::chrono::steady_clock::now() >= until) co_return push(any, priority);
+    }
+  }
+
+private:
+  static std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+
+  template <typename M>
+  Result<void> push_one(Envelope<M> &e, size_t message, Priority priority) {
+    const std::lock_guard lock(mu_);
+    if (state_ != State::Open) return error(state_ == State::Refused ? std::errc::protocol_not_supported : std::errc::not_connected);
+    if (!known_[message]) return error(std::errc::not_supported);
+    if (room_ == 0) return error(std::errc::no_buffer_space);
+    Frame f{.size = 0, .type = type_of(message), .kind = FrameKind::Tell, .priority = static_cast<uint8_t>(priority), .call = 0, .value = 0};
+    if constexpr (Question<M>) {
+      using A = typename M::Answer;
+      f.kind = FrameKind::Ask;
+      f.value = microseconds_until(e.until);
+      const auto call = pending_->add(std::make_unique<PendingAnswer<A>>(std::move(e.reply), std::static_pointer_cast<const Reader<AnswerBox<A>>>(readers_[message])));
+      if (!call) return error(std::errc::no_buffer_space); // 65536 questions without an answer: the module is lost anyway
+      f.call = *call;
+    }
+    const auto r = send_message(*connection_, f, e.message);
+    if (r) {
+      --room_;
+    } else if constexpr (Question<M>) {
+      if (const auto p = pending_->take(f.call)) e.reply = static_cast<PendingAnswer<typename M::Answer> &>(*p).give_back();
+    }
+    return r;
+  }
+
+  [[nodiscard]] OpenRequest wanted() const override {
+    OpenRequest r{.module = module_, .messages = {}};
+    MessagesOf<P>::each([&]<size_t I, typename M>() {
+      r.messages.push_back({.name = std::string(name_of<M>()), .is_question = Question<M>, .schema = schema_bytes<M>(), .is_known = true});
+    });
+    return r;
+  }
+  std::string understand(const OpenAnswer &a, std::vector<std::string> &differences) override {
+    if (a.messages.size() != MessagesOf<P>::count) return module_ + ": an answer that is none";
+    std::string problem;
+    MessagesOf<P>::each([&]<size_t I, typename M>() {
+      const MessageInfo &info = a.messages[I];
+      known_[I] = info.is_known;
+      if (!info.is_known) differences.push_back(std::string(name_of<M>()) + ": the module does not know it");
+      if constexpr (Question<M>) {
+        if (!info.is_known || !problem.empty()) return;
+        using Box = AnswerBox<typename M::Answer>;
+        const auto schema = schema_from(info.schema);
+        if (!schema) {
+          problem = std::string(name_of<M>()) + ": what its answer is made of cannot be read";
+          return;
+        }
+        auto reader = std::make_shared<const Reader<Box>>(*schema);
+        if (!reader->ok()) problem = std::string(name_of<M>()) + ", " + reader->problem();
+        for (const auto &d : reader->differences()) differences.push_back(std::string(name_of<M>()) + ", " + d);
+        readers_[I] = std::move(reader);
+      }
+    });
+    return problem;
+  }
+
+  std::array<bool, MessagesOf<P>::count> known_{};
+  std::array<std::shared_ptr<const void>, MessagesOf<P>::count> readers_{}; ///< Of the answers.
+};
+
+} // namespace msg::detail
+
+// ─── Door ────────────────────────────────────────────────────────────────────
+
+/**
+ * @brief Lets other processes send to modules of this one: only to those that have been given to `open()`.
+ *
+ * To end: close the inboxes, wait until they are empty, then `close()`, and wait for `serve()`.
+ */
+class Door {
+public:
+  using Options = LinkOptions;
+
+  /**
+   * @brief Where to listen: `tcp:HOST:PORT`, `unix:PATH`, or `shm:NAME` for processes on this machine.
+   *
+   * `tcp::7000` is 127.0.0.1, so only this machine; for all, say `tcp:0.0.0.0:7000`. Port 0 takes any that is free, see
+   * `port()`. HOST is an address here, and no name. `unix:` and `shm:` are only for processes of the same user, and fail with
+   * `address_in_use` if somebody has that door open already. What a killed process has left there is no hindrance.
+   */
+  static Result<Door> listen(std::string_view where, Options options = {}) {
+    using msg::detail::Where;
+    auto w = Where::parse(where);
+    if (!w) return std::unexpected(w.error());
+    if (options.window == 0 || options.max_message < 1024 || options.max_message > kLargest || options.dead_after.count() < 4)
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    auto c = std::make_shared<Core>();
+    c->options = std::move(options);
+    c->is_shm = w->kind == Where::Kind::Shm;
+    Result<SocketAddr> address = std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    if (w->kind == Where::Kind::Tcp) {
+      address = SocketAddr::from_ipv4(w->name == "localhost" ? "127.0.0.1" : w->name.c_str(), w->port);
+      if (!address) address = SocketAddr::from_ipv6(w->name.c_str(), w->port);
+    } else {
+      if (auto r = c->take_path(w->name); !r) return std::unexpected(r.error());
+      address = SocketAddr::from_unix(w->name.c_str());
+    }
+    if (!address) return std::unexpected(address.error());
+    auto l = TcpListener::bind(*address);
+    if (!l) return std::unexpected(l.error());
+    if (w->kind != Where::Kind::Tcp && ::chmod(w->name.c_str(), 0600) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    c->listener = std::move(*l);
+    return Door(std::move(c));
+  }
+
+  Door(Door &&) noexcept = default;
+  Door &operator=(Door &&) noexcept = default;
+  Door(const Door &) = delete;
+  Door &operator=(const Door &) = delete;
+  ~Door() {
+    if (core_) core_->close();
+  }
+
+  /** @brief Let others send to this module, which they know by `name`. The last one with that name counts, for those who come later. */
+  template <typename P>
+  void open(std::string name, Address<P> module) {
+    const std::lock_guard lock(core_->mu);
+    core_->modules.insert_or_assign(std::move(name), std::make_shared<msg::detail::ModuleOf<P>>(std::move(module)));
+  }
+
+  /** @brief Does the work, on this thread, until `close()`. Once. */
+  Task<void> serve() { return accept(core_); }
+  /** @brief From any thread. Answers that have been given still arrive. */
+  void close() { core_->close(); }
+  /** @brief With `tcp:`: the port. */
+  [[nodiscard]] uint16_t port() const {
+    const auto a = core_->listener.local_address();
+    return a ? a->port() : 0;
+  }
+  /** @brief Clients that are connected. */
+  [[nodiscard]] size_t connections() const {
+    const std::lock_guard lock(core_->mu);
+    return core_->connections.size();
+  }
+
+private:
+  friend class Link;
+  using Connection = msg::detail::Connection;
+  using Frame = msg::detail::Frame;
+  using Kind = msg::detail::FrameKind;
+  static constexpr size_t kLargest = size_t{1} << 30U;
+
+  struct Core {
+    Options options;
+    bool is_shm = false;
+    TcpListener listener{-1};
+    std::stop_source stop;
+    std::string path; ///< Of the socket, if it has one.
+    int lock_file = -1;
+    std::mutex mu;
+    std::map<std::string, std::shared_ptr<msg::detail::Module>, std::less<>> modules;
+    std::vector<std::shared_ptr<Connection>> connections;
+
+    Core() = default;
+    Core(const Core &) = delete;
+    Core &operator=(const Core &) = delete;
+    ~Core() {
+      if (lock_file < 0) return;
+      ::unlink(path.c_str());
+      ::close(lock_file); // the file of the lock stays: another process may have it open already
+    }
+    /// A socket that nobody listens at stays in the file system. The lock says whether somebody does, also after a kill -9.
+    Result<void> take_path(const std::string &p) {
+      const int fd = ::open((p + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+      if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int e = errno;
+        ::close(fd);
+        return std::unexpected(std::make_error_code(e == EWOULDBLOCK ? std::errc::address_in_use : static_cast<std::errc>(e)));
+      }
+      path = p;
+      lock_file = fd;
+      ::unlink(p.c_str());
+      return {};
+    }
+    void close() {
+      stop.request_stop();
+      std::vector<std::shared_ptr<Connection>> all;
+      {
+        const std::lock_guard lock(mu);
+        all = connections;
+      }
+      for (const auto &c : all) c->end_when_sent();
+    }
+    void say(LinkChange what, std::string_view text) const {
+      if (options.on_change) options.on_change(what, text);
+    }
+  };
+
+  explicit Door(std::shared_ptr<Core> c) noexcept : core_(std::move(c)) {}
+
+  static Task<void> accept(std::shared_ptr<Core> core) {
+    TaskGroup all;
+    while (!core->stop.stop_requested()) {
+      auto s = co_await with_stop(core->listener.accept(), core->stop.get_token());
+      if (core->stop.stop_requested()) break;
+      if (s) all.spawn(one(core, std::move(*s)));
+      else (void)co_await with_stop(sleep(10), core->stop.get_token()); // too many files, for example
+    }
+    core->close(); // those that have come meanwhile
+    (void)co_await all.join();
+  }
+
+  static Task<Result<std::shared_ptr<Connection>>> begin(std::shared_ptr<Core> core, TcpStream stream) {
+    const msg::detail::ConnectionLimits limits{.max_message = core->options.max_message, .max_unsent = core->options.max_message + (size_t{1} << 20U), .dead_after = core->options.dead_after};
+    const auto bad = std::unexpected(std::make_error_code(std::errc::protocol_error));
+    msg::detail::Hello h;
+    if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&h, 1))); !r) co_return std::unexpected(r.error());
+    if (h.magic != msg::detail::Hello::kMagic || h.version != 1 || (h.shm != 0) != core->is_shm) co_return bad;
+    shm::SHMSender::Ptr out;
+    shm::SHMReceiver::Ptr in;
+    if (core->is_shm) {
+      if (h.ring < 4096 || h.ring > kLargest) co_return bad;
+      const std::string from = msg::detail::ring_name(h.id, 'a');
+      auto i = shm::SHMReceiver::open(from);
+      if (!i) co_return std::unexpected(i.error());
+      auto o = shm::SHMSender::create(msg::detail::ring_name(h.id, 'b'), h.ring);
+      if (!o) co_return std::unexpected(o.error());
+      in = std::move(*i);
+      out = std::move(*o);
+      (void)shm::SHMSender::unlink(from); // both have it, so nothing is left if we are killed
+    } else {
+      stream.set_nodelay(true);
+    }
+    const msg::detail::Hello mine{.shm = h.shm, .id = h.id, .ring = h.ring};
+    if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) {
+      if (out) (void)shm::SHMSender::unlink(msg::detail::ring_name(h.id, 'b'));
+      co_return std::unexpected(r.error());
+    }
+    if (out) co_return std::make_shared<Connection>(std::move(stream), limits, std::move(out), std::move(in));
+    co_return std::make_shared<Connection>(std::move(stream), limits);
+  }
+
+  static Task<Result<void>> one(std::shared_ptr<Core> core, TcpStream stream) {
+    auto begun = co_await with_stop(with_timeout(begin(core, std::move(stream)), msg::detail::kHelloLimit), core->stop.get_token());
+    if (!begun) co_return Result<void>{};
+    const std::shared_ptr<Connection> c = std::move(*begun);
+    {
+      const std::lock_guard lock(core->mu);
+      core->connections.push_back(c);
+    }
+    if (core->stop.stop_requested()) c->end();
+    core->say(LinkChange::Connected, {});
+    std::map<uint8_t, std::shared_ptr<msg::detail::Session>> sessions;
+    TaskGroup forwarding;
+    co_await c->run([&](const Frame &f, std::span<const std::byte> bytes) {
+      const auto module = static_cast<uint8_t>(f.type >> 8U);
+      if (f.kind == Kind::Ping) return true;
+      if (f.kind == Kind::Tell || f.kind == Kind::Ask) {
+        const auto s = sessions.find(module);
+        return s != sessions.end() && s->second->take(f, bytes);
+      }
+      if (f.kind != Kind::Open || sessions.contains(module)) return false;
+      const auto wanted = msg::Reader<msg::detail::OpenRequest>().read(bytes);
+      if (!wanted || wanted->messages.size() > 256) return false;
+      auto s = open(*core, c, module, *wanted);
+      if (s) forwarding.spawn(s->forward());
+      if (s) sessions.emplace(module, std::move(s));
+      return true;
+    });
+    for (const auto &[number, s] : sessions) s->end();
+    (void)co_await forwarding.join();
+    {
+      const std::lock_guard lock(core->mu);
+      std::erase(core->connections, c);
+    }
+    core->say(LinkChange::Lost, {});
+    co_return Result<void>{};
+  }
+  static std::shared_ptr<msg::detail::Session> open(Core &core, const std::shared_ptr<Connection> &c, uint8_t number, const msg::detail::OpenRequest &wanted) {
+    std::shared_ptr<msg::detail::Module> module;
+    {
+      const std::lock_guard lock(core.mu);
+      if (const auto it = core.modules.find(wanted.module); it != core.modules.end()) module = it->second;
+    }
+    msg::detail::OpenAnswer answer;
+    std::vector<std::string> differences;
+    std::shared_ptr<msg::detail::Session> s;
+    if (!module) answer.problem = wanted.module + ": there is no such module";
+    else s = module->open(c, number, wanted, core.options, answer, differences);
+    if (core.options.strict && answer.problem.empty() && !differences.empty()) answer.problem = differences.front();
+    if (!answer.problem.empty()) {
+      s.reset();
+      answer.messages.clear();
+      core.say(LinkChange::Refused, answer.problem);
+    } else {
+      for (const auto &d : differences) core.say(LinkChange::Different, d);
+      core.say(LinkChange::Opened, wanted.module);
+    }
+    (void)msg::detail::send_message(*c, {.size = 0, .type = static_cast<uint16_t>(number << 8U), .kind = Kind::Opened, .priority = 0, .call = 0, .value = 0}, answer);
+    return s;
+  }
+
+  std::shared_ptr<Core> core_;
+};
+
+// ─── Link ────────────────────────────────────────────────────────────────────
+
+/** @brief A connection to a `Door`, which is made again whenever it is lost. All modules behind that door share it. */
+class Link {
+public:
+  using Options = LinkOptions;
+
+  /** @brief `tcp:HOST:PORT`, `unix:PATH` or `shm:NAME`. Nobody need be there yet: `run()` connects. */
+  static Result<Link> to(std::string_view where, Options options = {}) {
+    auto w = msg::detail::Where::parse(where);
+    if (!w) return std::unexpected(w.error());
+    if (options.max_message < 1024 || options.max_message > Door::kLargest || options.ring < 4096 || options.ring > Door::kLargest || options.dead_after.count() < 4)
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    auto c = std::make_shared<Core>();
+    c->options = std::move(options);
+    c->where = std::move(*w);
+    return Link(std::move(c));
+  }
+
+  Link(Link &&) noexcept = default;
+  Link &operator=(Link &&) noexcept = default;
+  Link(const Link &) = delete;
+  Link &operator=(const Link &) = delete;
+  ~Link() {
+    if (core_) core_->close();
+  }
+
+  /** @brief The module that the other side has called `name`. At any time; at most 256 for a link, so keep it. */
+  template <typename P>
+  Address<P> address(std::string name) {
+    std::shared_ptr<msg::detail::FarPort<P>> port;
+    std::shared_ptr<Connection> c;
+    {
+      const std::lock_guard lock(core_->mu);
+      if (core_->ports.size() > 255) return {};
+      port = std::make_shared<msg::detail::FarPort<P>>(std::move(name), static_cast<uint8_t>(core_->ports.size()), core_->pending);
+      core_->ports.push_back(port);
+      c = core_->connection;
+      if (c) port->connected(c);
+    }
+    return Address<P>(std::move(port));
+  }
+
+  /** @brief Does the work, on this thread, until `close()`. Once. */
+  Task<void> run() { return keep(core_); }
+
+  /**
+   * @brief Wait until all modules that were asked for can be sent to.
+   *
+   * `timed_out` if that takes too long, `protocol_not_supported` if one has been refused: `on_change` has the reason.
+   */
+  Task<Result<void>> ready(std::chrono::nanoseconds limit) const { return wait_until_ready(core_, std::chrono::steady_clock::now() + limit); }
+
+  /** @brief From any thread. Who waits for an answer has `connection_reset`. */
+  void close() { core_->close(); }
+
+private:
+  using Connection = msg::detail::Connection;
+  using Frame = msg::detail::Frame;
+  using Kind = msg::detail::FrameKind;
+  using PortState = msg::detail::FarPortBase::State;
+
+  struct Core {
+    Options options;
+    msg::detail::Where where;
+    std::stop_source stop;
+    std::shared_ptr<msg::detail::Pending> pending = std::make_shared<msg::detail::Pending>();
+    std::mutex mu;
+    std::vector<std::shared_ptr<msg::detail::FarPortBase>> ports;
+    std::shared_ptr<Connection> connection;
+
+    void close() {
+      stop.request_stop();
+      std::shared_ptr<Connection> c;
+      {
+        const std::lock_guard lock(mu);
+        c = connection;
+      }
+      if (c) c->end_when_sent();
+    }
+    std::vector<std::shared_ptr<msg::detail::FarPortBase>> all_ports() {
+      const std::lock_guard lock(mu);
+      return ports;
+    }
+    std::shared_ptr<msg::detail::FarPortBase> port(const Frame &f) {
+      const std::lock_guard lock(mu);
+      const size_t i = f.type >> 8U;
+      return i < ports.size() ? ports[i] : nullptr;
+    }
+    void say(LinkChange what, std::string_view text) const {
+      if (options.on_change) options.on_change(what, text);
+    }
+  };
+
+  explicit Link(std::shared_ptr<Core> c) noexcept : core_(std::move(c)) {}
+
+  static Task<Result<void>> wait_until_ready(std::shared_ptr<Core> core, msg::detail::MsgTime until) {
+    for (;;) {
+      bool all = true;
+      for (const auto &p : core->all_ports()) {
+        const PortState s = p->state();
+        if (s == PortState::Refused) co_return std::unexpected(std::make_error_code(std::errc::protocol_not_supported));
+        all = all && s == PortState::Open;
+      }
+      if (all) co_return Result<void>{};
+      if (std::chrono::steady_clock::now() >= until) co_return std::unexpected(std::make_error_code(std::errc::timed_out));
+      co_await sleep(1);
+    }
+  }
+
+  static Task<Result<std::shared_ptr<Connection>>> connect(std::shared_ptr<Core> core) {
+    using msg::detail::Where;
+    const Options &o = core->options;
+    const msg::detail::ConnectionLimits limits{.max_message = o.max_message, .max_unsent = o.max_message + (size_t{1} << 20U), .dead_after = o.dead_after};
+    const auto address = co_await core->where.address();
+    if (!address) co_return std::unexpected(address.error());
+    auto stream = co_await TcpStream::connect(*address);
+    if (!stream) co_return std::unexpected(stream.error());
+    msg::detail::Hello mine;
+    if (const auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&mine.id), sizeof(mine.id)}); !r) co_return std::unexpected(r.error());
+    if (core->where.kind != Where::Kind::Shm) {
+      if (core->where.kind == Where::Kind::Tcp) stream->set_nodelay(true);
+      if (const auto r = co_await msg::detail::exchange(*stream, mine); !r) co_return std::unexpected(r.error());
+      co_return std::make_shared<Connection>(std::move(*stream), limits);
+    }
+    mine.shm = 1;
+    mine.ring = o.ring;
+    const Rings names(mine.id); // removes them again
+    auto out = shm::SHMSender::create(names.out, mine.ring);
+    if (!out) co_return std::unexpected(out.error());
+    if (const auto r = co_await msg::detail::exchange(*stream, mine); !r) co_return std::unexpected(r.error());
+    auto in = shm::SHMReceiver::open(names.in);
+    if (!in) co_return std::unexpected(in.error());
+    co_return std::make_shared<Connection>(std::move(*stream), limits, std::move(*out), std::move(*in));
+  }
+  struct Rings {
+    explicit Rings(uint64_t id) : out(msg::detail::ring_name(id, 'a')), in(msg::detail::ring_name(id, 'b')) {}
+    Rings(const Rings &) = delete;
+    Rings &operator=(const Rings &) = delete;
+    ~Rings() {
+      (void)shm::SHMSender::unlink(out);
+      (void)shm::SHMSender::unlink(in);
+    }
+    std::string out;
+    std::string in;
+  };
+
+  static Task<void> keep(std::shared_ptr<Core> core) {
+    using std::chrono::milliseconds;
+    constexpr milliseconds kFirst{10};
+    constexpr milliseconds kLongest{1000};
+    milliseconds pause = kFirst;
+    const std::stop_token stop = core->stop.get_token();
+    while (!stop.stop_requested()) {
+      auto c = co_await with_stop(with_timeout(connect(core), msg::detail::kHelloLimit), stop);
+      if (c) {
+        const auto begun = std::chrono::steady_clock::now();
+        co_await one(core, std::move(*c));
+        if (std::chrono::steady_clock::now() - begun > kLongest) pause = kFirst;
+      }
+      if (stop.stop_requested()) break;
+      // Not all clients at the same moment, when a server comes back.
+      uint8_t some = 0;
+      (void)crypto::random_fill({&some, 1});
+      (void)co_await with_stop(sleep(pause / 2 + pause * some / 512), stop);
+      pause = std::min(pause * 2, kLongest);
+    }
+  }
+  static Task<void> one(std::shared_ptr<Core> core, std::shared_ptr<Connection> c) {
+    core->say(LinkChange::Connected, {});
+    {
+      const std::lock_guard lock(core->mu);
+      core->connection = c;
+      for (const auto &p : core->ports) p->connected(c);
+    }
+    if (core->stop.stop_requested()) c->end();
+    co_await c->run([&core](const Frame &f, std::span<const std::byte> bytes) { return heard(*core, f, bytes); });
+    {
+      const std::lock_guard lock(core->mu);
+      core->connection.reset();
+      for (const auto &p : core->ports) p->lost();
+    }
+    core->pending->fail_all(std::errc::connection_reset);
+    core->say(LinkChange::Lost, {});
+  }
+  static bool heard(Core &core, const Frame &f, std::span<const std::byte> bytes) {
+    switch (f.kind) {
+    case Kind::Answer:
+    case Kind::Failed: {
+      const auto e = core.pending->take(f.call);
+      if (!e) return false; // each is answered once
+      if (f.kind == Kind::Answer) e->answer(bytes);
+      else e->fail(msg::detail::error_with(f.value));
+      return true;
+    }
+    case Kind::Ping: return true;
+    case Kind::Credit:
+      if (const auto p = core.port(f)) p->credit(f.value);
+      return true;
+    case Kind::Gone:
+      if (const auto p = core.port(f)) p->lost();
+      return true;
+    case Kind::Opened: {
+      const auto p = core.port(f);
+      const auto a = msg::Reader<msg::detail::OpenAnswer>().read(bytes);
+      if (!p || !a) return false;
+      std::vector<std::string> differences;
+      const std::string problem = p->opened(*a, core.options.strict, differences);
+      for (const auto &d : differences) core.say(LinkChange::Different, d);
+      core.say(problem.empty() ? LinkChange::Opened : LinkChange::Refused, problem.empty() ? p->module() : problem);
+      return true;
+    }
+    case Kind::Tell:
+    case Kind::Ask:
+    case Kind::Open: break;
+    }
+    return false;
+  }
+
+  std::shared_ptr<Core> core_;
+};
+
+/** @} */
+
+} // namespace qbuem
