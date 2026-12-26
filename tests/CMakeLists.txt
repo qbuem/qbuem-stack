@@ -66,6 +66,9 @@ target_link_libraries(qbuem_v14_tests
 add_executable(qbuem_msg_wire_tests msg_wire_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_msg_wire_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
 add_test(NAME qbuem_msg_wire_tests COMMAND qbuem_msg_wire_tests)
+add_executable(qbuem_msg_inbox_tests msg_inbox_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_msg_inbox_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_msg_inbox_tests COMMAND qbuem_msg_inbox_tests)
 
 add_executable(qbuem_connection_pool_tests connection_pool_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_connection_pool_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)

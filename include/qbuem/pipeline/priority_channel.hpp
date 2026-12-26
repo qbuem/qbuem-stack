@@ -56,6 +56,9 @@ public:
   /// False if the level is full or the channel closed.
   bool try_send(T item, Priority prio = Priority::Normal) { return level(prio).push(item); }
 
+  /// The same, but `item` is left alone if this fails.
+  bool try_send_from(T &item, Priority prio = Priority::Normal) { return level(prio).push(item); }
+
   /// The next item if there is one.
   std::optional<T> try_recv() {
     for (Level &l : levels_) {
