@@ -1,85 +1,73 @@
 /**
  * @file modules_example.cpp
- * @brief Parts of a program that have a queue each and know only each other's address.
+ * @brief Parts of a program that have an inbox each and know only each other's address.
  *
- * tell       one receiver, no answer
- * ask        one receiver, its answer, a time limit
- * broadcast  many receivers, no answer
- * ask_all    many receivers, the answers of those who gave one in time
+ * tell        one receiver, no answer
+ * ask         one receiver, its answer, a time limit
+ * Group       many receivers: tell all, or ask all and take the answers of those who gave one in time
  *
- * What takes long is answered later, while the module goes on with other messages: with the answer to the question
- * itself, or as a job that reports how far it is.
+ * What takes long is answered later, while the module goes on with other messages. For what takes minutes there is
+ * `Jobs`, see the example of that name.
  *
- * No thread ever waits for another one: who asks is a coroutine that sleeps. Large data is not copied, and
- * a message of high priority overtakes it. The program checks what it shows and ends with 1 if something is wrong.
+ * No thread ever waits for another one: who asks is a coroutine that sleeps. Large data is not copied, and a message of
+ * high priority overtakes it. The program checks what it shows and ends with 1 if something is wrong.
+ *
+ * The same modules in several processes: the example `shop`.
  */
-#include "inbox.hpp"
-
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/offload_pool.hpp>
-#include <qbuem/core/task.hpp>
+#include <qbuem/msg.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 using namespace qbuem;
-using namespace modules;
 using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+// ---- What a shelf understands -----------------------------------------------------------------
+
+namespace shelf {
+struct Reserved { int32_t shelf, left; };
+struct Reserve { using Answer = Reserved; int32_t quantity; }; // a question
+struct Audit { using Answer = int32_t; };                      // a question that takes long
+struct PriceChanged { int64_t cents; };                        // an event
+struct Picture { Blob bytes; };                                // a large one
+using Api = Protocol<Reserve, Audit, PriceChanged, Picture>;
+} // namespace shelf
 
 // ---- The modules ------------------------------------------------------------------------------
 
-struct Reserve { int32_t quantity; };
-struct Reserved { int32_t shelf, left; };
-struct PriceChanged { int64_t cents; };
-struct Picture { std::shared_ptr<const std::vector<std::byte>> bytes; }; // only the owner is passed on
-struct Halt {};
-
-struct Audit {}; // takes long
-struct Audited { int32_t left; };
-
-// The same as a job: who starts it gets a number at once, and the rest as messages into a queue of its own.
-struct Progress { int32_t job, percent; };
-struct Finished { int32_t job; Audited result; };
-using ReportBox = Inbox<Progress, Finished>;
-struct StartAudit { Address<ReportBox> report_to; };
-struct Started { int32_t job; };
-
-using ShelfBox = Inbox<Ask<Reserve, Reserved>, Ask<Audit, Audited>, Ask<StartAudit, Started>, PriceChanged, Picture, Halt>;
-
-/// One shelf of the stock. Only its own coroutine touches `left_`, so there is no lock.
+/// One shelf of the stock. Its inbox gives it one message after the other, so `left_` needs no lock.
 class Shelf {
 public:
   Shelf(int32_t number, int32_t left, OffloadPool &pool) : number_(number), left_(left), pool_(&pool) {}
-  [[nodiscard]] Address<ShelfBox> address() const { return Address<ShelfBox>(box_); }
 
-  /// One message after the other, until Halt.
-  Task<void> run() {
-    while (auto message = co_await box_->recv()) {
-      if (std::holds_alternative<Halt>(*message)) break;
-      if (auto *a = std::get_if<Ask<Reserve, Reserved>>(&*message)) reserve(*a);
-      else if (auto *slow = std::get_if<Ask<Audit, Audited>>(&*message)) work_.spawn(audit(*pool_, left_, std::move(slow->reply)));
-      else if (auto *start = std::get_if<Ask<StartAudit, Started>>(&*message)) {
-        start->reply(Started{++jobs_});
-        work_.spawn(audit_job(*pool_, left_, jobs_, start->question.report_to));
-      } else if (auto *price = std::get_if<PriceChanged>(&*message)) cents.store(price->cents);
-      else if (auto *picture = std::get_if<Picture>(&*message)) bytes_seen.fetch_add(picture->bytes->size());
-    }
-    box_->close();
-    while (box_->try_recv()) {} // who still waits for an answer hears that there is none
+  Result<shelf::Reserved> on(shelf::Reserve &m) {
+    if (m.quantity > left_) return unexpected(std::make_error_code(std::errc::result_out_of_range));
+    left_ -= m.quantity;
+    return shelf::Reserved{number_, left_};
+  }
+  /// Keeps the right to answer, and takes the next message.
+  void on(shelf::Audit & /*m*/, Reply<int32_t> reply) { work_.spawn(audit(*pool_, left_, std::move(reply))); }
+  void on(shelf::PriceChanged &m) { cents = m.cents; }
+  void on(shelf::Picture &m) { bytes_seen += m.bytes.size(); }
+
+  Task<void> run(Inbox<shelf::Api> &inbox) {
+    co_await inbox.serve(*this);
     (void)co_await work_.join(); // what has been begun is finished
   }
 
@@ -87,53 +75,37 @@ public:
   std::atomic<size_t> bytes_seen{0};
 
 private:
-  void reserve(Ask<Reserve, Reserved> &a) {
-    if (a.question.quantity > left_) return a.reply(unexpected(error(std::errc::result_out_of_range)));
-    left_ -= a.question.quantity;
-    a.reply(Reserved{number_, left_});
-  }
-
-  static Audited count(int32_t left) { // blocks its thread
-    std::this_thread::sleep_for(10ms);
-    return {left};
-  }
-
   /// Has the reply, and a copy of what it needs: `left_` may change while it runs.
-  static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<Audited> reply) {
-    reply(co_await pool.run([left] { return count(left); }));
+  static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<int32_t> reply) {
+    reply(co_await pool.run([left] { // blocks a thread, but none that has other things to do
+      std::this_thread::sleep_for(10ms);
+      return left;
+    }));
     co_return Result<void>{};
   }
 
-  static Task<Result<void>> audit_job(OffloadPool &pool, int32_t left, int32_t job, Address<ReportBox> to) {
-    for (int32_t percent = 25; percent < 100; percent += 25) {
-      (void)co_await pool.run([left] { return count(left); });
-      if (!to.tell(Progress{job, percent})) co_return Result<void>{}; // nobody is interested any more
-    }
-    (void)to.tell(Finished{job, {left}});
-    co_return Result<void>{};
-  }
-
-  std::shared_ptr<ShelfBox> box_ = std::make_shared<ShelfBox>(1024);
-  int32_t number_, left_, jobs_ = 0;
+  int32_t number_, left_;
   OffloadPool *pool_;
   TaskGroup work_;
 };
 
-/// The way into the stock. Others get this one and never the address of a shelf.
+/// The way into the stock. Others get the address of this one and never that of a shelf.
+namespace stock {
+struct Reserve { using Answer = shelf::Reserved; int32_t quantity; };
+using Api = Protocol<Reserve>;
+} // namespace stock
+
 class Stock {
 public:
-  explicit Stock(std::vector<Address<ShelfBox>> shelves) : shelves_(std::move(shelves)) {}
-
-  Task<Result<Reserved>> reserve(int32_t quantity) {
-    if (quantity <= 0) co_return unexpected(error(std::errc::invalid_argument)); // checked here once for all shelves
-    co_return co_await ask<Reserved>(shelves_[next_.fetch_add(1) % shelves_.size()], Reserve{quantity}, 1s);
+  explicit Stock(std::vector<Address<shelf::Api>> shelves) : shelves_(std::move(shelves)) {}
+  Task<Result<shelf::Reserved>> on(stock::Reserve &m) {
+    if (m.quantity <= 0) co_return unexpected(std::make_error_code(std::errc::invalid_argument)); // checked here once for all shelves
+    co_return co_await shelves_[next_++ % shelves_.size()].ask(shelf::Reserve{m.quantity}, 1s);
   }
-  Task<std::vector<Result<Reserved>>> count() { return ask_all<Reserved>(shelves_, Reserve{0}, 1s); }
-  size_t price(int64_t cents) { return broadcast<ShelfBox>(shelves_, PriceChanged{cents}); }
 
 private:
-  std::vector<Address<ShelfBox>> shelves_;
-  std::atomic<size_t> next_{0};
+  std::vector<Address<shelf::Api>> shelves_;
+  size_t next_ = 0;
 };
 
 // ---- What happens -----------------------------------------------------------------------------
@@ -144,70 +116,60 @@ void check(std::string_view what, bool ok) {
   failed += ok ? 0 : 1;
 }
 
-Task<void> story(std::vector<std::unique_ptr<Shelf>> &shelves, std::promise<void> &done) {
-  std::vector<Address<ShelfBox>> all;
-  for (const auto &s : shelves) all.push_back(s->address());
-  Stock stock(all);
+Task<void> story(Address<stock::Api> stock, std::vector<std::unique_ptr<Shelf>> &shelves, std::vector<std::unique_ptr<Inbox<shelf::Api>>> &inboxes, std::promise<void> &done) {
+  std::vector<Address<shelf::Api>> all;
+  for (const auto &i : inboxes) all.push_back(i->address());
+  const Group<shelf::Api> group(all);
 
-  const auto one = co_await stock.reserve(3);
+  const auto one = co_await stock.ask(stock::Reserve{3}, 1s);
   check("ask: shelf 0 has 7 left", one && one->shelf == 0 && one->left == 7);
-  const auto many = co_await stock.reserve(100);
+  const auto many = co_await stock.ask(stock::Reserve{100}, 1s);
   check("ask: the error of the module is that of the caller", !many && many.error() == std::errc::result_out_of_range);
-  const auto wrong = co_await stock.reserve(-1);
+  const auto wrong = co_await stock.ask(stock::Reserve{-1}, 1s);
   check("entry: refuses before any shelf is asked", !wrong && wrong.error() == std::errc::invalid_argument);
 
-  check("broadcast: reaches 3", stock.price(950) == 3);
-  const auto counts = co_await stock.count(); // after the broadcast, in each queue
-  check("ask_all: 3 answers", counts.size() == 3 && counts[0] && counts[1] && counts[2]);
+  check("group: tells 3", group.tell(shelf::PriceChanged{950}) == 3);
+  const auto counts = co_await group.ask(shelf::Reserve{0}, 1s); // after the price, in each inbox
+  check("group: 3 answers", counts.size() == 3 && counts[0] && counts[1] && counts[2]);
   int32_t left = 0;
   for (const auto &c : counts) left += c ? c->left : 0;
-  check("ask_all: 27 left in all", left == 27);
-  check("broadcast: has arrived everywhere", shelves[0]->cents == 950 && shelves[1]->cents == 950 && shelves[2]->cents == 950);
+  check("group: 27 left in all", left == 27);
+  check("group: the price has arrived everywhere", shelves[0]->cents == 950 && shelves[1]->cents == 950 && shelves[2]->cents == 950);
 
-  // 8 MB, twenty times: 20 messages of a few bytes, and no copy.
-  const auto bytes = std::make_shared<const std::vector<std::byte>>(8 << 20);
-  for (int i = 0; i < 20; ++i) (void)all[1].tell(Picture{bytes}, Priority::Low);
-  const auto after = co_await ask<Reserved>(all[1], Reserve{1}, 1s);
-  check("large: does not hold up a question", after.has_value());
+  // 8 MB, twenty times: 20 small messages, and no copy.
+  BlobPool pool;
+  const auto bytes = pool.make(8 << 20, [](std::span<std::byte> to) { std::memset(to.data(), 1, to.size()); });
+  for (int i = 0; bytes && i < 20; ++i) (void)all[1].tell(shelf::Picture{*bytes}, Priority::Low);
+  const auto after = co_await all[1].ask(shelf::Reserve{1}, 1s);
+  check("large: does not hold up a question", bytes && after);
 
   // A long question. The module answers others meanwhile.
-  Ask<Audit, Audited> slow;
-  const auto later = slow.reply.channel();
-  (void)all[0].tell(std::move(slow));
-  const auto quick = co_await ask<Reserved>(all[0], Reserve{0}, 1s);
-  check("long: another question is answered first", quick && later->size_approx() == 0);
-  const auto audited = co_await answer<Audited>(later, Clock::now() + 1s);
-  check("long: its answer comes later", audited && audited->left == 7);
-
-  // As a job.
-  const auto reports = std::make_shared<ReportBox>(16);
-  const auto job = co_await ask<Started>(all[0], StartAudit{Address<ReportBox>(reports)}, 1s);
-  int heard = 0;
-  std::optional<Finished> finished;
-  while (job && !finished) {
-    auto m = co_await reports->recv();
-    if (std::holds_alternative<Progress>(*m)) ++heard;
-    else finished = std::get<Finished>(*m);
-  }
-  check("job: 3 reports, then the result", heard == 3 && finished && finished->job == job->job && finished->result.left == 7);
+  std::optional<Result<int32_t>> audited;
+  TaskGroup later;
+  later.spawn([](Address<shelf::Api> to, std::optional<Result<int32_t>> &out) -> Task<Result<void>> {
+    out = co_await to.ask(shelf::Audit{}, 1s);
+    co_return Result<void>{};
+  }(all[0], audited));
+  const auto quick = co_await all[0].ask(shelf::Reserve{0}, 1s);
+  check("long: another question is answered first", quick && !audited);
+  (void)co_await later.join();
+  check("long: its answer comes later", audited && *audited && **audited == 7);
 
   // One of the three ends. The others still answer, and nobody waits in vain.
-  (void)all[2].tell(Halt{}, Priority::High);
-  while (all[2].tell(PriceChanged{1})) co_await sleep(1);
-  const auto rest = co_await stock.count();
-  check("ask_all: 2 answers and 1 error", rest[0] && rest[1] && !rest[2] && rest[2].error() == std::errc::not_connected);
+  inboxes[2]->close();
+  const auto rest = co_await group.ask(shelf::Reserve{0}, 1s);
+  check("group: 2 answers and 1 error", rest[0] && rest[1] && !rest[2] && rest[2].error() == std::errc::not_connected);
+  check("end: who asks it now knows that nothing was done", surely_not_done(rest[2] ? std::error_code{} : rest[2].error()));
 
   // How long it takes to ask a module in another thread that sleeps.
   std::vector<double> us;
   for (int i = 0; i < 2000; ++i) {
     const auto begin = Clock::now();
-    (void)co_await ask<Reserved>(all[1], Reserve{0}, 1s);
+    (void)co_await all[1].ask(shelf::Reserve{0}, 1s);
     us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - begin).count());
   }
   std::ranges::sort(us);
   std::cout << "     asked and answered by another thread: p50 " << us[1000] << " us, p99 " << us[1980] << " us\n";
-
-  for (const auto &a : all) (void)a.tell(Halt{}, Priority::High);
   done.set_value();
 }
 
@@ -217,12 +179,23 @@ int main() {
   std::thread running([&] { threads.run(); });
 
   std::vector<std::unique_ptr<Shelf>> shelves;
-  for (int32_t i = 0; i < 3; ++i) shelves.push_back(std::make_unique<Shelf>(i, 10, pool));
-  for (size_t i = 0; i < shelves.size(); ++i) threads.spawn_on(i + 1, shelves[i]->run()); // each has a thread
+  std::vector<std::unique_ptr<Inbox<shelf::Api>>> inboxes;
+  std::vector<Address<shelf::Api>> addresses;
+  for (int32_t i = 0; i < 3; ++i) {
+    shelves.push_back(std::make_unique<Shelf>(i, 10, pool));
+    inboxes.push_back(std::make_unique<Inbox<shelf::Api>>(1024));
+    addresses.push_back(inboxes.back()->address());
+    threads.spawn_on(static_cast<size_t>(i) + 1, shelves.back()->run(*inboxes.back())); // each has a thread. They could also share one
+  }
+  Stock stock(addresses);
+  Inbox<stock::Api> entry(1024);
+  threads.spawn_on(0, entry.serve(stock));
 
   std::promise<void> done;
-  threads.spawn_on(0, story(shelves, done));
+  threads.spawn_on(0, story(entry.address(), shelves, inboxes, done));
   done.get_future().wait();
+  entry.close();
+  for (const auto &i : inboxes) i->close();
   check("end: all coroutines have ended", threads.drain(2s) == 0);
   running.join();
   return failed == 0 ? 0 : 1;

@@ -1,16 +1,16 @@
 /**
  * @file shop_example.cpp
- * @brief The same shop as a monolith, as processes that share memory, and as services with HTTP.
+ * @brief The same shop as a monolith, as processes that share memory, and as services on several machines.
  *
  *     one process      shop_example all 8080
  *
- *     one machine      shop_example stock shm:tea
- *                      shop_example mail shm:tea
- *                      shop_example orders 8080 shm:tea shm:tea          "tea" is the name of this shop
+ *     one machine      shop_example stock shm:tea.stock
+ *                      shop_example mail shm:tea.mail
+ *                      shop_example orders 8080 shm:tea.stock shm:tea.mail
  *
- *     services         shop_example stock 9001
- *                      shop_example mail 9002
- *                      shop_example orders 8080 http://localhost:9001 http://localhost:9002
+ *     services         shop_example stock tcp:0.0.0.0:9001
+ *                      shop_example mail tcp:0.0.0.0:9002
+ *                      shop_example orders 8080 tcp:localhost:9001 tcp:localhost:9002
  *
  *     curl -d '{"id":1,"item":1,"quantity":2}' http://localhost:8080/orders
  *     curl http://localhost:8080/stock/1
@@ -18,11 +18,11 @@
  * They can be started in any order, and each one can be killed and started again. Without arguments the program starts all three
  * shapes one after the other, asks each the same, and kills parts of it.
  *
- * domain.hpp is what the shop does, links.hpp is how its parts reach each other, and here is who starts what.
- * The data is in memory: what a killed process knew is gone. The guide: docs/guide/21-shapes.md
+ * domain.hpp is what the shop does, web.hpp is the way in for customers, and here is who starts what: nothing else depends on the
+ * shape. The data is in memory: what a killed process knew is gone. The guide: docs/guide/21-shapes.md
  */
 
-#include "links.hpp"
+#include "web.hpp"
 
 #include <qbuem/pipeline/task_group.hpp>
 
@@ -55,87 +55,87 @@ int say(std::string_view who, const std::error_code &e) {
   return 1;
 }
 
-/// "shm:NAME" is shared memory, everything else a port or a URL.
-constexpr std::string_view kShm = "shm:";
-bool is_shm(const std::string &where) { return where.starts_with(kShm); }
-
 uint16_t port_of(const std::string &text) { return static_cast<uint16_t>(std::stoi(text)); }
 
-/// The orders and their web server, wherever stock and mail are.
-int run_orders(uint16_t port, Stock &stock, Mail &mail, Dispatcher &threads) {
+/// The orders and their web server, wherever stock and mail are. `end()` is called when nobody needs them any more.
+template <typename End>
+int run_orders(uint16_t port, const Address<stock::Api> &stock, const Address<mail::Api> &mail, Dispatcher &threads, End end) {
   Orders orders(stock, mail);
+  Inbox<orders::Api> inbox(256);
   if (const auto r = orders.start(threads); !r) return say("orders", r.error());
+  threads.spawn(inbox.serve(orders));
   std::thread working([&] { threads.run(); });
 
   App app(2);
-  routes(app, orders, stock);
+  routes(app, inbox.address(), stock);
   app.liveness_endpoint();
   app.readiness_endpoint();
   const auto served = app.listen(port); // until SIGTERM or SIGINT; what has been asked is still answered
 
-  threads.spawn(orders.end());
+  inbox.close();
+  threads.spawn([](Orders &o, End e) -> Task<void> {
+    co_await o.end();
+    e();
+  }(orders, end));
   (void)threads.drain(10s); // until all coroutines have ended, and then the threads
   working.join();
   return served ? 0 : say("orders", served.error());
 }
 
 int monolith(uint16_t port) {
-  Warehouse stock;
+  Warehouse warehouse;
   Mailer mailer;
-  MailHere mail(mailer);
+  Inbox<stock::Api> stock(256);
+  Inbox<mail::Api> mail(256);
   Dispatcher threads(2);
-  threads.spawn(mail.run());
-  return run_orders(port, stock, mail, threads);
+  threads.spawn(stock.serve(warehouse));
+  threads.spawn(mail.serve(mailer));
+  return run_orders(port, stock.address(), mail.address(), threads, [&] {
+    stock.close();
+    mail.close();
+  });
 }
 
-int orders(uint16_t port, const std::string &stock_at, const std::string &mail_at) {
-  std::unique_ptr<Stock> stock;
-  std::unique_ptr<Mail> mail;
-  if (is_shm(stock_at)) stock = std::make_unique<StockShm>(stock_at.substr(kShm.size()));
-  else stock = std::make_unique<StockHttp>(stock_at);
-  if (is_shm(mail_at)) mail = std::make_unique<MailShm>(mail_at.substr(kShm.size()));
-  else mail = std::make_unique<MailHttp>(mail_at);
+/// What the two sides of a connection have to say about it.
+LinkOptions with_log(std::string who) {
+  return {.on_change = [who = std::move(who)](LinkChange change, std::string_view text) {
+    if (change == LinkChange::Different || change == LinkChange::Refused) std::cout << who << ": " << text << std::endl;
+  }};
+}
+
+int orders_alone(uint16_t port, const std::string &stock_at, const std::string &mail_at) {
+  auto to_stock = Link::to(stock_at, with_log("stock"));
+  if (!to_stock) return say(stock_at, to_stock.error());
+  auto to_mail = Link::to(mail_at, with_log("mail"));
+  if (!to_mail) return say(mail_at, to_mail.error());
   Dispatcher threads(2);
-  return run_orders(port, *stock, *mail, threads);
+  threads.spawn(to_stock->run());
+  threads.spawn(to_mail->run());
+  return run_orders(port, to_stock->address<stock::Api>("stock"), to_mail->address<mail::Api>("mail"), threads, [&] {
+    to_stock->close();
+    to_mail->close();
+  });
 }
 
-/// Runs until SIGTERM or SIGINT, which makes `serving` return.
-template <typename End>
-void run_until_told(Task<void> serving, End end) {
-  Dispatcher threads(1);
-  for (const int s : {SIGTERM, SIGINT}) (void)threads.get_worker_reactor(0)->register_signal(s, [&](int) { end(); });
-  threads.spawn([](Task<void> work, Dispatcher &d) -> Task<void> {
-    co_await std::move(work);
-    d.stop();
-  }(std::move(serving), threads));
-  threads.run();
-}
-
-int stock_shm(const std::string &shop) {
-  Warehouse stock;
-  auto server = shm::SHMServer::create(stock_name(shop));
-  if (!server) return say("stock", server.error());
-  run_until_told(serve(**server, stock), [&] { (*server)->stop(); });
-  return 0;
-}
-
-int mail_shm(const std::string &shop) {
-  Mailer mailer;
-  auto channel = shm::SHMChannel<Placed>::open_or_create(mail_name(shop), 256);
-  if (!channel) return say("mail", channel.error());
-  run_until_told(listen(**channel, mailer), [&] { (*channel)->stop(); });
-  return 0;
-}
-
-template <typename Module>
-int over_http(std::string_view who, uint16_t port) {
+/// One module in a process of its own, until SIGTERM or SIGINT.
+template <typename Api, typename Module>
+int alone(const std::string &name, const std::string &where) {
+  auto door = Door::listen(where, with_log(name));
+  if (!door) return say(where, door.error());
   Module module;
-  App app(1);
-  routes(app, module);
-  app.liveness_endpoint();
-  app.readiness_endpoint();
-  const auto served = app.listen(port);
-  return served ? 0 : say(who, served.error());
+  Inbox<Api> inbox(256);
+  door->open(name, inbox.address());
+  Dispatcher threads(1);
+  for (const int s : {SIGTERM, SIGINT}) (void)threads.get_worker_reactor(0)->register_signal(s, [&](int) { inbox.close(); });
+  threads.spawn(door->serve());
+  threads.spawn([](Inbox<Api> &i, Module &m, Door &d, Dispatcher &t) -> Task<void> {
+    co_await i.serve(m); // until it is closed, and all that was in it is done
+    d.close();
+    while (d.connections() > 0) co_await sleep(1ms); // the last answers are on their way
+    t.stop();
+  }(inbox, module, *door, threads));
+  threads.run();
+  return 0;
 }
 
 // ─── The trial: the same questions to each shape ──────────────────────────────
@@ -270,9 +270,9 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
 
   std::vector<double> times;
   for (int i = 0; i < 500; ++i) {
-    const auto begin = modules::Clock::now();
+    const auto begin = Clock::now();
     const auto [s, r] = co_await c.order({.id = 1000 + i, .item = 1, .quantity = 1});
-    if (s == 201) times.push_back(std::chrono::duration<double, std::micro>(modules::Clock::now() - begin).count());
+    if (s == 201) times.push_back(std::chrono::duration<double, std::micro>(Clock::now() - begin).count());
     sold.insert(1000 + i);
   }
   std::ranges::sort(times);
@@ -281,9 +281,9 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
 
   if (stock != nullptr) {
     stock->kill();
-    const auto begin = modules::Clock::now();
+    const auto begin = Clock::now();
     const auto away = co_await c.order({.id = 5, .item = 1, .quantity = 1});
-    check(shape + ": stock is killed: 503 or 504, and not after long", (away.first == 503 || away.first == 504) && modules::Clock::now() - begin < 2500ms);
+    check(shape + ": stock is killed: 503 or 504, and not after long", (away.first == 503 || away.first == 504) && Clock::now() - begin < 2500ms);
     stock->start();
     const bool back = co_await c.ready();
     check(shape + ": stock is back, and the same order goes through", back && (co_await c.order({.id = 5, .item = 1, .quantity = 1})).first == 201);
@@ -307,17 +307,17 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
 /// There is no mail service. Orders go on, and the end does not take longer the more events are waiting.
 Task<void> without_mail(std::string dir) {
   const std::string port = free_port();
-  const std::string stock_port = free_port();
+  const std::string stock_at = "tcp:127.0.0.1:" + free_port();
   const std::string log = dir + "/without_mail";
-  Process stock({"stock", stock_port}, log);
-  Process shop({"orders", port, "http://127.0.0.1:" + stock_port, "http://127.0.0.1:" + free_port()}, log);
+  Process stock({"stock", stock_at}, log);
+  Process shop({"orders", port, stock_at, "tcp:127.0.0.1:" + free_port()}, log);
   Customer c{.url = "http://127.0.0.1:" + port};
   int yes = co_await c.ready() ? 0 : -1;
   for (int i = 0; i < 200; ++i) yes += (co_await c.order({.id = 1 + i, .item = 1, .quantity = 1})).first == 201 ? 1 : 0;
   check("without mail: 200 orders", yes == 200);
-  const auto begin = modules::Clock::now();
+  const auto begin = Clock::now();
   const bool ended = shop.end();
-  check("without mail: ends within 5 s all the same", ended && modules::Clock::now() - begin < 5s);
+  check("without mail: ends within 5 s all the same", ended && Clock::now() - begin < 5s);
   std::ifstream in(log);
   const std::string text(std::istreambuf_iterator<char>(in), {});
   check("without mail: and says what nobody has heard of", text.contains("orders: 200 events not told") && stock.end());
@@ -334,28 +334,17 @@ int trial() {
       Process shop({"all", port}, log);
       co_await ask("one process", port, log, shop, nullptr, nullptr);
     }
-    const std::string name = std::format("shop{}", ::getpid());
-    const std::string memory = std::string(kShm) + name;
-    {
+    const std::string name = std::format("shm:shop{}", ::getpid());
+    const auto apart = [&dir](std::string shape, std::string stock_at, std::string mail_at) -> Task<void> {
       const std::string port = free_port();
-      const std::string log = dir + "/machine";
-      Process shop({"orders", port, memory, memory}, log); // the others come later: any order will do
-      Process stock({"stock", memory}, log);
-      Process mail({"mail", memory}, log);
-      co_await ask("shared memory", port, log, shop, &stock, &mail);
-      (void)shm::SHMServer::unlink(stock_name(name));
-      (void)shm::SHMChannel<Placed>::unlink(mail_name(name));
-    }
-    {
-      const std::string port = free_port();
-      const std::string stock_port = free_port();
-      const std::string mail_port = free_port();
-      const std::string log = dir + "/services";
-      Process shop({"orders", port, "http://127.0.0.1:" + stock_port, "http://127.0.0.1:" + mail_port}, log);
-      Process stock({"stock", stock_port}, log);
-      Process mail({"mail", mail_port}, log);
-      co_await ask("services", port, log, shop, &stock, &mail);
-    }
+      const std::string log = dir + "/" + std::string(shape, 0, shape.find(' '));
+      Process shop({"orders", port, stock_at, mail_at}, log); // the others come later: any order will do
+      Process stock({"stock", stock_at}, log);
+      Process mail({"mail", mail_at}, log);
+      co_await ask(shape, port, log, shop, &stock, &mail);
+    };
+    co_await apart("shared memory", name + ".stock", name + ".mail");
+    co_await apart("services", "tcp:127.0.0.1:" + free_port(), "tcp:127.0.0.1:" + free_port());
     co_await without_mail(dir);
     d.stop();
   }(place.string(), threads));
@@ -372,9 +361,9 @@ int main(int argc, char **argv) {
   const std::vector<std::string> a(argv + 1, argv + argc);
   if (a.empty()) return trial();
   if (a[0] == "all" && a.size() == 2) return monolith(port_of(a[1]));
-  if (a[0] == "orders" && a.size() == 4) return orders(port_of(a[1]), a[2], a[3]);
-  if (a[0] == "stock" && a.size() == 2) return is_shm(a[1]) ? stock_shm(a[1].substr(kShm.size())) : over_http<Warehouse>("stock", port_of(a[1]));
-  if (a[0] == "mail" && a.size() == 2) return is_shm(a[1]) ? mail_shm(a[1].substr(kShm.size())) : over_http<Mailer>("mail", port_of(a[1]));
-  std::cout << "all PORT | orders PORT STOCK MAIL | stock PORT | mail PORT, with shm:NAME or http://HOST:PORT for STOCK and MAIL, and shm:NAME for PORT\n";
+  if (a[0] == "orders" && a.size() == 4) return orders_alone(port_of(a[1]), a[2], a[3]);
+  if (a[0] == "stock" && a.size() == 2) return alone<stock::Api, Warehouse>("stock", a[1]);
+  if (a[0] == "mail" && a.size() == 2) return alone<mail::Api, Mailer>("mail", a[1]);
+  std::cout << "all PORT | orders PORT STOCK MAIL | stock WHERE | mail WHERE, with shm:NAME, unix:PATH or tcp:HOST:PORT for STOCK, MAIL and WHERE\n";
   return 2;
 }
