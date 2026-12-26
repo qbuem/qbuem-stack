@@ -355,3 +355,50 @@ TEST(MsgInbox, ManyThreadsAndAnEndInBetween) {
     EXPECT_EQ(w->module.began.load(), answered.load());
   }
 }
+
+namespace nothing {
+struct A {
+  using Answer = void;
+};
+struct B {
+  using Answer = void;
+};
+struct C {
+  using Answer = void;
+};
+struct D {
+  using Answer = void;
+};
+using Api = Protocol<A, B, C, D>;
+struct Module { // all ways to answer with nothing
+  void on(A & /*m*/) { ++n; }
+  Task<void> on(B & /*m*/) {
+    co_await sleep(1ms);
+    ++n;
+  }
+  static Result<void> on(C & /*m*/) { return std::unexpected(std::make_error_code(std::errc::permission_denied)); }
+  void on(D & /*m*/, Reply<void> r) {
+    ++n;
+    r(Result<void>{});
+  }
+  int n = 0;
+};
+} // namespace nothing
+
+TEST(MsgInbox, AnAnswerOfNothing) {
+  Dispatcher d(1);
+  std::thread t([&] { d.run(); });
+  nothing::Module module;
+  Inbox<nothing::Api> box(4);
+  d.spawn_on(0, box.serve(module));
+  const auto to = box.address();
+  EXPECT_TRUE(to.ask_blocking(nothing::A{}, 10s));
+  EXPECT_TRUE(to.ask_blocking(nothing::B{}, 10s));
+  EXPECT_FALSE(to.ask_blocking(nothing::C{}, 10s));
+  EXPECT_TRUE(to.ask_blocking(nothing::D{}, 10s));
+  box.close();
+  EXPECT_EQ(d.drain(10s), 0U);
+  d.stop();
+  t.join();
+  EXPECT_EQ(module.n, 3);
+}

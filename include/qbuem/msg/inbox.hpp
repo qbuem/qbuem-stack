@@ -418,6 +418,12 @@ private:
   static consteval bool handles_all(std::variant<detail::Envelope<Ms>...> * /*types*/) {
     return ((detail::HandlesNow<H, Ms> || detail::HandlesLater<H, Ms>) && ...);
   }
+  template <typename H, typename M>
+  static consteval bool forgets_the_answer() {
+    using R = typename detail::WithoutTask<typename decltype(returned_by<H, M>())::type>::type;
+    if constexpr (!Question<M> || detail::HandlesLater<H, M>) return false;
+    else return std::is_void_v<R> && !std::is_void_v<typename M::Answer>;
+  }
 
   template <typename H>
   static Task<void> one_by_one(Box box, H &handler) {
@@ -446,13 +452,17 @@ private:
         e.reply(detail::msg_error(std::errc::timed_out));
         return {};
       }
+    static_assert(!forgets_the_answer<H, M>(), "on() returns nothing, but this question has an Answer");
     using Returned = typename decltype(returned_by<H, M>())::type;
     if constexpr (detail::WithoutTask<Returned>::is_task) {
       return wait_for(handler, e);
     } else {
       try {
         if constexpr (detail::HandlesLater<H, M>) handler.on(e.message, std::move(e.reply));
-        else if constexpr (Question<M>) e.reply(handler.on(e.message));
+        else if constexpr (Question<M> && std::is_void_v<Returned>) {
+          handler.on(e.message);
+          e.reply(Result<void>{});
+        } else if constexpr (Question<M>) e.reply(handler.on(e.message));
         else handler.on(e.message);
       } catch (...) {
         failed(e);
@@ -464,7 +474,10 @@ private:
   static Task<void> wait_for(H &handler, detail::Envelope<M> &e) {
     try {
       if constexpr (detail::HandlesLater<H, M>) co_await handler.on(e.message, std::move(e.reply));
-      else if constexpr (Question<M>) e.reply(co_await handler.on(e.message));
+      else if constexpr (Question<M> && std::is_same_v<typename decltype(returned_by<H, M>())::type, Task<void>>) {
+        co_await handler.on(e.message);
+        e.reply(Result<void>{});
+      } else if constexpr (Question<M>) e.reply(co_await handler.on(e.message));
       else co_await handler.on(e.message);
     } catch (...) {
       failed(e);

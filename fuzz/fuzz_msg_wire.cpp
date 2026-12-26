@@ -29,8 +29,8 @@ struct Order {
   std::vector<Point> path;
   std::optional<double> tip;
   std::vector<std::vector<int16_t>> deep;
-  Blob file;
-  std::vector<Blob> more;
+  qbuem::Blob file;
+  std::vector<qbuem::Blob> more;
 };
 } // namespace fuzz
 
