@@ -57,6 +57,7 @@ class Mail {
 public:
   virtual ~Mail() = default;
   virtual Task<Result<void>> tell(Placed event) = 0; ///< An error: try again later.
+  virtual void end() {}                              ///< There will be no more.
 };
 
 // ─── Stock ────────────────────────────────────────────────────────────────────
@@ -193,6 +194,7 @@ private:
       }
       lost += told ? 0 : 1;
     }
+    mail_->end();
     if (lost != 0) std::cout << "orders: " << lost << " events not told" << std::endl;
     told_all_ = true;
   }

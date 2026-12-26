@@ -30,8 +30,7 @@ public:
   Task<void> run() {
     while (const auto e = co_await queue_.recv()) mailer_->heard(*e);
   }
-  /// At the end: what nobody has taken yet.
-  std::optional<Placed> take() { return queue_.try_recv(); }
+  void end() override { queue_.close(); } // run() returns when it has heard all that is left
 
 private:
   Mailer *mailer_;

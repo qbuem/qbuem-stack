@@ -73,10 +73,8 @@ int run_orders(uint16_t port, Stock &stock, Mail &mail, Dispatcher &threads) {
   app.readiness_endpoint();
   const auto served = app.listen(port); // until SIGTERM or SIGINT; what has been asked is still answered
 
-  threads.spawn([](Orders &o, Dispatcher &d) -> Task<void> {
-    co_await o.end();
-    d.stop();
-  }(orders, threads));
+  threads.spawn(orders.end());
+  (void)threads.drain(10s); // until all coroutines have ended, and then the threads
   working.join();
   return served ? 0 : say("orders", served.error());
 }
@@ -87,9 +85,7 @@ int monolith(uint16_t port) {
   MailHere mail(mailer);
   Dispatcher threads(2);
   threads.spawn(mail.run());
-  const int status = run_orders(port, stock, mail, threads);
-  while (const auto left = mail.take()) mailer.heard(*left);
-  return status;
+  return run_orders(port, stock, mail, threads);
 }
 
 int orders(uint16_t port, const std::string &stock_at, const std::string &mail_at) {
@@ -103,15 +99,15 @@ int orders(uint16_t port, const std::string &stock_at, const std::string &mail_a
   return run_orders(port, *stock, *mail, threads);
 }
 
-/// Runs until SIGTERM or SIGINT.
+/// Runs until SIGTERM or SIGINT, which makes `serving` return.
 template <typename End>
-void run_until_told(Dispatcher &threads, End end) {
-  for (const int s : {SIGTERM, SIGINT}) {
-    (void)threads.get_worker_reactor(0)->register_signal(s, [&](int) {
-      end();
-      threads.stop();
-    });
-  }
+void run_until_told(Task<void> serving, End end) {
+  Dispatcher threads(1);
+  for (const int s : {SIGTERM, SIGINT}) (void)threads.get_worker_reactor(0)->register_signal(s, [&](int) { end(); });
+  threads.spawn([](Task<void> work, Dispatcher &d) -> Task<void> {
+    co_await std::move(work);
+    d.stop();
+  }(std::move(serving), threads));
   threads.run();
 }
 
@@ -119,9 +115,7 @@ int stock_shm(const std::string &shop) {
   Warehouse stock;
   auto server = shm::SHMServer::create(stock_name(shop));
   if (!server) return say("stock", server.error());
-  Dispatcher threads(1);
-  threads.spawn(serve(**server, stock));
-  run_until_told(threads, [&] { (*server)->stop(); });
+  run_until_told(serve(**server, stock), [&] { (*server)->stop(); });
   return 0;
 }
 
@@ -129,9 +123,7 @@ int mail_shm(const std::string &shop) {
   Mailer mailer;
   auto channel = shm::SHMChannel<Placed>::open_or_create(mail_name(shop), 256);
   if (!channel) return say("mail", channel.error());
-  Dispatcher threads(1);
-  threads.spawn(listen(**channel, mailer));
-  run_until_told(threads, [] {});
+  run_until_told(listen(**channel, mailer), [&] { (*channel)->stop(); });
   return 0;
 }
 
