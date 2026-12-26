@@ -381,7 +381,7 @@ private:
       }
       ready_ = true;
     }
-    const auto limit = options_.stall.count() > 0 ? std::chrono::nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
+    const auto limit = options_.stall.count() > 0 ? qbuem::detail::in_nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
     // The call tells whether the driver has something, and leaves it there.
     const auto look = [this](int) -> ssize_t {
       picture_ = take();

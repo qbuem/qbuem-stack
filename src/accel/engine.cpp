@@ -304,7 +304,7 @@ Result<Verdict> Engine::compete(const std::shared_ptr<Model> &challenger, const 
   Verdict v;
   std::vector<std::chrono::nanoseconds> theirs;
   std::vector<std::chrono::nanoseconds> ours;
-  const auto until = Clock::now() + options.patience;
+  const auto until = qbuem::detail::later(Clock::now(), options.patience);
   std::optional<std::error_code> error;
   while (v.runs < options.runs && !error) {
     wanted_.store(&sample, std::memory_order_release);

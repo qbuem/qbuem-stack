@@ -38,6 +38,7 @@
 
 #include <limits>
 #include <qbuem/common.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/unique_function.hpp>
 #include <algorithm>
 #include <atomic>
@@ -71,8 +72,28 @@ struct Turn {
   uint64_t began = 0;
   uint64_t looked = 0;
   bool is_endless = false; ///< At the end of a loop: there will be no other turn.
+  int io_look_at = 0;      ///< After so many calls the clock is read.
+  int io_step = 1;
 };
 inline thread_local Turn t_turn;
+
+inline constexpr int kMaxImmediateIo = 128;
+/// Reads the clock, and decides after how many calls to do so again.
+[[gnu::noinline]] bool look_at_io_time() noexcept;
+/// To be asked before each call that does not wait: files, sockets, shared memory. True after 100 us or 128 calls.
+inline bool io_turn_is_over() noexcept { return t_immediate_io >= t_turn.io_look_at && look_at_io_time(); }
+
+/// The same for a loop within one callback, which nothing else can interrupt: has it gone on for 100 us?
+class Stopwatch {
+public:
+  [[nodiscard]] bool is_over() const noexcept { return Ticks::rough_ns(Ticks::now() - began_) >= Turn::kLongest; }
+  void restart() noexcept { began_ = Ticks::now(); }
+
+private:
+  uint64_t began_ = Ticks::now();
+};
+/// The most that one call hands to the kernel, which may take long to copy it.
+inline constexpr size_t kMaxAtOnce = size_t{1} << 20U;
 
 /**
  * For one end of a queue. A queue that is never empty would otherwise keep its reader going for ever, and no timer and no

@@ -395,10 +395,7 @@ private:
     }
     void tell_owner(const Job &job) {
       if (!options.on_change) return;
-      try {
-        options.on_change(job.status, job.question, job.key);
-      } catch (...) { // NOLINT(bugprone-empty-catch): the jobs go on, whatever is wrong with the log
-      }
+      (void)qbuem::detail::guarded([&] { options.on_change(job.status, job.question, job.key); }); // the jobs go on
     }
     static bool same(const Q &a, const Q &b) {
       if constexpr (std::equality_comparable<Q>) return a == b;

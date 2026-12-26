@@ -14,6 +14,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <new>
@@ -58,6 +59,38 @@ inline void set_unhandled_exception_handler(
 }
 
 namespace detail {
+
+/**
+ * Tells of the exception being handled, which nobody can catch any more: to the handler of
+ * set_unhandled_exception_handler(), or with a line on stderr if there is none.
+ */
+[[gnu::noinline]] inline void report_exception() noexcept {
+  try {
+    if (g_unhandled_exception_handler) return g_unhandled_exception_handler(std::current_exception());
+    try {
+      throw;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "qbuem: a callback threw: %s\n", e.what());
+    } catch (...) {
+      std::fprintf(stderr, "qbuem: a callback threw something that is no std::exception\n");
+    }
+  } catch (...) { // NOLINT(bugprone-empty-catch): the handler throws as well
+  }
+}
+/**
+ * Calls something of the application that only looks on, or that serves one of many: a log, an observer, a handler of
+ * events. If it throws, that is reported and the rest goes on. @returns Whether it did not throw.
+ */
+template <typename F>
+bool guarded(F &&f) noexcept {
+  try {
+    std::forward<F>(f)();
+    return true;
+  } catch (...) {
+    report_exception();
+    return false;
+  }
+}
 
 /// An address that is different in every thread. Not inline: a coroutine may be in another thread
 /// after a co_await, and the compiler must not use the address it had before.

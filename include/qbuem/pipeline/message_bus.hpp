@@ -130,7 +130,8 @@ public:
     auto s = std::make_shared<Subscriber>();
     s->stream = std::make_unique<StreamOf<T>>(channel);
     (void)add(std::move(topic), std::move(s)).release();
-    return channel;
+    // Closed when the last one lets go of it: a publisher may be waiting for room at that moment.
+    return std::shared_ptr<AsyncChannel<T>>(channel.get(), [channel](auto *) { channel->close(); });
   }
 
   /// Run `fn` once, with a channel that gets the messages of type `In`. The channel is closed
@@ -143,7 +144,14 @@ public:
     auto s = std::make_shared<Subscriber>();
     s->stream = std::make_unique<StreamOf<In>>(channel);
     s->keep = std::shared_ptr<void>(channel.get(), [channel](void *) { channel->close(); });
-    auto run = [](auto f, auto ch) -> Task<void> { (void)co_await f(ch); }(std::move(fn), channel);
+    auto run = [](auto f, auto ch) -> Task<void> {
+      try {
+        (void)co_await f(ch);
+      } catch (...) {
+        ch->close(); // nobody reads it any more
+        detail::report_exception();
+      }
+    }(std::move(fn), channel);
     {
       const std::lock_guard lock(mu_);
       if (dispatcher_ != nullptr) dispatcher_->spawn(std::move(run));
@@ -222,13 +230,27 @@ public:
     return t ? static_cast<size_t>(std::ranges::count_if(*t->list(), [](const auto &s) { return s->alive(); })) : 0;
   }
 
-  /// Every topic that has ever been subscribed to.
+  /// Every topic that has ever been subscribed to, but for forget_topic().
   [[nodiscard]] std::vector<std::string> topics() const {
     const std::shared_lock lock(mu_);
     std::vector<std::string> names;
     names.reserve(topics_.size());
     for (const auto &[name, t] : topics_) names.push_back(name);
     return names;
+  }
+
+  /// close_topic(), and nothing is left of it. For names that come and go, such as one for each client: otherwise every
+  /// topic that there has ever been takes some memory. Subscribed to again it is a new one.
+  void forget_topic(std::string_view topic) {
+    std::shared_ptr<Topic> t;
+    {
+      const std::lock_guard lock(mu_);
+      const auto it = topics_.find(topic);
+      if (it == topics_.end()) return;
+      t = std::move(it->second);
+      topics_.erase(it);
+    }
+    t->close();
   }
 
   /// close_topic() for all.
@@ -401,7 +423,8 @@ private:
     d->spawn([](std::shared_ptr<Subscriber> sub, Msg m, Context c) -> Task<void> {
       try {
         if (!sub->cancelled.load(std::memory_order_acquire)) (void)co_await sub->handler(std::move(m), std::move(c));
-      } catch (...) { // there is nobody to tell
+      } catch (...) {
+        detail::report_exception();
       }
       sub->running.fetch_sub(1, std::memory_order_relaxed);
     }(s, Msg(msg), ctx));

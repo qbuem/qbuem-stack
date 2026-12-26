@@ -197,7 +197,7 @@ public:
 
   bool await_ready() noexcept {
     // Now and then the other work of this thread gets its turn, like with sockets.
-    if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) return false;
+    if (is_over_ = qbuem::detail::io_turn_is_over(); is_over_) return false;
     ++qbuem::detail::t_immediate_io;
     return spin();
   }
@@ -209,7 +209,7 @@ public:
       if (!spin()) block();
       return false;
     }
-    if (qbuem::detail::t_immediate_io >= qbuem::detail::kMaxImmediateIo) {
+    if (is_over_) {
       stage_ = Stage::Posted;
       this->reactor->post([this, r = this->reactor] {
         if (r->was_cancelled(this)) return;
@@ -233,7 +233,7 @@ private:
     if (op_.attempt(c_)) return true;
     const auto limit = c_.spin_.load(std::memory_order_relaxed);
     if (limit.count() <= 0) return false;
-    const auto end = std::chrono::steady_clock::now() + limit;
+    const auto end = qbuem::detail::later(std::chrono::steady_clock::now(), limit);
     do {
       for (int i = 0; i < 16; ++i) {
         cpu_pause();
@@ -337,6 +337,7 @@ private:
   int fd_ = -1;
   int timer_ = -1;
   int look_after_ms_ = kLookAnywayMs;
+  bool is_over_ = false; ///< The turn of this thread, before anything was tried.
   enum class Stage : uint8_t { Awake, Posted, Soon, Polling, Asleep } stage_ = Stage::Awake;
 };
 

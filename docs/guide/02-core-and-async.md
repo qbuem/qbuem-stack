@@ -36,7 +36,7 @@ stateDiagram-v2
 - **A `Task` that nobody awaits does nothing.** Start it with `Dispatcher::spawn()`, a `TaskGroup`, or
   `resume()`. `detach()` does not start it; it only says that the coroutine cleans up after itself.
 - An exception goes to whoever awaits. If nobody does, it goes to `set_unhandled_exception_handler()`,
-  and without a handler it ends the program.
+  and without a handler it ends the program. Your callbacks are [another matter](#when-your-code-throws).
 - Parameters by reference must live until the task has ended. This matters most for lambdas: a coroutine
   lambda refers to its captures, so the lambda object has to outlive the task. Pass values instead.
 - No `co_await` behind `&&` or `||` in the condition of a loop: `while (more && co_await f())`. GCC 13 and 14 run `f()`
@@ -266,6 +266,24 @@ and other coroutines have a turn.
 Loops over a channel, a stream, an `Inbox` or a socket do that by themselves: `co_await` lets the others go first after
 about 100 µs, even if the next item is there already. One that only calls `try_recv()` does not, and neither does a single
 item that takes long.
+
+### When your code throws
+
+What you hand to the library is of two kinds.
+
+| It throws | What happens |
+| :-- | :-- |
+| A handler of a route, a stage of a pipeline, a handler of a message | an error of that request, item or message, and nothing else |
+| `on_message`, `on_open` of a WebSocket | that connection ends with code 1011 |
+| `on_request` of a WebSocket | the client gets status 500 |
+| What only looks on: `on_error`, `on_state_change`, `on_rollback`, observers, access logs, `on_close`, the output of a `Logger` | it is reported, and everything goes on |
+| `spawn(task)`, and nobody awaits it | it is reported, or without a handler **the program ends** |
+| `post()`, a callback of a timer or an fd that you have registered yourself | **the program ends**, as with a `std::thread` |
+
+"Reported" means `set_unhandled_exception_handler()`, or a line on stderr if there is none. A program that has to stay up
+should set one in any case.
+
+A limit such as `std::chrono::milliseconds::max()` means for ever, everywhere where a duration is asked for.
 
 ## Regular work
 

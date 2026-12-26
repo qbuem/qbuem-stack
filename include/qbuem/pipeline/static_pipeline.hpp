@@ -171,7 +171,7 @@ private:
         }
       }
     } catch (...) { // the end of the source, but not like any other
-      if (st->on_error) st->on_error(error_of(std::current_exception()), {});
+      tell(st->on_error, error_of(std::current_exception()), {});
     }
     if (!items.empty()) (void)co_await hand_on(*st->out, items);
     st->out->close();
@@ -229,7 +229,7 @@ private:
       } catch (...) {
         error = error_of(std::current_exception());
       }
-      if (error && st->on_error) st->on_error(error, item->ctx);
+      if (error) tell(st->on_error, error, item->ctx);
     }
     if constexpr (requires(Sink &s) { s.finish(); }) {
       std::error_code error;
@@ -238,7 +238,7 @@ private:
       } catch (...) {
         error = error_of(std::current_exception());
       }
-      if (error && st->on_error) st->on_error(error, {});
+      if (error) tell(st->on_error, error, {});
     }
     st->running.leave();
   }

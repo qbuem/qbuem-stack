@@ -247,7 +247,7 @@ private:
       }
       ready_ = true;
     }
-    const auto limit = options_.stall.count() > 0 ? std::chrono::nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
+    const auto limit = options_.stall.count() > 0 ? qbuem::detail::in_nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
     auto f = co_await with_timeout(waiting_.recv(), limit);
     if (stopped_.load()) co_return std::nullopt;
     if (!f) {

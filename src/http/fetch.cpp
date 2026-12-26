@@ -245,7 +245,7 @@ std::optional<FetchStream> FetchPool::take(const ParsedUrl &to) {
   while (!found && !list.empty()) {
     Idle last = std::move(list.back()); // the one most likely to be alive
     list.pop_back();
-    if (now - last.since < idle_timeout && last.stream.is_quiet()) found = std::move(last.stream);
+    if (now - last.since < detail::in_nanoseconds(idle_timeout) && last.stream.is_quiet()) found = std::move(last.stream);
   }
   return found; // drop_old() removes the list if it stays empty
 }
@@ -264,7 +264,7 @@ void FetchPool::put(const ParsedUrl &to, FetchStream s) {
 void FetchPool::drop_old(Clock::time_point now) {
   next_cleaning_ = now + std::chrono::seconds(1);
   std::erase_if(idle_, [&](auto &host) {
-    std::erase_if(host.second, [&](const Idle &i) { return now - i.since >= idle_timeout; });
+    std::erase_if(host.second, [&](const Idle &i) { return now - i.since >= detail::in_nanoseconds(idle_timeout); });
     return host.second.empty();
   });
 }

@@ -552,3 +552,7 @@ add_subdirectory(conformance)
 add_executable(qbuem_app_tests app_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_app_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
 add_test(NAME qbuem_app_tests COMMAND qbuem_app_tests)
+
+add_executable(qbuem_all_strain_tests all_strain_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_all_strain_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_all_strain_tests COMMAND qbuem_all_strain_tests)

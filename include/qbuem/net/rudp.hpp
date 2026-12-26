@@ -28,6 +28,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/ring_queue.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <array>
@@ -285,16 +286,16 @@ public:
   /** @brief When to call `on_time()`, at the latest. */
   [[nodiscard]] Clock::time_point deadline() const noexcept {
     if (error_) return Clock::time_point::max();
-    auto t = heard_ + config_.idle_timeout;
+    auto t = detail::later(heard_, config_.idle_timeout);
     if (timer_) t = std::min(t, *timer_);
     if (must_ask()) t = std::min(t, said_ + timeout());
-    return std::min(t, std::max(heard_, said_) + config_.keep_alive);
+    return std::min(t, detail::later(std::max(heard_, said_), config_.keep_alive));
   }
 
   /// To be called at the time that deadline() says.
   void on_time(Clock::time_point now) {
     if (error_) return;
-    if (now >= heard_ + config_.idle_timeout) return fail(std::errc::timed_out);
+    if (now >= detail::later(heard_, config_.idle_timeout)) return fail(std::errc::timed_out);
     if (timer_ && now >= *timer_) {
       ++timeouts_;
       if (peer_closed_ && closing_ && timeouts_ >= 8) return drop_rest(); // nobody is there to confirm the end
@@ -313,7 +314,7 @@ public:
       ++timeouts_;
       ping_due_ = true;
     }
-    if (now >= std::max(heard_, said_) + config_.keep_alive) ping_due_ = true;
+    if (now >= detail::later(std::max(heard_, said_), config_.keep_alive)) ping_due_ = true;
   }
 
   // ── Numbers ──────────────────────────────────────────────────────────────

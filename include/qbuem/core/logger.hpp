@@ -39,6 +39,7 @@
 #include <qbuem/core/text.hpp>
 #include <qbuem/core/thread.hpp>
 #include <qbuem/core/ticks.hpp>
+#include <qbuem/core/task.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -335,7 +336,7 @@ public:
   /// How a logger works.
   struct Options {
     std::FILE *out = stderr;                  ///< Stays open, and has to outlive the logger.
-    std::function<void(std::string_view)> write = {}; ///< Instead of `out`: gets whole lines, many at once.
+    std::function<void(std::string_view)> write = {}; ///< Instead of `out`: gets whole lines, many at once. If it throws these are lost.
     LogLevel level = LogLevel::Info;          ///< What is below is not logged.
     LogFormat format = LogFormat::Text; ///< For people, or JSON.
     size_t bytes_per_thread = size_t{1} << 18U; ///< For what waits to be written. Rounded up to a power of two.
@@ -506,7 +507,7 @@ private:
       ++rounds_;
       written_.notify_all();
       if (last) return;
-      if (!st.stop_requested()) (void)work_.wait_for(lock, options_.interval, [&] { return hurry_.load() || st.stop_requested(); });
+      if (!st.stop_requested()) (void)work_.wait_for(lock, detail::at_most_an_hour(options_.interval), [&] { return hurry_.load() || st.stop_requested(); });
       hurry_ = false;
     }
   }
@@ -588,7 +589,7 @@ private:
   }
   void out() {
     if (options_.write) {
-      options_.write(lines_);
+      (void)detail::guarded([&] { options_.write(lines_); }); // the next lines may be luckier
     } else {
       std::fwrite(lines_.data(), 1, lines_.size(), options_.out);
       std::fflush(options_.out);

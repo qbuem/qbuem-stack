@@ -74,7 +74,7 @@ public:
     if (i == kNil) [[unlikely]] return kInvalid;
     Node &n = nodes_[i];
     n.fn = std::move(fn);
-    n.expiry = current_ms_ + delay_ms;
+    n.expiry = delay_ms < kNever - 1 - current_ms_ ? current_ms_ + delay_ms : kNever - 1;
     first_ = std::min(first_, n.expiry);
     if (delay_ms == 0) link(kDue, i);
     else wake_at_ = std::min(wake_at_, place(i));

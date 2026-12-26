@@ -20,6 +20,7 @@
 
 #include <qbuem/core/text.hpp>
 #include <qbuem/core/thread.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/tracing/exporter.hpp>
 
 #include <algorithm>
@@ -215,7 +216,7 @@ private:
     bool failed = false; // then the full time, however much waits
     std::unique_lock lock(mutex_);
     for (;;) {
-      wake_.wait_for(lock, cfg_.flush_interval, [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
+      wake_.wait_for(lock, detail::at_most_an_hour(cfg_.flush_interval), [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
       if (stop_) return;
       const uint64_t before = failures_.load(std::memory_order_relaxed);
       lock.unlock();

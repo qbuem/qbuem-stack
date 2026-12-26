@@ -497,15 +497,16 @@ private:
     std::string_view body;
     int flags;
     ssize_t operator()(int socket) noexcept {
+      const detail::Stopwatch turn;
       while (!head.empty() || !body.empty()) {
         ssize_t n = 0;
         const int how = MSG_DONTWAIT | detail::kNoSignal | flags;
         if (head.empty() || body.empty()) { // a call that is a little cheaper
           const std::string_view one = head.empty() ? body : head;
-          n = detail::send_now(socket, one.data(), one.size(), how);
+          n = detail::send_now(socket, one.data(), std::min(one.size(), detail::kMaxAtOnce), how);
         } else {
           std::array<iovec, 2> parts{iovec{const_cast<char *>(head.data()), head.size()}, // NOLINT
-                                     iovec{const_cast<char *>(body.data()), body.size()}}; // NOLINT
+                                     iovec{const_cast<char *>(body.data()), std::min(body.size(), detail::kMaxAtOnce)}}; // NOLINT
           msghdr m{};
           m.msg_iov = parts.data();
           m.msg_iovlen = parts.size();
@@ -516,6 +517,7 @@ private:
         head.remove_prefix(of_head);
         body.remove_prefix(static_cast<size_t>(n) - of_head);
         c->sent += static_cast<uint64_t>(n);
+        if ((!head.empty() || !body.empty()) && turn.is_over()) return detail::kOthersFirst;
       }
       return 0;
     }
@@ -525,8 +527,9 @@ private:
     Connection *c;
     FileBody *file;
     ssize_t operator()(int socket) noexcept {
+      const detail::Stopwatch turn;
       while (file->left > 0) {
-        const size_t want = std::min<size_t>(file->left, 1U << 30U);
+        const size_t want = std::min(file->left, detail::kMaxAtOnce);
 #ifdef __linux__
         const ssize_t n = ::sendfile(socket, file->fd.get(), &file->at, want);
         const size_t done = n > 0 ? static_cast<size_t>(n) : 0;
@@ -544,6 +547,7 @@ private:
           errno = EIO;
           return -1;
         }
+        if (file->left > 0 && turn.is_over()) return detail::kOthersFirst;
       }
       return 0;
     }
@@ -554,8 +558,8 @@ private:
     SendOp op{this, x->out, body, flags};
     ssize_t r = 0;
     do r = op(fd);
-    while (r < 0 && errno == EINTR);
-    if (r < 0 && detail::would_block(errno)) {
+    while (r == -1 && errno == EINTR);
+    if (r == detail::kOthersFirst || (r < 0 && detail::would_block(errno))) {
       left_head_ = op.head;
       left_body_ = op.body;
       return false;
@@ -580,8 +584,10 @@ private:
     SendOp op{this, part.bytes, {}, 0};
     ssize_t r = 0;
     do r = op(fd);
-    while (r < 0 && errno == EINTR);
-    if (r < 0 && detail::would_block(errno)) return send_later(op.head);
+    while (r == -1 && errno == EINTR);
+    if (r == detail::kOthersFirst || (r < 0 && detail::would_block(errno))) return send_later(op.head);
+    if (r == 0 && detail::io_turn_is_over()) return send_later({}); // a handler that sends without end, to a fast client
+    ++detail::t_immediate_io;
     return r == 0;
   }
   Task<bool> send_later(std::string_view bytes) {
@@ -596,7 +602,8 @@ private:
 
   /// Request::read(), called by a handler that has not waited for the body.
   Step<std::string_view> read() override {
-    if (Reactor::current() == w.reactor && !upload->failed) {
+    if (Reactor::current() == w.reactor && !upload->failed && (upload->reader.is_complete() || !detail::io_turn_is_over())) {
+      ++detail::t_immediate_io;
       std::string_view part;
       if (upload->reader.next(upload->rest, part) != 0) upload->failed = true;
       else if (!part.empty() || upload->reader.is_complete()) return part;
@@ -605,6 +612,7 @@ private:
   }
   Task<std::string_view> read_later() {
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+    else if (detail::io_turn_is_over()) co_await detail::NextTurn{}; // many small parts may have come at once
     Upload &u = *upload;
     while (!u.failed) {
       std::string_view part;
@@ -776,9 +784,9 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
     if (r.request_id.empty()) r.request_id = req.header("X-Request-Id");
     r.trace_id = req.header("X-B3-TraceId");
     if (r.trace_id.empty()) r.trace_id = req.header("traceparent");
-    app.structured_logger_(r);
+    (void)detail::guarded([&] { app.structured_logger_(r); });
   } else {
-    app.logger_(method_to_string(req.method()), req.path(), status, us.count());
+    (void)detail::guarded([&] { app.logger_(method_to_string(req.method()), req.path(), status, us.count()); });
   }
 }
 
@@ -914,7 +922,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     fresh = false;
 
     // ── Answer all requests that are complete ────────────────────────────────
-    while (keep_alive && !x->in.empty()) {
+    for (detail::Stopwatch turn; keep_alive && !x->in.empty();) {
       const auto size = x->parser.parse(x->in.data(), x->req);
       // Once, when the header has just been read: later its bytes may have moved.
       if (!header_seen && (x->parser.headers_complete() || (!size && x->parser.error_status() == 413))) {
@@ -990,10 +998,16 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
       else if (!end_upload()) x->in.consume(x->in.data().size());
       x->parser.reset();
       res.clear();
-      if (x->out.size() >= kFlushAt) {
+      const bool others_first = keep_alive && !x->in.empty() && turn.is_over(); // many requests may have come at once
+      if (x->out.size() >= kFlushAt || (others_first && !x->out.empty())) {
         bool ok = true;
         if (!flush(ok)) ok = co_await send_rest(0);
         if (!ok) co_return;
+      }
+      if (others_first) {
+        phase = Phase::Handling;
+        co_await detail::NextTurn{};
+        turn.restart();
       }
     }
 
@@ -1097,7 +1111,8 @@ struct App::Worker::Http2 final : Http2Events {
   Http2(const Http2 &) = delete;
   Http2 &operator=(const Http2 &) = delete;
   ~Http2() override {
-    if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
+    if (others_first) w.reactor->cancel_posted(this);
+    else if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
   }
 
   Connection &c;
@@ -1113,6 +1128,7 @@ struct App::Worker::Http2 final : Http2Events {
   bool dead = false;             // the socket is of no use any more
   bool ending = false;
   bool waiting_for_room = false; // in the socket
+  bool others_first = false;     // not even that: 100 us were over
   bool active = true;
   bool heard = true;
   bool asleep = false;           // the timer waits for the idle timeout only
@@ -1219,9 +1235,19 @@ struct App::Worker::Http2 final : Http2Events {
 
   void send_all() {
     std::string &out = session.output();
+    const detail::Stopwatch turn;
     while (!waiting_for_room) {
       session.fill(kBacklog);
       if (out_at == out.size()) break;
+      if (turn.is_over()) {
+        w.reactor->post([this, r = w.reactor] {
+          if (r->was_cancelled(this)) return;
+          others_first = waiting_for_room = false;
+          pump();
+        });
+        others_first = waiting_for_room = true;
+        break;
+      }
       const ssize_t n = detail::send_now(c.fd, out.data() + out_at, out.size() - out_at, detail::kNoSignal);
       if (n >= 0) {
         out_at += static_cast<size_t>(n);
@@ -1556,6 +1582,7 @@ Task<bool> App::Worker::Call::send_elsewhere(Part p) {
 }
 
 Task<bool> App::Worker::Call::wait_sent(bool last) {
+  if (detail::io_turn_is_over()) co_await detail::NextTurn{}; // a handler that sends without end, to a fast client
   co_await WaitToWrite{this};
   co_return last ? stream->is_ended() : !stream->closed;
 }
@@ -1570,7 +1597,8 @@ Step<bool> App::Worker::Call::send(Part p) {
       }))
     return false;
   link->pump();
-  if (!WaitToWrite{this}.await_ready()) return wait_sent(p.last);
+  if (!WaitToWrite{this}.await_ready() || (!p.last && detail::io_turn_is_over())) return wait_sent(p.last);
+  ++detail::t_immediate_io;
   return p.last ? stream->is_ended() : !stream->closed;
 }
 
@@ -1821,7 +1849,16 @@ void App::Worker::refuse(int fd) const {
 }
 
 void App::Worker::accept_all() {
+  const detail::Stopwatch turn;
   while (!draining) {
+    // The connections that are there want to be served as well.
+    if (turn.is_over() && !accepts_later && reactor->register_timer(0, [this](int) {
+          accepts_later = false;
+          if (listen_fd >= 0) accept_all();
+        })) {
+      accepts_later = true;
+      return;
+    }
     Peer peer;
     peer.size = sizeof(peer.addr);
 #ifdef __linux__
@@ -2108,7 +2145,7 @@ Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
     for (const int s : {SIGTERM, SIGINT})
       if (first->register_signal(s, [this](int) {
             if (draining_.load(std::memory_order_acquire)) dispatcher_.stop();
-            else if (on_signal_) on_signal_();
+            else if (on_signal_) (void)detail::guarded([&] { on_signal_(); });
             else stop();
           }))
         signals.push_back(s);

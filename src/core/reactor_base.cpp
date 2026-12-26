@@ -60,6 +60,24 @@ bool detail::Pace::look(uint64_t position) noexcept {
   return false;
 }
 
+bool detail::look_at_io_time() noexcept {
+  Turn &t = t_turn;
+  if (t_immediate_io >= kMaxImmediateIo) return true;
+  if (Reactor::current() == nullptr) return false;
+  const uint64_t now = Ticks::now();
+  if (t.began == 0) {
+    t.began = now;
+  } else if (const uint64_t all = Ticks::rough_ns(now - t.began); all >= Turn::kLongest) {
+    t.io_step = std::max(t.io_step / 2, 1);
+    t.io_look_at = 0; // the next turn begins with a look
+    return true;
+  } else {
+    t.io_step = all < Turn::kLongest / 4 ? std::min(t.io_step * 2, 16) : 1;
+  }
+  t.io_look_at = t_immediate_io + t.io_step;
+  return false;
+}
+
 ReactorBase::ReactorBase(bool keeps_interest) noexcept
     : keeps_interest_(keeps_interest), id_(g_next_id.fetch_add(1, std::memory_order_relaxed)) {}
 
@@ -276,6 +294,7 @@ int ReactorBase::deliver(const Event &e, size_t i) {
     Running run(*w, i, callbacks_);
     detail::t_immediate_io = 0;
     detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     run.fn(e.fd);
   }
   if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i, true);
@@ -336,6 +355,7 @@ int ReactorBase::run_timers() {
   if (timers_.count() == 0) return 0;
   detail::t_immediate_io = 0;
   detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
   return static_cast<int>(timers_.tick((now_ns() >> kUnitShift) - timers_.now_ms()));
 }
 
@@ -412,6 +432,7 @@ int ReactorBase::run_soon_list() {
     else soon_->before_ = nullptr;
     detail::t_immediate_io = 0;
     detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     s->run_(s);
   }
   return n;
@@ -431,6 +452,7 @@ int ReactorBase::run_posted() {
     PostCallback fn = std::move(running_posts_[post_next_++]);
     detail::t_immediate_io = 0;
     detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     if (fn) fn();
     ++n;
   }

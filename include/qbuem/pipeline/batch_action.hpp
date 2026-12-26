@@ -81,7 +81,7 @@ private:
     const detail::OwnStop stop(st->stop.get_token());
     while (auto item = co_await st->in->recv()) {
       if (st->stop.stop_requested()) break;
-      const auto until = (cfg.time ? cfg.time->now() : std::chrono::steady_clock::now()) + std::chrono::milliseconds(cfg.max_wait_ms);
+      const auto until = detail::later(cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(), std::chrono::duration<uint64_t, std::milli>(cfg.max_wait_ms));
       Context ctx = std::move(item->ctx);
       std::vector<In> batch;
       batch.reserve(cfg.max_batch_size);

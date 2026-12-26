@@ -34,6 +34,7 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/striped.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 
 #include <atomic>
@@ -235,7 +236,7 @@ public:
       canary_metrics_.reset();
 
       // Poll metrics every 100ms for step_duration
-      auto deadline = std::chrono::steady_clock::now() + cfg_.step_duration;
+      auto deadline = detail::later(std::chrono::steady_clock::now(), cfg_.step_duration);
       while (std::chrono::steady_clock::now() < deadline) {
         co_await sleep(100);  // 100ms poll interval via AsyncSleep
 
@@ -245,12 +246,12 @@ public:
         if (auto reason = check_rollback_condition()) {
           rollout_active_.store(false);
           set_canary_percent(0);
-          if (cfg_.on_rollback) cfg_.on_rollback(*reason);
+          if (cfg_.on_rollback) (void)detail::guarded([&] { cfg_.on_rollback(*reason); });
           co_return;
         }
       }
 
-      if (cfg_.on_step_complete) cfg_.on_step_complete(step_pct);
+      if (cfg_.on_step_complete) (void)detail::guarded([&] { cfg_.on_step_complete(step_pct); });
     }
 
     // 100% reached — rollout complete

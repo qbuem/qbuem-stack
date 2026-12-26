@@ -402,7 +402,7 @@ Task<Result<void>> Recorder::run() {
     if (s.open && !always && now >= s.until.value_or(now)) {
       s.end_file();
     } else if (s.open && m) {
-      if (m->key() && m->taken() - s.begun >= s.options.piece) {
+      if (m->key() && m->taken() - s.begun >= std::min<std::chrono::seconds>(s.options.piece, std::chrono::years(10))) {
         const auto until = s.until;
         s.end_file();
         s.begin_file({}, false);

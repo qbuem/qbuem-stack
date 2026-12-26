@@ -71,7 +71,8 @@ public:
     {
       const std::lock_guard lock(mu_);
       auto &place = services_[typeid(T)];
-      if (!place) place = std::make_shared<Service>([]() -> std::shared_ptr<void> { return std::make_shared<T>(); });
+      const auto *made = place ? place->made() : nullptr;
+      if (!place || (made != nullptr && *made == nullptr)) place = std::make_shared<Service>([]() -> std::shared_ptr<void> { return std::make_shared<T>(); });
       service = place;
     }
     return *std::static_pointer_cast<T>(service->get());

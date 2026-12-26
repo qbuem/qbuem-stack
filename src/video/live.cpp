@@ -72,7 +72,11 @@ std::vector<Profile> usual_profiles(Codec codec) {
 // ─── Ladder ───────────────────────────────────────────────────────────────────
 
 Ladder::Ladder(std::size_t steps, std::size_t at, const LadderOptions &options) noexcept
-    : options_(options), steps_(std::max<std::size_t>(steps, 1)), at_(std::min(at, steps_ - 1)), wait_(options.up_after) {}
+    : options_(options), steps_(std::max<std::size_t>(steps, 1)), at_(std::min(at, steps_ - 1)) {
+  constexpr std::chrono::milliseconds kForEver = std::chrono::years(10); // twice that fits into nanoseconds
+  for (auto *t : {&options_.settle, &options_.up_after, &options_.up_most}) *t = std::min(*t, kForEver);
+  wait_ = options_.up_after;
+}
 
 void Ladder::wait_longer() noexcept { wait_ = std::min(wait_ * 2, options_.up_most); }
 

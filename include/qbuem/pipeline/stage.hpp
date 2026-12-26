@@ -147,8 +147,9 @@ private:
   size_t first_ = 0;
   size_t last_ = 0;
 };
-inline void tell(const ItemErrorFn &on_error, const std::error_code &error, const Context &ctx) {
-  if (on_error && !is_no_result(error)) on_error(error, ctx);
+/// What it throws is reported, and does not stop the stage.
+inline void tell(const ItemErrorFn &on_error, const std::error_code &error, const Context &ctx) noexcept {
+  if (on_error && !is_no_result(error)) (void)guarded([&] { on_error(error, ctx); });
 }
 
 /// The largest group of such items: they lie in the frame of the worker.

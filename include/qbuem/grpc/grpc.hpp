@@ -158,13 +158,9 @@ public:
 
   /// The next message as bytes, valid until the next call. Nothing at the end or after an error.
   Step<std::optional<std::string_view>> read_bytes() {
-    partial_.clear();
-    for (;;) {
-      if (const auto done = take()) return *done;
-      auto more = req_.read();
-      if (!more.await_ready()) return read_later(std::move(more));
-      if (!add(more.await_resume())) return std::nullopt;
-    }
+    if (qbuem::detail::io_turn_is_over()) return after_the_others(); // many small messages may have come at once
+    ++qbuem::detail::t_immediate_io;
+    return read_now();
   }
 
   /// Decoded. Nothing at the end or after an error.
@@ -193,6 +189,17 @@ public:
   [[nodiscard]] const Status &error() const noexcept { return error_; }
 
   // ── For Service ────────────────────────────────────────────────────────────
+
+  /// read_bytes(), but never lets others go first: if all has arrived there is nothing to wait for.
+  Step<std::optional<std::string_view>> read_now() {
+    partial_.clear();
+    for (;;) {
+      if (const auto done = take()) return *done;
+      auto more = req_.read();
+      if (!more.await_ready()) return read_later(std::move(more));
+      if (!add(more.await_resume())) return std::nullopt;
+    }
+  }
 
   /// A message from its bytes. If it cannot be read the call fails, and there is none.
   template <typename T>
@@ -325,6 +332,11 @@ private:
     co_return std::nullopt;
   }
 
+  Task<std::optional<std::string_view>> after_the_others() {
+    co_await qbuem::detail::NextTurn{};
+    co_return co_await read_now();
+  }
+
   std::nullopt_t fail(Code code, const char *why) {
     if (error_.ok()) error_ = Status(code, why);
     part_ = {};
@@ -432,8 +444,8 @@ private:
           Call call(req, res, limits);
           Status status;
           try {
-            const std::optional<Req> message = call.decode<Req>(call.read_bytes().await_resume());
-            status = only(call, message.has_value(), message && call.error().ok() && call.read_bytes().await_resume());
+            const std::optional<Req> message = call.decode<Req>(call.read_now().await_resume());
+            status = only(call, message.has_value(), message && call.error().ok() && call.read_now().await_resume());
             if (status.ok()) {
               Outcome<Res> result = fn(*message, call);
               status = give(call, result);

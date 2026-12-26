@@ -25,6 +25,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/recycler.hpp>
@@ -226,6 +227,11 @@ public:
     if (now_.size == 0) return true;
     if constexpr (!Write) {
       if (memory_ == nullptr || now_.size > kReadAtOnce) return false;
+      if (qbuem::detail::io_turn_is_over()) { // others wait
+        others_first_ = true;
+        return false;
+      }
+      ++qbuem::detail::t_immediate_io;
 #if defined(__linux__) && defined(RWF_NOWAIT)
       while (!memory_->is_needed.load(std::memory_order_relaxed)) {
         const iovec v{now_.data + now_.done, now_.size - now_.done};
@@ -247,6 +253,12 @@ public:
     if (reactor == nullptr) { // nobody is kept waiting
       now_.work();
       return false;
+    }
+    if (std::exchange(others_first_, false)) {
+      waiting_.yield(reactor, [this, h] {
+        if (await_ready() || !await_suspend(h)) h.resume();
+      });
+      return true;
     }
     later_ = std::allocate_shared<State>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_.fd, now_.data, now_.size, now_.offset, now_.done);
     later_->waiter = h;
@@ -278,6 +290,8 @@ private:
   State now_;
   InMemory *memory_;
   std::shared_ptr<State> later_;
+  qbuem::detail::Waiting<EventType::Read> waiting_;
+  bool others_first_ = false;
 };
 
 } // namespace detail

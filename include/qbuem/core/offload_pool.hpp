@@ -26,6 +26,7 @@
  */
 
 #include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/recycler.hpp>
 #include <qbuem/core/ring_queue.hpp>
@@ -205,7 +206,7 @@ private:
   };
 
   void look_around(std::chrono::nanoseconds time) const noexcept {
-    const auto until = std::chrono::steady_clock::now() + time;
+    const auto until = detail::later(std::chrono::steady_clock::now(), time);
     do {
       std::this_thread::yield(); // to those that have something to do
       for (int i = 0; i < 32; ++i) {

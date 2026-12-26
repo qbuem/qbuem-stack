@@ -385,7 +385,7 @@ private:
       }
       state_.waiters.push(this);
       // An answer comes through this reactor, so not before it is back in its loop.
-      if (auto t = this->reactor->register_timer(static_cast<int>(state_.config.acquire_timeout_ms), [this](int) { expire(); }))
+      if (auto t = this->reactor->register_timer(std::chrono::nanoseconds(std::chrono::milliseconds(state_.config.acquire_timeout_ms)), [this](int) { expire(); }))
         this->timer = *t;
       this->is_waiting = true;
       return true;

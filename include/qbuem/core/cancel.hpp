@@ -23,6 +23,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <array>
@@ -179,15 +180,6 @@ auto to_step(A &&from) { // not by value: those of the channels cannot be moved
     using Value = std::remove_cvref_t<decltype(awaitable.await_resume())>;
     return Step<Value>(static_cast<Task<Value>>(std::move(awaitable)));
   }
-}
-/// The longest there is instead of an overflow.
-template <typename Rep, typename Period>
-std::chrono::nanoseconds in_nanoseconds(std::chrono::duration<Rep, Period> d) noexcept {
-  using Ns = std::chrono::nanoseconds;
-  const std::chrono::duration<double> s(d);
-  if (s >= std::chrono::duration<double>(Ns::max())) return Ns::max();
-  if (s <= std::chrono::duration<double>(Ns::min())) return Ns::min();
-  return std::chrono::duration_cast<Ns>(d);
 }
 template <typename T>
 auto give_up(Step<T> task, std::chrono::nanoseconds limit, std::stop_token stop) {

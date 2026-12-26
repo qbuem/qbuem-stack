@@ -1,4 +1,5 @@
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/thread.hpp>
 
 #include <qbuem/core/platform_reactor.hpp>
@@ -120,7 +121,7 @@ void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
 }
 
 size_t Dispatcher::drain(std::chrono::milliseconds timeout) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  const auto deadline = detail::later(std::chrono::steady_clock::now(), timeout);
   while (in_flight_.load(std::memory_order_acquire) > 0 &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds{1});

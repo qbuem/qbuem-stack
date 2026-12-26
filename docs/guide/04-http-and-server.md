@@ -226,6 +226,10 @@ app.get("/prices", [&app](const Request &, Response &res) -> Task<void> {
 `app.stop()`, SIGINT and SIGTERM let requests finish, for up to 5 seconds. A handler that waits for longer than that should
 ask `app.stopping()`, as here: otherwise it holds up the end, and is then abandoned without its destructors.
 
+A client that sends thousands of requests, messages or bytes at once does not hold up the others of its thread: after about
+100 µs they have their turn, and then it goes on. Only a single handler that computes for long does that. See
+[work that blocks](02-core-and-async.md#work-that-blocks).
+
 ## HTTP/2 and gRPC
 
 Connections that begin with the HTTP/2 preface get HTTP/2, with the same routes. The client has to

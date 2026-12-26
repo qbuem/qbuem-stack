@@ -210,6 +210,21 @@ TEST_P(Grpc, TakenBackAtOnce) {
   }
 }
 
+// So many at once that the thread would like to do something else in between. But what has arrived is not waited for.
+TEST_P(Grpc, ManyAtOnce) {
+  Client c(app.port());
+  std::string all;
+  std::vector<uint32_t> ids;
+  for (int k = 0; k < 100; ++k) {
+    uint32_t id = 0;
+    all += c.request(head("DoubleNow"), id);
+    all += frame(kData, kEnd, id, message(std::to_string(k)));
+    ids.push_back(id);
+  }
+  c.put(all);
+  for (size_t k = 0; k < ids.size(); ++k) EXPECT_EQ(result(c.wait(ids[k])), k >= 13 && k <= 15 ? "2 the method has failed|" : "0 |" + message(std::to_string(2 * k)));
+}
+
 TEST_P(Grpc, Streams) {
   EXPECT_EQ(call("Count", message("3")), "0 |" + message("1") + message("2") + message("3"));
   EXPECT_EQ(call("Count", message("0")), "0 |");

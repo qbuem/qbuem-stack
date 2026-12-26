@@ -206,7 +206,7 @@ private:
     if (state_ == State::Closed) return;
     if (!reactor_->wait_event(fd_, EventType::Read, [self = this->shared_from_this()](int) {
           const Self keep = self; // ending the connection destroys this callback
-          keep->on_readable();
+          if (!keep->goes_on_) keep->on_readable();
         }, read_ticket_))
       return finish(kWsAbnormalClosure);
     wait_for_traffic(server_->config().ping_interval_ms, false);
@@ -216,8 +216,10 @@ private:
 
   void on_readable() {
     static thread_local std::array<uint8_t, 64 * 1024> scratch;
-    // Other connections get their turn after this many reads.
-    for (int i = 0; i < 16; ++i) {
+    // Other connections get their turn after this many reads, or 100 us.
+    const detail::Stopwatch turn;
+    if (std::exchange(has_frames_, false)) receive({});
+    for (int i = 0; i < 16 && !has_frames_ && !(i > 0 && turn.is_over()); ++i) {
       if (state_ == State::Closed) return;
       const bool watched = reactor_->is_watching(fd_, EventType::Read, read_ticket_); // not any more if the end has come
       const ssize_t n = detail::recv_now(fd_, scratch.data(), scratch.size());
@@ -232,9 +234,14 @@ private:
       }
       heard_ = true;
       receive({scratch.data(), static_cast<size_t>(n)});
-      if (watched && static_cast<size_t>(n) < scratch.size()) return; // it is empty, and what comes will be reported
+      if (watched && static_cast<size_t>(n) < scratch.size() && !has_frames_) return; // it is empty, and what comes will be reported
     }
-    reactor_->post([self = this->shared_from_this()] { self->on_readable(); });
+    if (state_ == State::Closed) return;
+    goes_on_ = true;
+    reactor_->post([self = this->shared_from_this()] {
+      self->goes_on_ = false;
+      self->on_readable();
+    });
   }
 
   /// Bytes may be changed: payloads are unmasked in place.
@@ -250,7 +257,7 @@ private:
     std::vector<uint8_t> all = std::exchange(in_, {});
     const size_t before = all.size();
     all.resize(before + bytes.size());
-    std::memcpy(all.data() + before, bytes.data(), bytes.size());
+    if (!bytes.empty()) std::memcpy(all.data() + before, bytes.data(), bytes.size());
     const size_t used = frames(all);
     if (state_ != State::Open || (used == all.size() && all.capacity() > kKeepBuffer)) return;
     all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(used));
@@ -260,7 +267,12 @@ private:
   /// @returns How many bytes the complete frames have.
   size_t frames(std::span<uint8_t> bytes) {
     size_t used = 0;
+    const detail::Stopwatch turn;
     while (state_ == State::Open) {
+      if (used != 0 && used != bytes.size() && turn.is_over()) {
+        has_frames_ = true;
+        break;
+      }
       const std::span<uint8_t> rest = bytes.subspan(used);
       WebSocketHandler::Header h;
       const int r = WebSocketHandler::parse_header(rest, h);
@@ -391,8 +403,17 @@ private:
 
   /// Write what the socket takes, and the rest when it takes more.
   void flush() {
+    const detail::Stopwatch turn;
     while (sent_ < out_.size()) {
-      const ssize_t n = detail::send_now(fd_, out_.data() + sent_, out_.size() - sent_, detail::kNoSignal);
+      if (turn.is_over()) { // others first
+        if (std::exchange(writes_on_, true)) return;
+        reactor_->post([self = this->shared_from_this()] {
+          self->writes_on_ = false;
+          if (self->state_ != State::Closed) self->flush();
+        });
+        return;
+      }
+      const ssize_t n = detail::send_now(fd_, out_.data() + sent_, std::min(out_.size() - sent_, detail::kMaxAtOnce), detail::kNoSignal);
       if (n >= 0) {
         sent_ += static_cast<size_t>(n);
       } else if (detail::would_block(errno)) {
@@ -507,6 +528,9 @@ private:
   State          state_            = State::Open;
   bool           peer_closed_      = false;
   bool           waiting_to_write_ = false;
+  bool has_frames_ = false;      // in in_, whole ones: 100 us were over
+  bool goes_on_ = false;         // on_readable() will be called
+  bool writes_on_ = false;       // flush() will be called
   uint64_t       read_ticket_ = 0;
   bool           heard_            = false; // since the timer was set
   bool           in_message_       = false; // more fragments to come
@@ -524,7 +548,12 @@ private:
   [[no_unique_address]] Ctx ctx_{};
 };
 
-/** @brief Callbacks, all run on the server's thread. Each is optional. */
+/**
+ * @brief Callbacks, all run on the server's thread. Each is optional.
+ *
+ * One that throws ends its connection with code 1011, and no other. The exception is reported, see
+ * `set_unhandled_exception_handler()`.
+ */
 template <class Ctx = std::monostate>
 struct WsHandlers {
   /// A connection.
@@ -605,7 +634,11 @@ public:
       return refuse("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                     std::errc::too_many_files_open);
     std::string protocol;
-    if (handlers_.on_request && !handlers_.on_request(req, protocol))
+    bool wanted = true;
+    if (handlers_.on_request && !detail::guarded([&] { wanted = handlers_.on_request(req, protocol); }))
+      return refuse("HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    std::errc::state_not_recoverable);
+    if (!wanted)
       return refuse("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                     std::errc::permission_denied);
 
@@ -629,7 +662,7 @@ public:
     conn->start(response);
     opening_ = 0;
     if (conn->state_ == WsConnection<Ctx>::State::Closed) return unexpected(std::make_error_code(std::errc::connection_reset));
-    if (handlers_.on_open) handlers_.on_open(conn);
+    if (handlers_.on_open && !detail::guarded([&] { handlers_.on_open(conn); })) conn->fail(WsCloseCode::InternalError);
     if (!early.empty()) {
       std::vector<uint8_t> bytes(early.begin(), early.end());
       conn->receive(bytes);
@@ -741,16 +774,16 @@ private:
   }
 
   void dispatch_message(const Conn& c, const WsMessage& m) {
-    if (handlers_.on_message) handlers_.on_message(c, m);
+    if (handlers_.on_message && !detail::guarded([&] { handlers_.on_message(c, m); })) c->fail(WsCloseCode::InternalError);
   }
   void dispatch_error(const Conn& c, std::error_code ec) {
-    if (handlers_.on_error && opening_ != c->id()) handlers_.on_error(c, ec);
+    if (handlers_.on_error && opening_ != c->id()) (void)detail::guarded([&] { handlers_.on_error(c, ec); });
   }
   void on_finished(const Conn& c, uint16_t code) {
     conns_.erase(c->id());
     for (const std::string& room : c->rooms_) remove_from(room, c->id());
     c->rooms_.clear();
-    if (handlers_.on_close && opening_ != c->id()) handlers_.on_close(c, code);
+    if (handlers_.on_close && opening_ != c->id()) (void)detail::guarded([&] { handlers_.on_close(c, code); });
   }
 
   /// Reads the request of a connection from listen(). `server` may end before it does.

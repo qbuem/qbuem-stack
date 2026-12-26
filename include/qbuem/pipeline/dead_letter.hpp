@@ -139,7 +139,10 @@ public:
      * @brief Reprocesses dead letters.
      *
      * Applies fn to each entry and removes successfully processed ones from the queue.
-     * Failed entries remain in the queue.
+     * Failed entries remain in the queue. An exception counts as an error.
+     *
+     * If the task is destroyed before it has ended, also by `with_timeout()`, all that has not been
+     * processed goes back, with the one that was being worked on: that may be processed twice.
      *
      * @param fn    Reprocessing function.
      * @param max_n Maximum number of entries to reprocess (default SIZE_MAX = all).
@@ -149,43 +152,52 @@ public:
         std::function<Task<Result<void>>(T, Context)> fn,
         size_t max_n = SIZE_MAX)
     {
-        // Take a snapshot of current entries, then process
-        std::vector<DeadLetter<T>> snapshot;
+        // Taken out, so that another call does not work on the same. What is left goes back in any case.
+        struct Taken {
+            DeadLetterQueue &from;
+            std::vector<DeadLetter<T>> letters;
+            size_t failed = 0; // these come first
+            size_t next = 0;
+            explicit Taken(DeadLetterQueue &q) : from(q) {}
+            Taken(const Taken &) = delete;
+            Taken &operator=(const Taken &) = delete;
+            ~Taken() {
+                std::lock_guard lock(from.mtx_);
+                // Preserve the order: they go to the front.
+                for (size_t i = letters.size(); i-- > next;) from.queue_.push_front(std::move(letters[i]));
+                for (size_t i = failed; i-- > 0;) from.queue_.push_front(std::move(letters[i]));
+                // New ones may have come in the meantime.
+                while (from.cfg_.max_size > 0 && from.queue_.size() > from.cfg_.max_size) {
+                    from.queue_.pop_front();
+                    ++from.dropped_;
+                }
+            }
+        } taken(*this);
         {
             std::lock_guard lock(mtx_);
-            size_t n = std::min(max_n, queue_.size());
-            snapshot.reserve(n);
-            auto it = queue_.begin();
-            for (size_t i = 0; i < n; ++i, ++it)
-                snapshot.push_back(std::move(*it));
-            queue_.erase(queue_.begin(), queue_.begin() + static_cast<ptrdiff_t>(snapshot.size()));
+            const size_t n = std::min(max_n, queue_.size());
+            taken.letters.reserve(n);
+            for (; taken.letters.size() < n; queue_.pop_front()) taken.letters.push_back(std::move(queue_.front()));
         }
 
         size_t success_count = 0;
-        std::vector<DeadLetter<T>> failed;
-
-        for (auto& letter : snapshot) {
-            auto result = co_await fn(letter.item, letter.ctx);
-            if (result.has_value()) {
+        while (taken.next < taken.letters.size()) {
+            DeadLetter<T> &letter = taken.letters[taken.next];
+            std::error_code error;
+            try {
+                if (auto result = co_await fn(letter.item, letter.ctx); !result) error = result.error();
+            } catch (...) {
+                error = detail::error_of(std::current_exception());
+            }
+            if (!error) {
                 ++success_count;
             } else {
-                // Re-insert failed entries
-                letter.error = result.error();
+                letter.error = error;
                 ++letter.attempt_count;
-                failed.push_back(std::move(letter));
+                if (taken.failed != taken.next) taken.letters[taken.failed] = std::move(letter);
+                ++taken.failed;
             }
-        }
-
-        // Re-insert failed entries (preserve order: failed entries go to the front)
-        if (!failed.empty()) {
-            std::lock_guard lock(mtx_);
-            for (auto it = failed.rbegin(); it != failed.rend(); ++it)
-                queue_.push_front(std::move(*it));
-            // New ones may have come in the meantime.
-            while (cfg_.max_size > 0 && queue_.size() > cfg_.max_size) {
-                queue_.pop_front();
-                ++dropped_;
-            }
+            ++taken.next;
         }
 
         co_return success_count;

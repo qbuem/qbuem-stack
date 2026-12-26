@@ -31,6 +31,19 @@ Programs for 4.0.0 need no change.
 - Fixed: **a coroutine that reads a channel which is never empty kept its thread for ever**: no timer, no socket and no other coroutine there had its turn.
   The same for one that sends into a channel which is never full. That was so for all channels, streams and pipelines. Now it lets the others go first after
   about 100 µs. That costs about half a nanosecond for each item sent or received with `co_await` (M1 Pro), and nothing with `try_send()` and `try_recv()`.
+- Fixed: **the same for sockets, files, shared memory and the web server**, where only the number of calls was limited, or nothing. A client that sent many
+  requests or WebSocket messages at once, or read a stream as fast as it was made, kept a thread of the server for itself. `sleep(0)` lets others go first
+  as well.
+- Fixed: **a callback that throws ended the program**: those of a WebSocket, of `Acceptor`, access logs, `on_error` of pipelines, observers, `CircuitBreaker`,
+  `CanaryRouter`, `MessageBus::subscribe_accumulate()` and the output of a `Logger`. Now it is reported, and only what it belongs to ends, see
+  [the guide](docs/guide/02-core-and-async.md#when-your-code-throws).
+- Fixed: `DeadLetterQueue::reprocess()` lost the letters it had not come to yet if the function threw or the task was given up.
+- Fixed: a time limit of "for ever", such as `milliseconds::max()`, was over at once in `CircuitBreaker`, `CanaryRouter`, `SmartCache`, `ConnectionPool`,
+  `InMemoryIdempotencyStore`, `CheckpointedPipeline`, `BatchAction`, `DebounceAction`, `TickLoop`, `TimerWheel` and `Dispatcher::drain()`. In `Logger` and
+  `OtlpHttpExporter` it kept a CPU busy.
+- Fixed: a publisher that waited for room in `MessageBus::subscribe_stream()` waited for ever if the receiver had gone.
+- Fixed: `ServiceRegistry::get_or_create()` crashed if the factory gave nothing.
+- `MessageBus::forget_topic()`, for names that come and go.
 
 ---
 

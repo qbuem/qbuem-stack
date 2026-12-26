@@ -160,13 +160,13 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     if (cfg.auto_scale && st->in->size_approx() > st->in->capacity() / 2) {
       const size_t limit = std::max(wanted, cfg.max_workers);
       if (const auto another = st->join(limit)) {
-        if (cfg.observer) cfg.observer->on_scale_event(cfg.name, st->workers.size() - 1, st->workers.size());
+        if (cfg.observer) (void)guarded([&] { cfg.observer->on_scale_event(cfg.name, st->workers.size() - 1, st->workers.size()); });
         st->dispatcher->spawn(action_worker(st, *another));
       }
     }
 
     const uint64_t id = timed ? st->items.fetch_add(1, std::memory_order_relaxed) : 0;
-    if (cfg.observer) cfg.observer->on_item_start(cfg.name, id);
+    if (cfg.observer) (void)guarded([&] { cfg.observer->on_item_start(cfg.name, id); });
     const auto began = timed ? Clock::now() : Clock::time_point{};
 
     env.ctx = std::move(item->ctx);
@@ -183,13 +183,13 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     if (timed) {
       const auto took = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - began);
       if (cfg.observer) {
-        if (*result || is_no_result(result->error())) cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count()));
-        else cfg.observer->on_error(cfg.name, result->error());
+        if (*result || is_no_result(result->error())) (void)guarded([&] { cfg.observer->on_item_done(cfg.name, id, static_cast<uint64_t>(took.count())); });
+        else (void)guarded([&] { cfg.observer->on_error(cfg.name, result->error()); });
       }
       if (st->slo) {
         if (*result || is_no_result(result->error())) st->slo->record_success(took);
         else st->slo->record_error();
-        if (id % 1024 == 1023) st->slo->check_slo();
+        if (id % 1024 == 1023) (void)guarded([&] { st->slo->check_slo(); });
       }
     }
     if (!*result) {
@@ -207,7 +207,7 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
 
     const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
     if (st->workers.size_approx() > limit && st->retire(number, limit)) {
-      if (cfg.observer) cfg.observer->on_scale_event(cfg.name, st->workers.size() + 1, st->workers.size());
+      if (cfg.observer) (void)guarded([&] { cfg.observer->on_scale_event(cfg.name, st->workers.size() + 1, st->workers.size()); });
       co_return;
     }
   }

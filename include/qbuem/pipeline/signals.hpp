@@ -456,7 +456,7 @@ public:
       if (s.lost.exchange(true)) continue;
       const int64_t last = s.last.load(); // once more: seen() may just have come, and not have seen that it is lost
       if (!is_over(s, last, t)) s.lost.store(false);
-      else told_({.signal = i, .lost = true, .last = to_time(last)});
+      else tell({.signal = i, .lost = true, .last = to_time(last)});
     }
   }
 
@@ -493,10 +493,11 @@ private:
   static TimePoint to_time(int64_t n) noexcept { return TimePoint(std::chrono::duration_cast<TimePoint::duration>(std::chrono::nanoseconds(n))); }
   static bool is_over(const One &s, int64_t last, int64_t now) noexcept { return detail::time_between(to_time(now), to_time(last)).count() > s.limit; }
 
+  void tell(const Change &c) const noexcept { (void)detail::guarded([&] { told_(c); }); }
   void back(std::size_t signal) {
     One &s = all_[signal];
     const std::scoped_lock lock(mutex_); // so that this comes after `lost` has been told
-    if (s.lost.exchange(false)) told_({.signal = signal, .lost = false, .last = to_time(s.last.load())});
+    if (s.lost.exchange(false)) tell({.signal = signal, .lost = false, .last = to_time(s.last.load())});
   }
 
   std::shared_ptr<TimeSource> time_;

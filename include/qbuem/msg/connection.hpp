@@ -435,7 +435,7 @@ private:
       if (!co_await lane_.read_exact(std::as_writable_bytes(std::span(&size, 1)))) co_return;
       if (size == 0 || size > limits_.max_blobs) co_return;
       while (in_use_->bytes.load(std::memory_order_acquire) + size > limits_.max_blobs && in_use_->bytes.load(std::memory_order_acquire) > 0) {
-        (void)co_await in_use_->changed.recv_until(std::chrono::steady_clock::now() + limits_.dead_after / 4);
+        (void)co_await in_use_->changed.recv_until(qbuem::detail::later(std::chrono::steady_clock::now(), limits_.dead_after / 4));
         if (over_.is_closed()) co_return;
         last_heard_.store(now(), std::memory_order_relaxed); // it is us who do not listen
       }
@@ -511,7 +511,7 @@ private:
   Task<Result<void>> watch_end() {
     if (!co_await to_end_.recv()) co_return Result<void>{};
     for (uint64_t before = taken_;; before = taken_) {
-      (void)co_await over_.recv_until(std::chrono::steady_clock::now() + limits_.dead_after);
+      (void)co_await over_.recv_until(qbuem::detail::later(std::chrono::steady_clock::now(), limits_.dead_after));
       if (over_.is_closed()) co_return Result<void>{};
       if (taken_ == before) break;
     }
@@ -524,7 +524,7 @@ private:
     const auto each = limits_.dead_after / 4;
     for (;;) {
       const int64_t before = now();
-      (void)co_await over_.recv_until(std::chrono::steady_clock::now() + each);
+      (void)co_await over_.recv_until(qbuem::detail::later(std::chrono::steady_clock::now(), each));
       if (over_.is_closed()) co_return Result<void>{};
       // If this thread itself was busy for so long, what the other side has sent may still wait to be read.
       if (now() - before > 2 * each.count()) last_heard_.store(now(), std::memory_order_relaxed);

@@ -120,10 +120,7 @@ struct LinkOptions {
 namespace msg::detail {
 
 inline void tell_owner(const LinkOptions &options, LinkChange what, std::string_view text) noexcept {
-  try {
-    if (options.on_change) options.on_change(what, text);
-  } catch (...) { // NOLINT(bugprone-empty-catch): the connection goes on, whatever is wrong with the log
-  }
+  if (options.on_change) (void)qbuem::detail::guarded([&] { options.on_change(what, text); }); // the connection goes on
 }
 
 using qbuem::detail::Envelope;
@@ -391,7 +388,7 @@ public:
           if (!v) return std::unexpected(v.error());
           if constexpr (Question<M>) {
             using A = typename M::Answer;
-            const auto until = f.value == kForEver ? MsgTime::max() : std::chrono::steady_clock::now() + std::chrono::microseconds(f.value);
+            const auto until = f.value == kForEver ? MsgTime::max() : qbuem::detail::later(std::chrono::steady_clock::now(), std::chrono::duration<uint64_t, std::micro>(f.value));
             return Any(std::in_place_type<Envelope<M>>, std::move(*v), Reply<A>(std::make_shared<AnswerToLink<A>>(c, f.call)), until);
           } else {
             return Any(std::in_place_type<Envelope<M>>, std::move(*v));

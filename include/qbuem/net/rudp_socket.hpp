@@ -192,7 +192,7 @@ public:
     void await_suspend(std::coroutine_handle<> h) {
       handle = h;
       endpoint->opening_ = this;
-      until = Clock::now() + endpoint->config_.connect_timeout;
+      until = detail::later(Clock::now(), endpoint->config_.connect_timeout);
       id = static_cast<uint32_t>(endpoint->key_[0]);
       knock();
     }

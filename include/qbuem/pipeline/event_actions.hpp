@@ -62,8 +62,8 @@ private:
     while (auto item = co_await st->in->recv()) {
       for (;;) {
         std::optional<ContextualItem<T>> next;
-        if (cfg.time) next = co_await detail::recv_until(*st->in, *cfg.time, cfg.time->now() + cfg.gap);
-        else next = co_await st->in->recv_until(std::chrono::steady_clock::now() + cfg.gap);
+        if (cfg.time) next = co_await detail::recv_until(*st->in, *cfg.time, detail::later(cfg.time->now(), cfg.gap));
+        else next = co_await st->in->recv_until(detail::later(std::chrono::steady_clock::now(), cfg.gap));
         if (!next) break; // the time is over, or it was the last
         item = std::move(next);
       }
@@ -220,7 +220,7 @@ private:
     else failed(st, env, r.error());
   }
   static void failed(const State &st, const ActionEnv &env, std::error_code error) {
-    if (st.cfg.on_error) st.cfg.on_error(error, env.ctx);
+    detail::tell(st.cfg.on_error, error, env.ctx);
   }
 
   /// Works on one part after the other. Only when one has to wait a coroutine is made, which does the rest.
@@ -282,7 +282,7 @@ private:
       } catch (...) {
         error = detail::error_of(std::current_exception());
       }
-      if (error && st->cfg.on_error) st->cfg.on_error(error, item->ctx);
+      if (error) detail::tell(st->cfg.on_error, error, item->ctx);
       if (out && st->out) (void)co_await st->out->send(ContextualItem<Out>{std::move(*out), std::move(item->ctx)});
     }
     st->leave();

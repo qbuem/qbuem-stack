@@ -108,16 +108,14 @@ TEST(MsgJobs, TheUsualWay) {
     EXPECT_TRUE(s && s->state <= JobState::Running && s->id > 0 && s->id < uint64_t{1} << 53U);
     if (!s) co_return;
     uint64_t seen = 0;
-    int changes = 0;
-    for (;;) {
+    for (;;) { // may miss one that did not last
       const auto now = co_await f.client.look(s->id, seen, 10s);
       EXPECT_TRUE(now && now->version > seen);
       if (!now) co_return;
       seen = now->version;
-      ++changes;
       if (now->ended()) break;
     }
-    EXPECT_GE(changes, 2);
+    EXPECT_GE(seen, 3U); // waiting, running, done
     const auto end = co_await f.client.wait(s->id, 10s);
     EXPECT_TRUE(end && end->state == JobState::Done && end->result.n == 49 && end->percent == 100 && end->attempts == 1 && !end->error());
   });

@@ -29,6 +29,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
@@ -105,7 +106,7 @@ public:
         }
         if (map_.size() >= max_entries_) forget_oldest();
         const auto it = map_.try_emplace(std::string(key)).first;
-        it->second.until = now + ttl;
+        it->second.until = detail::later(now, ttl);
         it->second.place = order_.insert(order_.end(), &*it);
         return true;
     }

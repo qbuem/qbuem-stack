@@ -46,7 +46,8 @@ public:
    * @brief Accept until `stop()`.
    *
    * @param addr      Port 0 lets the system choose, see `port()`.
-   * @param on_accept Gets each connection, a non-blocking socket, and has to close it.
+   * @param on_accept Gets each connection, a non-blocking socket, and has to close it, also if it throws. That is
+   *                  reported, see set_unhandled_exception_handler(), and accepting goes on.
    */
   Task<Result<void>> run(SocketAddr addr, std::function<void(int fd, SocketAddr remote)> on_accept) {
     Reactor *reactor = Reactor::current();
@@ -106,7 +107,7 @@ private:
       const int client = net::accept_nonblock_cloexec(fd_, reinterpret_cast<sockaddr *>(&peer), &size);
       if (client >= 0) {
         net::no_sigpipe(client);
-        on_accept_(client, SocketAddr::from_sockaddr(peer));
+        (void)detail::guarded([&] { on_accept_(client, SocketAddr::from_sockaddr(peer)); }); // the others are not to blame
         continue;
       }
       if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;

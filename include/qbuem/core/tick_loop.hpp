@@ -62,6 +62,7 @@
 #include <cstdint>
 
 #include <qbuem/core/micro_ticker.hpp>
+#include <qbuem/core/ticks.hpp>
 
 namespace qbuem {
 
@@ -193,7 +194,7 @@ public:
   template <std::invocable<TickInfo> F>
   uint32_t advance(Clock::time_point now, F&& fn) {
     if (!started_) {
-      next_deadline_ = now + interval_;
+      next_deadline_ = detail::later(now, interval_);
       started_ = true;
       return 0;
     }
@@ -228,7 +229,7 @@ public:
       ++tick_;
       ++fired;
       if (fired > 1) catchups_.fetch_add(1, std::memory_order_relaxed);
-      next_deadline_ += interval_;
+      next_deadline_ = detail::later(next_deadline_, interval_);
       // `now` is fixed for this call: all ticks due as of the supplied clock
       // reading fire back-to-back (bounded by the budget). Any further ticks
       // that come due while this batch runs are picked up on the next call,
@@ -293,7 +294,7 @@ public:
   template <std::invocable<TickInfo> F>
   void run_pinned(F&& fn) {
     const detail::LoopSwitch::Run running(switch_);
-    next_deadline_ = Clock::now() + interval_;
+    next_deadline_ = detail::later(Clock::now(), interval_);
     started_ = true;
     while (running.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
   }
