@@ -15,6 +15,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/tcp_stream.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
@@ -128,7 +129,10 @@ public:
     put(f, write, unsent_.data() + before);
     if (flushing_) return {}; // in its turn
     size_t sent = 0;
-    if (!ring_out_) {
+    // An event from the thread of this connection: often there are more to come before it does anything else, and a call of
+    // the system for each would take most of the time. All that has come until flush() has its turn goes at once.
+    const bool may_wait = f.kind == FrameKind::Tell && home_ != nullptr && Reactor::current() == home_;
+    if (!ring_out_ && !may_wait) {
       const ssize_t n = ::send(stream_.fd(), unsent_.data(), size, MSG_DONTWAIT | qbuem::detail::kNoSignal);
       if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ENOBUFS) {
         unsent_.clear();
@@ -156,6 +160,10 @@ public:
    */
   template <typename F>
   Task<void> run(F on_frame) {
+    {
+      const std::lock_guard lock(mu_);
+      home_ = Reactor::current();
+    }
     TaskGroup others;
     others.spawn(flush());
     if (ring_in_) others.spawn(watch_socket());
@@ -318,6 +326,7 @@ private:
   shm::SHMSender::Ptr ring_out_;
   shm::SHMReceiver::Ptr ring_in_;
   std::vector<std::byte> unsent_;
+  Reactor *home_ = nullptr; ///< Of run().
   bool flushing_ = false; ///< Then only flush() may write to the socket or the ring.
   bool end_when_flushed_ = false;
   bool is_over_ = false;
