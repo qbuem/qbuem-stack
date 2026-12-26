@@ -81,15 +81,21 @@ enum class JobState : uint8_t { Queued, Running, Done, Failed, Cancelled };
 /** @brief What is known of a job. */
 template <typename A>
 struct JobStatus {
+  /// Its name between processes.
   static constexpr std::string_view kName = "qbuem::JobStatus";
+  /// Number of the job.
   uint64_t id = 0;
   uint64_t version = 0; ///< One more with each change.
+  /// Where it is on its way.
   JobState state = JobState::Queued;
+  /// What the function has said with `progress()`.
   int32_t percent = 0;
+  /// Attempts that have begun.
   int32_t attempts = 0;
   uint32_t error_number = 0; ///< See `error()`.
   A result{};                ///< If it is `Done`.
 
+  /// Nothing will change any more.
   [[nodiscard]] bool ended() const noexcept { return state >= JobState::Done; }
   /// Why it has `Failed`, or `operation_canceled`. An error of a category of your own is `io_error` here.
   [[nodiscard]] std::error_code error() const noexcept {
@@ -109,33 +115,54 @@ class Jobs {
   static_assert(msg::Message<Q> || std::equality_comparable<Q>, "Jobs must be able to see whether two questions with one key are the same");
 
 public:
+  /// What there is to say about a job.
   using Status = JobStatus<A>;
 
+  /// Start a job. `Client::start()` sends it.
   struct Submit {
+    /// The new job, or the one that has this key.
     using Answer = Status;
+    /// Its name between processes.
     static constexpr std::string_view kName = "qbuem::Jobs::Submit";
+    /// What to do.
     Q question{};
+    /// See `StartOptions`.
     std::string key;
+    /// See `StartOptions`. 0: no limit.
     int64_t limit_ms = 0;
   };
-  struct Look { ///< Answered when the version is above `seen`: now, or later.
+  /// Ask how a job is. Answered when the version is above `seen`: now, or later.
+  struct Look {
+    /// How it is.
     using Answer = Status;
+    /// Its name between processes.
     static constexpr std::string_view kName = "qbuem::Jobs::Look";
-    uint64_t id = 0, seen = 0;
+    /// The job.
+    uint64_t id = 0;
+    /// The version that is known. 0: none.
+    uint64_t seen = 0;
   };
+  /// Give a job up. `Client::cancel()` sends it.
   struct Cancel {
+    /// How it is afterwards.
     using Answer = Status;
+    /// Its name between processes.
     static constexpr std::string_view kName = "qbuem::Jobs::Cancel";
+    /// The job.
     uint64_t id = 0;
   };
+  /// What this module understands.
   using Api = Protocol<Submit, Look, Cancel>;
 
+  /// Limits, and what to do after errors.
   struct Options {
     size_t workers = 1;  ///< Jobs that are under way at the same time.
     size_t waiting = 64; ///< Jobs that wait. More are refused.
     size_t keep = 1000;  ///< Jobs that have ended and can still be asked for.
+    /// In all, with the first one.
     int attempts = 3;
     std::chrono::milliseconds first_pause{100}; ///< Before the second attempt. Twice as long each time, and never quite the same.
+    /// Whether an error may pass.
     bool (*try_again)(std::error_code) = &may_pass;
     /// Hears of each new state, in order, on the thread of `run()`. Must not block: tell it to a module that writes it down.
     std::function<void(const Status &, const Q &, const std::string &key)> on_change{};
@@ -163,11 +190,15 @@ public:
   /** @brief One attempt at a job, for the function that does it. */
   class Run {
   public:
+    /// What to do.
     [[nodiscard]] const Q &question() const noexcept { return job_->question; }
+    /// Number of the job.
     [[nodiscard]] uint64_t id() const noexcept { return job_->status.id; }
+    /// 1 for the first.
     [[nodiscard]] int attempt() const noexcept { return attempt_; }
     /// Requested when nobody wants the result any more: `cancel()`, `give_up()`, or its time is over.
     [[nodiscard]] std::stop_token stop() const noexcept { return job_->stop.get_token(); }
+    /// When the time of the job is over.
     [[nodiscard]] std::chrono::steady_clock::time_point until() const noexcept { return job_->until; }
     /// From any thread. Some may get lost if there are many: the next one says more.
     void progress(int percent) const { (void)to_.tell(Progress{job_->status.id, percent}, Priority::Low); }
@@ -180,6 +211,7 @@ public:
     int attempt_;
   };
 
+  /// For one job.
   struct StartOptions {
     std::string key{}; ///< Two with the same key are one job, as long as it is known. Best from whoever clicks.
     std::chrono::milliseconds limit{std::chrono::minutes(1)}; ///< From now on, so also for the time in the queue.
@@ -189,6 +221,7 @@ public:
   class Client {
   public:
     Client() = default;
+    /// `limit` is for the question itself, and not for the job.
     explicit Client(Address<Api> to, std::chrono::nanoseconds limit = std::chrono::seconds(5)) noexcept : to_(std::move(to)), limit_(limit) {}
 
     /**
@@ -222,9 +255,12 @@ public:
     std::chrono::nanoseconds limit_{std::chrono::seconds(5)};
   };
 
+  /// Nothing begins before `run()`.
   explicit Jobs(Options options = {}) : core_(std::make_shared<Core>(std::move(options))) {}
 
+  /// For `Client`, or for a `Door`.
   [[nodiscard]] Address<Api> address() const noexcept { return core_->box.address(); }
+  /// For this process.
   [[nodiscard]] Client client() const { return Client(address()); }
 
   /**
@@ -476,6 +512,6 @@ private:
   std::shared_ptr<Core> core_;
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

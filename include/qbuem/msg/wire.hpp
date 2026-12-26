@@ -271,15 +271,18 @@ consteval std::string_view name_of() {
 
 /** @brief What a struct is made of. Where things lie is not said, because it follows from the rule. */
 struct Schema {
+  /// What it is.
   Kind kind = Kind::Struct;
   uint32_t count = 0;             ///< Items of an array.
   uint64_t size = 1;              ///< Bytes. Of a list: 8.
+  /// It begins at a multiple of this.
   uint64_t align = 1;
   std::vector<std::string> names; ///< Of the members.
   std::vector<Schema> parts;      ///< The members, or what a list or an array has.
 
   bool operator==(const Schema &) const = default;
 
+  /// Structs and lists in each other.
   static constexpr size_t kMaxDepth = 16;
   static constexpr size_t kMaxParts = 4096;           ///< In all of it.
   static constexpr uint64_t kMaxSize = uint64_t{1} << 30U; ///< Of a struct without what is in its lists.
@@ -450,6 +453,17 @@ void measure(const T &v, Output &o) noexcept {
   }
 }
 
+/// Where the member before member `I` ends. For the one after the last: where the last ends.
+template <typename T, size_t I>
+consteval uint64_t end_before() {
+  if constexpr (I == 0) return 0;
+  else return offsets<T>[I - 1] + room<Member<T, I - 1>>.size;
+}
+/// The sizes are constants of the compiler. Some call memset() for nothing if they are not.
+template <uint64_t From, uint64_t To>
+void clear(std::byte *start) noexcept {
+  if constexpr (From < To) std::memset(start + From, 0, To - From);
+}
 template <typename T>
 void clear_gaps(std::byte *to) noexcept {
   if constexpr (!has_gaps<T>) {
@@ -457,14 +471,11 @@ void clear_gaps(std::byte *to) noexcept {
   } else if constexpr (kind<T> == Kind::Array) {
     for (size_t i = 0; i < Items<T>::count; ++i) clear_gaps<Item<T>>(to + i * room<Item<T>>.size);
   } else {
-    uint64_t end = 0;
     for_members<T>([&]<size_t I>() {
-      constexpr uint64_t at = offsets<T>[I];
-      std::memset(to + end, 0, at - end);
-      clear_gaps<Member<T, I>>(to + at);
-      end = at + room<Member<T, I>>.size;
+      clear<end_before<T, I>(), offsets<T>[I]>(to);
+      clear_gaps<Member<T, I>>(to + offsets<T>[I]);
     });
-    std::memset(to + end, 0, room<T>.size - end);
+    clear<end_before<T, member_count<T>>(), room<T>.size>(to);
   }
 }
 
@@ -761,13 +772,20 @@ bool take(Input &in, uint64_t at, const Plan &p, T &v) {
         v.assign(reinterpret_cast<const char *>(in.bytes.data() + first), n);
         return true;
       } else {
-        v.resize(n);
         if constexpr (is_flat<I> && has_no_bool<I>) {
           if (item.same) {
-            std::memcpy(static_cast<void *>(v.data()), in.bytes.data() + first, need);
+            const std::byte *items = in.bytes.data() + first;
+            if (reinterpret_cast<uintptr_t>(items) % alignof(I) == 0) { // without filling the list with zeros first
+              const auto *i = reinterpret_cast<const I *>(items);
+              v.assign(i, i + n);
+            } else {
+              v.resize(n);
+              std::memcpy(static_cast<void *>(v.data()), items, need);
+            }
             return true;
           }
         }
+        v.resize(n);
         uint64_t at_item = first;
         for (auto &i : v) {
           if (!take(in, at_item, item, i)) return false;
@@ -787,6 +805,7 @@ class Reader {
 public:
   /// For a sender that has the same `T`.
   Reader() : Reader(schema_of<T>()) {}
+  /// For a sender whose `T` is made of this. See `ok()`.
   explicit Reader(const Schema &sender) : plan_(detail::plan_for<T>(sender, std::string(name_of<T>()), notes_)) {}
 
   /// False: this sender must not be listened to.
@@ -817,6 +836,6 @@ private:
   detail::Plan plan_;
 };
 
-/** @} */
-
 } // namespace qbuem::msg
+
+/** @} */

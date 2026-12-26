@@ -10,6 +10,27 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [4.1.0] — Modules that talk to each other, wherever they are
+
+Nothing that was there before has changed: programs for 4.0.0 need no change.
+
+- `<qbuem/msg.hpp>`: **modules with an inbox each**. `Protocol` says what a module understands, `Inbox` keeps its messages and calls `on()` for one
+  after the other, `Address` is all that others know of it: `tell()`, `send()`, `ask()` with a time limit, `ask_blocking()` for threads without a
+  reactor. `Group` does that with many at once, `Reply` answers later. `surely_not_done(error)` says whether something may be sent again. See
+  [the guide](docs/guide/17-modules.md).
+- `Door` and `Link`: **the same modules in other processes and on other machines**, through shared memory, Unix sockets or TCP. The code of the modules stays the same,
+  only `main()` knows where they are. Lost connections come back, a slow module cannot be flooded, and programs with different versions of a struct
+  understand each other or say when connecting why not. No encryption: only for networks of your own. See [the guide](docs/guide/22-links.md).
+- `Blob` and `BlobPool`: large data in a message. Other processes see the same memory, and small messages do not wait for it.
+- `Jobs`: work that takes long, with states, progress, keys against doing it twice, attempts, time limits and cancelling. It was the code of an example.
+  See [the guide](docs/guide/19-long-work.md).
+- `expose()`: a message as a route with JSON, with the JSON library of your choice.
+- A [binary format](docs/design/messaging.md) for structs, without macros, schema files or generated code.
+- `PriorityChannel::try_send_from()`: like `try_send()`, but if there is no room you still have the value.
+- The examples `shop`, `modules` and `jobs` use all that. The three hundred lines with which they did it before are gone.
+
+---
+
 ## [4.0.0] — No other library, networks and video
 
 - A website, made by `tool/site.py` from the guide, with a search, diagrams, and the reference of all classes behind their names. New chapters: how it is

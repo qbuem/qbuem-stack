@@ -129,7 +129,7 @@ What does *not* stay the same: a function in your process either ran or did not.
 
 ## Ask or tell
 
-How to do both between modules of one program is shown in [Modules that send each other events](17-modules.md).
+How to do both is shown in [Modules that send each other events](17-modules.md), and [between processes and machines](22-links.md).
 
 Parts talk in two ways, and the difference matters more than the technology:
 

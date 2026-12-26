@@ -131,6 +131,7 @@ template <typename A>
 class Reply {
 public:
   Reply() = default;
+  /// Made by the library.
   explicit Reply(std::shared_ptr<detail::AnswerSink<A>> to) noexcept : to_(std::move(to)) {}
   Reply(Reply &&) noexcept = default;
   Reply &operator=(Reply &&o) noexcept {
@@ -203,6 +204,7 @@ class Protocol {
 
 public:
   template <typename M>
+  /// Whether `M` is one of the messages.
   static constexpr bool knows = detail::times_in<M, Ms...> == 1;
   /// Any of the messages, with what belongs to it.
   using Any = std::variant<detail::Envelope<Ms>...>;
@@ -224,6 +226,7 @@ class Address {
 public:
   /// To nobody: `not_connected`.
   Address() = default;
+  /// Made by the library.
   explicit Address(std::shared_ptr<detail::Port<P>> port) noexcept : port_(std::move(port)) {}
 
   /**
@@ -319,10 +322,12 @@ private:
   PortPtr port_;
 };
 
+namespace detail {
 template <typename P>
-const std::shared_ptr<detail::Port<P>> &detail::port_of(const Address<P> &a) noexcept {
+const std::shared_ptr<Port<P>> &port_of(const Address<P> &a) noexcept {
   return a.port_;
 }
+} // namespace detail
 
 // ─── Inbox ───────────────────────────────────────────────────────────────────
 
@@ -388,6 +393,7 @@ public:
       if (!box_->queue.try_recv()) wait();
   }
 
+  /// For all that want to send. It may be copied, and used from any thread.
   [[nodiscard]] Address<P> address() const noexcept { return Address<P>(box_); }
 
   /**
@@ -504,20 +510,24 @@ template <typename P>
 class Group {
 public:
   Group() = default;
+  /// With these members.
   explicit Group(std::vector<Address<P>> members) : members_(std::make_shared<const Members>(std::move(members))) {}
 
+  /// One more, from any thread.
   void add(Address<P> a) {
     const std::lock_guard lock(mu_);
     auto next = std::make_shared<Members>(*members_);
     next->push_back(std::move(a));
     members_ = std::move(next);
   }
+  /// All that lead to the same module.
   void remove(const Address<P> &a) {
     const std::lock_guard lock(mu_);
     auto next = std::make_shared<Members>(*members_);
     std::erase(*next, a);
     members_ = std::move(next);
   }
+  /// Members.
   [[nodiscard]] size_t size() const { return list()->size(); }
 
   /// Each gets a copy. @returns How many have it in their queue.
@@ -572,6 +582,6 @@ private:
   std::shared_ptr<const Members> members_ = std::make_shared<const Members>();
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

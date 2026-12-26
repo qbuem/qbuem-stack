@@ -318,7 +318,9 @@ public:
 
   /// They begin at a multiple of 64, unless you have given them.
   [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return {data_.get(), size_}; }
+  /// Bytes.
   [[nodiscard]] size_t size() const noexcept { return size_; }
+  /// Without any bytes.
   [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 
 private:
@@ -562,6 +564,6 @@ private:
 
 } // namespace msg::detail
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

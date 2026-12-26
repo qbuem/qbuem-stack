@@ -706,6 +706,7 @@ private:
  */
 class Door {
 public:
+  /// Limits, and whom to tell.
   using Options = LinkOptions;
 
   /**
@@ -957,6 +958,7 @@ private:
 /** @brief A connection to a `Door`, which is made again whenever it is lost. All modules behind that door share it. */
 class Link {
 public:
+  /// Limits, and whom to tell.
   using Options = LinkOptions;
 
   /** @brief `tcp:HOST:PORT`, `unix:PATH` or `shm:NAME`. Nobody need be there yet: `run()` connects. */
@@ -1206,6 +1208,6 @@ private:
   std::shared_ptr<Core> core_;
 };
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

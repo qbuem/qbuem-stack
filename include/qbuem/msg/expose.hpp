@@ -104,6 +104,6 @@ void expose(App &app, std::string_view path, Address<P> to, std::chrono::nanosec
   });
 }
 
-/** @} */
-
 } // namespace qbuem
+
+/** @} */

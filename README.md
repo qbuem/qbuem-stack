@@ -91,6 +91,8 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `AsyncChannel` | passing values between coroutines and threads, with back-pressure | send and receive: 7 ns | |
 | `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
+| `Inbox`, `Address`, `Group` | modules that send each other events and questions, [also from other processes](docs/guide/22-links.md) | question and answer: p50 0.3 µs in one thread, 3.3 µs to another one (macOS) | a module does one thing after the other |
+| `Jobs` | requests that take long: states, attempts, time limits, cancelling | | in memory. Nobody can interrupt a function |
 | `MessageBus` | topics within the process | publish and receive: 59 ns, 0 alloc. | |
 | `BatchAction`, `ThrottleAction`, `WindowedAction` | writing in blocks, limits of other services, sums over time | 37, 57 and 117 ns per item | |
 | `ScatterGatherAction` | asking several services at once | 4 parts: 137 ns, 2 alloc. | it waits for several at a time, it does not compute on several threads |
@@ -127,6 +129,8 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SHMSender`, `SHMReceiver` | text, JSON, frames: messages of any length | 0.05 µs from one process to another, both polling | one of each |
 | `SHMServer`, `SHMClient` | ask another process and get its answer | 8 bytes each way: 0.17 to 0.21 µs, both polling; 23 µs if both sleep; 0 alloc. | one server, any number of clients |
 | `SHMBus` | topics between processes | 14 ns | |
+| `Door`, `Link` | modules in other processes and on other machines, also with another version of the structs | question and answer, p50: 9.5 µs through shared memory, 6.4 over a Unix socket, 25 over TCP on one machine (macOS) | no encryption: networks of your own only |
+| `Blob`, `BlobPool` | pictures and tensors in messages | 8 MB to another process: 0.14 ms, 0.13 of it to write them (macOS) | |
 | `TcpStream`, `UnixSocket` | protocols of your own | 64 bytes there and back: 2.9 and 2.1 µs, 0 alloc. | |
 | `UdpSocket` | many small messages that may get lost | there and back: 3.5 µs, 0 alloc.; 32 with one call: 16 instead of 25 µs | on macOS the batch saves nothing |
 | `RudpSocket` | games: UDP that sends again | 3.7 µs, 0 alloc. with `recv(message)` | a protocol of our own, both ends need it |
@@ -242,7 +246,7 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v4.0.0)
+    GIT_TAG        v4.1.0)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```

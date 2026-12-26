@@ -28,7 +28,7 @@ The code of this chapter is from one program with all four, tried on macOS. This
 
 ```cmake
 include(FetchContent)
-FetchContent_Declare(qbuem_stack GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git GIT_TAG v4.0.0)
+FetchContent_Declare(qbuem_stack GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git GIT_TAG v4.1.0)
 FetchContent_Declare(qbuem_json  GIT_REPOSITORY https://github.com/qbuem/qbuem-json.git  GIT_TAG v2.0.1)
 FetchContent_Declare(qbuem_db    GIT_REPOSITORY https://github.com/qbuem/qbuem-db.git    GIT_TAG v3.0.0)
 FetchContent_Declare(qbuem_auth  GIT_REPOSITORY https://github.com/qbuem/qbuem-auth.git  GIT_TAG v2.0.0)
