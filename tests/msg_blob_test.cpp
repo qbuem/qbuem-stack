@@ -6,6 +6,7 @@
 #include "msg_link_test.hpp"
 
 #include <qbuem/msg/blob.hpp>
+#include <qbuem/pipeline/task_group.hpp>
 
 #include <atomic>
 #include <csignal>
@@ -190,7 +191,7 @@ TEST(MsgBlobAlone, APoolHasALimitAndUsesItsMemoryAgain) {
   EXPECT_EQ(std::ranges::count(again, again[0]), 100);
   EXPECT_NE(at, nullptr);
   EXPECT_TRUE(pool.make(800'000, nothing)); // the small ones go for it
-  EXPECT_LE(pool.used(), size_t{1} << 20U);
+  EXPECT_LE(pool.reserved(), size_t{1} << 20U);
   EXPECT_TRUE(is(pool.make(2'000'000, nothing), std::errc::no_buffer_space));
   EXPECT_TRUE(pool.make(0, nothing)->empty());
 }
@@ -242,7 +243,7 @@ TEST_P(MsgBlob, ManyAtOnce) {
           ASSERT_EQ(sum_of(r->back.bytes()), sum);
         }
       }
-      EXPECT_LE(pool.used(), size_t{8} << 20U);
+      EXPECT_LE(pool.reserved(), size_t{8} << 20U);
     });
   for (auto &t : threads) t.join();
 }
@@ -300,6 +301,45 @@ TEST_P(MsgBlob, WhoHoldsThemSlowsTheSenderDown) {
     EXPECT_TRUE(again) << again.error().message();
   });
 }
+TEST_P(MsgBlob, WhatCouldNotBeSentIsNotLent) {
+  const LinkOptions small{.max_message = 30'000, .ring = 64 * 1024};
+  Server s(where, small, 256);
+  Client c(s.address, small);
+  ASSERT_TRUE(c.ready());
+  BlobPool pool(size_t{150} * 32 * 1024); // exactly enough for a round
+  std::vector<Blob> all;
+  const auto all_are_back = [&] {
+    while (all.size() < 150) {
+      auto b = pool.make(20'000, [&](std::span<std::byte> to) { fill(to, all.size()); });
+      if (!b) return false;
+      all.push_back(std::move(*b));
+    }
+    return true;
+  };
+  int sent = 0;
+  int refused = 0;
+  for (int round = 0; round < 3; ++round) {
+    ASSERT_TRUE(eventually(all_are_back));
+    hold_up(s.loop, 100ms);
+    c.loop.run([&]() -> Task<void> {
+      TaskGroup group;
+      for (Blob &blob : std::exchange(all, {})) {
+        group.spawn([](const Address<view::Api> &to, Blob b, int &yes, int &no) -> Task<Result<void>> {
+          const uint64_t sum = sum_of(b.bytes());
+          const auto r = co_await to.ask(view::Picture{.pixels = std::move(b), .name = std::string(20'000, 'x')}, 20s);
+          EXPECT_TRUE(r ? r->sum == sum : is(r, std::errc::no_buffer_space));
+          ++(r ? yes : no);
+          co_return Result<void>{};
+        }(c.to, std::move(blob), sent, refused));
+      }
+      EXPECT_TRUE(co_await group.join());
+    });
+  }
+  EXPECT_GT(sent, 0);
+  if (is_shm) EXPECT_GT(refused, 0); // the buffers of a socket may be large enough for all of them
+  EXPECT_TRUE(eventually(all_are_back));
+}
+
 TEST_P(MsgBlob, TooLarge) {
   if (is_shm) return; // then the pool says so
   Server s(where, {.max_blobs = 1'000'000});

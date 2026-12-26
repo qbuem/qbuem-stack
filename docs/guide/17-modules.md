@@ -62,7 +62,8 @@ using Api = Protocol<Reserve, Restocked>;
 class Stock {
 public:
   Result<stock::Left> on(stock::Reserve &m) {
-    int32_t &left = items_[m.item];                 // no lock: only this module comes here
+    // no lock: only this module comes here
+    int32_t &left = items_[m.item];
     if (left < m.quantity) return unexpected(std::make_error_code(std::errc::result_out_of_range));
     return stock::Left{left -= m.quantity};
   }
@@ -78,7 +79,8 @@ private:
 <!-- cpp: Dispatcher dispatcher; -->
 ```cpp
 Stock stock;
-Inbox<stock::Api> inbox(1024);                      // so many may wait, for each priority
+// so many may wait, for each priority
+Inbox<stock::Api> inbox(1024);
 dispatcher.spawn(inbox.serve(stock));
 ```
 
@@ -88,14 +90,17 @@ dispatcher.spawn(inbox.serve(stock));
 <!-- cpp: App app; Address<stock::Api> address; -->
 ```cpp
 app.post("/reserve", [address](const Request &req, Response &res) -> Task<void> {
-  const auto question = reserve_from(req.body());                 // with the JSON library of your choice
+  // with the JSON library of your choice
+  const auto question = reserve_from(req.body());
   if (!question) {
     res.status(400);
     co_return;
   }
-  const auto r = co_await address.ask(*question, 300ms);          // sleeps until the answer is there, or its time is over
+  // sleeps until the answer is there, or its time is over
+  const auto r = co_await address.ask(*question, 300ms);
   if (r) res.status(200).body(to_json(*r));
-  else if (surely_not_done(r.error())) res.status(503);           // may be sent again
+  // may be sent again
+  else if (surely_not_done(r.error())) res.status(503);
   else if (r.error() == std::errc::timed_out) res.status(504);    // nobody knows
   else res.status(409);
 });
@@ -191,8 +196,10 @@ public:
   void on(Audit &, Reply<int32_t> reply) { work_.spawn(audit(pool_, left_, std::move(reply))); }
 
 private:
-  static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<int32_t> reply) { // a copy of what it needs
-    reply(co_await pool.run([left] { return count(left); }));   // blocks a thread of the pool, not this one
+  // a copy of what it needs
+  static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<int32_t> reply) {
+    // blocks a thread of the pool, not this one
+    reply(co_await pool.run([left] { return count(left); }));
     co_return Result<void>{};
   }
   OffloadPool pool_{2};
@@ -244,7 +251,8 @@ A group of modules is a layer, or later a service. Give it **one entry**, a modu
 ```cpp
 struct Entry {
   Task<Result<stock::Left>> on(stock::Reserve &m) {
-    if (m.quantity <= 0) co_return unexpected(std::make_error_code(std::errc::invalid_argument)); // checked once for all shelves
+    // checked once for all shelves
+    if (m.quantity <= 0) co_return unexpected(std::make_error_code(std::errc::invalid_argument));
     co_return co_await shelves_[next_++ % shelves_.size()].ask(m, 1s);
   }
 };
@@ -278,7 +286,8 @@ struct Json { // here with qbuem-json. Any other will do
   template <typename T> static std::string write(const T &value) { return qbuem::json::write(value); }
 };
 
-expose<stock::Reserve, Json>(app, "/reserve", address, 300ms); // POST: JSON in, ask, JSON out
+// POST: JSON in, ask, JSON out
+expose<stock::Reserve, Json>(app, "/reserve", address, 300ms);
 ```
 
 A question gives 200 and its answer, an event 202. Errors become the status that fits: 503 with `Retry-After` if it was surely not done, 504 if nobody knows, 422, 403, 404 or 409 for what the module says, and 500 without details for all else. It takes only `application/json`, because forms on other websites can send all else in the name of a visitor.

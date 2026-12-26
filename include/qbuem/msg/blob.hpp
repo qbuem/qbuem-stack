@@ -363,7 +363,7 @@ public:
     return b;
   }
   /// Bytes that it has from the system. They are kept to be used again.
-  [[nodiscard]] size_t used() const { return blocks_->used(); }
+  [[nodiscard]] size_t reserved() const { return blocks_->used(); }
 
 private:
   std::shared_ptr<msg::detail::Blocks> blocks_;

@@ -18,7 +18,8 @@ Task<void> run_renders(Renders &, OffloadPool &);
 Task<void> run_renders(Renders &jobs, OffloadPool &pool) {
   return jobs.run([&pool](Renders::Run job) -> Task<Result<Image>> {
     for (int i = 0; i < 100 && !job.stop().stop_requested(); ++i) {
-      co_await pool.run([&] { render_part(job.question(), i); });  // blocks a thread of the pool, not this one
+      // blocks a thread of the pool, not this one
+      co_await pool.run([&] { render_part(job.question(), i); });
       job.progress(i + 1);
     }
     co_return Image{"17.png"};
@@ -31,11 +32,16 @@ Task<void> run_renders(Renders &jobs, OffloadPool &pool) {
 Renders jobs({.workers = 2, .waiting = 4});
 dispatcher.spawn(run_renders(jobs, pool));
 
-const Renders::Client client = jobs.client();                              // for any thread
-auto s = co_await client.start(scene, {.key = "order-17", .limit = 10min});  // a number, at once
-if (!s) co_return;                                                         // no_buffer_space: too much to do
-s = co_await client.look(s->id, s->version, 10s);                          // as soon as something has changed
-s = co_await client.wait(s->id, 10min);                                    // the end
+// for any thread
+const Renders::Client client = jobs.client();
+// a number, at once
+auto s = co_await client.start(scene, {.key = "order-17", .limit = 10min});
+// no_buffer_space: too much to do
+if (!s) co_return;
+// as soon as something has changed
+s = co_await client.look(s->id, s->version, 10s);
+// the end
+s = co_await client.wait(s->id, 10min);
 (void)co_await client.cancel(s->id);
 ```
 
@@ -104,9 +110,11 @@ Progress is a **state**, not a list of events. The browser gets the newest one, 
 <!-- cpp: skip, an excerpt of jobs_example.cpp, which is compiled and run -->
 ```cpp
 while (sse.is_open()) {
-  co_await sse.send_async(to_json(*s), "status");              // sleeps until the browser has taken it
+  // sleeps until the browser has taken it
+  co_await sse.send_async(to_json(*s), "status");
   if (s->ended()) break;
-  s = co_await jobs.look(id, s->version, 10s);                 // answered when there is something newer
+  // answered when there is something newer
+  s = co_await jobs.look(id, s->version, 10s);
 }
 ```
 
@@ -173,7 +181,8 @@ All of this is in memory, on purpose: this library does not know your database. 
 <!-- cpp: Address<storage::Api> storage; -->
 ```cpp
 Renders jobs({.on_change = [storage](const Renders::Status &s, const Scene &scene, const std::string &key) {
-  (void)storage.tell(storage::Changed{s, scene, key});   // a module of yours, which writes. Never write here: it would block
+  // a module of yours, which writes. Never write here: it would block
+  (void)storage.tell(storage::Changed{s, scene, key});
 }});
 ```
 

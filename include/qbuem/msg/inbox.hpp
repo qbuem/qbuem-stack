@@ -235,7 +235,7 @@ public:
    * Success means that it is in the queue, not that anything has been done.
    */
   template <typename M>
-  Result<void> tell(M message, Priority priority = Priority::Normal) const {
+  [[nodiscard]] Result<void> tell(M message, Priority priority = Priority::Normal) const {
     check<M>();
     static_assert(!Question<M>, "this message has an answer: ask()");
     if (!port_) return detail::msg_error(std::errc::not_connected);

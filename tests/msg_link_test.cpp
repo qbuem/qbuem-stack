@@ -188,6 +188,34 @@ TEST_P(MsgLink, ASlowModuleIsNoticed) {
   });
 }
 
+TEST_P(MsgLink, MoreThanTheWayHasRoomFor) { // what does not fit into the ring or the socket waits, and stays in its order
+  const LinkOptions small{.max_message = 30'000, .ring = 64 * 1024};
+  Server<> s(where, small);
+  Client<> c(s.address, small);
+  ASSERT_TRUE(c.ready());
+  hold_up(s.loop, 50ms);
+  std::vector<int64_t> all;
+  c.loop.run([&]() -> Task<void> {
+    TaskGroup group;
+    for (int64_t i = 0; i < 40; ++i) {
+      all.push_back(i);
+      EXPECT_TRUE(c.to.tell(calc::Note{i}));
+      group.spawn([](const Address<calc::Api> &to, size_t n) -> Task<Result<void>> {
+        const calc::Bulk m{std::vector<uint8_t>(n, static_cast<uint8_t>(n))};
+        const auto r = co_await to.ask(m, 20s);
+        EXPECT_TRUE(r && *r == sum_of(m.bytes)) << n;
+        co_return Result<void>{};
+      }(c.to, 20'000 + static_cast<size_t>(i) * 101));
+    }
+    EXPECT_TRUE(co_await group.join());
+  });
+  EXPECT_TRUE(eventually([&] { return s.module.noted == 40; }));
+  s.loop.run([&]() -> Task<void> {
+    EXPECT_EQ(s.module.notes, all);
+    co_return;
+  });
+}
+
 TEST_P(MsgLink, SeveralThreads) {
   Server<> s(where);
   Client<> c(s.address);

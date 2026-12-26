@@ -83,46 +83,26 @@ flowchart TD
 
 ## Borders that can move
 
-What makes it possible to change your mind later is that no part knows where the other one is. Give each module an interface of messages: plain structs that go in and come out.
+What makes it possible to change your mind later is that no part knows where the other one is. Each module has messages, plain structs that go in and come out, and the others have only its `Address`:
 
+<!-- cpp-top: namespace stock { struct Left { int32_t left; }; struct Reserve { using Answer = Left; int64_t order; int32_t item, quantity; }; using Api = Protocol<Reserve>; } -->
 ```cpp
-struct Reserve { int64_t order; int32_t item; int32_t quantity; };
-struct Reserved { int64_t order; int32_t left; };
-
-class Stock { // all that the other modules know
+class Orders {
 public:
-  virtual ~Stock() = default;
-  virtual Task<Result<Reserved>> reserve(Reserve r) = 0;
-};
-
-class StockHere : public Stock { // in this process
-public:
-  Task<Result<Reserved>> reserve(Reserve r) override {
-    if (r.quantity > left_) co_return unexpected(std::make_error_code(std::errc::no_buffer_space));
-    left_ -= r.quantity;
-    co_return Reserved{r.order, left_};
+  explicit Orders(Address<stock::Api> stock) : stock_(std::move(stock)) {}
+  Task<Result<stock::Left>> place(int64_t order, int32_t item) {
+    co_return co_await stock_.ask(stock::Reserve{order, item, 1}, 300ms);
   }
 
 private:
-  int32_t left_ = 100;
-};
-
-class StockThere : public Stock { // in another process of this machine
-public:
-  explicit StockThere(shm::SHMClient::Ptr c) : client_(std::move(c)) {}
-  Task<Result<Reserved>> reserve(Reserve r) override {
-    co_return co_await with_timeout(client_->call<Reserved>(r), 100ms);
-  }
-
-private:
-  shm::SHMClient::Ptr client_;
+  Address<stock::Api> stock_;   // here, in another process or on another machine
 };
 ```
 
-`main()` chooses. A third class would ask another machine with a `FetchClient`. So write even inside of one process as if it could become two:
+`main()` chooses: `inbox.address()` for a module in this process, `link->address<stock::Api>("stock")` for one elsewhere. [Modules](17-modules.md) and [Modules in other processes](22-links.md) show both, and [One shop, three shapes](21-shapes.md) is a whole program. Write even inside of one process as if it could become two:
 
 - Pass **values**, no pointers into the other module.
-- **Every call can fail**, and takes time: `Task<Result<T>>` from the beginning.
+- **Every question can fail**, and takes time.
 - **Each table belongs to one module.** Others ask it, and do not read its tables. This is the border that is hardest to draw afterwards.
 
 What does *not* stay the same: a function in your process either ran or did not. Over a border there is a third case, "nobody knows", and a call that takes 10 ns can take 100 ms. A chatty interface with ten small calls for each request is nothing in one process and slow between machines.
@@ -157,13 +137,13 @@ A bus takes messages by topic and gives them to all who have subscribed. There a
 
 | Between | Passing on | Queue | Log |
 | :-- | :-- | :-- | :-- |
-| modules of a process | [`MessageBus`](03-pipeline.md#branches-and-joins) | `AsyncChannel` with several receivers | [`FileSink` and `Replay`](12-signals.md#the-same-once-more), to record and play back |
+| modules of a process | [`Group`](17-modules.md#many-at-once), [`MessageBus`](03-pipeline.md#branches-and-joins) | `AsyncChannel` with several receivers | [`FileSink` and `Replay`](12-signals.md#the-same-once-more), to record and play back |
 | processes of a machine | [`SHMPublisher`](11-shared-memory.md#one-tells-all) | [`SHMChannel`](11-shared-memory.md#messages-of-fixed-size), [`SHMSender`](11-shared-memory.md#messages-of-any-length) for one receiver | not here |
-| machines | not here; Redis with [qbuem-db](15-together.md) | not here | not here |
+| machines | [`Group`](17-modules.md#many-at-once) over [links](22-links.md) to modules that you know; Redis with [qbuem-db](15-together.md) | not here | not here |
 
-**These channels are in memory.** They survive a killed process, not a power failure, and they do not confirm that a message has been *processed*. Between machines take a message broker that exists: NATS, RabbitMQ or Kafka. This library has no client for them; their own C and C++ clients block or have threads of their own, so call them in an [`OffloadPool`](02-core-and-async.md#work-that-blocks). With qbuem-db there is Redis: its publish and subscribe only passes on, what is sent during a lost connection is missing.
+**These channels are in memory.** They survive a killed process, not a power failure, and they do not confirm that a message has been *processed*. A question with `using Answer = void;` does confirm it, but whoever asks has to keep the message until then. If messages have to wait for those who are away, take a message broker that exists: NATS, RabbitMQ or Kafka. This library has no client for them; their own C and C++ clients block or have threads of their own, so call them in an [`OffloadPool`](02-core-and-async.md#work-that-blocks). With qbuem-db there is Redis: its publish and subscribe only passes on, what is sent during a lost connection is missing.
 
-**Do you need one?** Not as long as the parts are in one process or on one machine. For jobs that must not get lost, a table in the database that you have already is often enough: one row for each job, and a worker that marks what is done.
+**Do you need one?** Not as long as the parts know each other: then an address or a `Group` is enough, also between machines. For jobs that must not get lost, a table in the database that you have already is often enough: one row for each job, and a worker that marks what is done.
 
 ### Behind an interface
 
@@ -275,8 +255,8 @@ If the receivers are slower than the senders, something has to give. Within a ma
 
 You need not decide it all today. This way each step can be the last one, and each gives something of use:
 
-1. **One process**, modules behind interfaces, `MessageBus` for events. Copies of it behind a proxy, if all state is in the database.
-2. **Take the web out**, as in [From the web to the core](13-web-to-worker.md). A crash of the core does not end connections any more. The class behind the interface changes, the module does not.
+1. **One process**, modules behind addresses. Copies of it behind a proxy, if all state is in the database.
+2. **Take the web out**, as in [From the web to the core](13-web-to-worker.md). A crash of the core does not end connections any more. The address leads somewhere else then, the module does not change.
 3. **An outbox** as soon as an event must not get lost, even without any broker: at first the relay calls the modules itself.
 4. **One service on its own**, with the best reason and the fewest borders. It gets its own tables. Now you need a broker, tracing and deployment: learn that with one, not with ten.
 5. **More of them** only when the last one was worth it.

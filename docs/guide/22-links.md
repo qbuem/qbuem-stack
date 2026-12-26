@@ -21,9 +21,12 @@ The process that has the module opens a **door** and says which of its modules o
 
 <!-- cpp: Dispatcher dispatcher; Stock stock; Inbox<stock::Api> inbox(1024); dispatcher.spawn(inbox.serve(stock)); -->
 ```cpp
-auto door = Door::listen("shm:shop");               // or "tcp:0.0.0.0:7000", "unix:/run/shop.sock"
-if (!door) return;                                  // address_in_use: somebody has that door already
-door->open("stock", inbox.address());               // as many modules as you like, each with a name
+// or "tcp:0.0.0.0:7000", "unix:/run/shop.sock"
+auto door = Door::listen("shm:shop");
+// address_in_use: somebody has that door already
+if (!door) return;
+// as many modules as you like, each with a name
+door->open("stock", inbox.address());
 dispatcher.spawn(door->serve());
 ```
 
@@ -31,12 +34,15 @@ Any other process makes a **link** to it and gets addresses:
 
 <!-- cpp: Dispatcher dispatcher; -->
 ```cpp
-auto link = Link::to("shm:shop");                   // or "tcp:stock.internal:7000"
+// or "tcp:stock.internal:7000"
+auto link = Link::to("shm:shop");
 if (!link) co_return;
 Address<stock::Api> stock = link->address<stock::Api>("stock");
-dispatcher.spawn(link->run());                      // connects, and again whenever the connection is lost
+// connects, and again whenever the connection is lost
+dispatcher.spawn(link->run());
 
-(void)co_await link->ready(5s);                     // if you want to wait for it. You need not
+// if you want to wait for it. You need not
+(void)co_await link->ready(5s);
 auto left = co_await stock.ask(stock::Reserve{.order = 1, .item = 7}, 300ms);
 ```
 
@@ -61,8 +67,8 @@ flowchart LR
 | the same process, same thread | a monolith | 0.3 µs |
 | the same process, another thread | a monolith on several cores | 3.3 µs |
 | `unix:PATH` | processes of one machine, small messages | 6 µs |
-| `shm:NAME` | processes of one machine, many messages or large data | 9 µs |
-| `tcp:HOST:PORT` | several machines | 23 µs without a network between |
+| `shm:NAME` | processes of one machine, many messages or large data | 9.5 µs |
+| `tcp:HOST:PORT` | several machines | 25 µs without a network between |
 
 On an M1 Pro, both processes asleep before each question. Most of it is waking them. More: [Performance](../performance.md#messages-between-modules).
 
@@ -99,8 +105,10 @@ If something does not fit, it is refused when the module is opened, and not with
 
 ```cpp
 auto link = Link::to("tcp:stock.internal:7000", {.on_change = [](LinkChange change, std::string_view text) {
-  if (change == LinkChange::Refused) std::cerr << text << '\n';   // stock::Reserve.order: int64 does not fit into int32
-  if (change == LinkChange::Different) std::clog << text << '\n'; // stock::Reserve.color: the sender does not have it
+  // stock::Reserve.order: int64 does not fit into int32
+  if (change == LinkChange::Refused) std::cerr << text << '\n';
+  // stock::Reserve.color: the sender does not have it
+  if (change == LinkChange::Different) std::clog << text << '\n';
 }});
 ```
 
@@ -119,16 +127,19 @@ struct Picture { int64_t id; int32_t width, height; Blob pixels; };
 using Api = Protocol<Picture>;
 }
 
-BlobPool pool(256 << 20);                                 // so many bytes at the most
+// so many bytes at the most
+BlobPool pool(256 << 20);
 
 void take_one(Camera &camera, const Address<view::Api> &viewer, int64_t id) {
   auto pixels = pool.make(1920 * 1080 * 4, [&](std::span<std::byte> to) { camera.read_into(to); });
-  if (!pixels) return;                                    // the viewer still has all the others: leave this one out
+  // the viewer still has all the others: leave this one out
+  if (!pixels) return;
   (void)viewer.tell(view::Picture{id, 1920, 1080, std::move(*pixels)});
 }
 
 struct Viewer {
-  void on(view::Picture &p) { show(p.pixels.bytes()); }   // keep p.pixels as long as you need them
+  // keep p.pixels as long as you need them
+  void on(view::Picture &p) { show(p.pixels.bytes()); }
 };
 ```
 
@@ -140,9 +151,9 @@ struct Viewer {
 | behind `tcp:` or `unix:` | they have a connection of their own | |
 
 - **The memory comes back** when the last copy of the `Blob` is gone, also if the other process is killed. It has no name in the system, so nothing is left behind.
-- **Small messages do not wait** for large ones. While 64 MB blobs went through TCP without a pause, a question took 0.12 ms (p50) and 0.21 ms (p99) on an M1 Pro.
+- **Small messages do not wait** for large ones. While 64 MB blobs went through TCP without a pause, a question took 0.12 ms (p50) and 0.22 ms (p99) on an M1 Pro.
 - A message is handed over when all of its blobs are there. So over `tcp:` and `unix:` a message with a large blob can arrive after small ones that were sent later. All others keep their order.
-- 8 MB through shared memory took 0.14 ms, of which 0.13 ms are for writing them. Through a Unix socket it was 0.8 ms, through TCP on one machine 1.2 ms.
+- 8 MB through shared memory took 0.14 ms, of which 0.13 ms are for writing them. Through a Unix socket it was 0.8 ms, through TCP on one machine 1.3 ms.
 - Over sockets, `max_blobs` limits what may be on its way or in use, 256 MB if you say nothing.
 
 ## What can be in a message

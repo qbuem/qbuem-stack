@@ -73,6 +73,18 @@ struct Loop {
   std::thread t{[this] { d.run(); }};
 };
 
+/// Nothing on this thread goes on for so long. Returns when that has begun.
+inline void hold_up(Loop &loop, std::chrono::milliseconds time) {
+  std::promise<void> began;
+  auto has_begun = began.get_future();
+  loop.d.spawn_on(0, [](std::promise<void> p, std::chrono::milliseconds t) -> Task<void> {
+    p.set_value();
+    std::this_thread::sleep_for(t);
+    co_return;
+  }(std::move(began), time));
+  has_begun.wait();
+}
+
 inline std::string a_name() {
   static int n = 0;
   return "ql" + std::to_string(::getpid()) + "." + std::to_string(++n);
