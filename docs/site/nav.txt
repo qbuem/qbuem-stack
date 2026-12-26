@@ -11,6 +11,7 @@ Start
   guide/21-shapes.md One shop, three shapes
   guide/17-modules.md Modules and events
   guide/22-links.md Modules in other processes
+  guide/23-several-cpus.md Several CPUs, several chips
   guide/19-long-work.md Requests that take long
   guide/20-orchestration.md Orchestration
   guide/18-fit.md Is it enough for you?

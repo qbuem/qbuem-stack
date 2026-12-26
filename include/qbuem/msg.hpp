@@ -7,7 +7,9 @@
  */
 
 #include <qbuem/msg/blob.hpp>
+#include <qbuem/msg/clock.hpp>
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/jobs.hpp>
 #include <qbuem/msg/link.hpp>
+#include <qbuem/msg/spread.hpp>
 #include <qbuem/msg/wire.hpp>

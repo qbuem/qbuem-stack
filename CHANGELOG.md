@@ -10,6 +10,19 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [4.2.0] — Several CPUs, several chips
+
+Programs for 4.1.0 need no change. See [the guide](docs/guide/23-several-cpus.md).
+
+- `<qbuem/core/cpus.hpp>`: **which CPUs there are**. `cpu_groups()` tells fast from slow ones, and which share a cache, a chip or a memory. `prefer_cpus()` keeps a
+  thread to one kind (Linux), or asks for it (macOS).
+- `Team`: **one computation on several CPUs**: `for_each()`, `for_ranges()`, `reduce()` with the same result for any number of threads, `invoke()`, and `run()` for coroutines.
+- `ActionConfig::keep_order`: **several workers, and the results in the order of the items**. For `Action` and static pipelines.
+- `Spread`: **the same module on several chips or machines behind one address**. Questions go to whoever will probably be ready first, `at(key)` always to the same one, and if one is gone
+  another one is asked. A question that was under way is repeated only if its type says that it may be.
+- `RemoteClock`, `ClockModule`: the time of another machine in that of this one, with a limit for the error.
+- The example `several_chips`, and `bench_parallel`.
+
 ## [4.1.0] — Modules that talk to each other, wherever they are
 
 Programs for 4.0.0 need no change.

@@ -556,3 +556,15 @@ add_test(NAME qbuem_app_tests COMMAND qbuem_app_tests)
 add_executable(qbuem_all_strain_tests all_strain_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_all_strain_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
 add_test(NAME qbuem_all_strain_tests COMMAND qbuem_all_strain_tests)
+
+add_executable(qbuem_msg_spread_tests msg_spread_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_msg_spread_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_msg_spread_tests COMMAND qbuem_msg_spread_tests)
+
+add_executable(qbuem_team_tests team_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_team_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_team_tests COMMAND qbuem_team_tests)
+
+add_executable(qbuem_ordered_action_tests ordered_action_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_ordered_action_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_ordered_action_tests COMMAND qbuem_ordered_action_tests)

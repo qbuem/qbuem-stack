@@ -40,6 +40,7 @@ set(programs
     06-ipc-messaging/scatter_send/scatter_send_example.cpp
     06-ipc-messaging/shm_channel/shm_channel_example.cpp
     06-ipc-messaging/modules/modules_example.cpp
+    06-ipc-messaging/several_chips/several_chips_example.cpp
     06-ipc-messaging/shm_calls/shm_calls_example.cpp
     06-ipc-messaging/shm_prices_and_log/shm_prices_and_log_example.cpp
     07-resilience/jobs/jobs_example.cpp

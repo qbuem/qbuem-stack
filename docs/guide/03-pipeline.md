@@ -181,6 +181,7 @@ flowchart LR
 
 - `min_workers` is how many of them there are. They are spread over the threads of the dispatcher, so your function is called by several at the same time if there is more than one. With `auto_scale` there
   are more, up to `max_workers`, while the channel is more than half full.
+- `keep_order` gives the results in the order of the items although there are several workers: [Several CPUs](23-several-cpus.md#a-stage-with-several-workers).
 - `channel_cap` is the size of the channel *before* the stage. When it is full, the stage before waits: [Back-pressure](14-concepts.md#channels-and-back-pressure).
 - `on_error` gets the error and the context of an item whose function has failed. Without it the item is gone silently. An exception counts as an error.
 - The context goes along with each item through all stages: the trace, the number of the request, the time of the event.

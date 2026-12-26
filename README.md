@@ -70,6 +70,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `set_busy_poll()` | answers between threads in about 1 µs | two threads there and back: 20 → 0.8–1.3 µs | occupies a CPU for each such thread; leave it off for ordinary services |
 | `set_realtime()` | answers between threads although other programs keep all CPUs busy | two threads there and back: p99 1300 → 14 µs (macOS) | for threads that sleep most of the time. Linux allows it with `CAP_SYS_NICE` only |
 | `OffloadPool` | files, password hashes, libraries that block | there and back: p50 3.5, p99 26 µs | too much for work below some microseconds |
+| `Team` | one computation on several CPUs: [`for_each()`, `reduce()`](docs/guide/23-several-cpus.md) | 0.64 ms of work on 8 CPUs: 90 µs, or 117 if its threads sleep (macOS) | too much for work below some 10 µs |
 | `with_timeout()`, `with_stop()` | giving up on anything that waits | 30–80 ns more | |
 | `sleep()`, `yield()`, `TimerWheel` | timeouts, delays; any number of them | set and cancel: 14 ns, 0 alloc. | `sleep(1)` is late by 30 µs on macOS, and by 1.3 µs with busy polling. In our virtual machine it is 2 ms |
 | `TickLoop`, `TickScheduler` | games, simulation, control loops at a fixed rate | a tick with 8 systems: 290 ns; late by 0.03 µs (p50) if it always spins | without spinning it is as late as `sleep()` |
@@ -92,6 +93,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SpscChannel`, `SpscQueue` | one sender and one receiver; `SpscQueue` if neither ever sleeps | 4 and 3 ns; 6 and 4 ns per value between two threads; 0.7 ns with `send_batch()` of 32 | more than one on a side is an error that nobody notices |
 | `PriorityChannel`, `ArenaChannel` | urgent items first; batches in one thread | 11.5 and 1.7 ns | |
 | `Inbox`, `Address`, `Group` | modules that send each other events and questions, [also from other processes](docs/guide/22-links.md) | question and answer: p50 0.3 µs in one thread, 3.3 µs to another one (macOS) | a module does one thing after the other |
+| `Spread` | the same module on several chips behind one address: the least busy one is asked, and another one if it is gone | 0.15 µs more than `Address` (macOS) | it finds no machines and moves no state |
 | `Jobs` | requests that take long: states, attempts, time limits, cancelling | | in memory. Nobody can interrupt a function |
 | `MessageBus` | topics within the process | publish and receive: 59 ns, 0 alloc. | |
 | `BatchAction`, `ThrottleAction`, `WindowedAction` | writing in blocks, limits of other services, sums over time | 37, 57 and 117 ns per item | |
@@ -130,6 +132,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `SHMServer`, `SHMClient` | ask another process and get its answer | 8 bytes each way: 0.17 to 0.21 µs, both polling; 23 µs if both sleep; 0 alloc. | one server, any number of clients |
 | `SHMBus` | topics between processes | 14 ns | |
 | `Door`, `Link` | modules in other processes and on other machines, also with another version of the structs | question and answer, p50: 9.5 µs through shared memory, 6.4 over a Unix socket, 25 over TCP on one machine (macOS) | no encryption: networks of your own only |
+| `RemoteClock` | the times of another machine in those of your own clock, with a limit for the error | | PTP is more exact |
 | `Blob`, `BlobPool` | pictures and tensors in messages | 8 MB to another process: 0.14 ms, 0.13 of it to write them (macOS) | |
 | `TcpStream`, `UnixSocket` | protocols of your own | 64 bytes there and back: 2.9 and 2.1 µs, 0 alloc. | |
 | `UdpSocket` | many small messages that may get lost | there and back: 3.5 µs, 0 alloc.; 32 with one call: 16 instead of 25 µs | on macOS the batch saves nothing |
@@ -246,7 +249,7 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v4.1.0)
+    GIT_TAG        v4.2.0)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```
