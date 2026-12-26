@@ -2,7 +2,7 @@
 
 In a larger program the parts should not call into each other's insides. This chapter shows a shape that has proved itself: **each part has a queue of its own, and the others know only its address**. It is often called *actors* or *active objects*.
 
-All code here is from [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. The helpers in it, about 100 lines, are not a part of the library: take them, and change them as you need.
+All code here is from [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. Its helpers in [`inbox.hpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/inbox.hpp), about 130 lines, are not a part of the library: take them, and change them as you need.
 
 ## The idea
 
@@ -93,6 +93,139 @@ std::vector<Result<Reserved>> counts = co_await ask_all<Reserved>(shelves, Reser
 ```
 
 All are asked at the same time, with one time limit for all. There is a result for each: the answer, or why there is none. So one module that is down does not spoil the answers of the others, and the caller decides whether two of three are enough.
+
+## A request from beginning to end
+
+One request from a browser, through a module, and back:
+
+```mermaid
+%% title: Six steps. While one of them waits, no thread does
+sequenceDiagram
+  participant B as Browser
+  participant H as Handler
+  participant M as Module
+  B->>H: 1 bytes, JSON
+  Note over H: 2 makes a struct of it
+  H->>M: 3 ask
+  Note over M: 4 takes it, does it
+  M-->>H: 5 reply
+  H-->>B: 6 status, JSON
+```
+
+**1. Define it.** A request and its answer are plain structs. `Ask<Reserve, Reserved>` says that they belong together:
+
+<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+```cpp
+struct Reserve { int32_t quantity; };        // the question
+struct Reserved { int32_t shelf, left; };    // its answer
+using ShelfBox = Inbox<Ask<Reserve, Reserved>, PriceChanged, Halt>;   // what the module understands
+```
+
+**2, 3 and 6. Make it, send it, use the answer.** This is all that the web handler does:
+
+<!-- cpp-top: struct Reserved { int32_t shelf, left; }; struct Stock { Task<Result<Reserved>> reserve(int32_t); }; Result<int32_t> quantity_of(std::string_view); std::string to_json(const Reserved &); -->
+<!-- cpp: App app; Stock stock; -->
+```cpp
+app.post("/reserve", [&stock](const Request &req, Response &res) -> Task<void> {
+  const auto quantity = quantity_of(req.body());          // with the JSON library of your choice
+  if (!quantity) {
+    res.status(400);
+    co_return;
+  }
+  const auto r = co_await stock.reserve(*quantity);       // sleeps until the answer is there, or its time is over
+  if (r) res.status(200).body(to_json(*r));
+  else if (r.error() == std::errc::timed_out) res.status(504);
+  else if (r.error() == std::errc::no_buffer_space) res.status(503);
+  else res.status(409);
+});
+```
+
+**4 and 5. Take it, do it, answer.** `reply` is a function that came with the question. It knows the way back:
+
+<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+```cpp
+void Shelf::reserve(Ask<Reserve, Reserved> &a) {
+  if (a.question.quantity > left_) return a.reply(unexpected(error(std::errc::result_out_of_range)));
+  left_ -= a.question.quantity;
+  a.reply(Reserved{number_, left_});
+}
+```
+
+### Does `co_await` block?
+
+It stops **this one request** at this line. It stops no thread:
+
+| While a handler is at `co_await ask(…)` | |
+| :-- | :-- |
+| the lines after it | wait. They need the answer |
+| the thread | goes on with other connections and coroutines |
+| other requests | are served, also by the same thread |
+| the module | works on its queue, one message after the other |
+| the memory | keeps the local variables of the handler |
+
+So a thousand requests can wait at the same time on one thread. What does block is a call *without* `co_await` that takes long: `sleep_for`, reading a file, a long calculation. Then everything on this thread stands still.
+
+Two questions that do not depend on each other need not wait for each other: [`TaskGroup`](02-core-and-async.md#several-things-at-once), or `ask_all`.
+
+## What takes long
+
+A module works on one message at a time. If one takes a second, all behind it wait for a second. So it must not do such work in its loop. There are two ways, depending on how long.
+
+### Up to some seconds: answer later
+
+The module gives the reply away and takes the next message at once. Who has the reply answers when it is ready:
+
+<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+```cpp
+// In the loop: begin it, and go on.
+work_.spawn(audit(*pool_, left_, std::move(slow->reply)));   // work_ is a TaskGroup
+
+static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<Audited> reply) {
+  reply(co_await pool.run([left] { return count(left); }));  // blocks a thread of the pool, not this one
+  co_return Result<void>{};
+}
+```
+
+```mermaid
+%% title: The answer comes later. Another question overtakes it
+sequenceDiagram
+  participant A as Caller 1
+  participant C as Caller 2
+  participant M as Module
+  participant P as OffloadPool
+  A->>M: Audit
+  M->>P: takes the reply with it
+  C->>M: Reserve
+  M-->>C: at once
+  P-->>A: result
+```
+
+For the caller nothing changes: `co_await ask<Audited>(…)`. Give the work a **copy** of the data that it needs. The module goes on meanwhile, and its data changes.
+
+### Longer: a job
+
+Nobody should hold a connection for minutes. So the first answer is only a number, and the rest comes as messages to a queue of the one who asked:
+
+<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+```cpp
+struct Progress { int32_t job, percent; };
+struct Finished { int32_t job; Audited result; };
+using ReportBox = Inbox<Progress, Finished>;
+struct StartAudit { Address<ReportBox> report_to; };         // the way back is a part of the request
+
+auto job = co_await ask<Started>(shelf, StartAudit{Address<ReportBox>(reports)}, 1s);   // a number, at once
+while (auto m = co_await reports->recv()) { /* Progress, Progress, Finished */ }
+```
+
+If the one who asked is gone, `tell` fails, and the work can end early.
+
+| How long | In the module | For the browser |
+| :-- | :-- | :-- |
+| microseconds | in its loop | 200 with the result |
+| up to some seconds | reply later | 200, a little later; the time limit of `ask` is above it |
+| longer | a job | **202** with the number. Then `GET /jobs/17`, or [`SseStream`](04-http-and-server.md) or a [WebSocket](04-http-and-server.md#websocket) that passes on each `Progress` |
+
+That is only the good case. What if there is too much to do, the work fails, or the client goes away? **[Requests that take long](19-long-work.md)** goes through all of it.
 
 ## When something must really wait
 
