@@ -16,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <net/if.h>
+#include <optional>
 #include <string>
 
 using namespace qbuem;
@@ -301,17 +302,16 @@ TEST_P(Net, TcpListenersAndStreamsMove) {
 // Refused at any moment, also while connect() is still at it.
 TEST_P(Net, RefusedIsNeverTakenForConnected) {
   run([]() -> Task<void> {
+    // Not one of those that the system gives to whoever asks for any: another program could listen at it by now. And not one
+    // that is bound and does not listen: macOS does not refuse then, it does not answer.
+    std::optional<SocketAddr> nobody;
+    const auto first = static_cast<uint16_t>(10'000 + ::getpid() % 10'000); // this test may run several times at once
+    for (uint16_t port = first; !nobody && port < first + 1000; ++port)
+      if (const auto free = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", port))) nobody = *free->local_address(); // closed again
+    CO_ASSERT(nobody);
     int connected = 0;
     for (int i = 0; i < 3000; ++i) {
-      // Has a port, but does not listen. If it were closed, another program could get the port, and listen.
-      const TcpStream nobody(::socket(AF_INET, SOCK_STREAM, 0));
-      sockaddr_in at{};
-      at.sin_family = AF_INET;
-      at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      socklen_t n = sizeof(at);
-      CO_ASSERT(::bind(nobody.fd(), reinterpret_cast<const sockaddr *>(&at), n) == 0);
-      CO_ASSERT(::getsockname(nobody.fd(), reinterpret_cast<sockaddr *>(&at), &n) == 0);
-      const auto s = co_await TcpStream::connect(*SocketAddr::from_ipv4("127.0.0.1", ntohs(at.sin_port)));
+      const auto s = co_await TcpStream::connect(*nobody);
       if (s) ++connected;
       else EXPECT_EQ(s.error(), std::errc::connection_refused);
     }
