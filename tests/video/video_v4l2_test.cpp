@@ -373,7 +373,7 @@ TEST(VideoV4l2, DamagedPicturesAreLeftOut) {
 
 TEST(VideoV4l2, TheDriverAlwaysKeepsOne) {
   Rig r;
-  ASSERT_FALSE(r.open({.buffers = 3, .newest = false, .stall = 50ms}));
+  ASSERT_FALSE(r.open({.buffers = 3, .newest = false, .stall = 5s}));
   ASSERT_TRUE(r.source->start());
   in_reactor([&]() -> Task<void> {
     std::vector<video::Frame> all;

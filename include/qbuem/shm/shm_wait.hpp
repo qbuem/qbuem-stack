@@ -172,7 +172,7 @@ public:
 
 private:
   /// If its maker was killed.
-  bool remove() const noexcept {
+  [[nodiscard]] bool remove() const noexcept {
     const MakerLock lock(name_);
     if (!lock.is_held()) return false;
     const auto seg = SHMSegment::open(name_);

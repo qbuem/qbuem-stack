@@ -741,7 +741,8 @@ TEST(VideoSharedLive, TheSenderComesBack) {
     {
       Live live(kTwo);
       auto out = video::SharedLiveOutput::create(n.name, live);
-      EXPECT_TRUE(out);
+      EXPECT_TRUE(out) << out.error().message();
+      if (!out) co_return;
       std::atomic<bool> stop{false};
       auto listening = out->run();
       (void)listening.start();

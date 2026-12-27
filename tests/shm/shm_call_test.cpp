@@ -246,26 +246,33 @@ TEST_P(SHMCalls, ClientsThatGiveUp) {
   auto c = client(name);
   Loop loop(GetParam().second);
   std::atomic<int> begun{0};
+  std::atomic<bool> go_on{false};
   {
     const Serving serving(loop, *s, [&](SHMServer &srv) {
       return srv.serve([&](std::string_view t) -> Task<std::string> {
         ++begun;
-        if (t == "slow") co_await AsyncSleep(60);
+        while (t == "slow" && !go_on) co_await AsyncSleep(1);
         co_return std::string(t);
       });
     });
     // Both places are busy with calls nobody waits for any more, then they are free again.
     EXPECT_TRUE(on(loop, 1, [&]() -> Task<bool> {
       for (int i = 0; i < 2; ++i) {
-        const auto r = co_await with_timeout([](SHMClient &cl) -> Task<int> { co_return (co_await cl.call("slow")) ? 1 : 2; }(*c), 10ms);
+        const auto r = co_await with_timeout([](SHMClient &cl) -> Task<int> { co_return (co_await cl.call("slow")) ? 1 : 2; }(*c), 200ms); // long enough that it has begun
         if (r) co_return false;
       }
       const auto none = co_await c->call("a");
       if (none || none.error() != std::errc::resource_unavailable_try_again) co_return false;
-      co_await AsyncSleep(100);
-      const auto r = co_await c->call("b");
-      const auto other = co_await c->call("c");
-      co_return r && r->text() == "b" && other && other->text() == "c";
+      go_on = true;
+      for (const std::string_view text : {"b", "c"}) {
+        auto r = co_await c->call(text);
+        for (int i = 0; !r && i < 5000; ++i) { // until a place is free
+          co_await AsyncSleep(1);
+          r = co_await c->call(text);
+        }
+        if (!r || r->text() != text) co_return false;
+      }
+      co_return true;
     }));
     EXPECT_EQ(begun, 4);
   }
