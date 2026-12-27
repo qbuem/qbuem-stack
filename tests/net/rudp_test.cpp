@@ -2,6 +2,7 @@
 // simulated time; then the sockets over the real loopback.
 
 #include "test.hpp"
+#include "quiet_port.hpp"
 
 #include "reactor_kinds.hpp"
 
@@ -663,7 +664,7 @@ TEST_P(RudpSockets, WhatWasSentArrivesEvenIfTheSocketIsGone) {
 
 TEST_P(RudpSockets, NobodyThere) {
   run([]() -> Task<void> {
-    auto silent = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)); // open, but does not answer
+    auto silent = UdpSocket::bind(*SocketAddr::from_ipv4("127.0.0.1", quiet_port())); // open, but does not answer
     CO_ASSERT(silent);
     sockaddr_in a{};
     socklen_t n = sizeof(a);

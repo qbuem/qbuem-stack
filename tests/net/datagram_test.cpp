@@ -1,6 +1,7 @@
 // UDP, multicast and Unix domain sockets, with each reactor.
 
 #include "test.hpp"
+#include "quiet_port.hpp"
 
 #include "reactor_kinds.hpp"
 
@@ -16,7 +17,6 @@
 #include <iostream>
 #include <memory>
 #include <net/if.h>
-#include <optional>
 #include <string>
 
 using namespace qbuem;
@@ -267,7 +267,7 @@ TEST_P(Net, TcpListenersAndStreamsMove) {
     TcpListener listener;
     EXPECT_EQ(listener.fd(), -1);
     EXPECT_FALSE(listener.local_address());
-    listener = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)));
+    listener = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", quiet_port())));
     const auto old = *listener.local_address();
     listener = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)));
     EXPECT_NE(listener.local_address()->port(), old.port());
@@ -302,16 +302,11 @@ TEST_P(Net, TcpListenersAndStreamsMove) {
 // Refused at any moment, also while connect() is still at it.
 TEST_P(Net, RefusedIsNeverTakenForConnected) {
   run([]() -> Task<void> {
-    // Not one of those that the system gives to whoever asks for any: another program could listen at it by now. And not one
-    // that is bound and does not listen: macOS does not refuse then, it does not answer.
-    std::optional<SocketAddr> nobody;
-    const auto first = static_cast<uint16_t>(10'000 + ::getpid() % 10'000); // this test may run several times at once
-    for (uint16_t port = first; !nobody && port < first + 1000; ++port)
-      if (const auto free = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", port))) nobody = *free->local_address(); // closed again
-    CO_ASSERT(nobody);
+    // Not one that is bound and does not listen: macOS does not refuse then, it does not answer.
+    const auto nobody = *SocketAddr::from_ipv4("127.0.0.1", quiet_port());
     int connected = 0;
     for (int i = 0; i < 3000; ++i) {
-      const auto s = co_await TcpStream::connect(*nobody);
+      const auto s = co_await TcpStream::connect(nobody);
       if (s) ++connected;
       else EXPECT_EQ(s.error(), std::errc::connection_refused);
     }

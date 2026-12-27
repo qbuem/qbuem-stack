@@ -19,6 +19,7 @@
  * bounded by a wall-clock deadline via run_until().
  */
 
+#include "quiet_port.hpp"
 #include "test.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
@@ -203,7 +204,7 @@ TEST(WebSocketCodec, DecodeTruncatedBufferReportsIncomplete) {
 
 // ─── C) fetch() client end-to-end over loopback ─────────────────────────────
 
-constexpr uint16_t kFetchPort = 39517; // fixed high port unlikely to clash
+const uint16_t kFetchPort = quiet_port();
 
 // Slot for the client-observed result.
 struct FetchOutcome {
@@ -245,7 +246,7 @@ Task<void> fetch_raw_server(TcpListener &listener) {
 
 // Free-function client coroutine: fetch the loopback URL and record the result.
 Task<void> fetch_client(FetchOutcome &out) {
-  auto r = co_await fetch("http://127.0.0.1:39517/")
+  auto r = co_await fetch("http://127.0.0.1:" + std::to_string(kFetchPort) + "/")
                .timeout(std::chrono::seconds{2})
                .send(std::stop_token{});
   if (!r) {

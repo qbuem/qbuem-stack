@@ -1,6 +1,7 @@
 // What happens when the system says no: each call that the library makes fails once where it hurts. It has to be reported,
 // nothing may be lost or left open, and the next try has to work.
 
+#include "quiet_port.hpp"
 #include "faults.hpp"
 #include "http2_client.hpp"
 
@@ -93,7 +94,7 @@ bool eventually(Pred p) {
 }
 /// A server that takes connections and leaves them alone.
 struct Listening {
-  TcpListener l = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0)));
+  TcpListener l = std::move(*TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", quiet_port())));
   SocketAddr address;
   Listening() {
     sockaddr_storage s{};

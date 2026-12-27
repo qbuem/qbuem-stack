@@ -1,6 +1,7 @@
 // The HTTP client: URLs, the response parser, name lookup, and requests to a server that answers
 // whatever a test wants.
 
+#include "quiet_port.hpp"
 #include "test.hpp"
 
 #include "reactor_kinds.hpp"
@@ -256,7 +257,7 @@ struct Script {
   std::vector<Task<void>> tasks = {};
 
   explicit Script(std::vector<std::string> a) : answers(std::move(a)) {
-    auto l = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+    auto l = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", quiet_port()));
     EXPECT_TRUE(l);
     listener = std::make_unique<TcpListener>(std::move(*l));
     sockaddr_in in{};
@@ -673,7 +674,7 @@ TEST_P(Fetch, NamesOfThisMachineAndNamesThatAreKept) {
 TEST_P(Fetch, ConnectsToWhicheverAddressAnswers) {
   run([]() -> Task<void> {
     for (const bool six : {false, true}) {
-      const auto listener = TcpListener::bind(six ? *SocketAddr::from_ipv6("::1", 0) : *SocketAddr::from_ipv4("127.0.0.1", 0));
+      const auto listener = TcpListener::bind(six ? *SocketAddr::from_ipv6("::1", quiet_port()) : *SocketAddr::from_ipv4("127.0.0.1", quiet_port()));
       if (!listener) continue; // no IPv6 here
       sockaddr_storage in{};
       socklen_t n = sizeof(in);
@@ -685,15 +686,7 @@ TEST_P(Fetch, ConnectsToWhicheverAddressAnswers) {
       }
       EXPECT_EQ((co_await connect_tcp(six ? "127.0.0.1" : "::1", port)).has_value(), false);
     }
-    // Nobody there: a port that was free a moment ago.
-    uint16_t port = 0;
-    {
-      const auto listener = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
-      sockaddr_storage in{};
-      socklen_t n = sizeof(in);
-      ::getsockname(listener->fd(), reinterpret_cast<sockaddr *>(&in), &n);
-      port = SocketAddr::from_sockaddr(in).port();
-    }
+    const uint16_t port = quiet_port(); // nobody there
     for (const auto *name : {"localhost", "127.0.0.1", "127.1"})
       EXPECT_EQ((co_await connect_tcp(name, port)).error(), std::errc::connection_refused) << name;
     // One that does not answer. (Or the network says at once that there is no way.)
