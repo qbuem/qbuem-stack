@@ -12,7 +12,7 @@ pre-release internal iteration and is not tracked here.
 
 ## [4.2.0] — Several CPUs, several chips
 
-Programs for 4.1.0 need no change. See [the guide](docs/guide/23-several-cpus.md).
+Programs for 4.1.0 need no change, unless two servers shall be at one port, see `set_port_sharing()` below. See [the guide](docs/guide/23-several-cpus.md).
 
 - `<qbuem/core/cpus.hpp>`: **which CPUs there are**. `cpu_groups()` tells fast from slow ones, and which share a cache, a chip or a memory. `prefer_cpus()` keeps a
   thread to one kind (Linux), or asks for it (macOS).
@@ -76,6 +76,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   port is left out now, and `::ffff:1.2.3.4` counts as 1.2.3.4.
 - Changed: `connect_tcp()`, and with it `fetch()`, waited up to 2 s for an address that does not answer before it tried the next one. Now that is 250 ms, the first one goes on meanwhile, and IPv6 and IPv4
   come in turn (RFC 8305).
+- Changed: `App::listen()` returns `address_in_use` if another server is at the port. Before, both ran without an error, and the old one could get all the requests. Who wants that, to replace a server
+  without a gap for example, calls `set_port_sharing(true)` in both.
 - Fixed: two processes could open a `Door` at the same `tcp:` address, and each got some of the connections. Large blobs then often broke a link off, because its second connection came to
   the other process. The second door gets `address_in_use` now, as with `unix:` and `shm:`. New: `TcpListener::bind(address, false)`.
 - Fixed: a `Link` to `tcp:NAME:PORT` tried only the first address of the name. If the door was at another one, such as `[::1]` for `localhost`, it never connected.

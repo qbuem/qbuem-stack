@@ -433,6 +433,14 @@ public:
    */
   void set_signal_handling(bool on) noexcept { handle_signals_ = on; }
 
+  /**
+   * @brief Whether other servers may be at the same TCP port. Default: no, and `listen()` gives `address_in_use`.
+   *
+   * For a new version that begins before the old one ends: both need this. Linux spreads the connections over them,
+   * and lets only programs of the same user in. macOS gives all connections to one of them. Before `listen()`.
+   */
+  void set_port_sharing(bool on) noexcept { shares_port_ = on; }
+
   /** @brief The TCP port, while `listen()` listens, otherwise 0. Of interest with `listen(0)`. */
   [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
@@ -456,8 +464,8 @@ public:
    * @brief Start listening on a port (blocks until stop() is called).
    *
    * Linux: every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections. Elsewhere one
-   * thread accepts, and gives them to all in turn. So a second program can listen on this port, too, and
-   * takes some of the connections, or all: make sure that the old one has ended.
+   * thread accepts, and gives them to all in turn.
+   * If another server is at this port the error is `address_in_use`, see `set_port_sharing()`.
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
@@ -577,6 +585,7 @@ private:
   bool http2_ = true;
   HttpTimeouts timeouts_;
   bool handle_signals_ = true;
+  bool shares_port_ = false;
   std::function<void()> on_signal_; // instead of stop(), for StackController
   std::atomic<uint16_t> port_{0};
   int stop_timer_ = -1;            // of the first thread

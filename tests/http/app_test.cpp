@@ -6,18 +6,22 @@
 #include "test.hpp"
 
 #include "blocking_io.hpp"
+#include "quiet_port.hpp"
 #include "reactor_kinds.hpp"
 
 #include <fstream>
 #include <filesystem>
 #include <qbuem/middleware/request_id.hpp>
+#include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <netinet/in.h>
 #include <string>
 #include <sys/resource.h>
@@ -362,6 +366,94 @@ TEST_P(AppTest, BothFamiliesOnOnePort) {
   if (v6 == "no connection") SKIP_TEST() << "no IPv6 here";
   EXPECT_EQ(v6, "::1");
   EXPECT_EQ(body_of(ask(port, "GET /who")), "127.0.0.1") << "not ::ffff:127.0.0.1";
+}
+
+/// An App with a body of its own, which runs until this ends.
+struct Named {
+  Named(std::string name, size_t threads, ReactorKind kind) : app(threads, kind) {
+    app.set_signal_handling(false);
+    app.get("/", [name](const Request &, Response &res) { res.body(name); });
+  }
+  ~Named() { end(); }
+  /// @returns The error, or none as soon as it listens.
+  std::error_code begin(uint16_t port, bool ipv6 = false) {
+    error.reset();
+    done = false;
+    thread = std::thread([this, port, ipv6] {
+      const auto r = app.listen(port, ipv6);
+      if (!r) error = r.error();
+      done = true;
+    });
+    while (app.port() == 0 && !done) std::this_thread::sleep_for(100us);
+    if (!done) return {};
+    thread.join();
+    return error.value_or(std::error_code{});
+  }
+  void end() {
+    if (!thread.joinable()) return;
+    app.stop();
+    thread.join();
+  }
+  App app;
+  std::optional<std::error_code> error;
+  std::atomic<bool> done{false};
+  std::thread thread;
+};
+TEST_P(AppTest, OnlyOneServerAtAPort) {
+  const bool has_ipv6 = TcpListener::bind(*SocketAddr::from_ipv6("::1", 0)).has_value();
+  for (const size_t threads : {1, 3}) {
+    for (const bool ipv6 : {false, true}) {
+      if (ipv6 && !has_ipv6) continue;
+      const uint16_t port = quiet_port();
+      Named old("old", threads, GetParam().second);
+      ASSERT_FALSE(old.begin(port, ipv6));
+      Named next("new", threads, GetParam().second);
+      for (int i = 0; i < 3; ++i) EXPECT_EQ(next.begin(port, ipv6), std::errc::address_in_use);
+      for (int i = 0; i < 20; ++i) EXPECT_EQ(body_of(ask(port, "GET /")), "old"); // and that did it no harm
+      // At once, although the system still remembers connections that the old one has closed.
+      old.end();
+      ASSERT_FALSE(next.begin(port, ipv6));
+      for (int i = 0; i < 20; ++i) EXPECT_EQ(body_of(ask(port, "GET /")), "new");
+      next.end();
+      ASSERT_FALSE(old.begin(port, ipv6));
+      EXPECT_EQ(body_of(ask(port, "GET /")), "old");
+    }
+  }
+}
+TEST_P(AppTest, OfSeveralThatBeginAtOnceOneGetsThePort) {
+  for (int round = 0; round < 15; ++round) {
+    const uint16_t port = quiet_port();
+    std::vector<std::unique_ptr<Named>> all;
+    for (int i = 0; i < 4; ++i) all.push_back(std::make_unique<Named>(std::to_string(i), 2, GetParam().second));
+    std::atomic<int> running{0};
+    std::atomic<int> refused{0};
+    std::vector<std::thread> begin;
+    for (auto &a : all)
+      begin.emplace_back([&, app = a.get()] {
+        const auto e = app->begin(port);
+        if (!e) ++running;
+        else if (e == std::errc::address_in_use) ++refused;
+      });
+    for (auto &t : begin) t.join();
+    // On Linux two may get in each other's way so that none does. Never more than one.
+    EXPECT_LE(running.load(), 1);
+    EXPECT_EQ(running + refused, 4);
+  }
+}
+TEST_P(AppTest, ServersThatShareAPort) {
+  const uint16_t port = quiet_port();
+  Named old("old", 2, GetParam().second);
+  Named next("new", 2, GetParam().second);
+  old.app.set_port_sharing(true);
+  next.app.set_port_sharing(true);
+  ASSERT_FALSE(old.begin(port));
+  ASSERT_FALSE(next.begin(port));
+  for (int i = 0; i < 20; ++i) {
+    const std::string who = body_of(ask(port, "GET /"));
+    EXPECT_TRUE(who == "old" || who == "new") << who;
+  }
+  old.end();
+  for (int i = 0; i < 20; ++i) EXPECT_EQ(body_of(ask(port, "GET /")), "new");
 }
 
 TEST(App, PortsThatCannotBeHad) {

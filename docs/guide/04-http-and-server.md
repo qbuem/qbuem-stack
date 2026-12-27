@@ -303,8 +303,8 @@ stateDiagram-v2
   Ended --> [*]: listen() returns
 ```
 
-Several threads share the port, so a second program can listen there as well, without an error, and then takes some of the
-connections or all of them. When you replace a server, wait until the old one has ended.
+If another server is at the port already, `listen()` returns `address_in_use`. To begin a new version before the old one ends, call
+`app.set_port_sharing(true)` in both: Linux then spreads the connections over them. macOS gives them all to one of the two.
 
 SIGINT or SIGTERM stop accepting, let requests finish for up to 5 seconds, and then `listen()` returns.
 

@@ -2040,7 +2040,8 @@ void App::ask_to_drain(uint64_t run, int drain_timeout_ms) {
 
 namespace {
 
-Result<int> listen_tcp(uint16_t port, bool ipv6) {
+// `share`: others may be at this port already, and may come later.
+Result<int> listen_tcp(uint16_t port, bool ipv6, bool share) {
 #ifdef __linux__
   OwnedFd fd(::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
 #else
@@ -2055,7 +2056,7 @@ Result<int> listen_tcp(uint16_t port, bool ipv6) {
     return ::setsockopt(fd.get(), level, name, &value, sizeof(value));
   };
   set(SOL_SOCKET, SO_REUSEADDR, 1);
-  if (set(SOL_SOCKET, SO_REUSEPORT, 1) != 0) return std::unexpected(last_error());
+  if (share && set(SOL_SOCKET, SO_REUSEPORT, 1) != 0) return std::unexpected(last_error());
   // Accepted sockets inherit it, which saves a call for each.
   set(IPPROTO_TCP, TCP_NODELAY, 1);
 #ifdef __linux__
@@ -2142,12 +2143,20 @@ Result<void> App::listen(int port, bool ipv6) {
   const size_t sockets = 1;
 #endif
   for (size_t i = 0; i < sockets; ++i) {
-    const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6);
+    // The first one finds out whether the port is free, and lets only the others of this App in: each of them says so
+    // before it is bound. Another App begins with one that does not, and there is no moment in which both could succeed.
+    const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6, shares_port_ || i > 0);
     if (!fd) {
       for (const int f : fds) ::close(f);
       return std::unexpected(fd.error());
     }
     fds.push_back(*fd);
+    const int on = 1;
+    if (i == 0 && sockets > 1 && ::setsockopt(*fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) {
+      const auto e = last_error();
+      ::close(*fd);
+      return std::unexpected(e);
+    }
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
