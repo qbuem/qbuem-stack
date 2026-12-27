@@ -16,6 +16,7 @@
  * blobs do not wait for it.
  */
 
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
@@ -316,10 +317,10 @@ private:
   }
   void break_off() { // with the lock
     is_over_ = true;
-    if (stream_.fd() >= 0) (void)::shutdown(stream_.fd(), SHUT_RDWR);
+    if (stream_.fd() >= 0) qbuem::detail::shut(stream_.fd());
     if (ring_out_) ring_out_->stop();
     if (ring_in_) ring_in_->stop();
-    if (lane_.fd() >= 0) (void)::shutdown(lane_.fd(), SHUT_RDWR);
+    if (lane_.fd() >= 0) qbuem::detail::shut(lane_.fd());
     to_flush_.close();
     to_end_.close();
     lane_begins_.close();

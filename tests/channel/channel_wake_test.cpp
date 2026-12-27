@@ -130,6 +130,31 @@ TEST(RunSoon, InOrderAndCancelled) {
   Reactor::set_current(nullptr);
 }
 
+// To take back what is not there must not take the others with it.
+TEST(RunSoon, TakenBackWithoutBeingThere) {
+  auto r = make_reactor(ReactorKind::Default);
+  Reactor::set_current(r.get());
+  std::vector<int> log;
+  std::array<Note, 5> notes;
+  for (size_t i = 0; i < notes.size(); ++i) {
+    notes[i].log = &log;
+    notes[i].n = static_cast<int>(i);
+  }
+  r->run_soon(&notes[0]);
+  r->run_soon(&notes[1]);
+  r->run_next_turn(&notes[2]);
+  r->run_next_turn(&notes[3]);
+  r->cancel_soon(&notes[4]); // never was
+  r->cancel_soon(&notes[1]);
+  r->cancel_soon(&notes[1]); // no longer is
+  ASSERT_TRUE(r->poll(0));
+  ASSERT_TRUE(r->poll(0));
+  r->cancel_soon(&notes[0]); // has run
+  std::ranges::sort(log);
+  EXPECT_EQ(log, (std::vector<int>{0, 2, 3}));
+  Reactor::set_current(nullptr);
+}
+
 TEST(RunSoon, FromManyThreads) {
   auto r = make_reactor(ReactorKind::Default);
   std::atomic<bool> stop{false};

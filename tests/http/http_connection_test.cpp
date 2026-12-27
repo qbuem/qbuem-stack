@@ -1043,6 +1043,24 @@ TEST_P(Server, Timeouts) {
   for (const int fd : {idle, half, drip}) ::close(fd);
 }
 
+// Its upload has come to a halt, so reading from it is over. Then it does not take the answer either.
+TEST_P(Server, AnUploadThatStopsAndDoesNotReadIsGivenUp) {
+  app.stream(Method::Post, "/up", AsyncHandler([big = std::string(8 << 20, 'z')](const Request &req, Response &res) -> Task<void> {
+    while (!(co_await req.read()).empty()) {}
+    EXPECT_FALSE(req.is_complete());
+    res.body(big);
+  }));
+  app.set_timeouts({.idle = 150, .read = 150, .write = 150});
+  run();
+  const int fd = connect(4096);
+  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc");
+  const auto start = std::chrono::steady_clock::now();
+  while (app.snapshot_metrics().active_connections == 0 && std::chrono::steady_clock::now() - start < 10s) std::this_thread::sleep_for(1ms);
+  while (app.snapshot_metrics().active_connections > 0 && std::chrono::steady_clock::now() - start < 10s) std::this_thread::sleep_for(1ms);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 3s);
+  ::close(fd);
+}
+
 TEST_P(Server, Ranges) {
   const std::string file = "/tmp/qbuem_range_" + std::to_string(::getpid());
   std::ofstream(file) << "0123456789";

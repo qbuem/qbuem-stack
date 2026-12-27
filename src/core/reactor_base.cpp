@@ -438,9 +438,11 @@ void ReactorBase::take_inbox() noexcept {
 }
 void ReactorBase::cancel_soon(Soon *s) noexcept {
   take_inbox(); // it may be there
+  if (s->before_ == nullptr && s != soon_ && s != next_turn_) return; // in no list: the others stay where they are
   // At an end of a list it is one of two lists.
   (s->before_ != nullptr ? s->before_->next_ : soon_ == s ? soon_ : next_turn_) = s->next_;
   (s->next_ != nullptr ? s->next_->before_ : soon_last_ == s ? soon_last_ : next_turn_last_) = s->before_;
+  s->next_ = s->before_ = nullptr;
 }
 /// So many before other threads and the kernel are asked.
 constexpr int kSoonAtOnce = 256;

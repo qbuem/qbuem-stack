@@ -48,4 +48,10 @@ inline ssize_t send_now(int fd, const void *data, size_t size, int flags) noexce
 #endif
 }
 
+/// Nothing can be sent or received any more, and whoever waits for that wakes up. macOS refuses SHUT_RDWR if reading has
+/// been shut before, and then wakes nobody.
+inline void shut(int fd) noexcept {
+  if (::shutdown(fd, SHUT_RDWR) != 0) (void)::shutdown(fd, SHUT_WR);
+}
+
 } // namespace qbuem::detail

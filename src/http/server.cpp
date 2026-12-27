@@ -10,6 +10,7 @@
 
 #include "fields.hpp"
 
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
@@ -465,7 +466,7 @@ private:
     timer_at = coarse_ms() + from_now;
     const auto t = w.reactor->register_timer(static_cast<int>(from_now), [this](int) { on_timer(); });
     timer = t ? *t : -1;
-    if (!t) ::shutdown(fd, SHUT_RDWR); // no memory: better no connection than one without a limit
+    if (!t) detail::shut(fd); // no memory: better no connection than one without a limit
   }
 
   void on_timer() {
@@ -474,7 +475,7 @@ private:
       check_deadline();
     } catch (...) { // no memory, not even to say so. It must not stay without a timer
       detail::report_exception();
-      ::shutdown(fd, SHUT_RDWR);
+      detail::shut(fd);
     }
   }
   void check_deadline() {
@@ -509,7 +510,7 @@ private:
       set_deadline(1000);
       return;
     }
-    ::shutdown(fd, SHUT_RDWR); // the coroutine is waiting for the socket, and sees that
+    detail::shut(fd); // the coroutine is waiting for the socket, and sees that
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────
@@ -1313,7 +1314,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
     if (std::exchange(dead, true)) return;
     session.output().clear();
     out_at = 0;
-    ::shutdown(c.fd, SHUT_RDWR);
+    detail::shut(c.fd);
     wake();
   }
 
@@ -1977,7 +1978,7 @@ void App::Worker::wait_for_websockets(uint64_t run) {
 void App::Worker::close_connections() {
   for (Connection *c = connections; c != nullptr; c = c->next) {
     if (c->h2 != nullptr) c->h2->drain();
-    else if (c->phase == Connection::Phase::Idle) ::shutdown(c->fd, SHUT_RDWR);
+    else if (c->phase == Connection::Phase::Idle) detail::shut(c->fd);
   }
 }
 
@@ -2192,7 +2193,7 @@ Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
     }
     w->ws.clear();
     for (int round = 0; round < 100 && !w->only_handlers_left(); ++round) {
-      for (auto *c = w->connections; c != nullptr; c = c->next) ::shutdown(c->fd, SHUT_RDWR);
+      for (auto *c = w->connections; c != nullptr; c = c->next) detail::shut(c->fd);
       (void)detail::guarded([&] { (void)w->reactor->poll(0); });
     }
   }

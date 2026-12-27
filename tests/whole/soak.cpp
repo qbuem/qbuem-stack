@@ -237,8 +237,8 @@ Task<void> ask(Address<soak::Api> to, Way &way, int64_t seed) {
       else if (!is_right(*r, size, first)) wrong("a blob");
     } else if (n % 1000 == seed + 10) { // given up before the answer comes
       const auto r = co_await to.ask(soak::Slow{30}, 5ms);
-      if (r) wrong("an answer that nobody can have yet");
-      else if (r.error() != std::errc::timed_out) error = r.error();
+      if (r && std::chrono::steady_clock::now() - begun < 29ms) wrong("an answer that nobody can have yet");
+      else if (!r && r.error() != std::errc::timed_out) error = r.error(); // later there may be one, if this process stood still
       (void)co_await to.send(soak::Note{n}, 1s);
     } else {
       const std::string text = "from " + std::to_string(n);

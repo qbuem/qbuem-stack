@@ -37,6 +37,7 @@
  * @{
  */
 
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/text.hpp>
 #include <qbuem/core/awaiters.hpp>
@@ -530,7 +531,7 @@ private:
     reactor_->forget(fd_);
     waiting_to_write_ = false;
     stop_timer();
-    ::shutdown(fd_, SHUT_RDWR); // the application may keep this object, and with it the socket
+    detail::shut(fd_); // the application may keep this object, and with it the socket
     in_ = {};
     message_ = {};
     out_ = {};
@@ -854,7 +855,7 @@ private:
     if (timeout_ms > 0) {
       auto r = Reactor::current()->register_timer(timeout_ms, [&socket](int) {
         socket.timer = -1;
-        ::shutdown(socket.fd, SHUT_RDWR); // ends the read
+        detail::shut(socket.fd); // ends the read
       });
       if (!r) co_return; // it might stay for ever
       socket.timer = *r;

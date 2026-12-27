@@ -128,6 +128,9 @@ flowchart LR
   h -->|SendAll| c
 ```
 
+After `stop()` nobody new is accepted, and each connection may finish the frame it is working on. One whose client does not take the answer is
+closed after `stop_timeout_ms` (5 s), so `run()` always returns.
+
 | | |
 | :-- | :-- |
 | `LineCodec` | text lines, `\n` or `\r\n` |

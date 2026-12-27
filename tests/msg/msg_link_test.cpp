@@ -312,7 +312,7 @@ TEST_P(MsgLink, ThroughAnotherProcess) { // a door may open to a module that is 
 }
 
 TEST_P(MsgLink, AProcessThatIsKilled) {
-  if (GetParam() == "tcp") where = "tcp:127.0.0.1:" + std::to_string(20000 + ::getpid() % 20000);
+  if (GetParam() == "tcp") where = "tcp:127.0.0.1:" + std::to_string(20000 + ::getpid() % 12000); // no port that systems give to clients
   for (int round = 0; round < 3; ++round) {
     const pid_t child = ::fork();
     if (child == 0) {
@@ -329,11 +329,14 @@ TEST_P(MsgLink, AProcessThatIsKilled) {
     }
     {
       Client<> c(where);
-      ASSERT_TRUE(c.ready()) << round;
+      const bool ready = c.ready().has_value();
+      int ended = 0; // 768: the child could not listen
+      if (!ready) (void)::waitpid(child, &ended, WNOHANG);
+      ASSERT_TRUE(ready) << "round " << round << ", status of the child " << ended << ", " << where;
       for (int i = 0; i < 50; ++i) EXPECT_TRUE(c.to.ask_blocking(calc::Add{1, 1, {}}, 20s));
       std::thread asks([&] {
         const auto r = c.to.ask_blocking(calc::Keep{}, 30s);
-        EXPECT_TRUE(is(r, std::errc::connection_reset));
+        EXPECT_TRUE(is(r, std::errc::connection_reset) || is(r, std::errc::not_connected)) << "the second if it was killed before this thread began";
       });
       std::this_thread::sleep_for(20ms);
       const auto t = std::chrono::steady_clock::now();

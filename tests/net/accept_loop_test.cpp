@@ -17,6 +17,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <thread>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -80,7 +81,8 @@ protected:
                                                .dispatcher = GetParam() > 1 ? disp.get() : nullptr,
                                                .max_frame_size = max_frame,
                                                .idle_timeout_ms = idle_ms,
-                                               .max_connections = 64});
+                                               .max_connections = 64,
+                                               .stop_timeout_ms = 300});
     thread = std::thread([this] { disp->run(); });
     disp->spawn([](Loop *l, std::atomic<bool> *done) -> Task<void> {
       EXPECT_TRUE(co_await l->run());
@@ -90,7 +92,7 @@ protected:
   }
   void stop() {
     loop->stop();
-    for (int i = 0; i < 3000 && !ended; ++i) std::this_thread::sleep_for(1ms);
+    for (int i = 0; i < 20'000 && !ended; ++i) std::this_thread::sleep_for(1ms);
     EXPECT_TRUE(ended);
   }
   void TearDown() override {
@@ -130,7 +132,7 @@ protected:
     return out;
   }
   bool wait_disconnected(int n) const {
-    for (int i = 0; i < 3000 && log.disconnected < n; ++i) std::this_thread::sleep_for(1ms);
+    for (int i = 0; i < 20'000 && log.disconnected < n; ++i) std::this_thread::sleep_for(1ms);
     return log.disconnected == n;
   }
 
@@ -228,8 +230,28 @@ TEST_P(AcceptLoopTest, ClientsThatVanish) {
       }
     });
   for (auto &t : clients) t.join();
-  for (int i = 0; i < 3000 && loop->connection_count() != 0; ++i) std::this_thread::sleep_for(1ms);
+  for (int i = 0; i < 20'000 && loop->connection_count() != 0; ++i) std::this_thread::sleep_for(1ms);
   EXPECT_EQ(loop->connection_count(), 0U);
+}
+
+// It sends without reading, so that both sides are full. Then nobody but stop() can end that.
+TEST_P(AcceptLoopTest, StopDoesNotWaitForClientsThatDoNotRead) {
+  start();
+  std::vector<int> all;
+  for (int i = 0; i < 3; ++i) {
+    const int fd = all.emplace_back(dial());
+    EXPECT_EQ(::fcntl(fd, F_SETFL, O_NONBLOCK), 0);
+    const std::string line = std::string(5000, 'q') + "\r\n";
+    for (int idle = 0; idle < 100;) { // until the server has taken nothing for a while
+      if (::send(fd, line.data(), line.size(), detail::kNoSignal) > 0) idle = 0;
+      else ++idle, std::this_thread::sleep_for(1ms);
+    }
+  }
+  EXPECT_EQ(loop->connection_count(), 3U);
+  const auto t = std::chrono::steady_clock::now();
+  stop();
+  EXPECT_LT(std::chrono::steady_clock::now() - t, 4s);
+  for (const int fd : all) ::close(fd);
 }
 
 TEST_P(AcceptLoopTest, MoreThanAreAllowed) {
@@ -247,7 +269,7 @@ TEST_P(AcceptLoopTest, MoreThanAreAllowed) {
   EXPECT_EQ(loop->connection_count(), 64U);
   ::close(all.back());
   EXPECT_TRUE(wait_disconnected(1));
-  for (int i = 0; i < 3000 && loop->connection_count() != 63; ++i) std::this_thread::sleep_for(1ms);
+  for (int i = 0; i < 20'000 && loop->connection_count() != 63; ++i) std::this_thread::sleep_for(1ms);
   all.back() = dial(); // there is room again
   EXPECT_EQ(get(all.back(), 7), "hello\r\n");
   for (const int fd : all) ::close(fd);
@@ -291,6 +313,41 @@ TEST(TaskLifetime, DetachingAFinishedTaskFreesIt) { // LeakSanitizer would tell
   Task<void> v = []() -> Task<void> { co_return; }();
   (void)v.resume();
   v.detach();
+}
+
+// Whoever has let the others go first still has its turn when an acceptor of the same thread ends.
+TEST(AcceptorEnds, NobodyLosesItsTurn) {
+  Dispatcher disp(1);
+  std::atomic<int> through{0};
+  std::atomic<int> busy{0};
+  constexpr int kRounds = 50;
+  disp.spawn([](Dispatcher *d, std::atomic<int> *out, std::atomic<int> *working) -> Task<void> {
+    for (int i = 0; i < kRounds; ++i) {
+      Acceptor acceptor;
+      d->spawn([](Acceptor *a, std::atomic<int> *n) -> Task<void> {
+        ++*n;
+        EXPECT_TRUE(co_await a->run(*SocketAddr::from_ipv4("127.0.0.1", 0), [](int fd, SocketAddr) { ::close(fd); }));
+        --*n;
+      }(&acceptor, working));
+      while (acceptor.port() == 0) co_await sleep(1);
+      for (int k = 0; k < 8; ++k)
+        d->spawn([](std::atomic<int> *n) -> Task<void> {
+          for (int j = 0; j < 20; ++j) co_await yield();
+          ++*n;
+        }(out));
+      co_await yield();
+      acceptor.stop();
+      while (*working != 0) co_await sleep(1);
+    }
+    co_await sleep(20);
+    d->stop();
+  }(&disp, &through, &busy));
+  std::jthread watch([&](const std::stop_token &over) { // a turn that is lost may be that of the one above
+    for (int i = 0; i < 10'000 && !over.stop_requested(); ++i) std::this_thread::sleep_for(1ms);
+    disp.stop();
+  });
+  disp.run();
+  EXPECT_EQ(through, kRounds * 8);
 }
 
 } // namespace

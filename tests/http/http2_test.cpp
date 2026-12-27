@@ -790,7 +790,7 @@ TEST_P(Http2Server, ClientsThatDoNotReadAreGivenUp) {
   Client c(port, 1 << 30, 4096);
   c.put(frame(kWindow, 0, 0, u32(1 << 30)));
   for (int i = 0; i < 20; ++i) (void)c.send(get("/big"));
-  std::this_thread::sleep_for(100ms);
+  for (int i = 0; i < 20'000 && app.snapshot_metrics().active_connections == 0; ++i) std::this_thread::sleep_for(1ms);
   EXPECT_EQ(app.snapshot_metrics().active_connections, 1U);
   EXPECT_EQ(Client(port).ask(get("/hello")).body, "hi"); // others are served
   wait_until_empty();

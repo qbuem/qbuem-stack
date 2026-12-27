@@ -27,6 +27,10 @@ using namespace std::chrono_literals;
     co_return;             \
   }
 
+struct qbuem::TcpStreamTest {
+  static Result<TcpStream> unless_to_itself(TcpStream s) { return TcpStream::unless_to_itself(std::move(s)); }
+};
+
 namespace {
 
 std::span<const std::byte> bytes(std::string_view s) { return std::as_bytes(std::span(s)); }
@@ -356,6 +360,26 @@ TEST_P(Net, UnixStream) {
     CO_ASSERT(n);
     EXPECT_EQ(*n, 0U);
   }(path));
+}
+
+// The system may give a socket that connects to a port of this machine just that port.
+TEST_P(Net, ASocketThatIsConnectedToItself) {
+  const auto to_itself = [](uint16_t &port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof(a);
+    EXPECT_EQ(::bind(fd, reinterpret_cast<const sockaddr *>(&a), n), 0);
+    EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &n), 0);
+    port = ::connect(fd, reinterpret_cast<const sockaddr *>(&a), n) == 0 ? ntohs(a.sin_port) : 0;
+    return fd;
+  };
+  uint16_t port = 0;
+  TcpStream s(to_itself(port));
+  if (port == 0) return; // macOS does not do that
+  EXPECT_EQ(TcpStreamTest::unless_to_itself(std::move(s)).error(), std::errc::connection_refused);
+  EXPECT_TRUE(TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", port))) << "a server can have it at once";
 }
 
 TEST_P(Net, UnixPaths) {

@@ -67,7 +67,7 @@ public:
       Reactor *reactor;
       ~End() {
         me->state_.store(nullptr, std::memory_order_release);
-        reactor->cancel_soon(&me->again_);
+        if (std::exchange(me->again_.is_told, false)) reactor->cancel_soon(&me->again_);
         me->looks_again_ = false;
         ++me->round_; // a timer that is still set belongs to the one before
         if (me->fd_ >= 0) (void)reactor->unregister_event(std::exchange(me->fd_, -1), EventType::Read);
@@ -116,11 +116,13 @@ private:
     explicit Again(Acceptor *a) noexcept : acceptor(a) {
       this->run_ = [](Reactor::Soon *s) {
         Acceptor *const a = static_cast<Again *>(s)->acceptor;
+        a->again_.is_told = false;
         a->looks_again_ = false;
         a->accept_all();
       };
     }
     Acceptor *acceptor;
+    bool is_told = false; ///< It is in the list of the reactor.
   };
   struct Stopped {
     std::coroutine_handle<> *waiting;
@@ -148,8 +150,10 @@ private:
             if (alive.expired() || round != round_) return;
             looks_again_ = false;
             accept_all();
-          }))
-        reactor->run_next_turn(&again_); // no memory for a timer: nobody would tell us about these clients again
+          })) { // no memory for a timer: nobody would tell us about these clients again
+        again_.is_told = true;
+        reactor->run_next_turn(&again_);
+      }
       return;
     }
   }
