@@ -91,6 +91,21 @@ uint64_t allocations(int n, F f) {
   return t_allocations - before;
 }
 
+/// What the Step that `f()` makes gives. If that is there at once no memory was needed for it. When the turn of this thread is over,
+/// which on a slow machine may be at any time, it lets the others go first, and that is no mistake.
+template <typename F>
+auto at_once(F f, int &well) -> Task<decltype(f().await_resume())> {
+  co_await yield(); // a new turn
+  const uint64_t before = t_allocations;
+  auto step = f();
+  const bool is_there = step.start();
+  const uint64_t made = t_allocations - before;
+  if (!is_there) co_return co_await step;
+  EXPECT_EQ(made, 0U);
+  ++well;
+  co_return step.await_resume();
+}
+
 std::error_code io_error() { return std::make_error_code(std::errc::io_error); }
 
 /// Does for an item what the item says: one letter for each try.
@@ -270,10 +285,12 @@ TEST_F(RunAhead, NothingIsAllocatedUnlessItWaits) {
     EXPECT_TRUE(bus.declare<int>(shared, shm::TopicScope::SYSTEM_WIDE, 16));
     for (const std::string &topic : {std::string("local"), shared}) {
       const auto sub = bus.subscribe<int>(topic);
-      EXPECT_EQ(allocations(100, [&](int i) {
-                  EXPECT_TRUE(bus.publish(topic, i).await_resume());
-                  EXPECT_EQ(**sub->recv().await_resume(), i);
-                }), 0U) << topic;
+      int well = 0;
+      for (int i = 0; i < 100; ++i) {
+        EXPECT_TRUE(co_await at_once([&] { return bus.publish(topic, i); }, well));
+        EXPECT_EQ(**co_await at_once([&] { return sub->recv(); }, well), i);
+      }
+      EXPECT_GT(well, 0) << topic;
     }
     (void)shm::SHMChannel<int>::unlink(shared);
     co_return;
@@ -487,10 +504,12 @@ TEST_F(RunAhead, AllOfItThroughASmallSocket) {
 
     PlainTransport over(a.fd());
     std::array<std::byte, 16> small{};
-    EXPECT_EQ(allocations(10, [&](int) {
-                EXPECT_EQ(over.write(small).await_resume(), 16U);
-                EXPECT_TRUE(b.read_exact(small).await_resume());
-              }), 0U);
+    int well = 0;
+    for (int i = 0; i < 100; ++i) {
+      EXPECT_EQ(co_await at_once([&] { return over.write(small); }, well), 16U);
+      EXPECT_TRUE(co_await at_once([&] { return b.read_exact(small); }, well));
+    }
+    EXPECT_GT(well, 0);
     EXPECT_TRUE(co_await b.write_all(std::span(small).first(3)));
     { const TcpStream gone = std::move(b); }
     EXPECT_EQ((co_await a.read_exact(small)).error(), std::errc::connection_reset);

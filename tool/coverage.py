@@ -102,7 +102,10 @@ def run(build, out, jobs):
     with tempfile.TemporaryDirectory() as t:
         env = dict(os.environ, LLVM_PROFILE_FILE=f"{t}/%c%m-%p.profraw")
         tests = subprocess.run(["ctest", "--test-dir", build, f"-j{jobs}", "--timeout", "600", "--output-on-failure"], env=env, capture_output=True, text=True)
-        print("\n".join(l for l in tests.stdout.splitlines() if re.search(r"tests passed|\*\*\*|Failure", l)))
+        said = tests.stdout.splitlines()
+        # All that a failed test has said, and of the others only that they are well.
+        print("\n".join(l for l in said if re.search(r"tests passed|\*\*\*|Failure", l)) if tests.returncode == 0 else
+              "\n".join(l for l in said if not re.search(r"\.\.\. +Passed|^ +Start |\[ RUN|\[  OK", l)))
         listed = pathlib.Path(t, "list")
         listed.write_text("\n".join(str(p) for p in pathlib.Path(t).glob("*.profraw")))
         subprocess.run([*tool("llvm-profdata"), "merge", "-sparse", "-failure-mode=all", "-f", str(listed), "-o", f"{t}/all"], check=True)

@@ -12,6 +12,9 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
 #include <map>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -168,7 +171,11 @@ public:
       std::array<char, 65536> buf; // NOLINT
       const ssize_t n = blocking_read(fd_, buf.data(), buf.size());
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return false;
+      if (n <= 0) {
+        end_ = n == 0 ? "closed" : std::strerror(errno);
+        end_ += " after " + std::to_string((std::chrono::steady_clock::now() - begun_) / std::chrono::milliseconds(1)) + " ms";
+        return false;
+      }
       in_.append(buf.data(), static_cast<size_t>(n));
     }
     Answer &a = answers[f.stream];
@@ -205,7 +212,7 @@ public:
   }
   Answer wait(uint32_t id) {
     while (!answers[id].ended && step()) {}
-    EXPECT_TRUE(answers[id].ended) << "stream " << id;
+    EXPECT_TRUE(answers[id].ended) << "stream " << id << ", GOAWAY " << went_away << ", " << end_;
     return answers[id];
   }
   Answer ask(const Fields &f, const std::string &body = {}) {
@@ -222,6 +229,8 @@ public:
   int pings = 0;
 
 private:
+  std::chrono::steady_clock::time_point begun_ = std::chrono::steady_clock::now();
+  std::string end_ = "open"; ///< How the connection ended.
   int fd_ = -1;
   uint32_t next_ = 1;
   std::string in_;

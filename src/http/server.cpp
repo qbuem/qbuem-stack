@@ -1129,7 +1129,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
       : c(connection), w(connection.w), peer_ip(peer), session(*this),
         period(std::clamp<int64_t>(std::min({w.app.timeouts_.idle, w.app.timeouts_.read, w.app.timeouts_.write}) / 4,
                                    5, 1000)) {
-    idle_since = last_second = heard_at = coarse_ms();
+    idle_since = last_second = heard_at = stuck_since = coarse_ms();
     c.start_timer(period);
   }
   Http2(const Http2 &) = delete;
@@ -1161,7 +1161,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
   int64_t heard_at = 0;          // the last time the client sent anything
   int64_t asked_at = 0;          // with a ping, if that was not answered
   int64_t last_second = 0;
-  int64_t stuck_since = 0;
+  int64_t stuck_since = 0;       // the last time a tick saw that the socket had taken something
   uint64_t sent_at_tick = 0;
   std::coroutine_handle<> waiter; // the coroutine of the connection, in WaitUntil
   std::vector<Call *> to_start;   // their handlers read the body; nullptr if the stream was closed first

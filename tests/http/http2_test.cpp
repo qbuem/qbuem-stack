@@ -822,6 +822,23 @@ TEST_P(Http2Server, SilentClientsAreAskedForASignOfLife) {
   living.join();
 }
 
+// The first look at a connection may come before anything has been sent to it, if there is much to do. It was given up then,
+// as one that had taken nothing since the machine was started.
+TEST_P(Http2Server, ALateStartIsNoSilence) {
+  app.get("/late", [this](const Request &, Response &res) {
+    std::this_thread::sleep_for(8ms); // so that the timer is due
+    res.body(big);
+  });
+  app.set_timeouts({.idle = 20, .read = 5000, .write = 5000}); // it looks every 5 ms
+  const uint16_t port = run();
+  for (int i = 0; i < 100; ++i) {
+    Client c(port, 1 << 20);
+    const uint32_t id = c.send(get("/late"));
+    while (c.answers[id].body.empty() && c.step()) {}
+    ASSERT_FALSE(c.answers[id].body.empty()) << i;
+  }
+}
+
 // Clients that come, go, reset and stop reading at any moment, with handlers on their way.
 TEST_P(Http2Server, Chaos) {
   app.stream(Method::Post, "/count", [](const Request &req, Response &res) -> Task<void> {
