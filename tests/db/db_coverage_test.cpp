@@ -704,9 +704,11 @@ TEST(SmartCacheTest, ManyThreads) {
     std::atomic<int> bad{0};
     std::atomic<uint64_t> hits{0};
     std::atomic<bool> stop{false};
+    std::atomic<int> reading{0};
     std::vector<std::jthread> threads;
     for (uint64_t t = 0; t < 3; ++t)
         threads.emplace_back([&, t] {
+            while (reading < 3) std::this_thread::yield(); // otherwise it may be over before they begin
             for (uint64_t i = 0; i < 30'000; ++i) {
                 const uint64_t k = (i * 7 + t) % 12;
                 Wide w;
@@ -718,7 +720,9 @@ TEST(SmartCacheTest, ManyThreads) {
     std::vector<std::jthread> readers;
     for (int t = 0; t < 3; ++t)
         readers.emplace_back([&] {
-            for (uint64_t i = 0; !stop; ++i) {
+            ++reading;
+            for (uint64_t i = 0, last = 12; last != 0; ++i) { // all keys once more after the last change
+                if (stop) --last;
                 const uint64_t k = i % 12;
                 const auto v = cache.get("key" + std::to_string(k));
                 if (!v) continue;
