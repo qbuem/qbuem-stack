@@ -88,14 +88,14 @@ public:
   AnswerSink(const AnswerSink &) = delete;
   AnswerSink &operator=(const AnswerSink &) = delete;
   virtual ~AnswerSink() = default;
-  virtual void give(Result<A> answer) = 0;
+  virtual void give(Result<A> answer) noexcept = 0;
 };
 
 /// To a coroutine that waits.
 template <typename A>
 class AnswerChannel final : public AnswerSink<A> {
 public:
-  void give(Result<A> answer) override { channel.try_send(std::move(answer)); }
+  void give(Result<A> answer) noexcept override { channel.try_send(std::move(answer)); }
   AsyncChannel<Result<A>> channel{1};
 };
 
@@ -103,7 +103,7 @@ public:
 template <typename A>
 class AnswerToThread final : public AnswerSink<A> {
 public:
-  void give(Result<A> answer) override {
+  void give(Result<A> answer) noexcept override {
     const std::lock_guard lock(mu_);
     if (!answer_) answer_.emplace(std::move(answer));
     there_.notify_all();
@@ -354,7 +354,8 @@ public:
   Task<Result<void>> push_until(Any m, Priority p, MsgTime until) override {
     const auto r = co_await with_timeout(queue.send(std::move(m), p), std::max(until - std::chrono::steady_clock::now(), MsgTime::duration::zero()));
     if (r) co_return Result<void>{};
-    co_return msg_error(r.error() == std::errc::timed_out ? std::errc::no_buffer_space : std::errc::not_connected);
+    const bool is_over = r.error() == std::errc::timed_out || r.error() == std::errc::not_enough_memory; // for the timer
+    co_return msg_error(is_over ? std::errc::no_buffer_space : std::errc::not_connected);
   }
 
   PriorityChannel<Any> queue;
@@ -407,8 +408,10 @@ public:
    * @brief Give all messages to `handler.on(message)`, until `close()` has been called and none is left.
    *
    * For an event `on(M &)` returns nothing or a `Task<void>`. For a question it returns the answer, a `Result` of it, a
-   * `Task` of either, or nothing and takes a `Reply` as its second argument, which may answer later. An exception is an
-   * error for whoever asked, and nothing else.
+   * `Task` of either, or nothing and takes a `Reply` as its second argument, which may answer later.
+   *
+   * If `on()` throws, whoever asked gets an error. Nobody waits for an event, so there it goes to
+   * `set_unhandled_exception_handler()`, or to stderr. In both cases the next message follows.
    *
    * @param at_once 1: one message after the other, so what `handler` has needs no lock even if `on()` waits. More: so
    *                many of those that wait may be under way together, all on this thread.
@@ -441,8 +444,12 @@ private:
   template <typename H>
   static Task<void> one_by_one(Box box, H &handler) {
     while (auto any = co_await box->queue.recv()) {
-      Step<void> step = std::visit([&handler](auto &e) { return handle(handler, e); }, *any);
-      if (!step.await_ready()) co_await step;
+      try {
+        Step<void> step = std::visit([&handler](auto &e) { return handle(handler, e); }, *any);
+        if (!step.await_ready()) co_await step;
+      } catch (...) { // no memory for the coroutine: this message has failed, and the next may not
+        std::visit([](auto &e) { failed(e); }, *any);
+      }
     }
   }
   template <typename H>
@@ -453,8 +460,18 @@ private:
   template <typename H>
   static Task<void> together(Box box, H &handler, size_t n) {
     TaskGroup all;
-    for (size_t i = 0; i < n; ++i) all.spawn(one_of_many(box, handler));
-    (void)co_await all.join();
+    std::exception_ptr none; // not even one
+    size_t n_running = 0;
+    try {
+      for (size_t i = 0; i < n; ++i) {
+        all.spawn(one_of_many(box, handler));
+        ++n_running;
+      }
+    } catch (const std::bad_alloc &) { // with fewer it takes longer, and that is all
+      if (n_running == 0) none = std::current_exception();
+    }
+    co_await all.wait();
+    if (none) std::rethrow_exception(none);
   }
 
   /// Ready at once if `on()` is no task.
@@ -499,6 +516,7 @@ private:
   template <typename M>
   static void failed([[maybe_unused]] detail::Envelope<M> &e) {
     if constexpr (Question<M>) e.reply(std::unexpected(detail::error_of(std::current_exception())));
+    else detail::report_exception();
   }
   template <typename H, typename M>
   static consteval auto returned_by() {

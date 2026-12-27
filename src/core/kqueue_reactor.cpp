@@ -37,14 +37,23 @@ KqueueReactor::~KqueueReactor() {
 std::error_code KqueueReactor::arm(const Request &r, uint8_t & /*changed*/) {
   kevent64_s ev{};
   EV_SET64(&ev, r.fd, filter_of(r.side == kRead), EV_ADD | EV_CLEAR, 0, 0, tag(r.fd, r.generation), 0, 0);
-  changes_.push_back(ev);
+  try {
+    changes_.push_back(ev);
+  } catch (const std::bad_alloc &) {
+    return std::make_error_code(std::errc::not_enough_memory);
+  }
   return {};
 }
 
 void KqueueReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t /*generation*/) {
   kevent64_s ev{};
   EV_SET64(&ev, fd, filter_of(side == kRead), EV_DELETE, 0, 0, 0, 0, 0);
-  changes_.push_back(ev);
+  try {
+    changes_.push_back(ev);
+  } catch (const std::bad_alloc &) {
+    // Now, then. If the kernel has yet to be asked to watch it, the first event will find nobody and end that.
+    kevent64(kq_, &ev, 1, nullptr, 0, 0, nullptr);
+  }
 }
 
 void KqueueReactor::add(const kevent64_s &e) noexcept {

@@ -53,8 +53,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
-    this->state_->enter();
-    dispatcher.spawn(run(this->state_, cfg_));
+    this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_, cfg_); });
   }
 
 private:
@@ -62,8 +61,12 @@ private:
     while (auto item = co_await st->in->recv()) {
       for (;;) {
         std::optional<ContextualItem<T>> next;
-        if (cfg.time) next = co_await detail::recv_until(*st->in, *cfg.time, detail::later(cfg.time->now(), cfg.gap));
-        else next = co_await st->in->recv_until(detail::later(std::chrono::steady_clock::now(), cfg.gap));
+        try {
+          if (cfg.time) next = co_await detail::recv_until(*st->in, *cfg.time, detail::later(cfg.time->now(), cfg.gap));
+          else next = co_await st->in->recv_until(detail::later(std::chrono::steady_clock::now(), cfg.gap));
+        } catch (const std::bad_alloc &) { // no timer: rather too early than never
+          break;
+        }
         if (!next) break; // the time is over, or it was the last
         item = std::move(next);
       }
@@ -106,8 +109,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
-    this->state_->enter();
-    dispatcher.spawn(run(this->state_, cfg_));
+    this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_, cfg_); });
   }
 
 private:
@@ -128,8 +130,12 @@ private:
       while (now < due && !st->stop.stop_requested()) {
         const auto ms = std::chrono::ceil<std::chrono::milliseconds>(due - now).count();
         // Look at stop() meanwhile.
-        if (cfg.time) (void)co_await with_timeout(cfg.time->sleep_until(due), std::chrono::milliseconds(100));
-        else co_await sleep(static_cast<int>(std::min<int64_t>(ms, 100)));
+        bool slept = false;
+        try {
+          if (cfg.time) (void)co_await with_timeout(cfg.time->sleep_until(due), std::chrono::milliseconds(100));
+          slept = cfg.time != nullptr;
+        } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): sleep() needs none
+        if (!slept) co_await sleep(static_cast<int>(std::clamp<int64_t>(ms, 1, 100)));
         now = clock();
       }
       if (st->stop.stop_requested()) break;
@@ -198,8 +204,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
-    this->state_->enter();
-    dispatcher.spawn(run(this->state_));
+    this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_); });
   }
 
 private:
@@ -258,12 +263,13 @@ private:
 
   static Task<void> run(std::shared_ptr<State> st) {
     ServiceRegistry *registry = st->cfg.registry != nullptr ? st->cfg.registry : &global_registry();
-    const auto job = std::make_shared<Job>(); // one after the other uses it
+    std::shared_ptr<Job> job; // one after the other uses it
     while (auto item = co_await st->in->recv()) {
       if (st->stop.stop_requested()) break;
       std::optional<Out> out;
       std::error_code error;
       try {
+        if (!job) job = std::make_shared<Job>();
         job->parts = st->scatter(item->value);
         job->results.clear();
         job->results.resize(job->parts.size());

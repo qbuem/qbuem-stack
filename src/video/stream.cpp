@@ -127,7 +127,10 @@ Frame Streamer::operator()(Frame frame) {
     if (e) s.error = e;
     s.idle.notify_all();
   };
-  const bool taken = threads_.submit([state = state_, to = &to_, frame, over]() mutable {
+  bool taken = false;
+  std::error_code why = std::make_error_code(std::errc::operation_canceled);
+  try {
+    taken = threads_.submit([state = state_, to = &to_, frame, over]() mutable {
     std::error_code e;
     try {
       const auto packet = std::make_shared<Packet>();
@@ -137,12 +140,15 @@ Frame Streamer::operator()(Frame frame) {
       frame.reset(); // the memory may be needed
       if (r) to->publish(packet);
       else e = r.error();
-    } catch (const std::bad_alloc &) {
-      e = std::make_error_code(std::errc::not_enough_memory);
+    } catch (...) {
+      e = qbuem::detail::error_of(std::current_exception());
     }
     over(*state, e);
   });
-  if (!taken) over(*state_, std::make_error_code(std::errc::operation_canceled));
+  } catch (const std::bad_alloc &) { // this picture is left out, and the next one is not
+    why = std::make_error_code(std::errc::not_enough_memory);
+  }
+  if (!taken) over(*state_, why);
   return frame;
 }
 

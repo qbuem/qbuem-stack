@@ -77,9 +77,13 @@ public:
     }
     return ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
   }
-  void give_back(int fd) {
+  void give_back(int fd) noexcept {
     const std::scoped_lock lock(mutex_);
-    idle_.push_back(fd);
+    try {
+      idle_.push_back(fd);
+    } catch (const std::bad_alloc &) {
+      ::close(fd); // the next one makes another
+    }
   }
 
 private:
@@ -105,18 +109,59 @@ inline std::string fifo_path(std::string_view name, std::string_view side) {
   return p.append(".").append(side);
 }
 
+/// Who waits through an object, and has to be told of its stop(). None of this needs memory, so it cannot fail.
 struct Sleeper : Reactor::Poller, Reactor::Soon {
   Reactor *reactor = nullptr;
-  uint64_t id = 0;
   virtual void look_and_wake() = 0;
 
 protected:
   ~Sleeper() = default;
+
+private:
+  friend class Sleepers;
+  struct Told : Reactor::Soon {
+    void call(void (*f)(Reactor::Soon *)) noexcept { this->run_ = f; }
+    Sleeper *who = nullptr;
+    bool is_told = false; ///< It is in the list of the reactor.
+  };
+  Told told_;
+  Sleeper *before_ = nullptr;
+  Sleeper *after_ = nullptr;
 };
-struct Sleepers { // may outlive the channel, in callbacks of stop()
-  std::mutex mutex;
-  std::vector<Sleeper *> sleepers;
-  uint64_t next_id = 0;
+class Sleepers {
+public:
+  void add(Sleeper *s) noexcept {
+    const std::scoped_lock lock(mutex_);
+    s->before_ = nullptr;
+    s->after_ = first_;
+    if (first_ != nullptr) first_->before_ = s;
+    first_ = s;
+  }
+  /// On the thread of its reactor.
+  void remove(Sleeper *s) noexcept {
+    const std::scoped_lock lock(mutex_);
+    (s->before_ != nullptr ? s->before_->after_ : first_) = s->after_;
+    if (s->after_ != nullptr) s->after_->before_ = s->before_;
+    if (std::exchange(s->told_.is_told, false)) s->reactor->cancel_soon(&s->told_);
+  }
+  /// Each looks again, on its thread.
+  void tell_all() {
+    const std::scoped_lock lock(mutex_);
+    for (Sleeper *s = first_; s != nullptr; s = s->after_) {
+      if (std::exchange(s->told_.is_told, true)) continue;
+      s->told_.who = s;
+      s->told_.call([](Reactor::Soon *soon) {
+        auto *const told = static_cast<Sleeper::Told *>(soon);
+        told->is_told = false; // without the lock: tell_all() comes only once
+        told->who->look_and_wake();
+      });
+      s->reactor->run_soon_from_any(&s->told_);
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  Sleeper *first_ = nullptr;
 };
 
 } // namespace detail
@@ -126,18 +171,7 @@ class Waitable {
 public:
   /** @brief End all waiting through this object, now and later. Other processes do not notice. */
   void stop() {
-    stopped_.store(true);
-    const std::scoped_lock lock(local_->mutex);
-    for (const detail::Sleeper *s : local_->sleepers)
-      s->reactor->post([local = local_, id = s->id] {
-        std::unique_lock l(local->mutex);
-        for (detail::Sleeper *w : local->sleepers) {
-          if (w->id != id) continue;
-          l.unlock(); // it can only go away on this thread
-          w->look_and_wake();
-          return;
-        }
-      });
+    if (!stopped_.exchange(true)) sleepers_.tell_all();
   }
 
   /**
@@ -159,7 +193,7 @@ protected:
   /// By set_spin().
   std::atomic<std::chrono::nanoseconds> spin_{std::chrono::nanoseconds(0)};
   /// Who waits through this object.
-  std::shared_ptr<detail::Sleepers> local_ = std::make_shared<detail::Sleepers>();
+  detail::Sleepers sleepers_;
 };
 
 namespace detail {
@@ -183,8 +217,6 @@ public:
     } else if (stage_ == Stage::Polling) {
       this->reactor->remove_poller(this);
       leave();
-    } else if (stage_ == Stage::Posted) {
-      this->reactor->cancel_posted(this);
     } else if (stage_ == Stage::Soon) {
       this->reactor->cancel_soon(this);
     }
@@ -210,13 +242,14 @@ public:
       return false;
     }
     if (is_over_) {
-      stage_ = Stage::Posted;
-      this->reactor->post([this, r = this->reactor] {
-        if (r->was_cancelled(this)) return;
-        stage_ = Stage::Awake;
-        if (spin()) handle_.resume();
-        else wait();
-      });
+      stage_ = Stage::Soon;
+      this->run_ = [](Reactor::Soon *s) {
+        auto *me = static_cast<ShmWait *>(s);
+        me->stage_ = Stage::Awake;
+        if (me->spin()) me->handle_.resume(); // last
+        else me->wait();
+      };
+      this->reactor->run_next_turn(this);
       return true;
     }
     wait();
@@ -252,11 +285,7 @@ private:
   /// As long as the reactor is awake it calls look(). Only before it sleeps comes before_sleep().
   void wait() {
     stage_ = Stage::Polling;
-    {
-      const std::scoped_lock lock(c_.local_->mutex);
-      this->id = ++c_.local_->next_id;
-      c_.local_->sleepers.push_back(this);
-    }
+    c_.sleepers_.add(this);
     this->reactor->add_poller(this);
   }
   bool look() override {
@@ -271,13 +300,22 @@ private:
       go_on_soon();
       return;
     }
-    const bool watched = fd_ >= 0 && this->reactor->register_event(fd_, EventType::Read, [this](int) {
+    is_watched_ = fd_ >= 0 && this->reactor->register_event(fd_, EventType::Read, [this](int) {
       while (detail::WakeFifo::take(fd_))
         if (op_.attempt(c_) || announce()) return wake();
     });
     stage_ = Stage::Asleep;
-    if (!watched) look_after_ms_ = 1; // no more fds
-    start_timer();
+    if (!is_watched_) look_after_ms_ = 1; // no more fds
+    if (!start_timer() && !is_watched_) {
+      stay_awake();
+      throw std::bad_alloc(); // the reactor asks again a little later
+    }
+  }
+  /// Nothing would wake this one: no fds and no memory.
+  void stay_awake() {
+    op_.retract(c_);
+    if (fd_ >= 0) op_.fifo(c_).give_back(std::exchange(fd_, -1));
+    stage_ = Stage::Polling;
   }
   void go_on_soon() {
     leave();
@@ -289,12 +327,13 @@ private:
     };
     this->reactor->run_soon(this);
   }
-  void start_timer() {
+  bool start_timer() {
     const auto t = this->reactor->register_timer(look_after_ms_, [this](int) {
       timer_ = -1;
       look_and_wake();
     });
     timer_ = t ? *t : -1;
+    return t.has_value();
   }
   void look_and_wake() override {
     c_.look_for_ended();
@@ -303,7 +342,10 @@ private:
       else this->reactor->remove_poller(this);
       return wake();
     }
-    if (stage_ == Stage::Asleep && timer_ < 0) start_timer();
+    if (stage_ == Stage::Asleep && timer_ < 0 && !start_timer() && !is_watched_) {
+      stay_awake();
+      this->reactor->add_poller(this);
+    }
   }
   void wake() {
     get_up();
@@ -317,8 +359,7 @@ private:
   }
   void leave() {
     if (fd_ >= 0) op_.fifo(c_).give_back(std::exchange(fd_, -1));
-    const std::scoped_lock lock(c_.local_->mutex);
-    std::erase(c_.local_->sleepers, static_cast<Sleeper *>(this));
+    c_.sleepers_.remove(this);
   }
   /// For a thread without a reactor. Nobody can tell it of stop(), so it looks more often.
   void block() {
@@ -337,8 +378,9 @@ private:
   int fd_ = -1;
   int timer_ = -1;
   int look_after_ms_ = kLookAnywayMs;
+  bool is_watched_ = false; ///< Its fd, by the reactor.
   bool is_over_ = false; ///< The turn of this thread, before anything was tried.
-  enum class Stage : uint8_t { Awake, Posted, Soon, Polling, Asleep } stage_ = Stage::Awake;
+  enum class Stage : uint8_t { Awake, Soon, Polling, Asleep } stage_ = Stage::Awake;
 };
 
 } // namespace detail

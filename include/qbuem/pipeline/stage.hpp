@@ -12,6 +12,7 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/ticks.hpp>
 #include <qbuem/core/time_source.hpp>
+#include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
@@ -38,27 +39,6 @@ namespace qbuem {
 using ItemErrorFn = std::function<void(std::error_code, const Context &)>;
 
 namespace detail {
-class NoResult final : public std::error_category {
-public:
-  [[nodiscard]] const char *name() const noexcept override { return "qbuem.no_result"; }
-  [[nodiscard]] std::string message(int /*value*/) const override { return "nothing to pass on"; }
-};
-} // namespace detail
-
-/**
- * @brief What a stage gives when it has nothing to pass on for this item: `return no_result();`
- *
- * The item ends here. That is not a failure, so `on_error` does not hear of it. For a function that gives a `Result`, or a
- * `Task` of one, in any kind of pipeline.
- */
-[[nodiscard]] inline std::unexpected<std::error_code> no_result() noexcept {
-  static const detail::NoResult kind;
-  return std::unexpected(std::error_code(1, kind));
-}
-/// Is it what a stage says that has no result for this item? Not an error.
-[[nodiscard]] inline bool is_no_result(const std::error_code &e) noexcept { return e.value() == 1 && e.category() == no_result().error().category(); }
-
-namespace detail {
 
 template <typename T>
 using ItemChannel = AsyncChannel<ContextualItem<T>>;
@@ -77,18 +57,27 @@ Task<std::optional<typename Channel::value_type>> recv_until(Channel &from, Time
 /// each they do not fight for a single reference count.
 class OwnStop {
 public:
-  explicit OwnStop(const std::stop_token &shared) : forward_(shared, Forward{this}) {}
+  explicit OwnStop(const std::stop_token &shared) noexcept : source_(make()), forward_(shared, Forward{this}), shared_(shared) {}
   OwnStop(const OwnStop &) = delete;
   OwnStop &operator=(const OwnStop &) = delete;
-  [[nodiscard]] std::stop_token token() const noexcept { return source_.get_token(); }
+  /// The shared one if there is no memory for another.
+  [[nodiscard]] std::stop_token token() const noexcept { return source_.stop_possible() ? source_.get_token() : shared_; }
 
 private:
+  static std::stop_source make() noexcept {
+    try {
+      return std::stop_source();
+    } catch (const std::bad_alloc &) {
+      return std::stop_source(std::nostopstate);
+    }
+  }
   struct Forward {
     OwnStop *self;
     void operator()() const noexcept { self->source_.request_stop(); }
   };
   std::stop_source source_;
   std::stop_callback<Forward> forward_;
+  std::stop_token shared_;
 };
 
 /**
@@ -101,14 +90,26 @@ struct StageState {
   std::stop_source stop;
   WorkerCount workers;
 
-  void enter() noexcept {
-    active_.fetch_add(1, std::memory_order_relaxed);
-    workers.enter();
+  void enter(size_t n = 1) noexcept {
+    active_.fetch_add(n, std::memory_order_relaxed);
+    workers.enter(n);
   }
   /// For a worker that ends. The last one closes the output, before anybody hears that it is gone.
   void leave() {
     if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1 && out) out->close();
     workers.leave();
+  }
+  /// Start `n` workers, `make(i)` gives one. If one cannot be started those that are missing do not count, and it throws.
+  template <typename F>
+  void start_workers(Dispatcher &dispatcher, size_t n, F make) {
+    enter(n); // all of them before the first can leave
+    size_t i = 0;
+    try {
+      for (; i < n; ++i) dispatcher.spawn(make(i));
+    } catch (...) {
+      for (; i < n; ++i) leave();
+      throw;
+    }
   }
 
 private:
@@ -194,21 +195,18 @@ private:
   uint64_t began_ = 0;
 };
 
-/// Send all of a group. False if nobody wants them any more; then those that are left are gone.
+/**
+ * Send as many of a group as there is room for. True if some are left: then wait with the first of them, and call it again.
+ * A loop in the worker and no coroutine of its own, because that would need memory, and without it the items would be lost:
+ *
+ *     while (some_are_left(out, items))
+ *       if (!co_await out.send(items.pop())) items.drop(items.size()); // nobody wants them any more
+ */
 template <typename T, size_t N>
-Step<bool> hand_on(ItemChannel<T> &out, Group<ContextualItem<T>, N> &items) {
+[[nodiscard]] bool some_are_left(ItemChannel<T> &out, Group<ContextualItem<T>, N> &items) {
+  if (items.empty()) return false;
   items.drop(out.send_batch(items.items()));
-  if (items.empty()) return true;
-  return [](ItemChannel<T> &to, Group<ContextualItem<T>, N> &rest) -> Task<bool> {
-    while (!rest.empty()) {
-      if (!co_await to.send(rest.pop())) {
-        rest.drop(rest.size());
-        co_return false;
-      }
-      rest.drop(to.send_batch(rest.items()));
-    }
-    co_return true;
-  }(out, items);
+  return !items.empty();
 }
 
 /// The part of the interface that is the same for all stages.
@@ -246,7 +244,7 @@ public:
 
   /// No more input, and what has not been started is thrown away. Does not wait.
   void stop() noexcept {
-    if (!state_) return;
+    if (!state_ || !state_->in) return; // none if the constructor of the stage has thrown
     state_->stop.request_stop();
     state_->in->close();
   }

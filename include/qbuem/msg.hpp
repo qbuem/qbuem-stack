@@ -11,5 +11,6 @@
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/jobs.hpp>
 #include <qbuem/msg/link.hpp>
+#include <qbuem/msg/retry.hpp>
 #include <qbuem/msg/spread.hpp>
 #include <qbuem/msg/wire.hpp>

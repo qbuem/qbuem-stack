@@ -83,7 +83,7 @@ On an M1 Pro, both processes asleep before each question. Most of it is waking t
 | the module has ended, the process goes on | gets its answer | `not_connected` |
 | the module is slow | waits | `no_buffer_space` when `window` messages, 256, are under way |
 
-- **Nothing is kept and nothing is sent again.** After `not_connected` and `no_buffer_space` it is certain that nothing was done: `surely_not_done(error)`. After `connection_reset` and `timed_out` nobody knows, so ask again only for what may be done twice, such as "reserve for order 17".
+- **Nothing is kept and nothing is sent again.** After `not_connected` and `no_buffer_space` it is certain that nothing was done: `surely_not_done(error)`. After `connection_reset` and `timed_out` nobody knows, so ask again only for what may be done twice, such as "reserve for order 17". [`retry()`](24-failures.md#somebody-does-not-answer) does that.
 - The link connects again by itself, with pauses that grow from 10 ms to 1 s.
 - An event with `tell` can get lost with the connection, without anybody noticing. If that must not be, make it a question with `using Answer = void;` and send it until there is an answer. The shop does that with its mails.
 - To be sure that something is done although *you* may be killed, write it into your database first: [the outbox](16-architecture.md#stored-but-not-told).

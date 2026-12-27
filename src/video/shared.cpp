@@ -86,14 +86,15 @@ struct SharedOutput::State : std::enable_shared_from_this<SharedOutput::State> {
     if (notes) notes->close();
     shm::detail::leave_user(header->sender);
     // Only the names: a receiver may be looking at the last pictures.
-    (void)shm::SHMSegment::unlink(pixels_of_name(name));
-    (void)Notes::unlink(notes_of_name(name));
+    (void)shm::SHMSegment::unlink(pixels_name);
+    (void)Notes::unlink(notes_name);
   }
   [[nodiscard]] uint8_t *memory(uint32_t i) const noexcept {
     return static_cast<uint8_t *>(segment.base()) + header->first + i * header->each;
   }
 
-  std::string name;
+  std::string pixels_name;
+  std::string notes_name;
   shm::SHMSegment segment;
   Header *header = nullptr;
   Notes::Ptr notes;
@@ -123,7 +124,8 @@ Result<SharedOutput> SharedOutput::create(std::string_view name, const Format &f
     return std::unexpected(notes.error());
   }
   auto s = std::make_shared<State>();
-  s->name = name;
+  s->pixels_name = pixels;
+  s->notes_name = notes_of_name(name);
   s->segment = std::move(*segment);
   s->notes = std::move(*notes);
   s->format = format;
@@ -348,11 +350,11 @@ std::optional<Result<SourcePtr>> detail::open_shared(const std::string &what, co
   auto notes = Notes::open(notes_of_name(name));
   if (!notes) return std::unexpected(notes.error());
   if (!shm::detail::become_user(h->receiver)) return failed(std::errc::device_or_resource_busy);
+  all->header = h; // which leaves again, whatever happens
   forget_receiver(*h); // of the one before
   while ((*notes)->try_recv()) {}
   all->slots = std::vector<Received::Slot>(all->count);
   for (uint32_t i = 0; i < all->count; ++i) all->slots[i].index = i;
-  all->header = h;
   return std::make_shared<SharedSource>(what, std::move(all), std::move(*notes), options);
 }
 

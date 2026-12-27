@@ -329,7 +329,20 @@ template <typename A>
 class AnswerToLink final : public qbuem::detail::AnswerSink<A> {
 public:
   AnswerToLink(std::shared_ptr<Connection> c, uint32_t call) noexcept : connection_(std::move(c)), call_(call) {}
-  void give(Result<A> answer) override {
+  void give(Result<A> answer) noexcept override {
+    try {
+      send(std::move(answer));
+    } catch (...) { // no memory for this answer. There may be some for an error, which is small
+      try {
+        failed(std::make_error_code(std::errc::not_enough_memory));
+      } catch (...) {
+        connection_->end(); // see there
+      }
+    }
+  }
+
+private:
+  void send(Result<A> answer) {
     if (!answer) return failed(answer.error());
     Result<void> sent;
     const Frame f{.size = 0, .type = 0, .kind = FrameKind::Answer, .priority = 0, .call = call_, .value = 0};
@@ -337,8 +350,6 @@ public:
     else sent = send_message(*connection_, f, AnswerBox<A>{std::move(*answer)});
     if (!sent) failed(sent.error());
   }
-
-private:
   void failed(std::error_code e) {
     const Frame f{.size = 0, .type = 0, .kind = FrameKind::Failed, .priority = 0, .call = call_, .value = number_of(e)};
     // Without this one the client would wait for its whole time, and keep a place for the question: rather no connection.
@@ -421,13 +432,10 @@ public:
   }
 
   Task<Result<void>> forward() override {
-    while (auto w = co_await waiting_.recv()) {
-      const auto level = static_cast<size_t>(w->priority);
-      const auto r = co_await with_stop(port_->push_until(std::move(w->any), w->priority, MsgTime::max()), stop_.get_token());
-      waiting_with_[level].fetch_sub(1, std::memory_order_release);
-      if (stop_.stop_requested()) break;
-      if (r) done(1);
-      else gone_away();
+    try {
+      co_await forward_all();
+    } catch (...) { // no memory: a message would be missing, and the window of the client would stay smaller for ever
+      connection_->end();
     }
     co_return Result<void>{};
   }
@@ -437,6 +445,16 @@ public:
   }
 
 private:
+  Task<void> forward_all() {
+    while (auto w = co_await waiting_.recv()) {
+      const auto level = static_cast<size_t>(w->priority);
+      const auto r = co_await with_stop(port_->push_until(std::move(w->any), w->priority, MsgTime::max()), stop_.get_token());
+      waiting_with_[level].fetch_sub(1, std::memory_order_release);
+      if (stop_.stop_requested()) break;
+      if (r) done(1);
+      else gone_away();
+    }
+  }
   struct Waiting {
     Any any;
     Priority priority;
@@ -508,12 +526,14 @@ public:
     virtual void fail(std::error_code e) = 0;
   };
 
-  std::optional<uint32_t> add(std::unique_ptr<Entry> e) {
+  /// Takes it only if that succeeds, and does not throw.
+  std::optional<uint32_t> add(std::unique_ptr<Entry> &e) {
     const std::lock_guard lock(mu_);
     if (free_.empty()) {
       if (all_.size() > 0xFFFF) return std::nullopt;
-      free_.push_back(static_cast<uint16_t>(all_.size()));
+      if (free_.capacity() <= all_.size()) free_.reserve(2 * all_.size() + 16); // so that all can come back without memory
       all_.emplace_back();
+      free_.push_back(static_cast<uint16_t>(all_.size() - 1));
     }
     const uint16_t i = free_.back();
     free_.pop_back();
@@ -526,14 +546,17 @@ public:
     if (i >= all_.size() || all_[i].round != call >> 16U || !all_[i].entry) return nullptr;
     return take_at(i);
   }
-  void fail_all(std::errc e) {
-    std::vector<std::unique_ptr<Entry>> failed;
-    {
-      const std::lock_guard lock(mu_);
-      for (size_t i = 0; i < all_.size(); ++i)
-        if (all_[i].entry) failed.push_back(take_at(i));
+  void fail_all(std::errc e) noexcept {
+    for (size_t i = 0;; ++i) {
+      std::unique_ptr<Entry> failed;
+      {
+        const std::lock_guard lock(mu_);
+        while (i < all_.size() && !all_[i].entry) ++i;
+        if (i >= all_.size()) return;
+        failed = take_at(i);
+      }
+      failed->fail(std::make_error_code(e)); // without the lock: it may ask again
     }
-    for (const auto &f : failed) f->fail(std::make_error_code(e));
   }
 
 private:
@@ -541,7 +564,7 @@ private:
     std::unique_ptr<Entry> entry;
     uint16_t round = 0; ///< So that a late answer is not taken for that of the next question here.
   };
-  std::unique_ptr<Entry> take_at(size_t i) {
+  std::unique_ptr<Entry> take_at(size_t i) noexcept {
     ++all_[i].round;
     free_.push_back(static_cast<uint16_t>(i));
     return std::move(all_[i].entry);
@@ -557,7 +580,10 @@ public:
   using Box = AnswerBox<A>;
   PendingAnswer(Reply<A> reply, std::shared_ptr<const Reader<Box>> reader) noexcept : reply_(std::move(reply)), reader_(std::move(reader)) {}
   void answer(std::span<const std::byte> bytes, std::span<const Blob> blobs) override {
-    auto v = reader_->read(bytes, blobs);
+    Result<Box> v = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    try {
+      v = reader_->read(bytes, blobs);
+    } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): that is the answer then
     if (!v) reply_(std::unexpected(v.error()));
     else if constexpr (std::is_void_v<A>) reply_(Result<void>{});
     else reply_(std::move(v->value));
@@ -579,13 +605,22 @@ public:
   FarPortBase &operator=(const FarPortBase &) = delete;
   virtual ~FarPortBase() = default;
 
-  void connected(const std::shared_ptr<Connection> &c) {
+  /// @returns Why it cannot be opened, or nothing.
+  std::string connected(const std::shared_ptr<Connection> &c) {
     {
       const std::lock_guard lock(mu_);
       connection_ = c;
       state_ = State::Opening;
     }
-    (void)send_message(*c, {.size = 0, .type = type_of(0), .kind = FrameKind::Open, .priority = 0, .call = 0, .value = 0}, wanted());
+    const auto r = send_message(*c, {.size = 0, .type = type_of(0), .kind = FrameKind::Open, .priority = 0, .call = 0, .value = 0}, wanted());
+    if (r) return {};
+    if (r.error() != std::errc::message_size) { // nobody would ever open it: from the beginning again
+      c->end();
+      return {};
+    }
+    const std::lock_guard lock(mu_);
+    state_ = State::Refused;
+    return module_ + ": what it is made of is more than max_message";
   }
   void lost() {
     const std::lock_guard lock(mu_);
@@ -672,17 +707,35 @@ private:
       using A = typename M::Answer;
       f.kind = FrameKind::Ask;
       f.value = microseconds_until(e.until);
-      const auto call = pending_->add(std::make_unique<PendingAnswer<A>>(std::move(e.reply), std::static_pointer_cast<const Reader<AnswerBox<A>>>(readers_[message])));
-      if (!call) return error(std::errc::no_buffer_space); // 65536 questions without an answer: the module is lost anyway
+      auto entry = std::make_unique<PendingAnswer<A>>(std::move(e.reply), std::static_pointer_cast<const Reader<AnswerBox<A>>>(readers_[message]));
+      PendingAnswer<A> &mine = *entry;
+      std::unique_ptr<Pending::Entry> any = std::move(entry);
+      std::optional<uint32_t> call;
+      try {
+        call = pending_->add(any);
+      } catch (...) {
+        e.reply = mine.give_back();
+        throw;
+      }
+      if (!call) { // 65536 questions without an answer
+        e.reply = mine.give_back();
+        return error(std::errc::no_buffer_space);
+      }
       f.call = *call;
     }
-    const auto r = send_message(*connection_, f, e.message);
-    if (r) {
-      --room_;
-    } else if constexpr (Question<M>) {
-      if (const auto p = pending_->take(f.call)) e.reply = static_cast<PendingAnswer<typename M::Answer> &>(*p).give_back();
+    const auto take_back = [&] {
+      if constexpr (Question<M>)
+        if (const auto p = pending_->take(f.call)) e.reply = static_cast<PendingAnswer<typename M::Answer> &>(*p).give_back();
+    };
+    try {
+      const auto r = send_message(*connection_, f, e.message);
+      if (r) --room_;
+      else take_back();
+      return r;
+    } catch (...) { // it has not been sent, not even a part of it
+      take_back();
+      throw;
     }
-    return r;
   }
 
   [[nodiscard]] OpenRequest wanted() const override {
@@ -839,12 +892,18 @@ private:
     }
     void close() {
       stop.request_stop();
-      std::vector<std::shared_ptr<Connection>> all;
-      {
-        const std::lock_guard lock(mu);
-        all = connections;
+      for (size_t i = connections_now(); i-- > 0;) { // from the end, so that none is left out if one goes meanwhile
+        std::shared_ptr<Connection> c;
+        {
+          const std::lock_guard lock(mu);
+          if (i < connections.size()) c = connections[i];
+        }
+        if (c) c->end_when_sent();
       }
-      for (const auto &c : all) c->end_when_sent();
+    }
+    size_t connections_now() {
+      const std::lock_guard lock(mu);
+      return connections.size();
     }
     void say(LinkChange what, std::string_view text) const {
       msg::detail::tell_owner(options, what, text);
@@ -856,13 +915,17 @@ private:
   static Task<void> accept(std::shared_ptr<Core> core) {
     TaskGroup all;
     while (!core->stop.stop_requested()) {
-      auto s = co_await with_stop(core->listener.accept(), core->stop.get_token());
-      if (core->stop.stop_requested()) break;
-      if (s) all.spawn(one(core, std::move(*s)));
-      else (void)co_await with_stop(sleep(10), core->stop.get_token()); // too many files, for example
+      bool well = false;
+      try {
+        auto s = co_await with_stop(core->listener.accept(), core->stop.get_token());
+        if (core->stop.stop_requested()) break;
+        if (s) all.spawn(one(core, std::move(*s)));
+        well = s.has_value();
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): this client is gone and will come again
+      if (!well) co_await sleep(10); // too many files, for example
     }
     core->close(); // those that have come meanwhile
-    (void)co_await all.join();
+    co_await all.wait();
   }
 
   struct Begun {
@@ -916,16 +979,13 @@ private:
     auto begun = co_await with_stop(with_timeout(begin(core, std::move(stream)), msg::detail::kHelloLimit), core->stop.get_token());
     if (!begun || !begun->connection || core->by_id.contains(begun->id)) co_return Result<void>{};
     const std::shared_ptr<Connection> c = std::move(begun->connection);
-    core->by_id.emplace(begun->id, c);
-    {
-      const std::lock_guard lock(core->mu);
-      core->connections.push_back(c);
-    }
+    const Entered entered(*core, begun->id, c);
     if (core->stop.stop_requested()) c->end();
-    core->say(LinkChange::Connected, {});
     std::map<uint8_t, std::shared_ptr<msg::detail::Session>> sessions;
     TaskGroup forwarding;
-    co_await c->run([&](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) {
+    core->say(LinkChange::Connected, {});
+    try {
+      co_await c->run([&](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) {
       const auto module = static_cast<uint8_t>(f.type >> 8U);
       if (f.kind == Kind::Ping) return true;
       if (f.kind == Kind::Tell || f.kind == Kind::Ask) {
@@ -935,21 +995,43 @@ private:
       if (f.kind != Kind::Open || sessions.contains(module)) return false;
       const auto wanted = msg::Reader<msg::detail::OpenRequest>().read(bytes);
       if (!wanted || wanted->messages.size() > 256) return false;
-      auto s = open(*core, c, module, *wanted);
-      if (s) forwarding.spawn(s->forward());
-      if (s) sessions.emplace(module, std::move(s));
+      if (const auto s = open(*core, c, module, *wanted)) {
+        sessions.emplace(module, s); // first: what is spawned needs it
+        forwarding.spawn(s->forward());
+      }
       return true;
     });
-    core->by_id.erase(begun->id);
-    for (const auto &[number, s] : sessions) s->end();
-    (void)co_await forwarding.join();
-    {
-      const std::lock_guard lock(core->mu);
-      std::erase(core->connections, c);
+    } catch (const std::bad_alloc &) { // it has not even begun
+      c->end();
     }
+    for (const auto &[number, s] : sessions) s->end();
+    co_await forwarding.wait();
     core->say(LinkChange::Lost, {});
     co_return Result<void>{};
   }
+  /// In the lists of the door, as long as this is there.
+  struct Entered {
+    Entered(Core &to, uint64_t number, const std::shared_ptr<Connection> &c) : core(to), id(number), connection(c.get()) {
+      const std::lock_guard lock(core.mu);
+      core.connections.push_back(c);
+      try {
+        core.by_id.emplace(id, c);
+      } catch (...) {
+        core.connections.pop_back();
+        throw;
+      }
+    }
+    Entered(const Entered &) = delete;
+    Entered &operator=(const Entered &) = delete;
+    ~Entered() {
+      core.by_id.erase(id);
+      const std::lock_guard lock(core.mu);
+      std::erase_if(core.connections, [this](const auto &c) { return c.get() == connection; });
+    }
+    Core &core;
+    uint64_t id;
+    const Connection *connection;
+  };
   static std::shared_ptr<msg::detail::Session> open(Core &core, const std::shared_ptr<Connection> &c, uint8_t number, const msg::detail::OpenRequest &wanted) {
     std::shared_ptr<msg::detail::Module> module;
     {
@@ -970,7 +1052,13 @@ private:
       for (const auto &d : differences) core.say(LinkChange::Different, d);
       core.say(LinkChange::Opened, wanted.module);
     }
-    (void)msg::detail::send_message(*c, {.size = 0, .type = static_cast<uint16_t>(number << 8U), .kind = Kind::Opened, .priority = 0, .call = 0, .value = 0}, answer);
+    const Frame f{.size = 0, .type = static_cast<uint16_t>(number << 8U), .kind = Kind::Opened, .priority = 0, .call = 0, .value = 0};
+    auto sent = msg::detail::send_message(*c, f, answer);
+    if (!sent && sent.error() == std::errc::message_size) {
+      s.reset();
+      sent = msg::detail::send_message(*c, f, msg::detail::OpenAnswer{.problem = wanted.module + ": what it is made of is more than max_message", .window = 0, .messages = {}});
+    }
+    if (!sent) c->end(); // the client would wait for it for ever
     return s;
   }
 
@@ -1010,15 +1098,22 @@ public:
   Address<P> address(std::string name) {
     std::shared_ptr<msg::detail::FarPort<P>> port;
     std::shared_ptr<Connection> c;
+    std::string problem;
     {
       const std::lock_guard lock(core_->mu);
       if (core_->ports.size() > 255) return {};
       port = std::make_shared<msg::detail::FarPort<P>>(std::move(name), static_cast<uint8_t>(core_->ports.size()), core_->pending);
       core_->ports.push_back(port);
       c = core_->connection;
-      if (c) port->connected(c);
+      try {
+        if (c) problem = port->connected(c);
+      } catch (...) {
+        core_->ports.pop_back();
+        throw;
+      }
       if (port->needs_lane()) (void)core_->lane_needed.try_send(0);
     }
+    if (!problem.empty()) core_->say(LinkChange::Refused, problem);
     return Address<P>(std::move(port));
   }
 
@@ -1061,9 +1156,23 @@ private:
       }
       if (c) c->end_when_sent();
     }
+    /// Whoever waits for an answer hears of it now.
+    void lost() noexcept {
+      {
+        const std::lock_guard lock(mu);
+        connection.reset();
+        for (const auto &p : ports) p->lost();
+      }
+      pending->fail_all(std::errc::connection_reset);
+      say(LinkChange::Lost, {});
+    }
     std::vector<std::shared_ptr<msg::detail::FarPortBase>> all_ports() {
       const std::lock_guard lock(mu);
       return ports;
+    }
+    bool is_connected() {
+      const std::lock_guard lock(mu);
+      return connection && !connection->is_over();
     }
     std::shared_ptr<msg::detail::FarPortBase> port(const Frame &f) {
       const std::lock_guard lock(mu);
@@ -1079,8 +1188,10 @@ private:
 
   static Task<Result<void>> wait_until_ready(std::shared_ptr<Core> core, msg::detail::MsgTime until) {
     for (;;) {
-      bool all = true;
-      for (const auto &p : core->all_ports()) {
+      const auto ports = core->all_ports();
+      // It may have ended a moment ago, and the modules do not know yet.
+      bool all = ports.empty() || core->is_connected();
+      for (const auto &p : ports) {
         const PortState s = p->state();
         if (s == PortState::Refused) co_return std::unexpected(std::make_error_code(std::errc::protocol_not_supported));
         all = all && s == PortState::Open;
@@ -1133,11 +1244,15 @@ private:
 
   /// The second socket of a connection, as soon as a module could need it.
   static Task<Result<void>> open_lane(std::shared_ptr<Core> core, std::shared_ptr<Connection> c, std::stop_token over) {
-    (void)co_await with_stop(core->lane_needed.recv(), over);
-    if (over.stop_requested()) co_return Result<void>{};
-    auto lane = co_await with_stop(with_timeout(connect_lane(core), msg::detail::kHelloLimit), over);
-    if (lane) c->use_lane(std::move(*lane));
-    else c->end();
+    try {
+      (void)co_await with_stop(core->lane_needed.recv(), over);
+      if (over.stop_requested()) co_return Result<void>{};
+      auto lane = co_await with_stop(with_timeout(connect_lane(core), msg::detail::kHelloLimit), over);
+      if (lane) c->use_lane(std::move(*lane));
+      else c->end();
+    } catch (const std::bad_alloc &) {
+      c->end();
+    }
     co_return Result<void>{};
   }
   static Task<Result<TcpStream>> connect_lane(std::shared_ptr<Core> core) {
@@ -1156,44 +1271,57 @@ private:
     milliseconds pause = kFirst;
     const std::stop_token stop = core->stop.get_token();
     while (!stop.stop_requested()) {
-      auto c = co_await with_stop(with_timeout(connect(core), msg::detail::kHelloLimit), stop);
+      std::shared_ptr<Connection> c;
+      try {
+        if (auto r = co_await with_stop(with_timeout(connect(core), msg::detail::kHelloLimit), stop)) c = std::move(*r);
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): like any other failure, it tries again
       if (c) {
         const auto begun = std::chrono::steady_clock::now();
-        co_await one(core, std::move(*c));
+        core->say(LinkChange::Connected, {});
+        try {
+          co_await one(core, c);
+        } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): and from the beginning again
+        c->end();
+        core->lost();
         if (std::chrono::steady_clock::now() - begun > kLongest) pause = kFirst;
       }
       if (stop.stop_requested()) break;
       // Not all clients at the same moment, when a server comes back.
       uint8_t some = 0;
       (void)crypto::random_fill({&some, 1});
-      (void)co_await with_stop(sleep(pause / 2 + pause * some / 512), stop);
+      const auto nap = pause / 2 + pause * some / 512;
+      bool no_memory = false;
+      try {
+        (void)co_await with_stop(sleep(nap), stop);
+      } catch (const std::bad_alloc &) {
+        no_memory = true;
+      }
+      if (no_memory) co_await sleep(nap); // needs none
       pause = std::min(pause * 2, kLongest);
     }
   }
   static Task<void> one(std::shared_ptr<Core> core, std::shared_ptr<Connection> c) {
-    core->say(LinkChange::Connected, {});
-    {
-      const std::lock_guard lock(core->mu);
-      core->connection = c;
-      for (const auto &p : core->ports) {
-        p->connected(c);
-        if (p->needs_lane()) (void)core->lane_needed.try_send(0);
-      }
-    }
-    if (core->stop.stop_requested()) c->end();
     TaskGroup lane;
     std::stop_source over;
-    if (core->where.kind != msg::detail::Where::Kind::Shm) lane.spawn(open_lane(core, c, over.get_token()));
-    co_await c->run([&core](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) { return heard(*core, f, bytes, blobs); });
-    over.request_stop();
-    (void)co_await lane.join();
-    {
-      const std::lock_guard lock(core->mu);
-      core->connection.reset();
-      for (const auto &p : core->ports) p->lost();
+    try {
+      std::vector<std::string> problems;
+      {
+        const std::lock_guard lock(core->mu);
+        core->connection = c;
+        for (const auto &p : core->ports) {
+          if (auto problem = p->connected(c); !problem.empty()) problems.push_back(std::move(problem));
+          if (p->needs_lane()) (void)core->lane_needed.try_send(0);
+        }
+      }
+      for (const auto &p : problems) core->say(LinkChange::Refused, p);
+      if (core->stop.stop_requested()) c->end();
+      if (core->where.kind != msg::detail::Where::Kind::Shm) lane.spawn(open_lane(core, c, over.get_token()));
+      co_await c->run([&core](const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) { return heard(*core, f, bytes, blobs); });
+    } catch (const std::bad_alloc &) {
+      c->end();
     }
-    core->pending->fail_all(std::errc::connection_reset);
-    core->say(LinkChange::Lost, {});
+    over.request_stop();
+    co_await lane.wait();
   }
   static bool heard(Core &core, const Frame &f, std::span<const std::byte> bytes, std::span<const Blob> blobs) {
     switch (f.kind) {

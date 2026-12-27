@@ -148,7 +148,12 @@ private:
   static Result<std::unique_ptr<SharedBlock>> map(Fd fd, size_t size) {
     void *base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
     if (base == MAP_FAILED) return failure();
-    return std::unique_ptr<SharedBlock>(new SharedBlock(std::move(fd), base, size));
+    try {
+      return std::unique_ptr<SharedBlock>(new SharedBlock(std::move(fd), base, size));
+    } catch (...) {
+      ::munmap(base, size);
+      throw;
+    }
   }
   Fd fd_;
   void *base_;
@@ -248,7 +253,7 @@ public:
 
 private:
   struct Entry {
-    explicit Entry(std::unique_ptr<SharedBlock> b) noexcept : block(std::move(b)) {}
+    explicit Entry(std::unique_ptr<SharedBlock> b) : block(std::move(b)) {}
     std::shared_ptr<SharedBlock> block;
     bool is_here = false; ///< Somebody in this process has it.
     size_t others = 0;
@@ -372,7 +377,12 @@ public:
     const auto block = blocks_->take(size);
     if (!block) return std::unexpected(block.error());
     Blob b;
-    b.origin_ = std::make_shared<const Blob::Origin>(blocks_, *block);
+    try {
+      b.origin_ = std::make_shared<const Blob::Origin>(blocks_, *block);
+    } catch (...) {
+      blocks_->give_back(*block);
+      throw;
+    }
     std::forward<Fill>(fill)(std::span((*block)->bytes(), size));
     b.data_ = std::shared_ptr<const std::byte>(b.origin_, (*block)->bytes());
     b.size_ = size;
@@ -419,12 +429,31 @@ public:
   /// Lend all of `blobs`, which are in shared memory, or none.
   Result<std::vector<BlobPass>> lend(int socket, const std::vector<Blob> &blobs) {
     std::vector<BlobPass> passes;
+    try {
+      return lend(socket, blobs, passes);
+    } catch (...) {
+      undo(blobs, passes);
+      throw;
+    }
+  }
+  /// The message was not sent. Needs no memory: what goes back to `to_forget_` has been there before.
+  void undo(const std::vector<Blob> &blobs, const std::vector<BlobPass> &passes) noexcept {
+    for (size_t i = 0; i < passes.size(); ++i) {
+      BlobAccess::blocks(blobs[i])->take_back(BlobAccess::block(blobs[i]), static_cast<int>(passes[i].lease));
+      if (passes[i].forget != 0) to_forget_.push_back(passes[i].forget);
+    }
+  }
+
+private:
+  Result<std::vector<BlobPass>> lend(int socket, const std::vector<Blob> &blobs, std::vector<BlobPass> &passes) {
     const auto fail = [&](std::error_code e) {
       undo(blobs, passes);
       return std::unexpected(e);
     };
     if (!lease_)
       if (auto r = begin(socket); !r) return fail(r.error());
+    passes.reserve(blobs.size());
+    if (to_forget_.capacity() < to_forget_.size() + sent_.size()) to_forget_.reserve(2 * (to_forget_.size() + sent_.size()));
     std::erase_if(sent_, [this](const Known &k) { // the pool has given it back to the system: the other side should as well
       if (!k.block.expired()) return false;
       to_forget_.push_back(k.id);
@@ -433,6 +462,7 @@ public:
     for (const Blob &b : blobs) {
       const SharedBlock *block = BlobAccess::block(b);
       if (std::ranges::find(sent_, block->id, &Known::id) == sent_.end()) {
+        if (sent_.size() == sent_.capacity()) sent_.reserve(2 * sent_.size() + 8); // before it is sent
         if (auto r = send_fd(socket, block->id, block->fd()); !r) return fail(r.error());
         sent_.push_back({.id = block->id, .block = BlobAccess::blocks(b)->shared(block)});
       }
@@ -445,17 +475,8 @@ public:
         to_forget_.pop_back();
       }
     }
-    return passes;
+    return std::move(passes);
   }
-  /// The message was not sent.
-  void undo(const std::vector<Blob> &blobs, const std::vector<BlobPass> &passes) {
-    for (size_t i = 0; i < passes.size(); ++i) {
-      BlobAccess::blocks(blobs[i])->take_back(BlobAccess::block(blobs[i]), static_cast<int>(passes[i].lease));
-      if (passes[i].forget != 0) to_forget_.push_back(passes[i].forget);
-    }
-  }
-
-private:
   Result<void> begin(int socket) {
     std::array<int, 2> ends{-1, -1};
     if (::pipe(ends.data()) != 0) return std::unexpected(std::error_code(errno, std::system_category()));

@@ -239,8 +239,9 @@ public:
       auto m = detail::CallMemory::open(name);
       if (!m && m.error() == std::errc::no_such_file_or_directory) m = detail::CallMemory::create(name, options);
       if (m) {
-        if (!detail::become_user(m->header->server)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
         Ptr s(new SHMServer(std::move(*m), name));
+        if (!detail::become_user(s->memory_.header->server)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+        s->is_server_ = true;
         if (auto r = s->requests_.open(detail::fifo_path(name, "q"), true); !r) return std::unexpected(r.error());
         s->take_over();
         const auto &has = s->memory_;
@@ -256,17 +257,22 @@ public:
     }
   }
   /** @brief Remove the name. Those who have it open can go on. */
-  static Result<void> unlink(std::string_view name) {
-    if (const auto m = detail::CallMemory::open(name))
-      for (size_t i = 0; i < m->calls; ++i) ::unlink(detail::call_fifo(name, i).c_str());
-    ::unlink(detail::fifo_path(name, "q").c_str());
-    return SHMSegment::unlink(name);
+  static Result<void> unlink(std::string_view name) noexcept {
+    try {
+      if (const auto m = detail::CallMemory::open(name))
+        for (size_t i = 0; i < m->calls; ++i) ::unlink(detail::call_fifo(name, i).c_str());
+      ::unlink(detail::fifo_path(name, "q").c_str());
+      return SHMSegment::unlink(name);
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    }
   }
 
   SHMServer(const SHMServer &) = delete;
   SHMServer &operator=(const SHMServer &) = delete;
   /** @brief Those who wait get `connection_refused`. */
   ~SHMServer() {
+    if (!is_server_) return;
     detail::leave_user(memory_.header->server); // first: whoever asks after this sees that nobody is there
     for (size_t i = 0; i < memory_.calls; ++i) {
       const uint64_t s = memory_.request(i).state.load();
@@ -328,6 +334,7 @@ private:
   static constexpr bool is_handler = std::is_invocable_v<F &, Arg> || std::is_invocable_v<F &, Arg, std::span<std::byte>>;
   static Stage stage(uint64_t state) noexcept { return static_cast<Stage>(state & 7U); }
 
+  bool is_server_ = false; ///< Not if there was another.
   SHMServer(detail::CallMemory m, std::string_view name) : memory_(std::move(m)), name_(name), answers_(memory_.calls) {}
 
   /// What another server has left behind.
@@ -458,7 +465,11 @@ private:
         }
       }
       if constexpr (detail::CallResult<Returned>::is_task) {
-        running.spawn(run_task<Arg>(f, *c, size));
+        try {
+          running.spawn(run_task<Arg>(f, *c, size));
+        } catch (const std::bad_alloc &) { // it has not begun, and the next one may
+          finish(*c, 0, static_cast<int32_t>(std::errc::not_enough_memory));
+        }
       } else {
         try {
           Held<Arg> arg = argument<Arg>(*c, size);
@@ -475,7 +486,7 @@ private:
         }
       }
     }
-    (void)co_await running.join();
+    co_await running.wait(); // needs no memory
   }
 
   void look_for_ended() noexcept {} // a client that has ended waits for nothing

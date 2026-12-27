@@ -111,8 +111,8 @@ struct Recorder::State {
       for (Order &o : now) {
         try {
           obey(o);
-        } catch (const std::exception &) { // no memory
-          fail(std::make_error_code(std::errc::not_enough_memory));
+        } catch (...) { // no memory, for example
+          fail(qbuem::detail::error_of(std::current_exception()));
           if (o.message) {
             ++lost;
             wait_for_key = true;
@@ -188,7 +188,7 @@ struct Recorder::State {
     return true;
   }
 
-  void end() {
+  void end() noexcept {
     want_file = false;
     if (!file) return;
     if (const auto r = file->finish(); !r) fail(r.error());
@@ -196,6 +196,13 @@ struct Recorder::State {
     about.pictures = file->pictures();
     about.bytes = file->bytes();
     file.reset();
+    try {
+      ended();
+    } catch (...) { // the next file must not suffer from it
+      fail(qbuem::detail::error_of(std::current_exception()));
+    }
+  }
+  void ended() {
     if (about.pictures == 0) { // not even one could be written
       std::error_code e;
       std::filesystem::remove(about.path, e);
@@ -248,8 +255,8 @@ struct Recorder::State {
   bool skipping = false;        ///< Up to the next key, since the disk is too slow.
 
   void order(Order o) {
-    if (o.message) queued_bytes += o.message->bytes().size();
     mine.push_back(std::move(o));
+    if (const auto &m = mine.back().message) queued_bytes += m->bytes().size();
   }
   void picture(const LiveMessage &m) {
     if (queued_bytes > options.most_waiting) skipping = true;
@@ -262,11 +269,16 @@ struct Recorder::State {
     if (mine.empty() || (!now && mine.size() < 15)) return;
     {
       const std::scoped_lock lock(mutex);
+      if (orders.capacity() < orders.size() + mine.size()) orders.reserve(2 * (orders.size() + mine.size())); // all, or none
       std::ranges::move(mine, std::back_inserter(orders));
       mine.clear();
       if (std::exchange(busy, true)) return;
     }
-    if (!threads.submit([self] { self->work(); })) self->work(); // the pool has ended: here, then
+    bool taken = false;
+    try {
+      taken = threads.submit([self] { self->work(); });
+    } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): see below
+    if (!taken) self->work(); // the pool has ended, or there is no memory: here, then
   }
 
   void keep_in_ring(const LiveMessage &m) {
@@ -356,6 +368,11 @@ Task<Result<void>> Recorder::run() {
 
   std::optional<Live::Viewer> viewer;
   while (!s.stopping) {
+    std::optional<LiveMessage> m;
+    std::optional<microseconds> asked;
+    bool no_memory = false;
+    bool was_open = s.open;
+    try {
     // It only looks, and so has it compressed, while there is a reason.
     const bool wanted = s.always != 0 || s.before > 0 || s.open || [&] {
       const std::scoped_lock lock(s.asking);
@@ -370,7 +387,6 @@ Task<Result<void>> Recorder::run() {
       if (v) viewer.emplace(std::move(*v));
       else if (v.error() == std::errc::operation_canceled) break; // Live has ended
     }
-    std::optional<LiveMessage> m;
     if (viewer) {
       m = co_await viewer->next_for(100ms);
       if (!m && viewer->is_over()) viewer.reset(); // switched off, or the end
@@ -379,13 +395,12 @@ Task<Result<void>> Recorder::run() {
     if (m) s.keep_in_ring(*m);
 
     std::vector<std::string> whys;
-    std::optional<microseconds> asked;
     {
       const std::scoped_lock lock(s.asking);
       whys.swap(s.whys);
       asked = std::exchange(s.asked, std::nullopt);
     }
-    const bool was_open = s.open;
+    was_open = s.open;
     const bool always = s.always != 0;
     if (asked) {
       std::string why;
@@ -395,6 +410,7 @@ Task<Result<void>> Recorder::run() {
       if (s.open) s.order({.kind = Order::Kind::Why, .why = std::move(why)});
       else s.begin_file(std::move(why), true);
       s.until = std::max(s.until.value_or(until), until);
+      asked.reset();
     } else if (always && !s.open) {
       s.begin_file({}, true);
     }
@@ -414,11 +430,30 @@ Task<Result<void>> Recorder::run() {
       }
     }
     s.give(threads_, self, s.open != was_open);
+    } catch (const std::bad_alloc &) { // it goes on with the next key, and what was asked for is still to be done
+      s.fail(std::make_error_code(std::errc::not_enough_memory));
+      no_memory = true;
+      s.ring.clear();
+      s.ring_bytes = 0;
+      if (s.open) s.skipping = true;
+      if (s.open && m) ++s.lost;
+      if (asked) {
+        const std::scoped_lock lock(s.asking);
+        if (!s.asked) s.asked = asked;
+      }
+    }
+    if (no_memory) co_await sleep(10ms);
   }
-  s.end_file();
   s.ring.clear();
   s.ring_bytes = 0;
-  s.give(threads_, self, true);
+  for (bool done = false; !done;) { // the last pictures must get to the disk
+    try {
+      s.end_file();
+      s.give(threads_, self, true);
+      done = true;
+    } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): it tries again
+    if (!done) co_await sleep(10ms);
+  }
   while (true) { // the coroutine may be destroyed here; the thread goes on
     {
       const std::scoped_lock lock(s.mutex);

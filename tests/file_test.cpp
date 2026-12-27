@@ -121,6 +121,7 @@ TEST_P(File, WhatIsInMemoryIsReadAtOnceWhateverHappensToTheFile) {
     int at_once = 0;
     for (const size_t size : {1UL, 100UL, 4096UL, 16'385UL, 262'144UL, 262'145UL})
       for (const off_t at : {0, 1, 4095, 4096, 16'383, 400'000, 699'999, 700'000, 9'000'000}) {
+        co_await yield(); // a turn of its own: after 100 us, which is not much with a sanitizer, others go first
         auto op = read(size, at);
         const bool now = op.await_ready();
         at_once += now ? 1 : 0;

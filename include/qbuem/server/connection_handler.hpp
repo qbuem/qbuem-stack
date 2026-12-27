@@ -136,10 +136,14 @@ private:
         timer = -1;
         const int64_t left = reading ? since + limit_ms - now_ms() : limit_ms;
         if (left > 0) return watch(static_cast<int>(left));
-        expired = true;
-        ::shutdown(fd, SHUT_RDWR);
+        end();
       });
       if (r) timer = *r;
+      else end(); // without a limit it might stay for ever
+    }
+    void end() {
+      expired = true;
+      ::shutdown(fd, SHUT_RDWR);
     }
     ~Idle() {
       if (timer != -1) Reactor::current()->unregister_timer(timer);
@@ -151,19 +155,33 @@ private:
       ::close(fd);
       return;
     }
+    std::coroutine_handle<> here;
     open_.fetch_add(1, std::memory_order_relaxed);
+    try {
+      Task<void> task = serve(fd, remote);
+      {
+        std::lock_guard lock(mu_);
+        fds_.insert(fd);
+      }
+      if (cfg_.dispatcher != nullptr) {
+        cfg_.dispatcher->spawn(std::move(task));
+      } else {
+        here = task.handle;
+        task.detach();
+      }
+    } catch (...) { // no memory for this one
+      over(fd);
+      throw;
+    }
+    if (here) here.resume();
+  }
+  void over(int fd) noexcept {
     {
       std::lock_guard lock(mu_);
-      fds_.insert(fd);
+      fds_.erase(fd);
     }
-    Task<void> task = serve(fd, remote);
-    if (cfg_.dispatcher != nullptr) {
-      cfg_.dispatcher->spawn(std::move(task));
-      return;
-    }
-    const auto handle = task.handle;
-    task.detach();
-    handle.resume();
+    ::close(fd);
+    open_.fetch_sub(1, std::memory_order_acq_rel); // last: `this` may be gone after it
   }
 
   Task<void> serve(int fd, SocketAddr remote) {
@@ -177,18 +195,13 @@ private:
         ec = co_await read_frames(fd, *handler);
       } catch (...) {
         ec = std::make_error_code(std::errc::state_not_recoverable);
-        if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+        detail::report_exception();
       }
       co_await handler->on_disconnect(ec);
     } catch (...) {
-      if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+      detail::report_exception();
     }
-    {
-      std::lock_guard lock(mu_);
-      fds_.erase(fd);
-    }
-    ::close(fd);
-    open_.fetch_sub(1, std::memory_order_acq_rel); // last: `this` may be gone after it
+    over(fd);
   }
 
   Task<std::error_code> read_frames(int fd, IConnectionHandler<Frame> &handler) {

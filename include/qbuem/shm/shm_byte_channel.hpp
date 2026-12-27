@@ -173,16 +173,22 @@ public:
     auto ring = detail::ByteRing::make(name, capacity);
     if (!ring) return std::unexpected(ring.error());
     if (!detail::become_user(ring->header->sender)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+    detail::UserGuard me(ring->header->sender);
     Ptr s(new SHMSender(std::move(*ring)));
+    me.keep(); // the sender leaves now
     if (auto r = s->to_receiver_.open(detail::fifo_path(name, "r"), true); !r) return std::unexpected(r.error());
     if (auto r = s->room_.open(detail::fifo_path(name, "s"), true); !r) return std::unexpected(r.error());
     return s;
   }
   /** @brief Remove the name. Those who have it open can go on. */
-  static Result<void> unlink(std::string_view name) {
-    ::unlink(detail::fifo_path(name, "r").c_str());
-    ::unlink(detail::fifo_path(name, "s").c_str());
-    return SHMSegment::unlink(name);
+  static Result<void> unlink(std::string_view name) noexcept {
+    try {
+      ::unlink(detail::fifo_path(name, "r").c_str());
+      ::unlink(detail::fifo_path(name, "s").c_str());
+      return SHMSegment::unlink(name);
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    }
   }
 
   SHMSender(const SHMSender &) = delete;
@@ -361,7 +367,9 @@ public:
     auto ring = detail::ByteRing::open(name);
     if (!ring) return std::unexpected(ring.error());
     if (!detail::become_user(ring->header->receiver)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+    detail::UserGuard me(ring->header->receiver);
     Ptr r(new SHMReceiver(std::move(*ring)));
+    me.keep(); // the receiver leaves now
     if (auto e = r->messages_.open(detail::fifo_path(name, "r"), true); !e) return std::unexpected(e.error());
     if (auto e = r->to_sender_.open(detail::fifo_path(name, "s"), true); !e) return std::unexpected(e.error());
     return r;

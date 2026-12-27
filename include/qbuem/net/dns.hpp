@@ -190,6 +190,7 @@ private:
       if (e == EAI_SYSTEM) return std::unexpected(std::error_code(errno, std::system_category()));
       return std::unexpected(std::error_code(e, dns_category()));
     }
+    const std::unique_ptr<addrinfo, decltype([](addrinfo *a) { ::freeaddrinfo(a); })> mine(list);
     std::vector<SocketAddr> all;
     for (const addrinfo *i = list; i != nullptr; i = i->ai_next) {
       if (i->ai_family == AF_INET)
@@ -197,9 +198,12 @@ private:
       else if (i->ai_family == AF_INET6)
         all.push_back(SocketAddr::from_sockaddr_in6(*reinterpret_cast<const sockaddr_in6 *>(i->ai_addr), port));
     }
-    ::freeaddrinfo(list);
     if (all.empty()) return std::unexpected(std::error_code(EAI_NONAME, dns_category()));
-    if (cache().is_on.load(std::memory_order_relaxed)) cache().put(host, all);
+    if (cache().is_on.load(std::memory_order_relaxed)) {
+      try {
+        cache().put(host, all);
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): then the next one asks again
+    }
     return all;
   }
 };

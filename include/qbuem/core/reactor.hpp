@@ -173,7 +173,7 @@ public:
    * @param fd       File descriptor to watch.
    * @param type     Event type to watch (`EventType::Read`, `Write`, or `Error`).
    * @param callback Callback invoked when the event fires. Receives the fd as argument.
-   * @returns `Result<void>{}` on success, or an error code on failure.
+   * @returns `Result<void>{}` on success, or an error code on failure, also without memory: the reactors here do not throw.
    *
    * @note This function must only be called from the thread running this Reactor.
    * @warning The fd must have the `O_NONBLOCK` flag set. Registering a blocking fd
@@ -294,6 +294,7 @@ public:
    * @param timeout_ms Maximum time to wait for events (milliseconds).
    *                   -1 waits indefinitely until an event occurs.
    * @returns `Result<int>` containing the number of events processed, or an error code.
+   * @throws What a callback throws. Nothing is lost by that: the next call goes on with the others.
    */
   virtual Result<int> poll(int timeout_ms) = 0;
 
@@ -322,7 +323,9 @@ public:
    * - kqueue:   EVFILT_USER NOTE_TRIGGER
    * - io_uring: eventfd POLL_ADD (OpKind::Wake)
    *
-   * @param fn Callback to execute. Called safely inside the `poll()` loop.
+   * @param fn Callback to execute. Called safely inside the `poll()` loop. What it throws comes out of `poll()`; a
+   *           `Dispatcher` reports it, see `set_unhandled_exception_handler()`, and goes on.
+   * @throws std::bad_alloc if there is no memory for it. It will not run then.
    * @note Thread-safe. Can be called from any thread.
    */
   virtual void post(PostCallback fn) = 0;
@@ -427,6 +430,13 @@ public:
       reactor_->post(std::move(fn));
       return true;
     }
+    /** @brief `run_soon_from_any()`, which needs no memory. @returns false if the reactor is gone; `s` will not run then. */
+    bool run_soon(Soon *s) {
+      const std::scoped_lock lock(mutex_);
+      if (reactor_ == nullptr) return false;
+      reactor_->run_soon_from_any(s);
+      return true;
+    }
 
   private:
     friend class Reactor;
@@ -515,6 +525,36 @@ private:
   std::vector<const void *> cancelled_;
   std::shared_ptr<Link> link_;
 };
+
+namespace detail {
+/**
+ * For what a coroutine and another thread have in common while the coroutine waits: the way back to its reactor, for which
+ * no memory is needed, so that it cannot fail. `State` derives from this and has `come_back()`, which is called there.
+ */
+template <typename State>
+class ComesBack : private Reactor::Soon {
+public:
+  /// Once. @returns false if the reactor is gone.
+  static bool to(Reactor::Link &link, std::shared_ptr<State> state) {
+    ComesBack &me = *state;
+    me.keep_ = std::move(state);
+    me.run_ = [](Reactor::Soon *s) {
+      const std::shared_ptr<State> keep = std::move(static_cast<ComesBack *>(s)->keep_);
+      keep->come_back();
+    };
+    if (link.run_soon(&me)) return true;
+    me.keep_.reset(); // last
+    return false;
+  }
+
+protected:
+  ComesBack() = default;
+  ~ComesBack() = default;
+
+private:
+  std::shared_ptr<State> keep_; ///< From to() until it is back.
+};
+} // namespace detail
 
 } // namespace qbuem
 

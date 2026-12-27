@@ -105,6 +105,14 @@ add_executable(qbuem_failing_system_tests failing_system_test.cpp ${QBUEM_TLS_FI
 target_link_libraries(qbuem_failing_system_tests PRIVATE qbuem-stack::qbuem qbuem_test_main ${CMAKE_DL_LIBS})
 add_test(NAME qbuem_failing_system_tests COMMAND qbuem_failing_system_tests)
 
+add_executable(qbuem_no_memory_tests no_memory_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_no_memory_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_no_memory_tests COMMAND qbuem_no_memory_tests)
+
+add_executable(qbuem_msg_retry_tests msg_retry_test.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_msg_retry_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
+add_test(NAME qbuem_msg_retry_tests COMMAND qbuem_msg_retry_tests)
+
 if(TARGET qbuem-stack::video)
     add_executable(qbuem_failing_media_tests failing_media_test.cpp ${QBUEM_TLS_FIX})
     target_link_libraries(qbuem_failing_media_tests PRIVATE qbuem-stack::video qbuem-stack::accel qbuem_test_main ${CMAKE_DL_LIBS})

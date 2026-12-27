@@ -210,3 +210,41 @@ TEST(DispatcherDrain, TimeoutReportsOutstanding) {
   if (t.joinable()) t.join();
   quit = true; // ~Dispatcher runs what is still posted: it ends then, and is not leaked
 }
+
+/// With a limit too much is refused at once, and what has been taken is done.
+TEST(OffloadPool, TooMuchIsRefused) {
+  std::atomic<int> done{0};
+  std::atomic<bool> go{false};
+  OffloadPool pool(2);
+  pool.set_most_waiting(3);
+  const auto job = [&] {
+    while (!go) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    ++done;
+  };
+  for (int i = 0; i < 5; ++i) EXPECT_TRUE(pool.submit(job)) << i; // two run or are about to, three wait
+  EXPECT_FALSE(pool.submit(job));
+  std::error_code why;
+  Dispatcher d(1);
+  d.spawn([](OffloadPool &p, std::atomic<bool> &all_go, std::error_code &e, Dispatcher &dispatcher) -> Task<void> {
+    try {
+      co_await p.run([] {});
+    } catch (const std::system_error &x) {
+      e = x.code();
+    }
+    all_go = true;
+    dispatcher.stop();
+  }(pool, go, why, d));
+  d.run();
+  EXPECT_EQ(why, std::errc::no_buffer_space);
+  while (done < 5) std::this_thread::sleep_for(std::chrono::microseconds(100));
+  for (int round = 0; round < 1000; ++round) { // the places come back
+    bool taken = false;
+    for (int i = 0; i < 10'000 && !taken; ++i) {
+      taken = pool.submit([&] { ++done; });
+      if (!taken) std::this_thread::yield();
+    }
+    EXPECT_TRUE(taken);
+  }
+  pool.shutdown();
+  EXPECT_EQ(done, 1005);
+}

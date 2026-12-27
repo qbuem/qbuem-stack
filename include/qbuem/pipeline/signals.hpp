@@ -235,7 +235,8 @@ public:
     std::optional<Moment> m;
     [&]<std::size_t... I>(std::index_sequence<I...>) {
       const Time at = leads_[0].at;
-      m.emplace(Moment{at, std::move(leads_[0].value), {pick(std::get<I>(histories_), at)...}});
+      std::tuple<std::optional<Timed<Others>>...> others{pick(std::get<I>(histories_), at)...}; // may throw, and then the lead is still there
+      m.emplace(Moment{at, std::move(leads_[0].value), std::move(others)});
     }(std::index_sequence_for<Others...>{});
     given_ = m->at;
     leads_.drop_first();
@@ -346,8 +347,12 @@ template <typename Lead, typename... Others>
   auto [all, channel] = make_stream<Any>();
   const auto forward = [&]<std::size_t I, typename T>(std::integral_constant<std::size_t, I> /*who*/, Stream<T> from) {
     detail::start_here([](Stream<T> in, std::shared_ptr<AsyncChannel<Any>> to) -> Task<void> {
-      while (auto v = co_await in.next())
-        if (!co_await to->send(Any(std::in_place_index<I + 1>, std::move(*v)))) co_return;
+      try {
+        while (auto v = co_await in.next())
+          if (!co_await to->send(Any(std::in_place_index<I + 1>, std::move(*v)))) co_return;
+      } catch (...) { // over, and the others must not wait for it
+        detail::report_exception();
+      }
       (void)co_await to->send(Any(Ended{I}));
     }(std::move(from), channel));
   };
@@ -472,7 +477,13 @@ public:
         next = std::min(next, from > std::numeric_limits<int64_t>::max() - s.limit - 1 ? next : from + s.limit + 1);
       }
       if (next == std::numeric_limits<int64_t>::max()) next = to_number(now) + std::chrono::nanoseconds(std::chrono::seconds(1)).count();
-      if (!co_await with_stop(time_->sleep_until(to_time(next)), stop)) co_return;
+      bool no_memory = false;
+      try {
+        if (!co_await with_stop(time_->sleep_until(to_time(next)), stop)) co_return;
+      } catch (const std::bad_alloc &) { // nobody else would notice that a signal is lost
+        no_memory = true;
+      }
+      if (no_memory) co_await sleep(1);
     }
   }
 

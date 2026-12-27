@@ -23,6 +23,29 @@ Programs for 4.1.0 need no change. See [the guide](docs/guide/23-several-cpus.md
 - `RemoteClock`, `ClockModule`: the time of another machine in that of this one, with a limit for the error.
 - The example `several_chips`, and `bench_parallel`.
 
+### When things go wrong
+
+Every allocation of every part was made to fail once, and what hung, crashed or got lost in silence was mended. See [the guide](docs/guide/24-failures.md).
+
+- `retry()`: ask a module or a service again when that is safe, with pauses that grow, one time limit for all tries, and a `CircuitBreaker`.
+- `OffloadPool::set_most_waiting()`: refuses what is too much instead of letting it wait longer and longer.
+- **Changed**: an exception of a coroutine that nobody awaits (`spawn()`, `detach()`) without a handler is a line on stderr, and the program goes on. It used to end it. For that behaviour set a handler that calls
+  `std::abort()`. What the handler itself throws is ignored.
+- **Changed**: `with_timeout()` without memory for its timer is the error `not_enough_memory`. It used to wait without a limit.
+- `Jobs::start()` without memory is `no_buffer_space`, and nothing of the job is left. `close()` and `give_up()` need no memory.
+- What an event handler of an `Inbox` or a stage of a stream throws is reported, and the next message is taken.
+- `SagaOrchestrator`: what could not be undone because memory was short is in `compensation_failures()`.
+- `WindowedActionConfig::on_error`, `IdempotencyFilter` forgets a key whose item has failed, `TaskGroup::wait()` waits for all without throwing.
+- Fixed: `TaskGroup::spawn()` destroyed a task that had already begun if there was no memory to wait for it, and tasks of that one could then use what was gone. A link could crash that way. Now it
+  takes all memory before the task begins. That costs about 15 ns for each task (M1 Pro, 32 before and 47 ns now).
+- Fixed, of the kind "waited for ever": accept loops, waiters of shared memory, of accelerators and of reliable datagrams, connections of the web server whose 408 could not be written, responses of `FetchClient` that did not fit
+  into memory, viewers of live pictures, coroutines that another thread was to wake.
+- `TaskGroup::join()` and `join_all()` need no memory to wait. They used to throw without waiting, while the tasks still used what the caller had. They return an awaiter now, and no `Step`.
+- Fixed: `Link::ready()` said yes for a moment after the connection had ended, and what was sent then was `not_connected`.
+- Fixed: a `SHMServer` ended with the first call that there was no memory for. Now only that call fails.
+- Fixed: `App::stop()` without memory did not close the WebSockets and waited for them until its time was over.
+- Fixed, of the kind "ended the program": logger, access log, DNS cache, tracing, video encoders, `ServiceRegistry`, connection pool, large data in a message through shared memory, destructors of recorder and streamer.
+
 ## [4.1.0] — Modules that talk to each other, wherever they are
 
 Programs for 4.0.0 need no change.

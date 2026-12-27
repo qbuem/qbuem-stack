@@ -105,9 +105,9 @@ namespace detail {
 /// Start a coroutine on the current reactor. Without one it runs at once until it has to wait.
 inline void start_here(Task<void> task) {
   const auto h = task.handle;
+  if (Reactor *r = Reactor::current()) r->post([h] { h.resume(); }); // may throw, and then `task` still has it
   task.detach();
-  if (Reactor *r = Reactor::current()) r->post([h] { h.resume(); });
-  else h.resume();
+  if (Reactor::current() == nullptr) h.resume();
 }
 
 /**
@@ -120,7 +120,8 @@ Stream<U> transformed(Input input, Body body, size_t cap = 256) {
   start_here([](Input in, std::shared_ptr<AsyncChannel<U>> to, Body run) -> Task<void> {
     try {
       co_await run(in, *to);
-    } catch (...) { // the end, like any other
+    } catch (...) { // the end, like any other, but somebody should know
+      report_exception();
     }
     to->close();
   }(std::move(input), std::move(channel), std::move(body)));
@@ -306,8 +307,12 @@ Stream<T> stream_merge(std::vector<Stream<T>> streams, size_t cap = 256) {
   auto left = std::make_shared<std::atomic<size_t>>(streams.size());
   for (auto &s : streams)
     detail::start_here([](Stream<T> in, std::shared_ptr<AsyncChannel<T>> to, std::shared_ptr<std::atomic<size_t>> n) -> Task<void> {
-      while (auto item = co_await in.next())
-        if (!co_await to->send(std::move(*item))) break;
+      try {
+        while (auto item = co_await in.next())
+          if (!co_await to->send(std::move(*item))) break;
+      } catch (...) { // the others go on
+        detail::report_exception();
+      }
       if (n->fetch_sub(1, std::memory_order_acq_rel) == 1) to->close();
     }(std::move(s), channel, left));
   return std::move(out);
@@ -318,11 +323,15 @@ std::pair<Stream<T>, Stream<T>> Stream<T>::tee(size_t cap) && {
   auto [a, to_a] = make_stream<T>(cap);
   auto [b, to_b] = make_stream<T>(cap);
   detail::start_here([](Stream<T> in, std::shared_ptr<AsyncChannel<T>> x, std::shared_ptr<AsyncChannel<T>> y) -> Task<void> {
-    while (auto item = co_await in.next()) {
-      // One of them may be gone, the other goes on.
-      const Result<void> first = co_await x->send(*item);
-      const Result<void> second = co_await y->send(std::move(*item));
-      if (!first && !second) break;
+    try {
+      while (auto item = co_await in.next()) {
+        // One of them may be gone, the other goes on.
+        const Result<void> first = co_await x->send(*item);
+        const Result<void> second = co_await y->send(std::move(*item));
+        if (!first && !second) break;
+      }
+    } catch (...) { // the copy, for example
+      detail::report_exception();
     }
     x->close();
     y->close();

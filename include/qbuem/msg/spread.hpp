@@ -213,7 +213,7 @@ private:
     size_t tries;
     int64_t begun = 0;
 
-    void give(Result<A> answer) override {
+    void give(Result<A> answer) noexcept override {
       if (!member) return; // it was refused, and the reply has been taken back
       const std::shared_ptr<Member> who = std::exchange(member, nullptr);
       const bool is_lost = !answer && answer.error() == std::errc::connection_reset;
@@ -221,8 +221,10 @@ private:
       who->load.ended(at, at - begun, answer.has_value(), is_lost);
       if constexpr (Repeatable<M>) {
         // Not for ever: it may be the question that ends them.
-        if (!answer && (is_lost || surely_not_done(answer.error())) && tries < 3 && std::chrono::steady_clock::now() < until)
-          if (spread->ask(*again, reply, until, priority, tries + 1, who.get())) return;
+        try {
+          if (!answer && (is_lost || surely_not_done(answer.error())) && tries < 3 && std::chrono::steady_clock::now() < until)
+            if (spread->ask(*again, reply, until, priority, tries + 1, who.get())) return;
+        } catch (...) {} // NOLINT(bugprone-empty-catch): no memory for another try, so this is the answer
       }
       reply(std::move(answer));
     }
@@ -251,6 +253,11 @@ private:
     watch->tries = tries;
     Any any(std::in_place_type<Envelope<M>>, std::move(message), Reply<typename M::Answer>(watch), until);
     std::error_code why = std::make_error_code(std::errc::not_connected);
+    const auto take_back = [&] {
+      watch->member = nullptr;
+      reply = std::move(watch->reply);
+      message = std::move(std::get<Envelope<M>>(any).message);
+    };
     for (const auto &[score, k] : order) {
       const std::shared_ptr<Member> &m = (*all)[k];
       const auto &port = port_of(m->address);
@@ -258,13 +265,17 @@ private:
       watch->member = m; // before: the answer may be there at once, in another thread
       watch->begun = now();
       m->load.begun();
-      if (auto r = port->push(any, p)) return r;
-      else note(why, r.error());
+      try {
+        if (auto r = port->push(any, p)) return r;
+        else note(why, r.error());
+      } catch (...) {
+        m->load.taken_back();
+        take_back();
+        throw;
+      }
       m->load.taken_back();
     }
-    watch->member = nullptr;
-    reply = std::move(watch->reply);
-    message = std::move(std::get<Envelope<M>>(any).message);
+    take_back();
     return std::unexpected(why);
   }
 

@@ -48,8 +48,12 @@ public:
   /** @brief Existing memory. */
   static Result<SHMSegment> open(std::string_view name) { return make(name, 0, O_RDWR); }
   /** @brief Take the name away. The memory stays for those who have it mapped. */
-  static Result<void> unlink(std::string_view name) {
-    if (::shm_unlink(path(name).c_str()) != 0 && errno != ENOENT) return failure();
+  static Result<void> unlink(std::string_view name) noexcept {
+    try {
+      if (::shm_unlink(path(name).c_str()) != 0 && errno != ENOENT) return failure();
+    } catch (const std::bad_alloc &) { // for the name
+      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    }
     return {};
   }
 

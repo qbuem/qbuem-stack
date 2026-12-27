@@ -120,7 +120,7 @@ private:
     Clock::time_point since;
     std::error_code error;
   };
-  struct Waiter {
+  struct Waiter : Reactor::Soon {
     std::coroutine_handle<> handle;
     Reactor *reactor = nullptr;
     int timer = -1;
@@ -132,12 +132,13 @@ private:
     /// Under the lock, once, by whoever took it out of the list.
     void answer(Grant g) {
       grant = std::move(g);
-      reactor->post([this, r = reactor] {
-        if (r->was_cancelled(this)) return;
-        if (timer >= 0) (void)reactor->unregister_timer(std::exchange(timer, -1));
-        is_waiting = false;
-        handle.resume();
-      });
+      this->run_ = [](Reactor::Soon *s) {
+        auto *const me = static_cast<Waiter *>(s);
+        if (me->timer >= 0) (void)me->reactor->unregister_timer(std::exchange(me->timer, -1));
+        me->is_waiting = false;
+        me->handle.resume(); // last
+      };
+      reactor->run_soon_from_any(this); // needs no memory: nobody else would give this one an answer
     }
   };
   /// Those who wait, in the order in which they came. All of it under the lock.
@@ -244,7 +245,14 @@ private:
       std::vector<Connection> old;
       const auto limit = std::chrono::milliseconds(config.idle_timeout_ms);
       size_t n = 0; // those at the front have been there longest
-      while (n < idle.size() && total - n > config.min_size && now - idle[n].since >= limit) old.push_back(std::move(idle[n++].connection));
+      while (n < idle.size() && total - n > config.min_size && now - idle[n].since >= limit) ++n;
+      try {
+        old.reserve(n);
+      } catch (const std::bad_alloc &) { // they go one after the other, then
+        for (size_t i = 0; i < n; ++i) idle[i].connection.reset();
+      }
+      if (old.capacity() >= n)
+        for (size_t i = 0; i < n; ++i) old.push_back(std::move(idle[i].connection));
       idle.erase(idle.begin(), idle.begin() + static_cast<std::ptrdiff_t>(n));
       total -= n;
       return old;
@@ -383,10 +391,14 @@ private:
         this->grant.error = std::make_error_code(std::errc::resource_unavailable_try_again);
         return false;
       }
-      state_.waiters.push(this);
+      const auto t = this->reactor->register_timer(std::chrono::nanoseconds(std::chrono::milliseconds(state_.config.acquire_timeout_ms)), [this](int) { expire(); });
+      if (!t) { // better than to wait without a limit
+        this->grant.error = t.error();
+        return false;
+      }
+      this->timer = *t;
       // An answer comes through this reactor, so not before it is back in its loop.
-      if (auto t = this->reactor->register_timer(std::chrono::nanoseconds(std::chrono::milliseconds(state_.config.acquire_timeout_ms)), [this](int) { expire(); }))
-        this->timer = *t;
+      state_.waiters.push(this);
       this->is_waiting = true;
       return true;
     }
@@ -410,7 +422,7 @@ private:
         const std::scoped_lock lock(state_.mutex);
         if (state_.waiters.remove(this)) return;
       }
-      this->reactor->cancel_posted(static_cast<Waiter *>(this));
+      this->reactor->cancel_soon(this);
       if (this->grant.connection) state_.give_back(std::move(this->grant.connection));
       else if (!this->grant.error) state_.leave();
     }

@@ -247,10 +247,14 @@ public:
   }
 
   /** @brief Remove the name. Processes that have the channel can go on using it. */
-  static Result<void> unlink(std::string_view name) {
-    ::unlink(detail::fifo_path(name, "r").c_str());
-    ::unlink(detail::fifo_path(name, "s").c_str());
-    return SHMSegment::unlink(name);
+  static Result<void> unlink(std::string_view name) noexcept {
+    try {
+      ::unlink(detail::fifo_path(name, "r").c_str());
+      ::unlink(detail::fifo_path(name, "s").c_str());
+      return SHMSegment::unlink(name);
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    }
   }
 
   /** @brief Bytes of shared memory for so many messages. */
@@ -477,7 +481,13 @@ private:
     capacity = std::bit_ceil(capacity);
     auto seg = SHMSegment::create(name, segment_size(capacity));
     if (!seg) return std::unexpected(seg.error());
-    auto r = finish(name, std::move(*seg), capacity, true);
+    Result<Ptr> r = std::unexpected(std::error_code());
+    try {
+      r = finish(name, std::move(*seg), capacity, true);
+    } catch (...) { // otherwise the name would stay for something that is only half made
+      (void)unlink(name);
+      throw;
+    }
     if (!r) {
       (void)unlink(name);
       return r;

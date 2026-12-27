@@ -19,6 +19,7 @@
 #include <functional>
 #include <new>
 #include <optional>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -26,11 +27,10 @@
 namespace qbuem {
 
 /**
- * @brief Global handler for unhandled coroutine exceptions.
+ * @brief Global handler for exceptions that nobody can catch any more: of a coroutine that nobody awaits, of a callback.
  *
- * Default: nullptr (calls std::terminate()).
- * Set via `set_unhandled_exception_handler()` to invoke the handler instead
- * of terminating.
+ * Default: nullptr, which writes a line on stderr. The program goes on in both cases.
+ * Set it with `set_unhandled_exception_handler()`.
  *
  * ### Thread Safety
  * Set this once at application startup. Replacing the handler is not thread-safe.
@@ -38,10 +38,11 @@ namespace qbuem {
 inline std::function<void(std::exception_ptr)> g_unhandled_exception_handler;
 
 /**
- * @brief Set the global handler for unhandled coroutine exceptions.
+ * @brief Set the global handler for exceptions that nobody can catch any more.
  *
- * @param handler Function to receive the exception. Pass nullptr to revert
- *                to std::terminate() behavior.
+ * @param handler Function to receive the exception, in the thread where it was thrown. What it throws itself is
+ *                ignored. It may end the program, with `std::abort()` for example, if that is the better choice.
+ *                Pass nullptr to go back to a line on stderr.
  *
  * Example:
  * @code
@@ -60,6 +61,18 @@ inline void set_unhandled_exception_handler(
 
 namespace detail {
 
+/// What a function has thrown, as an error.
+inline std::error_code error_of(const std::exception_ptr &e) {
+  try {
+    std::rethrow_exception(e);
+  } catch (const std::system_error &s) {
+    return s.code();
+  } catch (const std::bad_alloc &) {
+    return std::make_error_code(std::errc::not_enough_memory);
+  } catch (...) {
+    return std::make_error_code(std::errc::state_not_recoverable);
+  }
+}
 /**
  * Tells of the exception being handled, which nobody can catch any more: to the handler of
  * set_unhandled_exception_handler(), or with a line on stderr if there is none.
@@ -70,9 +83,9 @@ namespace detail {
     try {
       throw;
     } catch (const std::exception &e) {
-      std::fprintf(stderr, "qbuem: a callback threw: %s\n", e.what());
+      std::fprintf(stderr, "qbuem: nobody caught: %s\n", e.what());
     } catch (...) {
-      std::fprintf(stderr, "qbuem: a callback threw something that is no std::exception\n");
+      std::fprintf(stderr, "qbuem: nobody caught something that is no std::exception\n");
     }
   } catch (...) { // NOLINT(bugprone-empty-catch): the handler throws as well
   }
@@ -158,10 +171,10 @@ struct TaskPromise {
   };
   Final final_suspend() noexcept { return {}; }
 
-  void unhandled_exception() {
-    if (capture || (!counted && continuation)) captured = std::current_exception();
-    else if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
-    else std::terminate();
+  void unhandled_exception() noexcept {
+    const bool is_for_somebody = capture || (!counted && continuation);
+    if (is_for_somebody || !(counted || detached)) captured = std::current_exception(); // or who awaits it later
+    if (!is_for_somebody) report_exception();
   }
 };
 
@@ -187,7 +200,7 @@ struct TaskValue<void> : TaskPromise {
  * options: the stack does not grow.
  *
  * An exception goes to whoever awaits the task. Without anybody it goes to the handler of
- * set_unhandled_exception_handler(), and without that it ends the program.
+ * set_unhandled_exception_handler(), or with a line to stderr if there is none, and the program goes on.
  *
  * A coroutine may continue in another thread than the one it started in. But a Task object is not
  * thread-safe: do not call its functions while the coroutine is running elsewhere.

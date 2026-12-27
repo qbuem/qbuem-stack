@@ -156,6 +156,9 @@ public:
     config_.window = std::bit_floor(std::clamp<size_t>(config_.window, 2, kMaxWindow)); // so that numbers can wrap
     config_.max_payload = std::clamp<size_t>(config_.max_payload, 1, 65'507 - kMaxHeader);
     in_.resize(config_.window);
+    out_.reserve(1); // for close()
+    spare_.reserve(kSpare);
+    spare_in_.reserve(kSpare);
     limit_ = next_in_ + static_cast<uint32_t>(config_.window);
     ack_due_ = true; // tells the other side that this one is there
   }
@@ -168,6 +171,8 @@ public:
   /** @brief Queue a message. Not after `close()`. */
   void send(Bytes message) {
     size_t at = 0;
+    size_t added = 0;
+    try {
     do {
       const Bytes part = message.subspan(at, std::min(config_.max_payload, message.size() - at));
       Out o;
@@ -178,15 +183,21 @@ public:
       o.flags = static_cast<uint8_t>(Data | (at == 0 ? First : 0) | (at + part.size() == message.size() ? Last : 0));
       o.payload.assign(part.begin(), part.end());
       out_.push_back(std::move(o));
+      ++added;
       at += part.size();
     } while (at < message.size());
+    out_.reserve(out_.size() + 1); // so that close() needs no memory
+    } catch (...) { // all of it, or nothing
+      for (; added > 0; --added) out_.pop_back();
+      throw;
+    }
   }
   /** @brief Queue the end of the connection. */
   void close() {
     if (std::exchange(closing_, true)) return;
     Out o;
     o.flags = Fin;
-    out_.push_back(std::move(o));
+    out_.push_back(std::move(o)); // there is always room for one more
   }
   /// Has close() been called?
   [[nodiscard]] bool is_closing() const noexcept { return closing_; }
@@ -386,35 +397,50 @@ private:
     const uint32_t ahead = h.seq - next_in_;
     if (peer_closed_ || static_cast<int32_t>(h.seq - next_in_) < 0 || ahead >= limit_ - next_in_) return;
     In &s = slot(h.seq);
-    if (s.here) return;
-    s.here = true;
-    s.delivered = false;
-    s.flags = h.flags;
+    if (s.here) {
+      if (ahead == 0) deliver_ready(); // there was no memory for it last time
+      return;
+    }
     if (s.payload.capacity() == 0 && !spare_in_.empty()) {
       s.payload = std::move(spare_in_.back());
       spare_in_.pop_back();
     }
-    s.payload.assign(payload.begin(), payload.end());
+    s.payload.assign(payload.begin(), payload.end()); // if it throws the segment has not come, and is sent again
+    s.here = true;
+    s.delivered = false;
+    s.flags = h.flags;
     ++ahead_;
     if (ahead != 0) {
       if (!config_.ordered) deliver_early(h.seq);
       return;
     }
-    while (!peer_closed_ && !error_) {
-      In &n = slot(next_in_);
-      if (!n.here) break;
+    deliver_ready();
+  }
+  /// If it throws, the segment for which there was no memory is not confirmed, so it comes again.
+  void deliver_ready() {
+    const auto next = [this](In &n) {
       n.here = false;
       --ahead_;
       ++next_in_;
-      if (n.delivered) continue;
+    };
+    while (!peer_closed_ && !error_) {
+      In &n = slot(next_in_);
+      if (!n.here) break;
+      if (n.delivered) {
+        next(n);
+        continue;
+      }
       if ((n.flags & Fin) != 0) {
+        next(n);
         peer_closed_ = true;
         break;
       }
+      ready_.reserve(ready_.size() + 1);
       if ((n.flags & First) != 0) partial_ = {{}, 0};
       if (partial_.bytes.size() + n.payload.size() > config_.max_message) return fail(std::errc::message_size);
       if (partial_.bytes.empty()) partial_.bytes.swap(n.payload);
       else partial_.bytes.insert(partial_.bytes.end(), n.payload.begin(), n.payload.end());
+      next(n);
       ++partial_.segments;
       if ((n.flags & Last) != 0) deliver(std::exchange(partial_, {{}, 0}));
     }
@@ -439,6 +465,7 @@ private:
       ++m.segments;
     }
     if (m.bytes.size() > config_.max_message) return fail(std::errc::message_size);
+    ready_.reserve(ready_.size() + 1);
     for (uint32_t i = from; i != to + 1; ++i) slot(i).delivered = true;
     deliver(std::move(m));
   }

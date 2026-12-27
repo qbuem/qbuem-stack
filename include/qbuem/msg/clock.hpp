@@ -152,11 +152,19 @@ private:
     const auto every = known->options.every;
     for (int n = 0; !stop.stop_requested(); ++n) {
       const Time sent = std::chrono::steady_clock::now();
-      const auto answer = co_await clock.ask(clock_api::Ask{}, std::chrono::seconds(1));
-      if (answer) known->learn(number(sent), answer->ns, number(std::chrono::steady_clock::now()));
+      try {
+        const auto answer = co_await clock.ask(clock_api::Ask{}, std::chrono::seconds(1));
+        if (answer) known->learn(number(sent), answer->ns, number(std::chrono::steady_clock::now()));
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): like one that has not been answered
       const std::chrono::nanoseconds pause = n < 8 ? std::min<std::chrono::nanoseconds>(every, std::chrono::milliseconds(2)) : every;
-      const auto slept = co_await with_stop(AsyncSleep(std::max<std::chrono::nanoseconds>(pause, std::chrono::microseconds(100))), stop);
-      if (!slept) co_return;
+      const auto nap = std::max<std::chrono::nanoseconds>(pause, std::chrono::microseconds(100));
+      bool no_memory = false;
+      try {
+        if (!co_await with_stop(AsyncSleep(nap), stop)) co_return;
+      } catch (const std::bad_alloc &) {
+        no_memory = true;
+      }
+      if (no_memory) co_await AsyncSleep(std::min<std::chrono::nanoseconds>(nap, std::chrono::milliseconds(100))); // needs none
     }
   }
 

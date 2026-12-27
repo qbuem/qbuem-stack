@@ -36,7 +36,7 @@ stateDiagram-v2
 - **A `Task` that nobody awaits does nothing.** Start it with `Dispatcher::spawn()`, a `TaskGroup`, or
   `resume()`. `detach()` does not start it; it only says that the coroutine cleans up after itself.
 - An exception goes to whoever awaits. If nobody does, it goes to `set_unhandled_exception_handler()`,
-  and without a handler it ends the program. Your callbacks are [another matter](#when-your-code-throws).
+  or to stderr if there is no handler, and the program goes on. See [when your code throws](#when-your-code-throws).
 - Parameters by reference must live until the task has ended. This matters most for lambdas: a coroutine
   lambda refers to its captures, so the lambda object has to outlive the task. Pass values instead.
 - No `co_await` behind `&&` or `||` in the condition of a loop: `while (more && co_await f())`. GCC 13 and 14 run `f()`
@@ -277,8 +277,8 @@ What you hand to the library is of two kinds.
 | `on_message`, `on_open` of a WebSocket | that connection ends with code 1011 |
 | `on_request` of a WebSocket | the client gets status 500 |
 | What only looks on: `on_error`, `on_state_change`, `on_rollback`, observers, access logs, `on_close`, the output of a `Logger` | it is reported, and everything goes on |
-| `spawn(task)`, and nobody awaits it | it is reported, or without a handler **the program ends** |
-| `post()`, a callback of a timer or an fd that you have registered yourself | **the program ends**, as with a `std::thread` |
+| `spawn(task)`, and nobody awaits it | that coroutine ends, it is reported, and everything else goes on |
+| `post()`, a callback of a timer or an fd that you have registered yourself | it is reported, and the next one runs. If you call `poll()` yourself, it comes out there |
 
 "Reported" means `set_unhandled_exception_handler()`, or a line on stderr if there is none. A program that has to stay up
 should set one in any case.

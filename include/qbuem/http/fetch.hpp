@@ -79,13 +79,13 @@ struct FetchStream {
 class FetchPool {
 public:
   std::optional<FetchStream> take(const ParsedUrl &to);
-  void put(const ParsedUrl &to, FetchStream s);
+  void put(const ParsedUrl &to, FetchStream s) noexcept;
 
   /// What a TLS record holds. Those that wait for an answer have one each.
   static constexpr size_t kRecord = size_t{16} * 1024;
   using Record = std::unique_ptr<std::array<char, kRecord>>;
   [[nodiscard]] Record record();
-  void give_back(Record r);
+  void give_back(Record r) noexcept;
   void clear() noexcept { idle_.clear(); }
   [[nodiscard]] size_t size() const noexcept;
 
@@ -118,6 +118,7 @@ private:
       return a.port == b.port && a.host == b.host && a.scheme == b.scheme;
     }
   };
+  void keep(const ParsedUrl &to, FetchStream s);
   void drop_old(Clock::time_point now);
 
   std::unordered_map<Origin, std::vector<Idle>, Hash, Equal> idle_;

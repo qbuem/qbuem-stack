@@ -460,9 +460,12 @@ private:
     // Those of loggers that are gone.
     std::erase_if(mine.all, [](const auto &o) { return o.ring.use_count() == 1; });
     auto r = std::make_shared<Ring>(options_.bytes_per_thread, number);
+    mine.all.reserve(mine.all.size() + 1); // first: whoever is in one of the lists only would never be written, or never go
+    {
+      const std::lock_guard lock(mu_);
+      rings_.push_back(r);
+    }
     mine.all.push_back({id_, r});
-    const std::lock_guard lock(mu_);
-    rings_.push_back(r);
     return *r;
   }
 
@@ -500,15 +503,32 @@ private:
 
   void run(const std::stop_token &st) {
     Thread::set_current_name("qbuem-log");
+    int attempts = 0; // to write the last ones
     for (;;) {
       const bool last = st.stop_requested();
-      write_all(last);
+      const bool well = write_all_or_not(last);
       std::unique_lock lock(mu_);
-      ++rounds_;
+      if (well) ++rounds_; // otherwise flush() goes on waiting: what is left is written with the next round
       written_.notify_all();
-      if (last) return;
+      if (last && (well || ++attempts == 100)) return;
+      if (last) {
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
       if (!st.stop_requested()) (void)work_.wait_for(lock, detail::at_most_an_hour(options_.interval), [&] { return hurry_.load() || st.stop_requested(); });
       hurry_ = false;
+    }
+  }
+  /// False if there is no memory for it now. What was not written is still there.
+  bool write_all_or_not(bool last) noexcept {
+    try {
+      write_all(last);
+      return true;
+    } catch (...) {
+      now_.clear();
+      if (!lines_.empty()) out();
+      return false;
     }
   }
   void write_all(bool last) {
@@ -548,8 +568,9 @@ private:
       r->done();
       const uint64_t all = r->dropped.load(std::memory_order_relaxed);
       if (all == r->reported) continue;
-      message_ = std::to_string(all - std::exchange(r->reported, all)) + " messages dropped";
+      message_ = std::to_string(all - r->reported) + " messages dropped";
       line(times_.at(detail::Ticks::now()), LogLevel::Warn, r->number);
+      r->reported = all;
     }
     now_.clear();
     if (!lines_.empty()) out();
@@ -560,10 +581,21 @@ private:
       r.format(message_, {r.text, r.text_size}, reinterpret_cast<const std::byte *>(&r + 1));
     } catch (const std::exception &e) { // a width that is an argument, and negative; or a formatter that throws
       message_ = std::string("cannot format \"") + std::string(r.text, r.text_size) + "\": " + e.what();
+    } catch (...) {
+      message_ = std::string("cannot format \"") + std::string(r.text, r.text_size) + "\"";
     }
     line(times_.at(r.ticks), static_cast<LogLevel>(r.level), thread);
   }
   void line(std::chrono::system_clock::time_point t, LogLevel level, uint64_t thread) {
+    const size_t before = lines_.size();
+    try {
+      append(t, level, thread);
+    } catch (...) { // no half lines
+      lines_.resize(before);
+      throw;
+    }
+  }
+  void append(std::chrono::system_clock::time_point t, LogLevel level, uint64_t thread) {
     std::string_view name = level_str(level);
     if (options_.format == LogFormat::Json) {
       if (name.back() == ' ') name.remove_suffix(1);

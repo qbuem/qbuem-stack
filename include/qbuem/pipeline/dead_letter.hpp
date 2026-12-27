@@ -24,11 +24,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <deque>
 #include <functional>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 
 namespace qbuem {
@@ -81,12 +83,16 @@ public:
      */
     void push(DeadLetter<T> letter) {
         std::lock_guard lock(mtx_);
-        // Drop the oldest entry (front) when max_size is exceeded
-        if (cfg_.max_size > 0 && queue_.size() >= cfg_.max_size) {
-            queue_.pop_front();
-            ++dropped_;
+        if constexpr (std::is_nothrow_move_assignable_v<DeadLetter<T>>) {
+            if (cfg_.max_size > 0 && queue_.size() >= cfg_.max_size) { // the place of the oldest, which needs no memory
+                queue_.front() = std::move(letter);
+                queue_.splice(queue_.end(), queue_, queue_.begin());
+                ++dropped_;
+                return;
+            }
         }
-        queue_.push_back(std::move(letter));
+        queue_.push_back(std::move(letter)); // if there is no memory nothing has changed
+        drop_oldest();
     }
 
     /**
@@ -126,7 +132,7 @@ public:
     std::vector<DeadLetter<T>> peek(size_t max_n = 100) const {
         std::lock_guard lock(mtx_);
         const auto n = static_cast<std::ptrdiff_t>(std::min(max_n, queue_.size()));
-        return {queue_.begin(), queue_.begin() + n};
+        return {queue_.begin(), std::next(queue_.begin(), n)};
     }
 
     /// How many letters were thrown away because the queue was full.
@@ -155,49 +161,40 @@ public:
         // Taken out, so that another call does not work on the same. What is left goes back in any case.
         struct Taken {
             DeadLetterQueue &from;
-            std::vector<DeadLetter<T>> letters;
-            size_t failed = 0; // these come first
-            size_t next = 0;
+            std::list<DeadLetter<T>> letters; // begins with those that have failed
             explicit Taken(DeadLetterQueue &q) : from(q) {}
             Taken(const Taken &) = delete;
             Taken &operator=(const Taken &) = delete;
             ~Taken() {
                 std::lock_guard lock(from.mtx_);
-                // Preserve the order: they go to the front.
-                for (size_t i = letters.size(); i-- > next;) from.queue_.push_front(std::move(letters[i]));
-                for (size_t i = failed; i-- > 0;) from.queue_.push_front(std::move(letters[i]));
-                // New ones may have come in the meantime.
-                while (from.cfg_.max_size > 0 && from.queue_.size() > from.cfg_.max_size) {
-                    from.queue_.pop_front();
-                    ++from.dropped_;
-                }
+                from.queue_.splice(from.queue_.begin(), letters); // needs no memory
+                from.drop_oldest(); // new ones may have come in the meantime
             }
         } taken(*this);
         {
             std::lock_guard lock(mtx_);
-            const size_t n = std::min(max_n, queue_.size());
-            taken.letters.reserve(n);
-            for (; taken.letters.size() < n; queue_.pop_front()) taken.letters.push_back(std::move(queue_.front()));
+            const auto n = static_cast<std::ptrdiff_t>(std::min(max_n, queue_.size()));
+            taken.letters.splice(taken.letters.begin(), queue_, queue_.begin(), std::next(queue_.begin(), n));
         }
 
         size_t success_count = 0;
-        while (taken.next < taken.letters.size()) {
-            DeadLetter<T> &letter = taken.letters[taken.next];
+        for (auto next = taken.letters.begin(); next != taken.letters.end();) {
+            const auto it = next;
+            DeadLetter<T> &letter = *it;
             std::error_code error;
             try {
                 if (auto result = co_await fn(letter.item, letter.ctx); !result) error = result.error();
             } catch (...) {
                 error = detail::error_of(std::current_exception());
             }
+            ++next;
             if (!error) {
                 ++success_count;
+                taken.letters.erase(it);
             } else {
                 letter.error = error;
                 ++letter.attempt_count;
-                if (taken.failed != taken.next) taken.letters[taken.failed] = std::move(letter);
-                ++taken.failed;
             }
-            ++taken.next;
         }
 
         co_return success_count;
@@ -228,9 +225,17 @@ public:
     }
 
 private:
+    /// With the lock.
+    void drop_oldest() noexcept {
+        while (cfg_.max_size > 0 && queue_.size() > cfg_.max_size) {
+            queue_.pop_front();
+            ++dropped_;
+        }
+    }
+
     Config                    cfg_;
     mutable std::mutex        mtx_;
-    std::deque<DeadLetter<T>> queue_;
+    std::list<DeadLetter<T>>  queue_; ///< A list, so that letters can go out and back without memory.
     size_t                    dropped_ = 0;
 };
 
@@ -279,7 +284,7 @@ public:
             auto step = detail::try_stage(fn_, In(item), env); // a copy: it may be needed again
             if (!step.start()) return rest(std::move(item), env, std::move(step), tries + 1);
             last = detail::result_of(step);
-            if (last) return last;
+            if (last || is_no_result(last.error())) return last;
         }
         return give_up(std::move(item), env, std::move(last));
     }
@@ -289,7 +294,7 @@ private:
     Task<Result<Out>> rest(In item, const ActionEnv &env, StageStep<Out> step, size_t tries) {
         for (;; ++tries) {
             auto result = co_await detail::settled(std::move(step));
-            if (result) co_return result;
+            if (result || is_no_result(result.error())) co_return result;
             if (tries >= max_attempts_) co_return give_up(std::move(item), env, std::move(result));
             if (env.stop.stop_requested()) co_return unexpected(std::make_error_code(std::errc::operation_canceled));
             step = detail::try_stage(fn_, In(item), env);

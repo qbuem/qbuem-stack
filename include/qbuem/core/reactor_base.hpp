@@ -103,7 +103,7 @@ protected:
   static constexpr size_t kMaxEvents = 256;
 
   /// @param keeps_interest See `disarm()`.
-  explicit ReactorBase(bool keeps_interest) noexcept;
+  explicit ReactorBase(bool keeps_interest);
 
   /**
    * Report a side of an fd from now on, starting at once if it is ready already.
@@ -177,7 +177,7 @@ private:
   static void on_signal(int sig) noexcept;
 
   [[nodiscard]] Watch *find(int fd) noexcept;
-  Watch *find_or_create(int fd);
+  Watch *find_or_create(int fd) noexcept;
   uint32_t next_generation() noexcept;
   std::error_code start(int fd, Watch &w, size_t i, bool repeated = false);
   void stop_watching(int fd, Watch &w, size_t i);

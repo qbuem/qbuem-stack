@@ -32,7 +32,9 @@
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <coroutine>
 #include <exception>
 #include <functional>
@@ -119,7 +121,10 @@ public:
      * @returns `*this` reference for method chaining.
      */
     SagaOrchestrator& add_step(SagaStep<T, T> step) {
+        const std::lock_guard lock(failures_->mu);
+        failures_->of_step.reserve(steps_.size() + 1);
         steps_.push_back(std::move(step));
+        failures_->of_step.push_back(0);
         return *this;
     }
 
@@ -148,9 +153,19 @@ public:
         Progress p(std::move(input));
         for (; p.at < steps_.size(); ++p.at) {
             StageStep<T> step = begin(p, env);
-            if (!step.await_ready()) return go_on(std::move(p), std::move(step), env);
-            if (!take(p, step)) {
-                if (!p.done.empty()) return undo(std::move(p));
+            if (!step.await_ready()) {
+                try {
+                    return go_on(Handover(p), std::move(step), env);
+                } catch (...) { // no memory: the step is given up
+                    p.thrown = std::current_exception();
+                }
+            }
+            if (p.thrown || !take(p, step)) {
+                try {
+                    if (!p.done.empty()) return undo(Handover(p));
+                } catch (...) {
+                    cannot_undo(p);
+                }
                 if (p.thrown) std::rethrow_exception(p.thrown);
                 return Result<T>(unexpected(p.error));
             }
@@ -158,10 +173,13 @@ public:
         return Result<T>(std::move(*p.current));
     }
 
-    /// Names of the steps whose compensation threw, over all runs: these need to be looked after by hand.
+    /// Names of the steps whose compensation threw or could not even be started, over all runs, each as often as that has
+    /// happened: these need to be looked after by hand. In the order of the steps.
     [[nodiscard]] std::vector<std::string> compensation_failures() const {
+        std::vector<std::string> names;
         const std::lock_guard lock(failures_->mu);
-        return failures_->names;
+        for (size_t i = 0; i < steps_.size(); ++i) names.insert(names.end(), failures_->of_step[i], steps_[i].name);
+        return names;
     }
 
 private:
@@ -173,6 +191,10 @@ private:
     class DoneList {
     public:
         [[nodiscard]] bool empty() const noexcept { return n_ == 0; }
+        /// So that the next push() needs no memory.
+        void reserve_one() {
+            if (n_ >= first_.size()) more_.reserve(std::max(more_.capacity(), std::bit_ceil(n_ + 1 - first_.size())));
+        }
         void push(size_t step, T value) {
             if (n_ < first_.size()) first_[n_].emplace(step, std::move(value));
             else more_.emplace_back(step, std::move(value));
@@ -205,11 +227,28 @@ private:
         std::exception_ptr thrown;
     };
 
+    /**
+     * Gives a coroutine its progress: taken when the parameters are moved into the coroutine, which is when there is memory
+     * for it. Without that the caller still has everything, above all what has to be undone.
+     */
+    struct Handover {
+        explicit Handover(Progress& p) noexcept : from(&p) {}
+        Handover(Handover&& o) : p(std::move(*o.from)) {}
+        Handover(const Handover&) = delete;
+        Handover& operator=(const Handover&) = delete;
+        Handover& operator=(Handover&&) = delete;
+        ~Handover() = default;
+        Progress* from = nullptr;
+        std::optional<Progress> p;
+    };
+
+    /// Before a step does anything everything is there that is needed to undo it.
     StageStep<T> begin(Progress& p, const ActionEnv& env) const {
         const auto& step = steps_[p.at];
         // Kept only for steps that can be undone, and not for the last: nothing fails after it.
-        if (step.compensate && !step.undo && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
         try {
+            if ((step.compensate || step.undo) && p.at + 1 < steps_.size()) p.done.reserve_one();
+            if (step.compensate && !step.undo && p.at + 1 < steps_.size()) p.before.emplace(*p.current);
             return step.execute(std::move(*p.current), env);
         } catch (...) {
             p.thrown = std::current_exception();
@@ -230,16 +269,36 @@ private:
             p.thrown = std::current_exception();
             return false;
         }
-        if (p.before) p.done.push(p.at, std::move(*p.before));
-        else if (steps_[p.at].undo && p.at + 1 < steps_.size()) p.done.push(p.at, *p.current);
+        if (p.before) {
+            p.done.push(p.at, std::move(*p.before));
+        } else if (steps_[p.at].undo && p.at + 1 < steps_.size()) {
+            try {
+                p.done.push(p.at, *p.current);
+            } catch (...) { // the result cannot be copied: the saga fails, and this step is undone too
+                p.thrown = std::current_exception();
+                p.done.push(p.at, std::move(*p.current));
+                return false;
+            }
+        }
         p.before.reset();
         return true;
     }
     /// From a step on that has to wait.
-    Task<Result<T>> go_on(Progress p, StageStep<T> step, const ActionEnv& env) const {
+    Task<Result<T>> go_on(Handover handed, StageStep<T> step, const ActionEnv& env) const {
+        Progress& p = *handed.p;
         for (;;) {
             co_await Ended{step};
-            if (!take(p, step)) co_return co_await undo(std::move(p));
+            if (!take(p, step)) {
+                std::optional<Task<Result<T>>> undoing;
+                try {
+                    undoing.emplace(undo(Handover(p)));
+                } catch (...) {
+                    cannot_undo(p);
+                }
+                if (undoing) co_return co_await std::move(*undoing);
+                if (p.thrown) std::rethrow_exception(p.thrown);
+                co_return unexpected(p.error);
+            }
             if (++p.at == steps_.size()) co_return std::move(*p.current);
             step = begin(p, env);
         }
@@ -253,25 +312,34 @@ private:
     };
 
     /// The latest first. Then gives what has failed.
-    Task<Result<T>> undo(Progress p) const {
+    Task<Result<T>> undo(Handover handed) const {
+        Progress& p = *handed.p;
         while (!p.done.empty()) {
             Done d = p.done.pop();
             const SagaStep<T, T>& step = steps_[d.step];
             try {
                 co_await (step.undo ? step.undo : step.compensate)(std::move(d.value));
             } catch (...) {
-                const std::lock_guard lock(failures_->mu);
-                failures_->names.push_back(step.name);
+                failed_to_undo(d.step);
             }
         }
         if (p.thrown) std::rethrow_exception(p.thrown);
         co_return unexpected(p.error);
     }
 
+    void failed_to_undo(size_t step) const noexcept {
+        const std::lock_guard lock(failures_->mu);
+        ++failures_->of_step[step];
+    }
+    /// Not even memory for the coroutine that would do it.
+    void cannot_undo(Progress& p) const noexcept {
+        while (!p.done.empty()) failed_to_undo(p.done.pop().step);
+    }
+
     std::vector<SagaStep<T, T>> steps_;
     struct Failures {
         std::mutex mu;
-        std::vector<std::string> names;
+        std::vector<size_t> of_step; ///< Numbers, because they need no memory when it happens.
     };
     std::shared_ptr<Failures> failures_ = std::make_shared<Failures>(); // so that this can be moved
 };

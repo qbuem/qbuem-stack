@@ -20,6 +20,8 @@
 
 - [ ] A **proxy with TLS** is in front. The servers here have none.
 - [ ] `set_max_connections()` is set, and `ulimit -n` is well above it.
+- [ ] A handler for exceptions that nobody catches is set: `set_unhandled_exception_handler()`. Without one they go to stderr.
+- [ ] `OffloadPool::set_most_waiting()` is set if requests end up in the pool. See [when things go wrong](guide/24-failures.md).
 - [ ] `trusted_proxies` of `rate_limit()` and `quota()` is the number of your proxies. Left at 0, all clients share
       one limit.
 - [ ] The timeout for idle connections is longer here than in the proxy. Otherwise a request can meet a connection

@@ -7,10 +7,12 @@
 #include <bit>
 #include <cerrno>
 #include <limits>
+#include <new>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace qbuem {
@@ -81,6 +83,16 @@ struct IOUringReactor::Impl {
   uint32_t last_ring_number = 0;
   std::vector<iovec> fixed_buffers;
 
+  /// Ask the kernel to end that poll. Nobody can be told that it was not possible, so it has to be.
+  void end_poll(uint64_t tag) noexcept {
+    try {
+      polls.push_back({.tag = tag, .add = false});
+    } catch (const std::bad_alloc &) { // make room: what the kernel has been told can go
+      (void)flush_polls();
+      if (polls.size() < polls.capacity()) polls.push_back({.tag = tag, .add = false});
+    }
+  }
+
   io_uring_sqe *sqe() noexcept {
     io_uring_sqe *e = ring.entry();
     if (e == nullptr && enable() == 0 && ring.submit() >= 0) e = ring.entry();
@@ -104,7 +116,7 @@ struct IOUringReactor::Impl {
   }
 
   // Submits as often as the queue is full. False only if the kernel refuses to take more.
-  bool flush_polls() {
+  bool flush_polls() noexcept {
     if (!wake_armed) {
       io_uring_sqe *e = sqe();
       if (e == nullptr) return false;
@@ -213,6 +225,8 @@ IOUringReactor::IOUringReactor() : ReactorBase(/*keeps_interest=*/false) {
   if (const int e = impl->create(); e != 0) throw std::system_error(e, std::system_category(), "io_uring_setup");
   impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (impl->wake_fd == -1) throw std::system_error(errno, std::system_category(), "eventfd");
+  impl->polls.reserve(256);
+  impl->finished.reserve(size_t{2} * kMaxEvents); // see wait()
   impl_ = std::move(impl);
 }
 
@@ -220,7 +234,11 @@ IOUringReactor::~IOUringReactor() { shutdown(); }
 
 std::error_code IOUringReactor::arm(const Request &r, uint8_t & /*changed*/) {
   // Awaiters wait once. Ending a multishot poll for each of them would cost more than the wait.
-  impl_->polls.push_back({.tag = poll_tag(r.fd, r.side == kRead, r.generation), .add = true, .multishot = r.repeated});
+  try {
+    impl_->polls.push_back({.tag = poll_tag(r.fd, r.side == kRead, r.generation), .add = true, .multishot = r.repeated});
+  } catch (const std::bad_alloc &) {
+    return std::make_error_code(std::errc::not_enough_memory);
+  }
   return {};
 }
 
@@ -228,7 +246,7 @@ void IOUringReactor::disarm(int fd, Side side, uint8_t /*others*/, uint32_t gene
   const uint64_t tag = poll_tag(fd, side == kRead, generation);
   // Often it was asked for in this very round.
   if (!impl_->polls.empty() && impl_->polls.back().add && impl_->polls.back().tag == tag) impl_->polls.pop_back();
-  else impl_->polls.push_back({.tag = tag, .add = false});
+  else impl_->end_poll(tag);
 }
 
 int IOUringReactor::wait(int64_t timeout_ns) {
@@ -236,6 +254,11 @@ int IOUringReactor::wait(int64_t timeout_ns) {
   uring::Ring &ring = impl_->ring;
   if (const uint64_t self = this_thread_number(); impl_->owner != self) {
     if (impl_->one_thread && impl_->owner != 0) {
+      try {
+        impl_->finished.reserve(impl_->finished.size() + impl_->transfers.capacity());
+      } catch (const std::bad_alloc &) {
+        return ENOMEM; // nothing has changed yet
+      }
       if (const int e = impl_->move_here(); e != 0) return e;
       arm_all_again();
       // Reads and writes that were under way went with the old ring.
@@ -258,7 +281,10 @@ int IOUringReactor::wait(int64_t timeout_ns) {
   // EBUSY and EAGAIN: completions must be taken first, which happens now.
   if (rc < 0 && rc != -ETIME && rc != -EINTR && rc != -EBUSY && rc != -EAGAIN) return -rc;
 
-  const unsigned seen = ring.completions(kMaxEvents, [&](const io_uring_cqe &c) {
+  // Only as many as there is room for: one that is taken cannot be put back.
+  impl_->finished.erase(impl_->finished.begin(), impl_->finished.begin() + static_cast<std::ptrdiff_t>(std::exchange(impl_->next_finished, 0)));
+  const auto room = static_cast<unsigned>(std::min<size_t>(kMaxEvents, impl_->finished.capacity() - impl_->finished.size()));
+  const unsigned seen = ring.completions(room, [&](const io_uring_cqe &c) {
     const uint64_t tag = c.user_data;
     const bool more = (c.flags & IORING_CQE_F_MORE) != 0;
     const auto low = static_cast<uint32_t>(tag);
@@ -270,7 +296,7 @@ int IOUringReactor::wait(int64_t timeout_ns) {
     } else if ((low & kRemoveBit) != 0) {
       // Something happened to the fd at that moment, and the poll has stayed. It would for ever,
       // and with it the file, also after close().
-      if (c.res == -EALREADY) impl_->polls.push_back({.tag = tag & ~uint64_t{kRemoveBit}, .add = false});
+      if (c.res == -EALREADY) impl_->end_poll(tag & ~uint64_t{kRemoveBit});
     } else if (c.res != -ECANCELED) {
       add_event({.fd = static_cast<int>(low & ~kWriteBit),
                  .generation = generation,

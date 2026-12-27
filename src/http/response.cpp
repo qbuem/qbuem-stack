@@ -139,10 +139,10 @@ Response &Response::chunk(std::string_view data) {
 
 Response &Response::end_chunks() {
   if (ended_) return *this;
+  if (framed_) chunk_buf_ += "0\r\n"; // encode_trailers() has what comes after it. First: it may throw
   ended_ = true;
   if (!framed_) return *this;
   chunked_ = true;
-  chunk_buf_ += "0\r\n"; // encode_trailers() has what comes after it
   return *this;
 }
 

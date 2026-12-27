@@ -187,13 +187,20 @@ void fail_response(Response &res, const char *where) {
 }
 
 /// Go on in the loop of `reactor`: a handler may have been resumed elsewhere.
-struct ContinueOn {
-  Reactor *reactor;
-  [[nodiscard]] bool await_ready() const noexcept { return Reactor::current() == reactor; }
-  void await_suspend(std::coroutine_handle<> h) const {
-    reactor->post([h] { h.resume(); });
+class ContinueOn : private Reactor::Soon { // without memory: from the other thread there is no way to end well
+public:
+  explicit ContinueOn(Reactor *r) noexcept : reactor_(r) {}
+  [[nodiscard]] bool await_ready() const noexcept { return Reactor::current() == reactor_; }
+  void await_suspend(std::coroutine_handle<> h) {
+    handle_ = h;
+    this->run_ = [](Reactor::Soon *s) { static_cast<ContinueOn *>(s)->handle_.resume(); };
+    reactor_->run_soon_from_any(this);
   }
   void await_resume() const noexcept {}
+
+private:
+  Reactor *reactor_;
+  std::coroutine_handle<> handle_;
 };
 
 /// One writer, readers anywhere.
@@ -246,7 +253,14 @@ struct App::Worker {
   App &app;
   Reactor *reactor;
   int listen_fd = -1;
-  bool accepts_later = false; // out of descriptors: a timer looks again
+  bool accepts_later = false; // out of descriptors, or others have waited for long: a timer or `again` looks again
+  struct Again : Reactor::Soon {
+    explicit Again(Worker *w) noexcept : worker(w) {
+      this->run_ = [](Reactor::Soon *s) { static_cast<Again *>(s)->worker->accept_later(); };
+    }
+    Worker *worker;
+  } again{this};
+  void accept_later();
   bool draining = false;
   bool share = false; // hand accepted sockets to all threads in turn
   size_t next_thread = 0;
@@ -451,10 +465,19 @@ private:
     timer_at = coarse_ms() + from_now;
     const auto t = w.reactor->register_timer(static_cast<int>(from_now), [this](int) { on_timer(); });
     timer = t ? *t : -1;
+    if (!t) ::shutdown(fd, SHUT_RDWR); // no memory: better no connection than one without a limit
   }
 
   void on_timer() {
     timer = -1;
+    try {
+      check_deadline();
+    } catch (...) { // no memory, not even to say so. It must not stay without a timer
+      detail::report_exception();
+      ::shutdown(fd, SHUT_RDWR);
+    }
+  }
+  void check_deadline() {
     if (h2 != nullptr) {
       h2_tick();
       return;
@@ -1097,7 +1120,7 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
 
 // Requests of a connection run side by side, each with a Call. The coroutine of the connection
 // only reads; whoever has something to send calls pump(), which never waits.
-struct App::Worker::Http2 final : Http2Events {
+struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
   static constexpr size_t kBacklog = 256 * 1024; // that much unsent output, and no more is read
   static constexpr size_t kFilePart = 64 * 1024;
 
@@ -1111,7 +1134,7 @@ struct App::Worker::Http2 final : Http2Events {
   Http2(const Http2 &) = delete;
   Http2 &operator=(const Http2 &) = delete;
   ~Http2() override {
-    if (others_first) w.reactor->cancel_posted(this);
+    if (others_first) w.reactor->cancel_soon(this);
     else if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
   }
 
@@ -1164,8 +1187,16 @@ struct App::Worker::Http2 final : Http2Events {
   }
   void wake() {
     // Not from here: the coroutine may destroy this object.
-    if (waiter) w.reactor->post([h = std::exchange(waiter, nullptr)] { h.resume(); });
+    if (!waiter) return;
+    waker.handle = std::exchange(waiter, nullptr);
+    w.reactor->run_soon(&waker);
   }
+  struct Waker : Reactor::Soon {
+    Waker() noexcept {
+      this->run_ = [](Reactor::Soon *s) { static_cast<Waker *>(s)->handle.resume(); }; // last
+    }
+    std::coroutine_handle<> handle;
+  } waker;
 
   /// Memory may run out in the middle of a frame. Then nobody can make sense of what would follow: the connection ends,
   /// and the others go on. False if so.
@@ -1240,11 +1271,12 @@ struct App::Worker::Http2 final : Http2Events {
       session.fill(kBacklog);
       if (out_at == out.size()) break;
       if (turn.is_over()) {
-        w.reactor->post([this, r = w.reactor] {
-          if (r->was_cancelled(this)) return;
-          others_first = waiting_for_room = false;
-          pump();
-        });
+        this->run_ = [](Reactor::Soon *s) {
+          auto *const me = static_cast<Http2 *>(s);
+          me->others_first = me->waiting_for_room = false;
+          me->pump();
+        };
+        w.reactor->run_next_turn(this);
         others_first = waiting_for_room = true;
         break;
       }
@@ -1443,8 +1475,10 @@ struct App::Worker::Http2 final : Http2Events {
       call.running = false;
       return respond(call);
     }
-    ++running;
+    call.running = false; // in case that there is no memory for the coroutine
     auto task = finish_async(call);
+    call.running = true;
+    ++running;
     const auto handle = task.handle;
     task.detach();
     handle.resume();
@@ -1852,11 +1886,9 @@ void App::Worker::accept_all() {
   const detail::Stopwatch turn;
   while (!draining) {
     // The connections that are there want to be served as well.
-    if (turn.is_over() && !accepts_later && reactor->register_timer(0, [this](int) {
-          accepts_later = false;
-          if (listen_fd >= 0) accept_all();
-        })) {
+    if (turn.is_over() && !accepts_later) {
       accepts_later = true;
+      reactor->run_next_turn(&again);
       return;
     }
     Peer peer;
@@ -1878,11 +1910,7 @@ void App::Worker::accept_all() {
       // about them again: look for ourselves.
       if (std::exchange(accepts_later, true)) return;
       std::fprintf(stderr, "[ERROR] accept: %s\n", std::strerror(errno));
-      if (!reactor->register_timer(100, [this](int) {
-            accepts_later = false;
-            if (listen_fd >= 0) accept_all();
-          }))
-        accepts_later = false;
+      if (!reactor->register_timer(100, [this](int) { accept_later(); })) reactor->run_next_turn(&again);
       return;
     }
     const uint64_t limit = app.max_connections_.load(std::memory_order_relaxed);
@@ -1892,8 +1920,8 @@ void App::Worker::accept_all() {
     }
     if (share && (next_thread = (next_thread + 1) % app.workers_.size()) != 0) {
       Worker *other = app.workers_[next_thread].get();
-      // Closed also if the thread ends before it gets there.
-      other->reactor->post([other, peer, owned = OwnedFd(fd)]() mutable { other->adopt(owned.release(), peer); });
+      // Closed also if the thread ends before it gets there, or if there is no memory for it: the next ones still have their turn.
+      (void)detail::guarded([&] { other->reactor->post([other, peer, owned = OwnedFd(fd)]() mutable { other->adopt(owned.release(), peer); }); });
       continue;
     }
     adopt(fd, peer);
@@ -1905,10 +1933,18 @@ void App::Worker::adopt(int fd, const Peer &peer) {
     ::close(fd);
     return;
   }
-  auto task = Connection::serve(*this, fd, peer);
-  const auto handle = task.handle;
-  task.detach();
-  handle.resume();
+  OwnedFd owned(fd);
+  (void)detail::guarded([&] { // without memory for it this connection ends, and only this one
+    auto task = Connection::serve(*this, fd, peer);
+    (void)owned.release();
+    const auto handle = task.handle;
+    task.detach();
+    handle.resume();
+  });
+}
+void App::Worker::accept_later() {
+  accepts_later = false;
+  if (listen_fd >= 0) accept_all();
 }
 
 // ─── Shutdown ────────────────────────────────────────────────────────────────
@@ -1965,6 +2001,9 @@ void App::stop(int drain_timeout_ms) {
   }();
   stopping.request_stop(); // without the lock: this may call something that asks for it
   if (run == 0) return;    // it ends already
+  if (!detail::guarded([&] { ask_to_drain(run, drain_timeout_ms); })) dispatcher_.stop(); // no memory: then at once
+}
+void App::ask_to_drain(uint64_t run, int drain_timeout_ms) {
   for (size_t i = 1; i < workers_.size() && drain_timeout_ms > 0; ++i)
     dispatcher_.post_to(i, [this, run, i] {
       if (run == run_.load(std::memory_order_acquire)) workers_[i]->drain(run);
@@ -2085,6 +2124,7 @@ Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   begin_run();
   std::vector<int> fds;
+  fds.reserve(dispatcher_.thread_count());
 #ifdef __linux__
   const size_t sockets = dispatcher_.thread_count();
 #else
@@ -2113,7 +2153,10 @@ Result<void> App::listen_unix(std::string_view path) {
   const bool is_file = ::lstat(name.c_str(), &ours) == 0;
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
-  auto r = serve({socket->release()}, "unix:" + name);
+  std::vector<int> fds{-1};
+  const std::string where = "unix:" + name;
+  fds[0] = socket->release();
+  auto r = serve(fds, where);
   struct stat now{}; // another server may have put its own there meanwhile
   if (is_file && ::lstat(name.c_str(), &now) == 0 && now.st_ino == ours.st_ino && now.st_dev == ours.st_dev)
     ::unlink(name.c_str());
@@ -2121,6 +2164,45 @@ Result<void> App::listen_unix(std::string_view path) {
 }
 
 Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
+  Reactor *const first = workers_.front()->reactor;
+  std::vector<int> signals;
+  Result<void> result;
+  for (size_t i = 0; i < workers_.size(); ++i) workers_[i]->listen_fd = i < fds.size() ? fds[i] : -1; // from now on they are closed at the end
+  try {
+    result = serve_until_stopped(fds.size(), where, signals);
+  } catch (const std::system_error &e) { // no more threads
+    result = std::unexpected(e.code());
+  } catch (const std::bad_alloc &) {
+    result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+  }
+  end_run();
+
+  // The threads have ended. Close what is left; only handlers that still wait for something
+  // stay as they are, because what they wait for may yet touch them.
+  port_.store(0, std::memory_order_release);
+  for (const int s : signals) (void)first->unregister_signal(s);
+  if (stop_timer_ >= 0) (void)first->unregister_timer(std::exchange(stop_timer_, -1));
+  Reactor *const outer = Reactor::current();
+  for (auto &w : workers_) {
+    Reactor::set_current(w->reactor);
+    w->draining = true;
+    if (w->listen_fd >= 0) {
+      (void)w->reactor->unregister_event(w->listen_fd, EventType::Read);
+      net::close_listener(std::exchange(w->listen_fd, -1));
+    }
+    w->ws.clear();
+    for (int round = 0; round < 100 && !w->only_handlers_left(); ++round) {
+      for (auto *c = w->connections; c != nullptr; c = c->next) ::shutdown(c->fd, SHUT_RDWR);
+      (void)detail::guarded([&] { (void)w->reactor->poll(0); });
+    }
+  }
+  Reactor::set_current(outer);
+  const std::scoped_lock lock(stopping_mutex_);
+  ending_ = false;
+  return result;
+}
+
+Result<void> App::serve_until_stopped(size_t sockets, const std::string &where, std::vector<int> &signals) {
   start_time_ = std::chrono::steady_clock::now();
   // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
   std::signal(SIGPIPE, SIG_IGN);
@@ -2133,14 +2215,13 @@ Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
   for (size_t i = 0; i < workers_.size(); ++i) {
     Worker &w = *workers_[i];
     w.draining = false;
-    w.share = fds.size() < workers_.size();
-    w.listen_fd = i < fds.size() ? fds[i] : -1;
+    w.share = sockets < workers_.size();
     (void)w.date(); // the first conversion of a time reads a file
     for (const auto &[path, handlers] : ws_routes_) w.ws.emplace(path, std::make_unique<WsServer<>>(handlers));
   }
-  Reactor *first = workers_.front()->reactor;
-  std::vector<int> signals;
   if (handle_signals_) {
+    Reactor *const first = workers_.front()->reactor;
+    signals.reserve(2);
     // The first signal lets requests finish. The second does not.
     for (const int s : {SIGTERM, SIGINT})
       if (first->register_signal(s, [this](int) {
@@ -2161,30 +2242,6 @@ Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
     announce(where); // now a signal ends it in an orderly way
     dispatcher_.run();
   }
-  end_run();
-
-  // The threads have ended. Close what is left; only handlers that still wait for something
-  // stay as they are, because what they wait for may yet touch them.
-  port_.store(0, std::memory_order_release);
-  for (const int s : signals) (void)first->unregister_signal(s);
-  if (stop_timer_ >= 0) (void)first->unregister_timer(std::exchange(stop_timer_, -1));
-  Reactor *const outer = Reactor::current();
-  for (auto &w : workers_) {
-    Reactor::set_current(w->reactor);
-    w->draining = true;
-    if (w->listen_fd >= 0) {
-      (void)w->reactor->unregister_event(w->listen_fd, EventType::Read);
-      net::close_listener(std::exchange(w->listen_fd, -1));
-    }
-    w->ws.clear();
-    for (int round = 0; round < 100 && !w->only_handlers_left(); ++round) {
-      for (auto *c = w->connections; c != nullptr; c = c->next) ::shutdown(c->fd, SHUT_RDWR);
-      (void)w->reactor->poll(0);
-    }
-  }
-  Reactor::set_current(outer);
-  const std::scoped_lock lock(stopping_mutex_);
-  ending_ = false;
   return result;
 }
 

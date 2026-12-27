@@ -189,7 +189,7 @@ public:
 
 private:
   Result<Out> counted(Result<Out> r) noexcept(std::is_nothrow_move_constructible_v<Out>) {
-    if (r) cb_->record_success();
+    if (r || is_no_result(r.error())) cb_->record_success();
     else cb_->record_failure();
     return r;
   }

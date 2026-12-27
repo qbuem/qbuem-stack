@@ -120,5 +120,19 @@ inline void leave_user(User &u) noexcept {
   u.where.store(0, std::memory_order_relaxed);
   u.who.store(0, std::memory_order_release);
 }
+/// Leaves again unless keep() is called: for the time until there is an object that does so.
+class UserGuard {
+public:
+  explicit UserGuard(User &u) noexcept : user_(&u) {}
+  UserGuard(const UserGuard &) = delete;
+  UserGuard &operator=(const UserGuard &) = delete;
+  ~UserGuard() {
+    if (user_ != nullptr) leave_user(*user_);
+  }
+  void keep() noexcept { user_ = nullptr; }
+
+private:
+  User *user_;
+};
 
 } // namespace qbuem::shm::detail

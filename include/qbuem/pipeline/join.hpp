@@ -21,7 +21,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -63,7 +62,8 @@ public:
   Gather(std::size_t parts, KeyFn key, MergeFn merge, GatherOptions options = {})
       : parts_(std::max<std::size_t>(parts, 1)), key_(std::move(key)), merge_(std::move(merge)), options_(options) {
     options_.most_open = std::max<std::size_t>(options_.most_open, 1);
-    open_.reserve(options_.most_open + 1);
+    open_.reserve(options_.most_open + 1); // no more memory from here on: a part that cannot be kept would be lost
+    given_up_.reserve(options_.most_open + 1);
   }
 
   /// One part. Gives the item with its last part, and otherwise says that there is no result.
@@ -86,7 +86,7 @@ public:
     if (open_.size() <= options_.most_open) return no_result();
     T oldest = std::move(open_.front().all);
     given_up_.push_back(std::move(open_.front().key));
-    if (given_up_.size() > options_.most_open) given_up_.pop_front();
+    if (given_up_.size() > options_.most_open) given_up_.erase(given_up_.begin());
     open_.erase(open_.begin());
     incomplete_.fetch_add(1, std::memory_order_relaxed);
     if (options_.give_incomplete) return oldest;
@@ -109,7 +109,7 @@ private:
   MergeFn merge_;
   GatherOptions options_;
   std::vector<Open> open_; ///< The oldest first. Few, so that looking through them is the fastest.
-  std::deque<Key> given_up_;
+  std::vector<Key> given_up_;
   std::atomic<uint64_t> incomplete_{0};
   std::atomic<uint64_t> late_{0};
 };
@@ -170,8 +170,8 @@ public:
       skipped_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
+    work_.emplace(work(item)); // may throw
     busy_ = true;
-    work_.emplace(work(item));
     work_->resume();
     return true;
   }

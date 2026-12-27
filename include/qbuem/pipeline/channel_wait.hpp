@@ -365,14 +365,13 @@ public:
     using namespace std::chrono;
     const nanoseconds left = until_ - steady_clock::now();
     if (left.count() <= 0) return this->too_late();
-    Reactor *r = Reactor::current();
-    if (!Base::await_suspend(h)) return false;
-    // What wakes this coroutine is run by this reactor, so not before it is back in its loop.
-    if (r != nullptr) {
-      if (auto id = r->register_timer(left, [this](int) { expire(); }))
-        timer_ = *id;
+    if (Reactor *r = Reactor::current(); r != nullptr) {
+      const auto id = r->register_timer(left, [this](int) { expire(); });
+      if (!id) throw std::bad_alloc(); // better than to wait without a limit
+      this->reactor = r;
+      timer_ = *id;
     }
-    return true;
+    return Base::await_suspend(h);
   }
 
   /// For code that wants a Task. This allocates; a plain `co_await` does not.

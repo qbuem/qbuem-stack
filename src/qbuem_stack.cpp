@@ -225,20 +225,29 @@ Result<void> StackController::run() {
   if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = [this] { stop(); };
 
   Result<void> result;
-  {
+  try {
+    const auto run_one = [&](Entry &e) { // before the threads, which use it until they are joined
+      const auto r = e.app->listen(e.port, e.ipv6);
+      {
+        const std::scoped_lock lock(mutex_);
+        e.ended = true;
+        if (result) result = r;
+      }
+      if (!r) stop();
+    };
     std::vector<Thread> threads;
     threads.reserve(entries_.size());
-    for (Entry &e : entries_)
-      threads.emplace_back([&] {
-        const auto r = e.app->listen(e.port, e.ipv6);
-        {
-          const std::scoped_lock lock(mutex_);
-          e.ended = true;
-          if (result) result = r;
-        }
-        if (!r) stop();
-      });
-  } // joins them
+    try {
+      for (Entry &e : entries_) threads.emplace_back([&run_one, &e] { run_one(e); });
+    } catch (...) { // no more threads: the ones that run must not wait for ever
+      stop();
+      throw;
+    }
+  } catch (const std::system_error &e) { // all of them have been joined
+    result = std::unexpected(e.code());
+  } catch (const std::bad_alloc &) {
+    result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+  }
   if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = nullptr;
   for (const Entry *e : silenced) e->app->handle_signals_ = true;
   const std::scoped_lock lock(mutex_);

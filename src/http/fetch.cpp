@@ -250,7 +250,12 @@ std::optional<FetchStream> FetchPool::take(const ParsedUrl &to) {
   return found; // drop_old() removes the list if it stays empty
 }
 
-void FetchPool::put(const ParsedUrl &to, FetchStream s) {
+void FetchPool::put(const ParsedUrl &to, FetchStream s) noexcept {
+  try {
+    keep(to, std::move(s));
+  } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): the answer is here, and the next request opens another one
+}
+void FetchPool::keep(const ParsedUrl &to, FetchStream s) {
   const auto now = Clock::now();
   if (now >= next_cleaning_) drop_old(now);
   if (max_per_host == 0) return;
@@ -276,7 +281,14 @@ FetchPool::Record FetchPool::record() {
   return r;
 }
 
-void FetchPool::give_back(Record r) {
+void FetchPool::give_back(Record r) noexcept {
+  if (records_.capacity() < 4) {
+    try {
+      records_.reserve(4);
+    } catch (const std::bad_alloc &) {
+      return;
+    }
+  }
   if (records_.size() < 4) records_.push_back(std::move(r));
 }
 

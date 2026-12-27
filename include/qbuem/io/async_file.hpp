@@ -205,6 +205,13 @@ class [[nodiscard]] FileOp {
       }
     }
   };
+  /// Shared with the thread that does it.
+  struct Later : State, qbuem::detail::ComesBack<Later> {
+    explicit Later(const State &s) noexcept : State{.fd = s.fd, .data = s.data, .size = s.size, .offset = s.offset, .done = s.done, .stage = {}, .waiter = {}} {}
+    void come_back() const {
+      if (this->waiter) this->waiter.resume();
+    }
+  };
 
 public:
   /// @param memory To try without a thread first, or null.
@@ -255,28 +262,32 @@ public:
       return false;
     }
     if (std::exchange(others_first_, false)) {
-      waiting_.yield(reactor, [this, h] {
-        if (await_ready() || !await_suspend(h)) h.resume();
+      waiting_.yield(reactor, this, h, +[](FileOp *me, std::coroutine_handle<> handle) {
+        if (me->await_ready() || !me->await_suspend(handle)) handle.resume();
       });
       return true;
     }
-    later_ = std::allocate_shared<State>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_.fd, now_.data, now_.size, now_.offset, now_.done);
-    later_->waiter = h;
-    file_threads().submit([state = later_, link = reactor->link()]() mutable {
-      auto expected = Stage::Queued;
-      if (!state->stage.compare_exchange_strong(expected, Stage::Running, std::memory_order_acq_rel)) return;
-      state->work();
-      state->stage.store(Stage::Done, std::memory_order_release);
-      state->stage.notify_all();
-      (void)link->post([s = std::move(state)] {
-        if (s->waiter) s->waiter.resume();
+    try {
+      later_ = std::allocate_shared<Later>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_);
+      later_->waiter = h;
+      file_threads().submit([state = later_, link = reactor->link()]() mutable {
+        auto expected = Stage::Queued;
+        if (!state->stage.compare_exchange_strong(expected, Stage::Running, std::memory_order_acq_rel)) return;
+        state->work();
+        state->stage.store(Stage::Done, std::memory_order_release);
+        state->stage.notify_all();
+        (void)Later::to(*link, std::move(state));
       });
-    });
+    } catch (const std::exception &) { // neither memory nor a thread for it: slower, but done
+      later_.reset();
+      now_.work();
+      return false;
+    }
     return true;
   }
   Result<size_t> await_resume() noexcept {
-    const std::shared_ptr<State> later = std::move(later_);
-    const State &s = later ? *later : now_;
+    const std::shared_ptr<Later> later = std::move(later_);
+    const State &s = later ? static_cast<const State &>(*later) : now_;
     if (s.error != 0) return std::unexpected(std::error_code(s.error, std::system_category()));
     if (Write && s.done < s.size) return std::unexpected(std::make_error_code(std::errc::no_space_on_device));
     return s.done;
@@ -289,7 +300,7 @@ public:
 private:
   State now_;
   InMemory *memory_;
-  std::shared_ptr<State> later_;
+  std::shared_ptr<Later> later_;
   qbuem::detail::Waiting<EventType::Read> waiting_;
   bool others_first_ = false;
 };

@@ -41,7 +41,7 @@ public:
   }
   SseStream(const SseStream &) = delete;
   SseStream &operator=(const SseStream &) = delete;
-  ~SseStream() { close(); }
+  ~SseStream() { (void)detail::guarded([this] { close(); }); }
 
   /**
    * @brief Add an event.

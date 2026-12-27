@@ -91,43 +91,40 @@ public:
     if (wakes) (void)gate_.try_send(0);
     return number;
   }
-  /// The same, and waits. None: there will be no more. One of the workers waits for the item, and the others for that one.
-  Task<std::optional<uint64_t>> take(AsyncChannel<ContextualItem<In>> &in, std::optional<ContextualItem<In>> &item) {
-    for (;;) {
-      if (const auto n = try_take(in, item)) co_return n;
-      bool waits = false;
-      bool is_full = false;
-      {
-        const std::lock_guard lock(mu_);
-        if (is_over_) co_return std::nullopt;
-        if (is_waiting_) {
-          waits = true;
-          ++at_the_gate_;
-        } else {
-          is_waiting_ = true;
-          is_full = needs_room_ = taken_ - handed_on_ >= places_.size();
-        }
-      }
-      if (waits) {
-        (void)co_await gate_.recv();
-        continue;
-      }
-      if (is_full) (void)co_await room_.recv();
-      item = co_await in.recv();
-      std::optional<uint64_t> number;
-      bool wakes = false;
-      {
-        const std::lock_guard lock(mu_);
-        is_waiting_ = false;
-        if (item) number = taken_++;
-        else is_over_ = true;
-        wakes = item && one_less_at_the_gate();
-      }
-      if (wakes) (void)gate_.try_send(0);
-      if (!number) gate_.close();
-      co_return number;
+  /// What a worker does that has got nothing from try_take(). One waits for the item, and the others for that one.
+  enum class Turn : uint8_t {
+    Over, ///< There will be no more.
+    Gate, ///< Wait at the gate, then try_take() again.
+    Room, ///< Wait for room, then for an item, and call taken().
+    Item  ///< The same without the first.
+  };
+  Turn turn() {
+    const std::lock_guard lock(mu_);
+    if (is_over_) return Turn::Over;
+    if (is_waiting_) {
+      ++at_the_gate_;
+      return Turn::Gate;
     }
+    is_waiting_ = true;
+    needs_room_ = taken_ - handed_on_ >= places_.size();
+    return needs_room_ ? Turn::Room : Turn::Item;
   }
+  std::optional<uint64_t> taken(const std::optional<ContextualItem<In>> &item) {
+    std::optional<uint64_t> number;
+    bool wakes = false;
+    {
+      const std::lock_guard lock(mu_);
+      is_waiting_ = false;
+      if (item) number = taken_++;
+      else is_over_ = true;
+      wakes = item && one_less_at_the_gate();
+    }
+    if (wakes) (void)gate_.try_send(0);
+    if (!number) gate_.close();
+    return number;
+  }
+  auto gate() noexcept { return gate_.recv(); }
+  auto room() noexcept { return room_.recv(); }
 
   /// True: it is you who hands on, all that next() gives.
   bool put(uint64_t number, Done done) {
@@ -230,7 +227,12 @@ template <typename In, typename Out>
 size_t add_workers(const std::shared_ptr<ActionState<In, Out>> &st, size_t limit) {
   size_t added = 0;
   while (const auto number = st->join(limit)) {
-    st->dispatcher->spawn(action_worker(st, *number));
+    try {
+      st->dispatcher->spawn(action_worker(st, *number));
+    } catch (...) {
+      st->end(*number);
+      throw;
+    }
     ++added;
   }
   return added;
@@ -240,18 +242,22 @@ size_t add_workers(const std::shared_ptr<ActionState<In, Out>> &st, size_t limit
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wsubobject-linkage" // items may be of a type that only one file knows
 #endif
-/// All that are ready, until one is missing. `st` belongs to the worker that waits for this.
+/// The next result that is ready and has somebody to go to. None if one is missing.
 template <typename In, typename Out>
-Task<void> hand_on_in_order(ActionState<In, Out> &st) {
+std::optional<ContextualItem<Out>> next_in_order(ActionState<In, Out> &st) {
   while (auto done = st.order->next()) {
     if (!done->result) continue;
-    if (!*done->result) {
-      tell(st.cfg.on_error, done->result->error(), done->ctx);
-    } else if (st.out) {
-      const auto sent = co_await st.out->send(ContextualItem<Out>{std::move(**done->result), std::move(done->ctx)});
-      if (!sent) st.in->close();
-    }
+    if (!*done->result) tell(st.cfg.on_error, done->result->error(), done->ctx);
+    else if (st.out) return ContextualItem<Out>{std::move(**done->result), std::move(done->ctx)};
   }
+  return std::nullopt;
+}
+
+/// Nobody wants results any more.
+template <typename In, typename Out, size_t N>
+void stop_input(ActionState<In, Out> &st, Group<ContextualItem<Out>, N> &results) {
+  results.drop(results.size());
+  st.in->close();
 }
 
 template <typename In, typename Out>
@@ -276,8 +282,21 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     std::optional<ContextualItem<In>> item;
     std::optional<uint64_t> place;
     if (order != nullptr) {
-      place = order->try_take(*st->in, item);
-      if (!place) place = co_await order->take(*st->in, item);
+      using Turn = typename ItemOrder<In, Out>::Turn;
+      for (;;) {
+        place = order->try_take(*st->in, item);
+        if (place) break;
+        const Turn turn = order->turn();
+        if (turn == Turn::Over) break;
+        if (turn == Turn::Gate) {
+          (void)co_await order->gate();
+          continue;
+        }
+        if (turn == Turn::Room) (void)co_await order->room();
+        item = co_await st->in->recv();
+        place = order->taken(item);
+        break;
+      }
       if (!place) break;
     } else if (waiting.empty()) {
       auto receiving = st->in->recv();
@@ -291,16 +310,21 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
       item.emplace(waiting.pop());
     }
     if (st->stop.stop_requested()) {
-      if (place && order->put(*place, {})) co_await hand_on_in_order(*st);
+      if (place && order->put(*place, {}))
+        while (auto next = next_in_order(*st)) (void)co_await st->out->send(std::move(*next));
       break;
     }
     const size_t wanted = st->wanted.load(std::memory_order_relaxed);
     if (cfg.auto_scale && st->in->size_approx() > st->in->capacity() / 2) {
       const size_t limit = std::max(wanted, cfg.max_workers);
-      if (const auto another = st->join(limit)) {
-        if (cfg.observer) (void)guarded([&] { cfg.observer->on_scale_event(cfg.name, st->workers.size() - 1, st->workers.size()); });
-        st->dispatcher->spawn(action_worker(st, *another));
+      std::optional<size_t> another;
+      try {
+        another = st->join(limit);
+        if (another) st->dispatcher->spawn(action_worker(st, *another));
+      } catch (...) { // no memory for one more: those that are there go on
+        if (another) st->end(*std::exchange(another, std::nullopt));
       }
+      if (another && cfg.observer) (void)guarded([&] { cfg.observer->on_scale_event(cfg.name, st->workers.size() - 1, st->workers.size()); });
     }
 
     const uint64_t id = timed ? st->items.fetch_add(1, std::memory_order_relaxed) : 0;
@@ -312,7 +336,10 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     try {
       auto step = st->fn(std::move(item->value), env);
       // What is finished does not wait for something that has to wait itself.
-      if (!results.empty() && !step.start() && !co_await hand_on(*st->out, results)) st->in->close();
+      if (!results.empty() && !step.start()) {
+        while (some_are_left(*st->out, results))
+          if (!co_await st->out->send(results.pop())) stop_input(*st, results);
+      }
       result.emplace(co_await std::move(step));
     } catch (...) {
       result.emplace(unexpected(error_of(std::current_exception())));
@@ -331,7 +358,9 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
       }
     }
     if (place) {
-      if (order->put(*place, {std::move(result), std::move(env.ctx)})) co_await hand_on_in_order(*st);
+      if (order->put(*place, {std::move(result), std::move(env.ctx)}))
+        while (auto next = next_in_order(*st))
+          if (!co_await st->out->send(std::move(*next))) st->in->close();
     } else if (!*result) {
       tell(cfg.on_error, result->error(), env.ctx);
     } else if (st->out && (!waiting.empty() || !results.empty())) {
@@ -342,7 +371,8 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
     }
 
     if (!waiting.empty()) continue;
-    if (!results.empty() && !co_await hand_on(*st->out, results)) st->in->close();
+    while (!results.empty() && some_are_left(*st->out, results))
+      if (!co_await st->out->send(results.pop())) stop_input(*st, results);
     pace.end();
 
     const size_t limit = cfg.auto_scale && st->in->size_approx() != 0 ? std::max(wanted, cfg.max_workers) : wanted;
@@ -351,7 +381,8 @@ Task<void> action_worker(std::shared_ptr<ActionState<In, Out>> st, size_t number
       co_return;
     }
   }
-  if (!results.empty()) (void)co_await hand_on(*st->out, results); // stopped: what has been done is still handed on
+  while (!results.empty() && some_are_left(*st->out, results)) // stopped: what has been done is still handed on
+    if (!co_await st->out->send(results.pop())) results.drop(results.size());
   st->end(number);
 }
 #if defined(__GNUC__) && !defined(__clang__)

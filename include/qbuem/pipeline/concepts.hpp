@@ -41,6 +41,27 @@
 
 namespace qbuem {
 
+namespace detail {
+class NoResult final : public std::error_category {
+public:
+  [[nodiscard]] const char *name() const noexcept override { return "qbuem.no_result"; }
+  [[nodiscard]] std::string message(int /*value*/) const override { return "nothing to pass on"; }
+};
+} // namespace detail
+
+/**
+ * @brief What a stage gives when it has nothing to pass on for this item: `return no_result();`
+ *
+ * The item ends here. That is not a failure, so `on_error` does not hear of it. For a function that gives a `Result`, or a
+ * `Task` of one, in any kind of pipeline.
+ */
+[[nodiscard]] inline std::unexpected<std::error_code> no_result() noexcept {
+  static const detail::NoResult kind;
+  return std::unexpected(std::error_code(1, kind));
+}
+/// Is it what a stage says that has no result for this item? Not an error.
+[[nodiscard]] inline bool is_no_result(const std::error_code &e) noexcept { return e.value() == 1 && e.category() == no_result().error().category(); }
+
 // ---------------------------------------------------------------------------
 // StageStep
 // ---------------------------------------------------------------------------
@@ -228,18 +249,6 @@ private:
 };
 
 namespace detail {
-/// For whoever wraps a stage's function. What it throws becomes an error, as in a stage.
-inline std::error_code error_of(const std::exception_ptr &e) {
-  try {
-    std::rethrow_exception(e);
-  } catch (const std::system_error &s) {
-    return s.code();
-  } catch (const std::bad_alloc &) {
-    return std::make_error_code(std::errc::not_enough_memory);
-  } catch (...) {
-    return std::make_error_code(std::errc::state_not_recoverable);
-  }
-}
 template <typename In, typename Out>
 StageStep<Out> try_stage(const StageFn<In, Out> &fn, In in, const ActionEnv &env) {
   try {

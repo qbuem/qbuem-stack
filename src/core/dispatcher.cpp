@@ -45,15 +45,17 @@ void Dispatcher::run() {
   std::vector<qbuem::Thread> threads;
   realtime_error_.store(0, std::memory_order_relaxed);
   threads.reserve(reactors_.size());
-  for (auto &r : reactors_) {
-    threads.emplace_back([this, reactor = r.get()] {
+  const auto loop = [this](Reactor *reactor) {
       qbuem::Thread::set_current_name("qbuem-reactor"); // visible in top -H and debuggers
       qbuem::Thread::set_current_timer_slack(std::chrono::nanoseconds(1));
       if (realtime_)
         if (const std::error_code e = Thread::set_current_realtime(*realtime_)) realtime_error_.store(e.value(), std::memory_order_release);
       Reactor::set_current(reactor);
       while (!stopped_.load(std::memory_order_acquire)) {
-        if (const auto n = reactor->poll(-1); !n) {
+        // What a callback throws has nobody else to go to. It is reported, and the others go on.
+        Result<int> n = 0;
+        (void)detail::guarded([&] { n = reactor->poll(-1); });
+        if (!n) {
           // Nothing a retry could mend. Say so and end, instead of spinning in silence.
           std::fprintf(stderr, "qbuem: the %s reactor failed: %s\n", reactor->name().data(),
                        n.error().message().c_str());
@@ -61,7 +63,14 @@ void Dispatcher::run() {
         }
       }
       Reactor::set_current(nullptr);
-    });
+  };
+  try {
+    for (auto &r : reactors_) threads.emplace_back(loop, r.get());
+  } catch (...) { // no thread or no memory for one: nothing runs with only a part of them
+    stop();
+    threads.clear();
+    stopped_.store(false, std::memory_order_release);
+    throw;
   }
   threads.clear(); // joins
   stopped_.store(false, std::memory_order_release); // may run again
@@ -117,7 +126,13 @@ void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
     h = rest.release_counted(in_flight_);
   }
   in_flight_.fetch_add(1, std::memory_order_relaxed);
-  reactors_[reactor_idx]->post([h] { h.resume(); });
+  try {
+    reactors_[reactor_idx]->post([h] { h.resume(); });
+  } catch (...) { // it will never begin
+    in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    h.destroy();
+    throw;
+  }
 }
 
 size_t Dispatcher::drain(std::chrono::milliseconds timeout) {

@@ -130,9 +130,25 @@ public:
         write(to);
         std::memcpy(to + size, &count, sizeof(count));
       };
-      if (const auto r = send_now(f, put_all); !r) return r;
+      // First the blobs: if there is no memory for them the message must not go either. The lane begins with them only after this.
+      size_t queued = 0;
+      const auto back = [&] {
+        for (; queued > 0; --queued) {
+          blobs[queued - 1] = std::move(lane_out_.back()); // not destroyed with the lock
+          lane_out_.pop_back();
+        }
+      };
+      try {
+        for (; queued < blobs.size(); ++queued) lane_out_.push_back(blobs[queued]);
+        if (const auto r = send_now(f, put_all); !r) {
+          back();
+          return r;
+        }
+      } catch (...) {
+        back();
+        throw;
+      }
       unsent_blobs_ += all;
-      for (Blob &b : blobs) lane_out_.push_back(std::move(b));
       (void)lane_to_send_.try_send(0);
       return {};
     }
@@ -150,9 +166,14 @@ public:
       std::memcpy(to + size, passes->data(), count * sizeof(BlobPass));
       std::memcpy(to + size + count * sizeof(BlobPass), &count, sizeof(count));
     };
-    const auto r = send_now(f, put_all);
-    if (!r) blobs_out_.undo(blobs, *passes);
-    return r;
+    try {
+      const auto r = send_now(f, put_all);
+      if (!r) blobs_out_.undo(blobs, *passes);
+      return r;
+    } catch (...) {
+      blobs_out_.undo(blobs, *passes);
+      throw;
+    }
   }
   /// The second socket. From the thread of run(), once.
   void use_lane(TcpStream lane) {
@@ -182,28 +203,41 @@ public:
       home_ = Reactor::current();
     }
     TaskGroup others;
-    others.spawn(part(flush()));
-    if (ring_in_) {
-      others.spawn(part(watch_socket()));
-      others.spawn(part(watch_end()));
-    } else {
-      others.spawn(part(watch_time()));
-      others.spawn(part(send_blobs()));
-      others.spawn(part(receive_blobs(on_frame)));
+    std::optional<Task<Result<void>>> receiving;
+    try {
+      others.spawn(part(flush()));
+      if (ring_in_) {
+        others.spawn(part(watch_socket()));
+        others.spawn(part(watch_end()));
+      } else {
+        others.spawn(part(watch_time()));
+        others.spawn(part(send_blobs()));
+        others.spawn(part(receive_blobs(on_frame)));
+      }
+      receiving.emplace(part(receive(on_frame)));
+    } catch (const std::bad_alloc &) { // without one of its parts a connection is none
+      end();
     }
-    (void)co_await part(receive(on_frame));
+    if (receiving) (void)co_await std::move(*receiving);
     end();
-    (void)co_await others.join();
-    std::deque<Blob> not_sent; // goes last: whoever has made them may be told, and send something
-    const std::lock_guard lock(mu_);
-    stream_ = TcpStream();
-    lane_ = TcpStream();
-    lane_out_.swap(not_sent);
-    blobs_in_ = {};
-    waiting_.clear();
-    arrived_.clear();
-    ring_out_.reset();
-    ring_in_.reset();
+    co_await others.wait();
+    {
+      const std::lock_guard lock(mu_);
+      stream_ = TcpStream();
+      lane_ = TcpStream();
+      blobs_in_ = {};
+      waiting_.clear();
+      arrived_.clear();
+      ring_out_.reset();
+      ring_in_.reset();
+    }
+    // Last, and without the lock: whoever has made them may be told, and send something.
+    for (Blob b;; b = Blob()) {
+      const std::lock_guard lock(mu_);
+      if (lane_out_.empty()) break;
+      std::swap(b, lane_out_.front());
+      lane_out_.pop_front();
+    }
   }
 
   /// Now, from any thread. What has been sent may not arrive.
@@ -218,6 +252,11 @@ public:
     end_when_flushed_ = true;
     (void)to_end_.try_send(0);
     finish_if_all_sent();
+  }
+  /// Nothing can be sent any more. Those who wait for answers hear of it a moment later.
+  [[nodiscard]] bool is_over() const {
+    const std::lock_guard lock(mu_);
+    return is_over_;
   }
   [[nodiscard]] size_t max_message() const noexcept { return limits_.max_message_out; }
 
@@ -240,8 +279,13 @@ private:
     }
     const size_t before = unsent_.size();
     if (before + size > limits_.max_unsent && before > 0) return error(std::errc::no_buffer_space);
-    unsent_.resize(before + size);
-    put(f, write, unsent_.data() + before);
+    unsent_.resize(before + size); // may throw, and then nothing has changed
+    try {
+      put(f, write, unsent_.data() + before);
+    } catch (...) {
+      unsent_.resize(before);
+      throw;
+    }
     if (flushing_) return {}; // in its turn
     size_t sent = 0;
     // An event from the thread of this connection: often there are more to come before it does anything else, and a call of
@@ -356,7 +400,7 @@ private:
     if (count == 0 || count > kMaxBlobs) return false;
     if (!is_shm_) {
       f.size = static_cast<uint32_t>(bytes.size());
-      waiting_bytes_ += bytes.size();
+      waiting_bytes_ += sizeof(Waiting) + bytes.size(); // an empty one takes memory, too
       waiting_.push_back({.frame = f, .bytes = {bytes.begin(), bytes.end()}, .blobs = count});
       return give_complete(on_frame);
     }
@@ -378,7 +422,7 @@ private:
     while (!waiting_.empty() && arrived_.size() >= waiting_.front().blobs) {
       const Waiting w = std::move(waiting_.front());
       waiting_.pop_front();
-      waiting_bytes_ -= w.bytes.size();
+      waiting_bytes_ -= sizeof(Waiting) + w.bytes.size();
       const auto end = arrived_.begin() + w.blobs;
       const std::vector<Blob> blobs(std::move_iterator(arrived_.begin()), std::move_iterator(end));
       arrived_.erase(arrived_.begin(), end);
@@ -499,7 +543,11 @@ private:
   /// With shared memory nothing comes through the socket but blocks for blobs, and its end.
   Task<Result<void>> watch_socket() {
     (void)co_await async_try<EventType::Read>(stream_.fd(), [this](int fd) -> ssize_t {
-      while (blobs_in_.receive_fd(fd)) {}
+      try {
+        while (blobs_in_.receive_fd(fd)) {}
+      } catch (const std::bad_alloc &) { // a block is missing now
+        return 0;
+      }
       if (blobs_in_.is_over()) return 0;
       errno = EAGAIN;
       return -1;
@@ -540,7 +588,7 @@ private:
   }
 
   ConnectionLimits limits_;
-  std::mutex mu_; ///< For what follows, except that only the thread of run() reads from the socket or the ring.
+  mutable std::mutex mu_; ///< For what follows, except that only the thread of run() reads from the socket or the ring.
   TcpStream stream_;
   shm::SHMSender::Ptr ring_out_;
   shm::SHMReceiver::Ptr ring_in_;

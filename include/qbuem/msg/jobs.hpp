@@ -105,7 +105,7 @@ struct JobStatus {
 
 /** @brief The errors that are likely to be gone the next time. */
 inline bool may_pass(std::error_code e) noexcept {
-  return e == std::errc::connection_refused || e == std::errc::connection_reset || e == std::errc::not_connected ||
+  return e == std::errc::not_enough_memory || e == std::errc::connection_refused || e == std::errc::connection_reset || e == std::errc::not_connected ||
          e == std::errc::resource_unavailable_try_again || e == std::errc::no_buffer_space || e == std::errc::device_or_resource_busy;
 }
 
@@ -177,14 +177,13 @@ private:
     Clock::time_point until;
     std::stop_source stop{};
     std::vector<Reply<Status>> watchers{};
+    uint64_t next_ended = 0; ///< The one that has ended after this. A list that needs no memory.
   };
   struct Progress {
     uint64_t id;
     int32_t percent;
   };
-  struct Close {};
-  struct GiveUp {};
-  using Inside = Protocol<Progress, Close, GiveUp>;
+  using Inside = Protocol<Progress>;
 
 public:
   /** @brief One attempt at a job, for the function that does it. */
@@ -276,19 +275,17 @@ public:
   /** @brief No new jobs. Those that are there will be done. From any thread. */
   void close() const {
     core_->closed.store(true, std::memory_order_release);
-    tell(Close{});
+    core_->wake.close();
   }
   /** @brief Cancel all jobs. From any thread. */
-  void give_up() const { tell(GiveUp{}); }
+  void give_up() const {
+    core_->gives_up.store(true, std::memory_order_release);
+    (void)core_->clock.try_send(0); // if there is no room it is about to look anyway
+  }
 
 private:
   static std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std::make_error_code(e)); }
   static constexpr size_t kWatchers = 64; ///< Of one job.
-
-  template <typename M>
-  void tell(M m) const { // of these there are only a few, so they have their room
-    (void)core_->inside.address().tell(m, Priority::High);
-  }
 
   struct Back { ///< What a function has given.
     std::optional<Result<A>> result;
@@ -315,14 +312,23 @@ private:
       // Full: say so now, while the client can still do something else. Nothing has been stored.
       if (waiting.size() >= options.waiting) return reply(error(std::errc::no_buffer_space));
       const uint64_t id = ++last;
-      auto job = std::make_shared<Job>(Job{.status = {.id = id, .version = 1}, .key = std::move(m.key), .question = std::move(m.question), .until = Clock::now() + std::chrono::milliseconds(m.limit_ms)});
-      if (!job->key.empty()) by_key.emplace(job->key, id);
-      const bool is_next = deadlines.empty() || job->until < deadlines.begin()->first;
-      deadlines.emplace(job->until, id);
-      if (is_next) (void)clock.try_send(0);
-      waiting.push_back(id);
+      std::shared_ptr<Job> job;
+      try {
+        job = std::make_shared<Job>(Job{.status = {.id = id, .version = 1}, .key = std::move(m.key), .question = std::move(m.question), .until = Clock::now() + std::chrono::milliseconds(m.limit_ms)});
+        jobs.emplace(id, job);
+        if (!job->key.empty()) by_key.emplace(job->key, id);
+        deadlines.emplace(job->until, id);
+        waiting.push_back(id);
+      } catch (const std::bad_alloc &) { // full, in another way
+        if (job) {
+          deadlines.erase({job->until, id});
+          if (!job->key.empty()) by_key.erase(job->key);
+          jobs.erase(id);
+        }
+        return reply(error(std::errc::no_buffer_space));
+      }
+      if (deadlines.begin()->second == id) (void)clock.try_send(0);
       (void)wake.try_send(0);
-      jobs.emplace(id, job);
       tell_owner(*job);
       reply(job->status);
     }
@@ -346,15 +352,20 @@ private:
     void on(Progress &m) {
       change(m.id, [&](Status &s) { s.percent = std::clamp(m.percent, 0, 100); });
     }
-    void on(Close & /*m*/) { wake.close(); }
-    void on(GiveUp & /*m*/) {
-      std::vector<std::shared_ptr<Job>> all;
-      for (const auto &[id, job] : jobs)
-        if (!job->status.ended()) all.push_back(job);
-      for (const auto &job : all) {
+    /// The last worker has gone.
+    void stop() {
+      box.close();
+      inside.close();
+      clock.close();
+    }
+    void cancel_all() {
+      while (!waiting.empty()) {
+        const std::shared_ptr<Job> job = jobs.at(waiting.front());
         job->stop.request_stop();
-        if (job->status.state == JobState::Queued) end(*job, error(std::errc::operation_canceled));
+        end(*job, error(std::errc::operation_canceled));
       }
+      for (const auto &[id, job] : jobs)
+        if (!job->status.ended()) job->stop.request_stop(); // the workers hear of it later
     }
 
     template <typename F>
@@ -366,7 +377,7 @@ private:
       changed(*job);
     }
     /// The first who says so is right: the function, its time, or cancel().
-    void end(Job &job, Result<A> r) {
+    void end(Job &job, Result<A> r) noexcept {
       Status &s = job.status;
       if (s.ended()) return;
       if (s.state == JobState::Queued) std::erase(waiting, s.id);
@@ -380,20 +391,26 @@ private:
       }
       deadlines.erase({job.until, s.id});
       changed(job);
-      ended.push_back(s.id);
-      while (ended.size() > options.keep) { // the memory does not grow
-        const auto old = jobs.find(ended.front());
+      (n_ended == 0 ? first_ended : jobs.find(last_ended)->second->next_ended) = s.id;
+      last_ended = s.id;
+      ++n_ended;
+      for (; n_ended > options.keep; --n_ended) { // the memory does not grow
+        const auto old = jobs.find(first_ended);
+        first_ended = old->second->next_ended;
         by_key.erase(old->second->key);
         jobs.erase(old);
-        ended.pop_front();
       }
     }
-    void changed(Job &job) {
+    void changed(Job &job) noexcept {
       ++job.status.version;
       tell_owner(job);
-      for (auto &w : std::exchange(job.watchers, {})) w(job.status);
+      for (auto &w : std::exchange(job.watchers, {})) {
+        try {
+          w(job.status);
+        } catch (...) {} // NOLINT(bugprone-empty-catch): no memory for a copy. It hears `connection_reset`, and may ask again
+      }
     }
-    void tell_owner(const Job &job) {
+    void tell_owner(const Job &job) noexcept {
       if (!options.on_change) return;
       (void)qbuem::detail::guarded([&] { options.on_change(job.status, job.question, job.key); }); // the jobs go on
     }
@@ -410,38 +427,56 @@ private:
     AsyncChannel<char> clock{1}; ///< There is an earlier deadline.
     size_t workers;
     std::atomic<bool> closed{false};
-    TaskGroup functions; ///< Those of the user.
+    std::atomic<bool> gives_up{false}; ///< See give_up(). Not a message, because that would need memory.
+    qbuem::detail::WorkerCount functions; ///< Those of the user that run.
     uint64_t last = 0;
     std::unordered_map<uint64_t, std::shared_ptr<Job>> jobs;
     std::unordered_map<std::string, uint64_t> by_key;
-    std::deque<uint64_t> waiting, ended;
+    std::deque<uint64_t> waiting;
+    uint64_t first_ended = 0, last_ended = 0; ///< The oldest and the latest, see Job::next_ended.
+    size_t n_ended = 0;
     std::set<std::pair<Clock::time_point, uint64_t>> deadlines; ///< Of those that have not ended.
   };
 
   template <typename Work>
   static Task<void> run_all(std::shared_ptr<Core> core, std::shared_ptr<Work> work) {
     TaskGroup all;
-    all.spawn(serve(core->box, *core));
-    all.spawn(serve(core->inside, *core));
-    all.spawn(watch_clock(*core));
-    for (size_t i = core->workers; i > 0; --i) all.spawn(worker(core, work));
-    (void)co_await all.join();
-    (void)co_await core->functions.join();
+    std::exception_ptr problem;
+    try {
+      all.spawn(part(core->box.serve(*core)));
+      all.spawn(part(core->inside.serve(*core)));
+      all.spawn(watch_clock(*core));
+      for (size_t i = core->workers; i > 0; --i) all.spawn(worker(core, work));
+    } catch (const std::bad_alloc &) { // without one of its parts it is none
+      problem = std::current_exception();
+      core->closed.store(true, std::memory_order_release);
+      core->wake.close();
+      core->stop();
+    }
+    co_await all.wait();
+    co_await core->functions.idle();
+    if (problem) std::rethrow_exception(problem);
   }
-  template <typename P>
-  static Task<Result<void>> serve(Inbox<P> &box, Core &core) {
-    co_await box.serve(core);
+  static Task<Result<void>> part(Task<void> t) {
+    co_await std::move(t);
     co_return Result<void>{};
   }
   /// Here and not in the workers: a job may still wait, or be in a function that does not come back.
   static Task<Result<void>> watch_clock(Core &core) {
     while (!core.clock.is_closed()) {
+      if (core.gives_up.exchange(false, std::memory_order_acq_rel)) core.cancel_all();
       while (!core.deadlines.empty() && core.deadlines.begin()->first <= Clock::now()) {
         const std::shared_ptr<Job> job = core.jobs.at(core.deadlines.begin()->second);
         core.end(*job, error(std::errc::timed_out));
         job->stop.request_stop();
       }
-      (void)co_await core.clock.recv_until(core.deadlines.empty() ? Clock::now() + std::chrono::hours(1) : core.deadlines.begin()->first);
+      bool no_timer = false;
+      try {
+        (void)co_await core.clock.recv_until(core.deadlines.empty() ? Clock::now() + std::chrono::hours(1) : core.deadlines.begin()->first);
+      } catch (const std::bad_alloc &) {
+        no_timer = true;
+      }
+      if (no_timer) co_await sleep(10);
     }
     co_return Result<void>{};
   }
@@ -456,14 +491,16 @@ private:
       }
       const std::shared_ptr<Job> job = core->jobs.at(core->waiting.front());
       core->waiting.pop_front();
-      auto r = co_await attempts(*core, work, job);
+      Result<A> r = error(std::errc::not_enough_memory);
+      try {
+        r = co_await attempts(*core, work, job);
+      } catch (...) { // the next job may have more luck
+        job->stop.request_stop();
+        r = std::unexpected(qbuem::detail::error_of(std::current_exception()));
+      }
       core->end(*job, std::move(r));
     }
-    if (--core->workers == 0) {
-      core->box.close();
-      core->inside.close();
-      core->clock.close();
-    }
+    if (--core->workers == 0) core->stop();
     co_return Result<void>{};
   }
   template <typename Work>
@@ -476,19 +513,39 @@ private:
         s.attempts = attempt;
         s.percent = 0;
       });
-      const auto back = std::make_shared<Back>();
-      core.functions.spawn(one_attempt(work, Run(job, core.inside.address(), attempt), back));
-      if (!back->result) (void)co_await back->is_here.recv_until(job->until);
-      if (!back->result) {
+      std::shared_ptr<Back> back;
+      try {
+        back = std::make_shared<Back>();
+        begin(core, work, Run(job, core.inside.address(), attempt), back);
+      } catch (const std::bad_alloc &) { // it has not begun
+        back.reset();
+      }
+      while (back && !back->result && Clock::now() < job->until) {
+        bool no_timer = false;
+        try {
+          (void)co_await back->is_here.recv_until(job->until);
+        } catch (const std::bad_alloc &) {
+          no_timer = true;
+        }
+        if (no_timer) co_await sleep(1);
+      }
+      if (back && !back->result) {
         job->stop.request_stop();
         co_return error(std::errc::timed_out);
       }
-      Result<A> r = std::move(*back->result);
+      Result<A> r = back ? std::move(*back->result) : error(std::errc::not_enough_memory);
       if (stop.stop_requested() && !r) co_return error(std::errc::operation_canceled);
       if (r || attempt >= core.options.attempts || !core.options.try_again(r.error())) co_return r;
       uint8_t some = 0;
       (void)crypto::random_fill({&some, 1});
-      (void)co_await with_stop(sleep(pause + pause * some / 512), stop);
+      const auto nap = pause + pause * some / 512;
+      bool no_memory = false;
+      try {
+        (void)co_await with_stop(sleep(nap), stop);
+      } catch (const std::bad_alloc &) {
+        no_memory = true;
+      }
+      if (no_memory) co_await sleep(nap); // needs none
       if (stop.stop_requested()) co_return error(std::errc::operation_canceled);
       pause *= 2;
     }
@@ -496,14 +553,22 @@ private:
   /// Has all it needs, for nobody may be waiting for it any more. To destroy it would be wrong: another thread may just be
   /// computing with its variables.
   template <typename Work>
-  static Task<Result<void>> one_attempt(std::shared_ptr<Work> work, Run job, std::shared_ptr<Back> back) {
+  static void begin(Core &core, std::shared_ptr<Work> work, Run job, std::shared_ptr<Back> back) {
+    auto t = one_attempt(core, std::move(work), std::move(job), std::move(back)); // if this throws nothing has begun
+    core.functions.enter();
+    const auto h = t.handle;
+    t.detach();
+    h.resume(); // in this thread, until it has to wait
+  }
+  template <typename Work>
+  static Task<void> one_attempt(Core &core, std::shared_ptr<Work> work, Run job, std::shared_ptr<Back> back) {
     try {
       back->result.emplace(co_await (*work)(std::move(job)));
     } catch (...) {
       back->result.emplace(error(std::errc::state_not_recoverable)); // a mistake in the function ends this job, not the worker
     }
     (void)back->is_here.try_send(0);
-    co_return Result<void>{};
+    core.functions.leave(); // run() waits for it, and has `core`
   }
 
   std::shared_ptr<Core> core_;

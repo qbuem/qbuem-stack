@@ -39,7 +39,7 @@ public:
 
   /// If the event loop ended before `run()` did, `run()` ends now.
   ~Acceptor() {
-    if (auto h = std::exchange(*waiting_, nullptr)) h.resume();
+    if (auto h = std::exchange(waiting_->who, nullptr)) h.resume();
   }
 
   /**
@@ -67,6 +67,9 @@ public:
       Reactor *reactor;
       ~End() {
         me->state_.store(nullptr, std::memory_order_release);
+        reactor->cancel_soon(&me->again_);
+        me->looks_again_ = false;
+        ++me->round_; // a timer that is still set belongs to the one before
         if (me->fd_ >= 0) (void)reactor->unregister_event(std::exchange(me->fd_, -1), EventType::Read);
       }
     } end{this, reactor};
@@ -75,7 +78,7 @@ public:
       co_return std::unexpected(r.error());
     }
     if (void *none = nullptr; state_.compare_exchange_strong(none, reactor, std::memory_order_acq_rel))
-      co_await Stopped{waiting_.get()};
+      co_await Stopped{&waiting_->who};
     co_return Result<void>{};
   }
 
@@ -83,15 +86,42 @@ public:
   void stop() {
     // What is posted may run after this object has gone, so it does not refer to it.
     if (void *was = state_.exchange(this, std::memory_order_acq_rel); was != nullptr && was != this)
-      static_cast<Reactor *>(was)->post([waiting = waiting_] {
-        if (auto h = std::exchange(*waiting, nullptr)) h.resume();
-      });
+      try {
+        static_cast<Reactor *>(was)->post([waiting = waiting_] { waiting->go_on(); });
+      } catch (const std::bad_alloc &) { // it has to stop all the same
+        waiting_->keep = waiting_;
+        static_cast<Reactor *>(was)->run_soon_from_any(waiting_.get());
+      }
   }
 
   /// The port in use, 0 before `run()`.
   [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
 private:
+  /// The coroutine that waits for stop().
+  struct Waiting : Reactor::Soon {
+    Waiting() noexcept {
+      this->run_ = [](Reactor::Soon *s) {
+        const auto me = std::move(static_cast<Waiting *>(s)->keep);
+        me->go_on();
+      };
+    }
+    void go_on() {
+      if (auto h = std::exchange(who, nullptr)) h.resume();
+    }
+    std::coroutine_handle<> who;
+    std::shared_ptr<Waiting> keep; ///< As long as it is in the list of the reactor.
+  };
+  struct Again : Reactor::Soon {
+    explicit Again(Acceptor *a) noexcept : acceptor(a) {
+      this->run_ = [](Reactor::Soon *s) {
+        Acceptor *const a = static_cast<Again *>(s)->acceptor;
+        a->looks_again_ = false;
+        a->accept_all();
+      };
+    }
+    Acceptor *acceptor;
+  };
   struct Stopped {
     std::coroutine_handle<> *waiting;
     [[nodiscard]] bool await_ready() const noexcept { return false; }
@@ -112,20 +142,24 @@ private:
       }
       if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) continue;
       // Out of descriptors. Those that wait are not reported again. More that come do not need a timer each.
-      if (!detail::would_block(errno) && !looks_again_)
-        looks_again_ = Reactor::current()->register_timer(100, [this, alive = std::weak_ptr(waiting_)](int) {
-          if (alive.expired()) return;
-          looks_again_ = false;
-          accept_all();
-        }).has_value();
+      if (detail::would_block(errno) || std::exchange(looks_again_, true)) return;
+      Reactor *const reactor = Reactor::current();
+      if (!reactor->register_timer(100, [this, round = round_, alive = std::weak_ptr(waiting_)](int) {
+            if (alive.expired() || round != round_) return;
+            looks_again_ = false;
+            accept_all();
+          }))
+        reactor->run_next_turn(&again_); // no memory for a timer: nobody would tell us about these clients again
       return;
     }
   }
 
   std::function<void(int, SocketAddr)> on_accept_;
   int fd_ = -1;
-  bool looks_again_ = false; ///< A timer will.
-  std::shared_ptr<std::coroutine_handle<>> waiting_ = std::make_shared<std::coroutine_handle<>>();
+  bool looks_again_ = false; ///< A timer or `again_` will.
+  uint64_t round_ = 0;       ///< How often run() has ended.
+  Again again_{this};
+  std::shared_ptr<Waiting> waiting_ = std::make_shared<Waiting>();
   // The reactor (a Reactor *) that run() waits on; `this` after stop(); null otherwise. In one, so that a
   // stop() is for one run() and leaves nothing for the next.
   std::atomic<void *> state_{nullptr};

@@ -129,7 +129,8 @@ TEST(RingQueue, MemoryStaysUnlessThereIsMuch) {
   EXPECT_EQ(ring.capacity(), small);
   for (uint64_t i = 0; i < 20'000; ++i) ring.push_back(i);
   while (!ring.empty()) ring.pop_front();
-  EXPECT_EQ(ring.capacity(), 0U) << "160 KB are not kept for a queue with nothing in it";
+  EXPECT_LE(ring.capacity(), small) << "160 KB are not kept for a queue with nothing in it";
+  EXPECT_GT(ring.capacity(), 0U) << "whoever has reserved memory for one can rely on it";
 }
 
 TEST(Cpus, Lists) {
