@@ -303,8 +303,15 @@ TEST_P(Net, RefusedIsNeverTakenForConnected) {
   run([]() -> Task<void> {
     int connected = 0;
     for (int i = 0; i < 3000; ++i) {
-      const auto nobody = *TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0))->local_address(); // closed again
-      const auto s = co_await TcpStream::connect(nobody);
+      // Has a port, but does not listen. If it were closed, another program could get the port, and listen.
+      const TcpStream nobody(::socket(AF_INET, SOCK_STREAM, 0));
+      sockaddr_in at{};
+      at.sin_family = AF_INET;
+      at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      socklen_t n = sizeof(at);
+      CO_ASSERT(::bind(nobody.fd(), reinterpret_cast<const sockaddr *>(&at), n) == 0);
+      CO_ASSERT(::getsockname(nobody.fd(), reinterpret_cast<sockaddr *>(&at), &n) == 0);
+      const auto s = co_await TcpStream::connect(*SocketAddr::from_ipv4("127.0.0.1", ntohs(at.sin_port)));
       if (s) ++connected;
       else EXPECT_EQ(s.error(), std::errc::connection_refused);
     }
