@@ -408,7 +408,7 @@ private:
     // The window counts segments. If the other side makes them larger than we do, their bytes have a limit as well. The one
     // that is needed next is always taken if nothing else waits, so it goes on in any case.
     const size_t excess = payload.size() - std::min(payload.size(), config_.max_payload);
-    if (excess != 0 && excess_ + excess > config_.max_message && !(ahead == 0 && ready_.empty())) return;
+    if (excess != 0 && excess_ + excess > config_.max_message && (ahead != 0 || !ready_.empty())) return;
     if (s.payload.capacity() == 0 && !spare_in_.empty()) {
       s.payload = std::move(spare_in_.back());
       spare_in_.pop_back();
