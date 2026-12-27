@@ -2,6 +2,7 @@
 // whatever a test wants.
 
 #include "quiet_port.hpp"
+#include "silent.hpp"
 #include "test.hpp"
 
 #include "reactor_kinds.hpp"
@@ -694,6 +695,53 @@ TEST_P(Fetch, ConnectsToWhicheverAddressAnswers) {
     EXPECT_FALSE(co_await with_timeout(connect_tcp("192.0.2.1", 9), 30ms));
     EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
   }());
+}
+
+namespace {
+std::error_code error_of(const Result<TcpStream> &r) { return r ? std::error_code{} : r.error(); }
+Task<Result<TcpStream>> connect_any(std::vector<SocketAddr> all, std::chrono::milliseconds patience) {
+  auto first = TcpStream::connect(all.front());
+  return qbuem::detail::ConnectRace::run(std::move(all), std::move(first), patience);
+}
+} // namespace
+
+TEST_P(Fetch, OneAddressThatIsSilentDoesNotHoldUpTheOthers) {
+  run([]() -> Task<void> {
+    const Silent silent;
+    const auto listener = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+    CO_ASSERT(listener);
+    const SocketAddr good = *listener->local_address();
+    const SocketAddr nobody = *SocketAddr::from_ipv4("127.0.0.1", quiet_port());
+    auto began = std::chrono::steady_clock::now();
+    const auto since = [&began] { return std::chrono::steady_clock::now() - std::exchange(began, std::chrono::steady_clock::now()); };
+    EXPECT_TRUE(co_await connect_any({silent.address, good}, 60s));
+    EXPECT_LT(since(), 5s) << "the next one is tried after 250 ms";
+    EXPECT_TRUE(co_await connect_any({nobody, nobody, good}, 60s));
+    EXPECT_LT(since(), 200ms) << "after a failure at once";
+    EXPECT_EQ(error_of(co_await connect_any({silent.address, nobody}, 300ms)), std::errc::timed_out) << "the error of the first";
+    EXPECT_EQ(error_of(co_await connect_any({nobody, silent.address, nobody}, 300ms)), std::errc::connection_refused);
+    EXPECT_EQ(error_of(co_await with_timeout(connect_any({silent.address, silent.address, silent.address}, 60s), 300ms)), std::errc::timed_out) << "all are given up";
+    (void)since();
+    EXPECT_TRUE(co_await connect_any({silent.address, silent.address, silent.address, good}, 60s));
+    EXPECT_LT(since(), 6s);
+  }());
+}
+
+TEST(Names, Ipv6AndIpv4InTurn) {
+  const auto kinds = [](const std::string &text) {
+    std::vector<SocketAddr> all;
+    uint16_t n = 1;
+    for (const char c : text) all.push_back(c == '6' ? *SocketAddr::from_ipv6("::1", n++) : *SocketAddr::from_ipv4("127.0.0.1", n++));
+    qbuem::detail::take_turns(all);
+    std::string is;
+    for (const auto &a : all) is += (is.empty() ? "" : " ") + std::string(a.family() == SocketAddr::Family::IPv6 ? "6:" : "4:") + std::to_string(a.port());
+    return is;
+  };
+  EXPECT_EQ(kinds("6"), "6:1");
+  EXPECT_EQ(kinds("64"), "6:1 4:2");
+  EXPECT_EQ(kinds("666644"), "6:1 4:5 6:2 4:6 6:3 6:4");
+  EXPECT_EQ(kinds("4466"), "4:1 6:3 4:2 6:4");
+  EXPECT_EQ(kinds("666"), "6:1 6:2 6:3");
 }
 
 // The answer comes when nobody is there any more.

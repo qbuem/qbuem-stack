@@ -1,6 +1,7 @@
 #pragma once
 // For the tests of links: threads with a reactor, and what both ends report.
 
+#include "quiet_port.hpp"
 #include "test.hpp"
 
 #include <qbuem/core/dispatcher.hpp>
@@ -89,10 +90,23 @@ inline std::string a_name() {
   static int n = 0;
   return "ql" + std::to_string(::getpid()) + "." + std::to_string(++n);
 }
+/// `tcp6`: the server is only at the IPv6 address of this machine, and the clients ask for `localhost`, which has two.
+inline std::vector<std::string> link_kinds() {
+  std::vector<std::string> all{"tcp", "unix", "shm"};
+  if (Door::listen("tcp:[::1]:0")) all.emplace_back("tcp6");
+  return all;
+}
 inline std::string place(const std::string &kind, const std::string &name) {
+  if (kind == "tcp6") return "tcp:[::1]:" + std::to_string(quiet_port()); // so nobody is at the other address
   if (kind == "tcp") return "tcp:127.0.0.1:0";
   if (kind == "unix") return "unix:/tmp/" + name;
   return "shm:" + name;
+}
+
+/// Where clients find it.
+inline std::string address_of(const Door &door, const std::string &where) {
+  if (!where.starts_with("tcp")) return where;
+  return (where.starts_with("tcp:[") ? "tcp:localhost:" : "tcp:127.0.0.1:") + std::to_string(door.port());
 }
 
 template <typename Api, typename Module>
@@ -104,7 +118,7 @@ struct ServerOf {
     if (!d) return;
     door.emplace(std::move(*d));
     door->open("calc", box.address());
-    address = where.starts_with("tcp") ? "tcp:127.0.0.1:" + std::to_string(door->port()) : where;
+    address = address_of(*door, where);
     loop.d.spawn_on(0, box.serve(module));
     loop.d.spawn_on(0, door->serve());
   }

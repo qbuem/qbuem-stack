@@ -72,6 +72,12 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   up to 16 times before the loop looked at sockets and timers again. This went for all that is done in turns of 100 us, not only for WebSockets.
 - Security: `client_address()`, and with it `rate_limit()` and `quota()` with `trusted_proxies`, believed the first `X-Forwarded-For` line, which the client can write, behind proxies that add a line of their own
   (HAProxy) instead of adding to the last one. Now all lines count as one list, from its end. `Request::header_from_last()` is new.
+- Security: `client_address()`, and with it `rate_limit()` and `quota()`, took `1.2.3.4:5678` and `[2001:db8::1]:5678`, as some proxies write them, for another client with each port, so there was no limit. The
+  port is left out now, and `::ffff:1.2.3.4` counts as 1.2.3.4.
+- Changed: `connect_tcp()`, and with it `fetch()`, waited up to 2 s for an address that does not answer before it tried the next one. Now that is 250 ms, the first one goes on meanwhile, and IPv6 and IPv4
+  come in turn (RFC 8305).
+- Fixed: a `Link` to `tcp:NAME:PORT` tried only the first address of the name. If the door was at another one, such as `[::1]` for `localhost`, it never connected.
+- Fixed: the second connection of such a link, for large blobs, asked for the name again, and could come to another server if the name stands for several.
 - Security: `rate_limit()` and `quota()` count an IPv6 network of 64 bits as one client. Everybody has one, and with another address of it for each request there was no limit.
 - Security: `Link` and `Door` with `unix:` and `shm:` look at which user is at the other end, and only talk to the same one or to root. The names are in a folder for all (`/dev/shm`, `/tmp`), and another user
   could wait there for a client in place of a door that had not been opened yet. The socket is closed for others before the first one can connect, whatever the `umask` is.

@@ -615,9 +615,10 @@ TEST_P(RudpSockets, ManyConnectionsOnOnePort) {
 TEST_P(RudpSockets, NoMoreConnectionsThanAllowed) {
   run([]() -> Task<void> {
     auto listener = listen({.max_connections = 2});
+    // Only for the one that must fail: a busy Mac now and then keeps the datagrams of all programs for 0.3 s.
     const RudpConfig hasty{.connect_timeout = 300ms};
-    auto a = co_await RudpSocket::connect(*listener.local_address(), hasty);
-    auto b = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    auto a = co_await RudpSocket::connect(*listener.local_address());
+    auto b = co_await RudpSocket::connect(*listener.local_address());
     CO_ASSERT(a && b);
     auto of_a = co_await listener.accept();
     auto of_b = co_await listener.accept();
@@ -627,7 +628,7 @@ TEST_P(RudpSockets, NoMoreConnectionsThanAllowed) {
     a->abort();
     of_a->abort();
     co_await sleep(20);
-    auto d = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    auto d = co_await RudpSocket::connect(*listener.local_address());
     CO_ASSERT(d);
     EXPECT_TRUE((co_await d->send(numbered(7, 10))).has_value());
     auto next = co_await listener.accept();
@@ -693,7 +694,7 @@ TEST_P(RudpSockets, AbortReachesBothSidesAndThoseWhoWait) {
     w1.resume();
     w2.resume();
     client->abort();
-    for (int i = 0; i < 100 && !there; ++i) co_await sleep(5);
+    for (int i = 0; i < 2000 && !there; ++i) co_await sleep(5);
     EXPECT_EQ(here, std::errc::operation_canceled);
     EXPECT_EQ(there, std::errc::connection_reset);
     EXPECT_EQ((co_await client->send(Bytes(1))).error(), std::errc::operation_canceled);

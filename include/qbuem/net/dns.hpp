@@ -30,9 +30,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <coroutine>
 #include <functional>
 #include <mutex>
 #include <netdb.h>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -208,42 +210,205 @@ private:
   }
 };
 
+namespace detail {
+
+/// One coroutine that waits for the first of several others to say something, or for a time.
+class Bell : private Reactor::Soon {
+public:
+  Bell() {
+    this->run_ = [](Reactor::Soon *s) {
+      auto *const me = static_cast<Bell *>(s);
+      me->is_queued_ = false;
+      me->resume();
+    };
+  }
+  Bell(const Bell &) = delete;
+  Bell &operator=(const Bell &) = delete;
+  ~Bell() {
+    disarm();
+    if (is_queued_) reactor_->cancel_soon(this);
+  }
+  /// Needs no memory. The one that waits goes on later, so it may destroy whoever has called this.
+  void ring() noexcept {
+    has_rung_ = true;
+    if (!waiter_ || is_queued_) return;
+    is_queued_ = true;
+    reactor_->run_soon(this);
+  }
+  auto wait(std::chrono::nanoseconds limit) noexcept {
+    struct Waiting {
+      Bell &bell;
+      std::chrono::nanoseconds limit;
+      [[nodiscard]] bool await_ready() const noexcept { return bell.has_rung_ || bell.reactor_ == nullptr; }
+      void await_suspend(std::coroutine_handle<> h) {
+        bell.waiter_ = h;
+        if (limit == std::chrono::nanoseconds::max()) return;
+        if (auto t = bell.reactor_->register_timer(limit, [b = &bell](int) {
+              b->timer_ = -1;
+              b->resume();
+            }))
+          bell.timer_ = *t;
+        else bell.ring(); // no memory for it: then it does not wait
+      }
+      void await_resume() const noexcept {
+        bell.disarm();
+        bell.has_rung_ = false;
+      }
+    };
+    return Waiting{*this, limit};
+  }
+
+private:
+  void resume() {
+    if (const auto h = std::exchange(waiter_, {})) h.resume(); // last
+  }
+  void disarm() noexcept {
+    if (timer_ >= 0) (void)reactor_->unregister_timer(std::exchange(timer_, -1));
+  }
+  Reactor *reactor_ = Reactor::current();
+  std::coroutine_handle<> waiter_;
+  int timer_ = -1;
+  bool has_rung_ = false;
+  bool is_queued_ = false;
+};
+
+/// IPv6 and IPv4 in turn, beginning with the kind of the first one: if one of them leads nowhere, that is soon over.
+inline void take_turns(std::vector<SocketAddr> &all) {
+  for (size_t i = 1; i < all.size(); ++i) {
+    const auto other = std::find_if(all.begin() + static_cast<std::ptrdiff_t>(i), all.end(), [&](const SocketAddr &a) { return a.family() != all[i - 1].family(); });
+    if (other == all.end()) return;
+    std::rotate(all.begin() + static_cast<std::ptrdiff_t>(i), other, other + 1);
+  }
+}
+
+/// `co_await` tells whether a step has ended in time. If not it goes on, and has to be awaited again or destroyed.
+class ForAWhile {
+public:
+  ForAWhile(Step<Result<TcpStream>> &step, std::chrono::nanoseconds limit) noexcept : step_(step), limit_(limit) {}
+  ForAWhile(const ForAWhile &) = delete;
+  ForAWhile &operator=(const ForAWhile &) = delete;
+  ~ForAWhile() { disarm(); }
+  bool await_ready() { return step_.await_ready() || step_.start(); }
+  auto await_suspend(std::coroutine_handle<> h) {
+    if (reactor_ != nullptr) {
+      auto t = reactor_->register_timer(limit_, [this, h](int) {
+        timer_ = -1;
+        is_late_ = true;
+        h.resume(); // last
+      });
+      if (!t) throw std::bad_alloc(); // it might wait for ever
+      timer_ = *t;
+    }
+    return step_.await_suspend(h);
+  }
+  bool await_resume() noexcept {
+    disarm();
+    return !is_late_;
+  }
+
+private:
+  void disarm() noexcept {
+    if (timer_ >= 0) (void)reactor_->unregister_timer(std::exchange(timer_, -1));
+  }
+  Step<Result<TcpStream>> &step_;
+  std::chrono::nanoseconds limit_;
+  Reactor *reactor_ = Reactor::current();
+  int timer_ = -1;
+  bool is_late_ = false;
+};
+
+/// Connects to the first of these addresses that answers (RFC 8305). `now` is the attempt at `all[0]`.
+class ConnectRace {
+public:
+  static constexpr std::chrono::milliseconds kNext{250}; ///< Without an answer for so long, the next one is tried as well.
+
+  static Task<Result<TcpStream>> run(std::vector<SocketAddr> all, Step<Result<TcpStream>> now, std::chrono::milliseconds patience) {
+    const auto next = std::min(kNext, patience);
+    std::error_code first;
+    for (size_t i = 0;; now = TcpStream::connect(all[++i])) { // as long as each says yes or no
+      const bool is_last = i + 1 == all.size();
+      if (!is_last && !co_await ForAWhile(now, next)) co_return co_await rest(std::move(all), i, std::move(now), first, patience);
+      Result<TcpStream> s = co_await now;
+      if (s) co_return s;
+      if (!first) first = s.error();
+      if (is_last) co_return std::unexpected(first);
+    }
+  }
+
+private:
+  /// From the first one on that is silent. It goes on beside the others.
+  static Task<Result<TcpStream>> rest(std::vector<SocketAddr> all, size_t begun, Step<Result<TcpStream>> silent, std::error_code first, std::chrono::milliseconds patience) {
+    struct Entry {
+      std::optional<Result<TcpStream>> result = std::nullopt;
+      std::optional<Task<void>> task = std::nullopt;
+    };
+    Bell bell; // is destroyed after those that ring it
+    std::vector<Entry> tries(all.size() - begun);
+    const auto next = std::min(kNext, patience);
+    all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(begun));
+    tries[0].task.emplace(attempt(std::move(silent), patience - next, tries[0].result, bell));
+    tries[0].task->resume();
+    for (begun = 1;;) {
+      if (begun < all.size()) {
+        Entry &e = tries[begun];
+        const auto limit = begun + 1 < all.size() ? patience : std::chrono::milliseconds::max();
+        e.task.emplace(attempt(TcpStream::connect(all[begun]), limit, e.result, bell));
+        ++begun;
+        e.task->resume();
+      }
+      size_t failed = 0;
+      for (size_t i = 0; i < begun; ++i) {
+        if (!tries[i].result) continue;
+        if (*tries[i].result) co_return std::move(*tries[i].result);
+        if (tries[i].result->error() == std::errc::not_enough_memory) throw std::bad_alloc();
+        ++failed;
+      }
+      if (failed == all.size()) co_return std::unexpected(first ? first : tries[0].result->error());
+      if (failed == begun) continue; // nobody is left to wait for
+      co_await bell.wait(begun < all.size() ? std::chrono::nanoseconds(next) : std::chrono::nanoseconds::max());
+    }
+  }
+  static Task<void> attempt(Step<Result<TcpStream>> connect, std::chrono::milliseconds limit, std::optional<Result<TcpStream>> &result, Bell &bell) {
+    try {
+      if (limit == std::chrono::milliseconds::max()) result.emplace(co_await connect);
+      else result.emplace(co_await with_timeout(std::move(connect), limit));
+    } catch (const std::bad_alloc &) {
+      result.emplace(std::unexpected(std::make_error_code(std::errc::not_enough_memory)));
+    }
+    bell.ring();
+  }
+};
+
+} // namespace detail
+
 /**
  * @brief Connect to a host by its name.
  *
- * Tries its addresses one after the other. One that does not answer gets `patience`, only the last
- * as long as the system waits; put `with_timeout()` around it to limit the whole.
+ * Tries its addresses, IPv6 and IPv4 in turn, beginning with the one the system thinks best of. If one fails the next
+ * is tried at once; if one does not answer for 250 ms, the next one is tried as well, and the first connection counts
+ * (RFC 8305). So a network that says it has IPv6, but does not get anywhere with it, costs 250 ms and not seconds.
  *
- * @returns The connection, or the error of the first address: the one the system thinks best of.
+ * @param patience One that does not answer is given up after so long; only the last has as long as the system waits. Put
+ *                 `with_timeout()` around it to limit the whole.
+ * @returns The connection, or the error of the first address.
  */
 [[nodiscard]] inline Step<Result<TcpStream>> connect_tcp(std::string host, uint16_t port,
                                                          std::chrono::milliseconds patience = std::chrono::seconds(2)) {
   struct Rest {
-    /// From the attempt at address `i` on.
-    static Task<Result<TcpStream>> of(std::vector<SocketAddr> all, size_t i, Step<Result<TcpStream>> attempt,
-                                      std::chrono::milliseconds patience) {
-      std::error_code first;
-      while (true) {
-        Result<TcpStream> s = std::unexpected(std::error_code{});
-        if (i + 1 < all.size()) s = co_await with_timeout(std::move(attempt), patience);
-        else s = co_await attempt;
-        if (s) co_return std::move(*s);
-        if (!first) first = s.error();
-        if (++i == all.size()) co_return std::unexpected(first);
-        attempt = TcpStream::connect(all[i]);
-      }
-    }
     static Task<Result<TcpStream>> after(Step<Result<std::vector<SocketAddr>>> lookup, std::chrono::milliseconds patience) {
       auto all = co_await lookup;
       if (!all) co_return std::unexpected(all.error());
+      detail::take_turns(*all);
       auto attempt = TcpStream::connect(all->front());
-      co_return co_await of(std::move(*all), 0, std::move(attempt), patience);
+      if (all->size() == 1) co_return co_await attempt;
+      co_return co_await detail::ConnectRace::run(std::move(*all), std::move(attempt), patience);
     }
   };
   auto lookup = DnsResolver::resolve_all(std::move(host), port);
   if (!lookup.await_ready()) return Rest::after(std::move(lookup), patience);
   auto all = lookup.await_resume();
   if (!all) return std::unexpected(all.error());
+  detail::take_turns(*all);
   auto attempt = TcpStream::connect(all->front());
   if (all->size() == 1) return attempt;
   if (attempt.await_ready()) {
@@ -251,7 +416,7 @@ private:
     if (s) return Result<TcpStream>(std::move(*s));
     attempt = Result<TcpStream>(std::unexpected(s.error()));
   }
-  return Rest::of(std::move(*all), 0, std::move(attempt), patience);
+  return detail::ConnectRace::run(std::move(*all), std::move(attempt), patience);
 }
 
 } // namespace qbuem

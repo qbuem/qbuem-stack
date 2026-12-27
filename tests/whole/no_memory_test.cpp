@@ -5,6 +5,7 @@
 //   and it does not last (the same thing works right afterwards).
 
 #include "msg_link_test.hpp"
+#include "silent.hpp"
 
 #include <qbuem/buf/tiled_bitset.hpp>
 #include <qbuem/core/cancel.hpp>
@@ -587,6 +588,20 @@ TEST(NoMemory, WebServerAndClient) {
   }
   app.stop();
   serving.join();
+}
+
+/// The first address does not answer, the second one refuses, the third one takes us.
+TEST(NoMemory, ConnectingToOneOfSeveralAddresses) {
+  const Silent silent;
+  const auto listener = TcpListener::bind(*SocketAddr::from_ipv4("127.0.0.1", 0));
+  ASSERT_TRUE(listener);
+  const std::vector<SocketAddr> all{silent.address, *SocketAddr::from_ipv4("127.0.0.1", quiet_port()), *listener->local_address()};
+  Loop loop;
+  at_every_place("connecting", loop, [&]() -> Task<End> {
+    auto first = TcpStream::connect(all.front());
+    const auto s = co_await qbuem::detail::ConnectRace::run(all, std::move(first), 2ms);
+    co_return s ? End::Well : End::Failed;
+  });
 }
 
 /// A server that is told to stop closes its WebSockets, whether or not there is memory for it.

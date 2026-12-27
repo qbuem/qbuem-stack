@@ -68,6 +68,30 @@ TEST(ClientAddress, SeveralLinesAreOneList) { // HAProxy adds a line, and leaves
   EXPECT_EQ(client_address(a->req, 9), "6.6.6.6");
 }
 
+TEST(ClientAddress, WithoutThePortThatSomeProxiesWrite) {
+  const auto of = [](const std::string &text) { return std::string(client_address(ask("X-Forwarded-For: 6.6.6.6, " + text + "\r\n", "GET", "10.0.0.1")->req, 1)); };
+  EXPECT_EQ(of("1.2.3.4:5678"), "1.2.3.4");
+  EXPECT_EQ(of("[2001:db8::1]:5678"), "2001:db8::1");
+  EXPECT_EQ(of("[2001:db8::1]"), "2001:db8::1");
+  EXPECT_EQ(of("2001:db8::1"), "2001:db8::1");
+  EXPECT_EQ(of("::1"), "::1");
+  for (const char *same : {"unknown", "[", "[::1", "_x"}) EXPECT_EQ(of(same), same);
+  EXPECT_EQ(client_address(ask("X-Forwarded-For: [::1]:5\r\n", "GET", "10.0.0.1")->req, 2), "::1");
+}
+
+TEST(RateLimit, OneClientHoweverItsAddressIsWritten) {
+  const auto m = rate_limit({.rate_per_sec = 0, .burst = 3, .trusted_proxies = 1});
+  const auto many = [&](const std::string &before, const std::string &after) {
+    int passed = 0;
+    for (int i = 10; i < 30; ++i) passed += pass(m, ask("X-Forwarded-For: " + before + std::to_string(i) + after + "\r\n", "GET", "10.0.0.1")) ? 1 : 0;
+    return passed;
+  };
+  EXPECT_EQ(many("1.2.3.4:50", ""), 3) << "each connection has another port";
+  EXPECT_EQ(many("[2001:db8::1]:50", ""), 3);
+  EXPECT_EQ(many("[2001:db8::", "]"), 0) << "the same network";
+  EXPECT_EQ(many("[::ffff:1.2.3.4]:50", ""), 0) << "this is 1.2.3.4";
+}
+
 TEST(RateLimit, AForgedLineDoesNotHelp) {
   const auto m = rate_limit({.rate_per_sec = 0, .burst = 3, .trusted_proxies = 1});
   int passed = 0;

@@ -159,10 +159,6 @@ struct Where {
     w.name = rest;
     return w;
   }
-  [[nodiscard]] Step<Result<SocketAddr>> address() const {
-    if (kind == Kind::Tcp) return DnsResolver::resolve(name, port);
-    return SocketAddr::from_unix(name.c_str());
-  }
 };
 
 /// The file is closed for others before anybody can connect.
@@ -183,9 +179,12 @@ inline bool is_same_user(int fd) noexcept {
   (void)s.release(); // it is not ours
   return peer && (peer->uid == ::geteuid() || peer->uid == 0);
 }
-inline Task<Result<TcpStream>> connect(const Where &where, const SocketAddr &address) {
-  auto s = co_await TcpStream::connect(address);
-  if (s && where.kind != Where::Kind::Tcp && !is_same_user(s->fd())) co_return std::unexpected(std::make_error_code(std::errc::permission_denied));
+inline Task<Result<TcpStream>> connect(const Where &where) {
+  if (where.kind == Where::Kind::Tcp) co_return co_await connect_tcp(where.name, where.port); // whichever of its addresses answers
+  const auto address = SocketAddr::from_unix(where.name.c_str());
+  if (!address) co_return std::unexpected(address.error());
+  auto s = co_await TcpStream::connect(*address);
+  if (s && !is_same_user(s->fd())) co_return std::unexpected(std::make_error_code(std::errc::permission_denied));
   co_return s;
 }
 
@@ -1170,6 +1169,7 @@ private:
     std::vector<std::shared_ptr<msg::detail::FarPortBase>> ports;
     std::shared_ptr<Connection> connection;
     uint64_t id = 0; ///< Of the connection.
+    SocketAddr server; ///< Of the connection, if it is `tcp:`.
     AsyncChannel<char> lane_needed{1};
 
     void close() {
@@ -1231,10 +1231,14 @@ private:
     using msg::detail::Where;
     const Options &o = core->options;
     const auto limits = [&o](const msg::detail::Hello &other) { return msg::detail::limits_for(o.max_message, o.max_blobs, o.dead_after, other); };
-    const auto address = co_await core->where.address();
-    if (!address) co_return std::unexpected(address.error());
-    auto stream = co_await msg::detail::connect(core->where, *address);
+    auto stream = co_await msg::detail::connect(core->where);
     if (!stream) co_return std::unexpected(stream.error());
+    if (core->where.kind == Where::Kind::Tcp) {
+      sockaddr_storage peer{};
+      socklen_t size = sizeof(peer);
+      if (::getpeername(stream->fd(), reinterpret_cast<sockaddr *>(&peer), &size) != 0) co_return std::unexpected(std::error_code(errno, std::system_category()));
+      core->server = SocketAddr::from_sockaddr(peer);
+    }
     msg::detail::Hello mine{.max_message = o.max_message, .max_blobs = o.max_blobs};
     if (const auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&mine.id), sizeof(mine.id)}); !r) co_return std::unexpected(r.error());
     core->id = mine.id;
@@ -1281,9 +1285,10 @@ private:
     co_return Result<void>{};
   }
   static Task<Result<TcpStream>> connect_lane(std::shared_ptr<Core> core) {
-    const auto address = co_await core->where.address();
-    if (!address) co_return std::unexpected(address.error());
-    auto stream = co_await msg::detail::connect(core->where, *address);
+    // A name may stand for several servers: this has to be the one that knows our connection.
+    const bool is_tcp = core->where.kind == msg::detail::Where::Kind::Tcp;
+    auto connecting = is_tcp ? TcpStream::connect(core->server) : Step<Result<TcpStream>>(msg::detail::connect(core->where));
+    auto stream = co_await connecting;
     if (!stream) co_return std::unexpected(stream.error());
     if (const auto r = co_await msg::detail::exchange(*stream, {.kind = msg::detail::Hello::Lane, .id = core->id}); !r) co_return std::unexpected(r.error());
     co_return std::move(*stream);

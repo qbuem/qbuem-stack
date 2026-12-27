@@ -106,7 +106,7 @@ protected:
 
 } // namespace
 
-INSTANTIATE_TEST_SUITE_P(Kinds, MsgLink, testing::Values("tcp", "unix", "shm"));
+INSTANTIATE_TEST_SUITE_P(Kinds, MsgLink, testing::ValuesIn(link_kinds()));
 
 TEST_P(MsgLink, LikeInOneProcess) {
   Server<> s(where);
@@ -300,7 +300,7 @@ TEST_P(MsgLink, ThroughAnotherProcess) { // a door may open to a module that is 
   std::string at = place(GetParam(), a_name());
   auto door = Door::listen(at);
   ASSERT_TRUE(door);
-  if (GetParam() == "tcp") at = "tcp::" + std::to_string(door->port());
+  at = address_of(*door, at);
   door->open("calc", middle.to);
   middle.loop.d.spawn_on(0, door->serve());
   {

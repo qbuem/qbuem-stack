@@ -460,8 +460,7 @@ public:
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
-   * @param ipv6   If true, listen on IPv6 (dual-stack when IPV6_V6ONLY=0).
-   *               Default: false (IPv4 only).
+   * @param ipv6   true: IPv6 and IPv4. An error if the machine has no IPv6. false: only IPv4.
    */
   [[nodiscard]] Result<void> listen(int port, bool ipv6 = false);
 

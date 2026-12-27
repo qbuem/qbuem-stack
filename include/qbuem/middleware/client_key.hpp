@@ -28,8 +28,20 @@
 
 namespace qbuem::middleware {
 
+namespace detail {
+/// Some proxies write the port behind an address: `1.2.3.4:5`, `[2001:db8::1]:5`. With it each connection would be another client.
+[[nodiscard]] inline std::string_view without_port(std::string_view address) noexcept {
+  if (address.starts_with('[')) {
+    const size_t end = address.find(']');
+    return end == std::string_view::npos ? address : address.substr(1, end - 1);
+  }
+  const size_t colon = address.find(':');
+  return colon != std::string_view::npos && address.find(':', colon + 1) == std::string_view::npos ? address.substr(0, colon) : address;
+}
+} // namespace detail
+
 /**
- * @brief The address of the client.
+ * @brief The address of the client, without a port.
  *
  * @param trusted_proxies How many proxies of your own a request comes through. Each of them adds
  *        the address that it sees to the end of `X-Forwarded-For`, so with one proxy the last
@@ -51,14 +63,14 @@ namespace qbuem::middleware {
         const size_t comma = list.rfind(',');
         found = trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
         if (++seen == trusted_proxies)
-          return found;
+          return detail::without_port(found);
         if (comma == std::string_view::npos)
           break;
         list = list.substr(0, comma);
       }
     }
     if (!found.empty())
-      return found;
+      return detail::without_port(found);
   }
   return req.remote_addr();
 }
@@ -67,7 +79,8 @@ namespace detail {
 
 /**
  * What limits count an address as. With IPv6 a customer has at least a network of 64 bits, so whoever
- * takes another address of it for each request is still the same one. @p to keeps the result.
+ * takes another address of it for each request is still the same one. An IPv4 address counts the same however
+ * it is written: `::ffff:1.2.3.4` is 1.2.3.4. @p to keeps the result.
  */
 [[nodiscard]] inline std::string_view limited_as(std::string_view address, std::array<char, 16> &to) noexcept {
   std::array<char, INET6_ADDRSTRLEN> text{};
@@ -76,8 +89,12 @@ namespace detail {
     return address;
   std::memcpy(text.data(), address.data(), address.size());
   in6_addr a{};
-  if (::inet_pton(AF_INET6, text.data(), &a) != 1 || IN6_IS_ADDR_V4MAPPED(&a))
+  if (::inet_pton(AF_INET6, text.data(), &a) != 1)
     return address;
+  if (IN6_IS_ADDR_V4MAPPED(&a)) {
+    const char *s = ::inet_ntop(AF_INET, reinterpret_cast<const char *>(&a) + 12, to.data(), static_cast<socklen_t>(to.size()));
+    return s != nullptr ? std::string_view(s) : address;
+  }
   std::memcpy(to.data(), &a, 8);
   return {to.data(), 8};
 }

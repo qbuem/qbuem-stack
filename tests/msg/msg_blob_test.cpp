@@ -125,7 +125,7 @@ protected:
 
 } // namespace
 
-INSTANTIATE_TEST_SUITE_P(Kinds, MsgBlob, testing::Values("tcp", "unix", "shm"));
+INSTANTIATE_TEST_SUITE_P(Kinds, MsgBlob, testing::ValuesIn(link_kinds()));
 
 // ─── Without a connection ────────────────────────────────────────────────────
 

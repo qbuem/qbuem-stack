@@ -63,7 +63,25 @@ sequenceDiagram
 lines and pieces of known size. For a protocol of your own see
 [`AcceptLoop`](07-buffers-codecs-middleware.md#codecs), which has timeouts and limits.
 
-Host names are resolved in two threads of their own, because the system function blocks.
+Host names are resolved in threads of their own, because the system function blocks.
+
+## IPv6
+
+It works everywhere, and next to IPv4. What to know:
+
+| | |
+| :-- | :-- |
+| a web server | `app.listen(8080, true)` takes IPv6 and IPv4. `app.listen(8080)` takes only IPv4. If the machine has no IPv6 at all, the first gives an error |
+| `TcpListener`, `UdpSocket`, `RudpListener` | `SocketAddr::from_ipv6("::", 8080)` |
+| links between processes | `Door::listen("tcp:[::1]:7000")`, and `Link::to("tcp:[::1]:7000")` or a name |
+| a URL | `http://[2001:db8::1]:8080/` |
+| the address of a client | `request.remote_addr()` is `2001:db8::1`, and an IPv4 client of an IPv6 server is `1.2.3.4` |
+| the network of one cable | `SocketAddr::from_ipv6("fe80::1%en0", 80)`: with the name of the interface |
+| limits for each client | a network of 64 bits counts as one, see [chapter 4](04-http-and-server.md) |
+
+A name often has addresses of both kinds. `connect_tcp()`, and with it `fetch()` and `Link`, takes them in turn. If one refuses, the next is tried at once.
+If one does not answer for 250 ms the next is tried as well, and the first connection counts. So a network that says it has IPv6, but
+does not get anywhere with it, costs 250 ms.
 
 ## UDP
 
