@@ -306,6 +306,7 @@ public:
         const uint64_t now = header_->head.load(std::memory_order_relaxed);
         // Still the same: the message was lost with its sender, and the slot is free for later.
         if (now != head) head = now;
+        else if (ahead > static_cast<int64_t>(mask_ + 1)) return std::nullopt; // impossible, unless somebody has damaged the memory
         else (void)take(header_->head, head, detail::kReady);
       }
     }

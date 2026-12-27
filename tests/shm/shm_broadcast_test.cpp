@@ -389,3 +389,18 @@ TEST(SHMBroadcast, BetweenPipelines) {
   }(pipeline, done));
   EXPECT_TRUE(eventually([&] { return done.load(); }));
 }
+
+// By a process that writes where it should not. The messages are lost, but nobody hangs.
+TEST(ShmDamaged, ABroadcastIsNotReadForEver) {
+  const std::string name = "bd" + std::to_string(::getpid());
+  auto out = SHMPublisher<int>::create(name, 8);
+  auto in = SHMSubscriber<int>::open(name);
+  auto seg = SHMSegment::open(name);
+  ASSERT_TRUE(out && in && seg);
+  using Slot = shm::detail::BroadcastSlot<int>;
+  auto *slots = reinterpret_cast<Slot *>(static_cast<std::byte *>(seg->base()) + shm::detail::BroadcastRing<int>::kRing);
+  for (int i = 0; i < 8; ++i) slots[i].seq.store(uint64_t{1} << 60U);
+  EXPECT_FALSE((*in)->try_recv());
+  EXPECT_FALSE((*in)->try_recv_latest());
+  EXPECT_TRUE(SHMPublisher<int>::unlink(name));
+}

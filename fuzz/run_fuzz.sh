@@ -51,7 +51,7 @@ extra_src() {
     url) echo "src/http/url.cpp" ;;
     response) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
     app) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
-    shm_call|msg_link|checkpoint|reactor|channel) echo "$(core_src)" ;;
+    shm_call|shm_rings|msg_link|checkpoint|reactor|channel) echo "$(core_src)" ;;
     hpack) echo "src/http/hpack.cpp" ;;
     http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
     grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;

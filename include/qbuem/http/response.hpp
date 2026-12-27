@@ -162,7 +162,8 @@ public:
   /**
    * @brief Append a Set-Cookie response header.
    *
-   * Multiple cookies are supported; each call appends one Set-Cookie line.
+   * Multiple cookies are supported; each call appends one Set-Cookie line. A ';' in the name or the value becomes a
+   * space, like the end of a line: what comes after it would be an attribute, such as `Domain`.
    */
   Response &set_cookie(std::string_view name, std::string_view value,
                        const CookieOptions& opts = CookieOptions{});

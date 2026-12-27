@@ -879,3 +879,16 @@ TEST(SHMPipeline, SourceAndSink) {
   EXPECT_TRUE(eventually([&] { return drained.load(); }));
   EXPECT_TRUE(in->is_open());
 }
+
+// By a process that writes where it should not. The messages are lost, but nobody hangs.
+TEST(ShmDamaged, AChannelIsNotReadForEver) {
+  const std::string name = "cd" + std::to_string(::getpid());
+  auto c = SHMChannel<int>::create(name, 8);
+  auto seg = SHMSegment::open(name);
+  ASSERT_TRUE(c && seg);
+  auto *slots = reinterpret_cast<SHMSlot<int> *>(static_cast<std::byte *>(seg->base()) + SHMChannel<int>::segment_size(8) - 8 * sizeof(SHMSlot<int>));
+  for (int i = 0; i < 8; ++i) slots[i].seq.store(uint64_t{1} << 60U);
+  EXPECT_FALSE((*c)->try_recv());
+  EXPECT_FALSE((*c)->try_send(1));
+  EXPECT_TRUE(SHMChannel<int>::unlink(name));
+}

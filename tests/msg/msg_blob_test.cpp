@@ -195,6 +195,36 @@ TEST(MsgBlobAlone, APoolHasALimitAndUsesItsMemoryAgain) {
   EXPECT_TRUE(is(pool.make(2'000'000, nothing), std::errc::no_buffer_space));
   EXPECT_TRUE(pool.make(0, nothing)->empty());
 }
+// By somebody who is no BlobSender. None of the files may stay open.
+TEST(MsgBlobAlone, TwoFilesAtOnceAreRefused) {
+  std::array<int, 2> sockets{};
+  std::array<int, 2> pipe{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets.data()), 0);
+  ASSERT_EQ(::pipe(pipe.data()), 0);
+  uint64_t id = 0;
+  iovec data{.iov_base = &id, .iov_len = sizeof(id)};
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(2 * sizeof(int))> control{};
+  msghdr m{};
+  m.msg_iov = &data;
+  m.msg_iovlen = 1;
+  m.msg_control = control.data();
+  m.msg_controllen = control.size();
+  cmsghdr *c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(2 * sizeof(int));
+  const std::array<int, 2> twice{pipe[1], pipe[1]};
+  std::memcpy(CMSG_DATA(c), twice.data(), sizeof(twice));
+  ASSERT_EQ(::sendmsg(sockets[0], &m, 0), static_cast<ssize_t>(sizeof(id)));
+  ::close(pipe[1]);
+  {
+    msg::detail::BlobReceiver r;
+    (void)r.receive_fd(sockets[1]);
+  }
+  pollfd p{.fd = pipe[0], .events = POLLIN, .revents = 0};
+  EXPECT_EQ(::poll(&p, 1, 1000), 1); // the end of the pipe: nobody has the other side any more
+  for (const int fd : {sockets[0], sockets[1], pipe[0]}) ::close(fd);
+}
 TEST(MsgBlobAlone, OutlivesItsPool) {
   Blob b;
   {

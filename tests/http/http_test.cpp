@@ -220,6 +220,13 @@ TEST(HttpParserTest, FormBodyParsing) {
   EXPECT_EQ(r2.form("key"), "");
 }
 
+// What a client has sent may end up in a cookie.
+TEST(ResponseTest, ACookieCannotAddAttributes) {
+  Response res;
+  res.set_cookie("name", "x; Domain=evil.example\r\nX: y", {.path = "/a"});
+  EXPECT_EQ(res.get_header("Set-Cookie").substr(0, 36), "name=x  Domain=evil.example  X: y; P");
+}
+
 TEST(ResponseTest, SetCookieBuilder) {
   Response res;
   res.status(200)

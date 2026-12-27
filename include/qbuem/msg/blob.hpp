@@ -549,7 +549,8 @@ public:
   bool receive_fd(int socket) {
     uint64_t id = 0;
     iovec data{.iov_base = &id, .iov_len = sizeof(id)};
-    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    // Room for all that can be sent at once. One comes, but macOS opens the others as well and does not tell if they do not fit.
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(kMostFds * sizeof(int))> control; // NOLINT(cppcoreguidelines-pro-type-member-init)
     msghdr m{};
     m.msg_iov = &data;
     m.msg_iovlen = 1;
@@ -564,16 +565,22 @@ public:
     do n = ::recvmsg(socket, &m, kFlags);
     while (n < 0 && errno == EINTR);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
-    int raw = -1;
+    Fd fd;
+    size_t count = 0;
     if (n > 0)
-      if (const cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)))
-        std::memcpy(&raw, CMSG_DATA(c), sizeof(int));
-    Fd fd(raw);
-    if (n != static_cast<ssize_t>(sizeof(id)) || raw < 0) {
+      for (cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        for (size_t at = CMSG_LEN(0); at + sizeof(int) <= c->cmsg_len; at += sizeof(int), ++count) {
+          int raw = -1;
+          std::memcpy(&raw, reinterpret_cast<const char *>(c) + at, sizeof(int));
+          fd = Fd(raw); // closes the one before
+        }
+      }
+    if (n != static_cast<ssize_t>(sizeof(id)) || count != 1) {
       is_over_ = true;
       return false;
     }
-    (void)::fcntl(raw, F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
     if (id == 0) {
       alive_ = std::make_shared<const Fd>(std::move(fd));
       return true;
@@ -590,6 +597,7 @@ public:
   [[nodiscard]] bool is_over() const noexcept { return is_over_; }
 
 private:
+  static constexpr size_t kMostFds = 512; ///< Linux: 253, macOS: 512.
   [[nodiscard]] std::shared_ptr<const SharedBlock> known(uint64_t id) const {
     const auto it = std::ranges::find_if(blocks_, [id](const auto &b) { return b->id == id; });
     return it == blocks_.end() ? nullptr : *it;

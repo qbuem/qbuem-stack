@@ -374,7 +374,8 @@ public:
   /** @brief The next message if there is one. */
   std::optional<T> try_recv() noexcept {
     std::optional<T> out;
-    for (;;) {
+    // So many times it cannot be overtaken by a publisher that works. If somebody has damaged the memory it would go on for ages.
+    for (uint64_t left = 4 * ring_.mask + 64; left > 0; --left) {
       auto &slot = ring_[next_];
       const uint64_t want = 2 * next_ + 2;
       const uint64_t seq = slot.seq.load();
@@ -395,6 +396,7 @@ public:
       next_ += skip;
       lost_ += skip;
     }
+    return out;
   }
 
   /** @brief The newest message, if there is one that has not been received. Those before it are left out. */
@@ -402,7 +404,7 @@ public:
     const uint64_t tail = ring_.header->tail.load(std::memory_order_acquire);
     if (static_cast<int64_t>(tail - next_) > 1) next_ = tail - 1;
     auto out = try_recv();
-    while (out) {
+    for (uint64_t left = ring_.mask; out && left > 0; --left) { // or a fast publisher would keep it here
       auto newer = try_recv();
       if (!newer) break;
       out = newer;
