@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ['**']
-    tags-ignore: ['v*']
+    branches: [main] # others with their pull request, and not twice
   pull_request:
   workflow_call: # by release.yml
 
