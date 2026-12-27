@@ -240,7 +240,7 @@ public:
     }(std::index_sequence_for<Others...>{});
     given_ = m->at;
     leads_.drop_first();
-    std::apply([this](auto &...all) { (forget(all), ...); }, histories_);
+    std::apply([this](auto &...all) { (this->forget(all), ...); }, histories_);
     if (!m->is_complete()) ++incomplete_;
     return m;
   }

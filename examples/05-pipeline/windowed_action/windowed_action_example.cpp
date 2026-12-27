@@ -252,8 +252,8 @@ static void demo_window_utils() {
                 sess.tick_interval().count());
 
     // Create a Watermark
-    Watermark wm{Clock::now()};
-    println("  Watermark created\n");
+    const Watermark wm{Clock::now()};
+    println("  Watermark {} ms ago\n", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - wm.ts).count());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -53,10 +53,10 @@ struct ActionConfig {
   /// the larger of min_workers and max_workers, more are never started.
   bool keep_order = false;
   ServiceRegistry *registry = nullptr; ///< What `ActionEnv::registry` is. Null: global_registry().
-  std::string name;                    ///< For the observer and on_violation.
-  std::optional<SloConfig> slo;        ///< Checked after every 1024 items.
-  std::shared_ptr<PipelineObserver> observer; ///< Called by the workers: must be thread-safe and quick.
-  ItemErrorFn on_error;                ///< The function gave an error or threw; the item is lost.
+  std::string name{};                  ///< For the observer and on_violation.
+  std::optional<SloConfig> slo{};      ///< Checked after every 1024 items.
+  std::shared_ptr<PipelineObserver> observer{}; ///< Called by the workers: must be thread-safe and quick.
+  ItemErrorFn on_error{};              ///< The function gave an error or threw; the item is lost.
 };
 
 namespace detail {

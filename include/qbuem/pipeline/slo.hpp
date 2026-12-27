@@ -37,7 +37,7 @@ struct SloConfig {
   microseconds p999_target{50'000};
   double error_budget{0.001}; ///< Share of errors that is acceptable, 0 to 1.
   /// Called by check_slo() if a target is missed.
-  std::function<void(std::string_view action_name)> on_violation;
+  std::function<void(std::string_view action_name)> on_violation{};
 };
 
 /// Percentiles of the last 1024 latencies, and counts of all since the last reset().

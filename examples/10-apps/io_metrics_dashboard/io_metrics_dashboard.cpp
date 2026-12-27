@@ -183,7 +183,6 @@ static GlobalStats g_stats{};
 // ─────────────────────────────────────────────────────────────────────────────
 
 // bucket boundaries: 10, 50, 100, 500, 1k, 5k, 10k, 50k, 100k, 500k µs → 11 buckets
-static const uint64_t kBounds[] = {10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000};
 static const uint64_t kBoundMids[] = {5, 30, 75, 300, 750, 3000, 7500, 30000, 75000, 300000, 750000};
 
 // compute 4 percentiles in a single pass over bucket array — O(n) × 4 → O(n) × 1

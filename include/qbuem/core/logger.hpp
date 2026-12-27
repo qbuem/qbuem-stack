@@ -393,7 +393,7 @@ public:
     if constexpr (((detail::LogArg<A>::kText || detail::LogArg<A>::kCopy) && ...)) {
       const size_t size = (sizeof(detail::LogRecord) + ... + detail::log_size(args, most));
       put(ring, level, size, &detail::log_format<typename detail::LogArg<A>::Stored...>, f.get(),
-          [&](std::byte *to) { (detail::log_put(to, args, most), ...); });
+          [&]([[maybe_unused]] std::byte *to) { (detail::log_put(to, args, most), ...); });
     } else {
       static thread_local std::string text;
       text.clear();

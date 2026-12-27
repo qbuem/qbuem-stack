@@ -153,7 +153,7 @@ struct ScatterGatherConfig {
   size_t max_parallel = 8; ///< So many parts of an item are worked on at the same time.
   size_t channel_cap = 256; ///< Items that the input has room for.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
-  ItemErrorFn on_error;                ///< A part failed. The others are gathered without it.
+  ItemErrorFn on_error{};              ///< A part failed. The others are gathered without it.
 };
 
 /// What a ScatterGatherAction shares with its worker.

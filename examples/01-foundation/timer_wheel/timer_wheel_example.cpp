@@ -19,17 +19,17 @@ int main() {
     // ── Basic timer scheduling ────────────────────────────────────────────────
     std::vector<std::string> fired;
 
-    auto id1 = wheel.schedule(100, [&fired] {
+    (void)wheel.schedule(100, [&fired] {
         fired.push_back("T1: 100ms");
         std::println("[timer] T1 fired at 100ms");
     });
 
-    auto id2 = wheel.schedule(50, [&fired] {
+    (void)wheel.schedule(50, [&fired] {
         fired.push_back("T2: 50ms");
         std::println("[timer] T2 fired at 50ms");
     });
 
-    auto id3 = wheel.schedule(200, [&fired] {
+    (void)wheel.schedule(200, [&fired] {
         fired.push_back("T3: 200ms");
         std::println("[timer] T3 fired at 200ms");
     });
@@ -65,7 +65,7 @@ int main() {
 
     // ── next_expiry_ms ────────────────────────────────────────────────────────
     TimerWheel wheel2;
-    auto next_id = wheel2.schedule(300, [] {});
+    (void)wheel2.schedule(300, [] {});
     uint64_t next = wheel2.next_expiry_ms();
     std::println("\n[timer] next_expiry_ms={} (should be ~300)", next);
 

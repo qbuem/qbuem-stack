@@ -51,10 +51,10 @@ struct QuotaConfig {
   /// Who a request counts for. By default the attribute `X-Auth-Sub`, which `bearer_auth()` has
   /// set, or without one the address of the client, see `client_address()`. A header such as
   /// `X-Tenant-Id` is only good for this if a proxy of your own sets it.
-  std::function<std::string(const Request &)> key_fn;
+  std::function<std::string(const Request &)> key_fn{};
 
   /// Another limit for some keys, such as those who pay more; nothing for the usual ones.
-  std::function<std::optional<int64_t>(const std::string &key)> per_key_override;
+  std::function<std::optional<int64_t>(const std::string &key)> per_key_override{};
 
   /// How many proxies of your own are in front of the server, see `client_address()`.
   unsigned trusted_proxies = 0;

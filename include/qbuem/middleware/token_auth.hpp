@@ -51,7 +51,7 @@ struct TokenClaims {
   int64_t nbf = -1;     ///< Seconds since 1970; -1 if there is none
 
   /// Other claims that the verifier passes on.
-  std::unordered_map<std::string, std::string> custom;
+  std::unordered_map<std::string, std::string> custom{};
 };
 
 /** @brief Decides about tokens. Is called from several threads at the same time. */

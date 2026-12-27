@@ -202,7 +202,6 @@ struct MockRadar {
 
 struct MockLiDAR {
     LidarCloud read(uint64_t ts_us, int cycle) const {
-        double t = ts_us * 1e-6;
         double nearest = std::max(3.0, 20.0 - (cycle >= 20 ? (cycle-20)*0.8 : 0.0));
         return {
             .point_count = 32768,
@@ -545,10 +544,6 @@ static Task<void> run_planning(
 {
     MockCamera     cam;
     MockRadar      radar;
-    MockLiDAR      lidar;
-    MockIMU        imu;
-    MockGNSS       gnss;
-    MockUltrasonic ultra;
 
     VehicleState state = VehicleState::PLANNING;
     bool swapped = false;

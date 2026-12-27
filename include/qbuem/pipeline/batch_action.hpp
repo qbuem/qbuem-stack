@@ -30,7 +30,7 @@ struct BatchActionConfig {
   size_t workers = 1; ///< Batches that are worked on at the same time. More than one gives up the order of the items.
   size_t channel_cap = 1024;           ///< Input, and output if start() gets none.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
-  ItemErrorFn on_error;                ///< The function failed; the whole batch is lost.
+  ItemErrorFn on_error{};              ///< The function failed; the whole batch is lost.
   std::shared_ptr<TimeSource> time{};  ///< For tests, see ManualClock. Null: the real time.
 };
 

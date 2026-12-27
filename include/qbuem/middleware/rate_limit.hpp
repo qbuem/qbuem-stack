@@ -45,10 +45,10 @@ struct RateLimitConfig {
   double burst = 20.0;
 
   /// Who a request counts for. By default the address of the client, see `client_address()`.
-  std::function<std::string(const Request &)> key_fn;
+  std::function<std::string(const Request &)> key_fn{};
 
   /// Another rate and burst for some keys; nothing for the usual ones.
-  std::function<std::optional<std::pair<double, double>>(const std::string &key)> per_key_override;
+  std::function<std::optional<std::pair<double, double>>(const std::string &key)> per_key_override{};
 
   /// How many proxies of your own are in front of the server, see `client_address()`.
   unsigned trusted_proxies = 0;

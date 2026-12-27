@@ -46,7 +46,7 @@ struct DynamicPipelineConfig {
   size_t default_channel_cap = 256;    ///< Per stage, unless add_stage() says otherwise; and the output.
   size_t default_workers = 2;          ///< Per stage. More than one gives up the order of the items.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
-  ItemErrorFn on_error;                ///< A stage failed; the item is lost.
+  ItemErrorFn on_error{};              ///< A stage failed; the item is lost.
 };
 
 /// Stages for one type of item that can be added, removed and exchanged while items pass. From any thread.

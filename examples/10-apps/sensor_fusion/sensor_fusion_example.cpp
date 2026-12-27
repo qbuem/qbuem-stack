@@ -300,7 +300,6 @@ static Task<void> run_dynamic_demo(
     for (int i = 0; i < count; ++i) {
         uint64_t ts = static_cast<uint64_t>(i) * 20000ULL;
         // directly create FusedState and push to DynamicPipeline
-        auto imu_r = imu.read(ts);
         auto gps_r = gps.read(ts);
         auto ldr_r = lidar.read(ts);
         double gps_q   = std::max(0.0, 1.0 - (gps_r.hdop - 1.0) / 10.0);

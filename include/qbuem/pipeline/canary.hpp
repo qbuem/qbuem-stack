@@ -147,7 +147,7 @@ public:
     std::function<void(std::string_view reason)> on_rollback;
 
     /// Callback invoked on step completion (current step %)
-    std::function<void(uint32_t step_pct)> on_step_complete;
+    std::function<void(uint32_t step_pct)> on_step_complete{};
   };
 
   // Pipeline push interface

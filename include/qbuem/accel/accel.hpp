@@ -304,7 +304,7 @@ struct Measured {
   /// The device.
   std::shared_ptr<Device> device;
   /// The model, loaded there and ready to be used.
-  std::shared_ptr<Model> model;
+  std::shared_ptr<Model> model{};
   std::chrono::nanoseconds typical{}; ///< Half of the runs were faster.
 };
 /**

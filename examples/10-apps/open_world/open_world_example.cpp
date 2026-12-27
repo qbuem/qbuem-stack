@@ -259,7 +259,6 @@ int main() {
     // Cross-tile LoS: player at (0,0) → "Bridge of Fate" zone at (250, 120).
     // The ray must cross tile boundary at x=256.
     {
-        const World::WorldCoord tx = kZones[1].cx, ty = kZones[1].cy;
         const uint64_t t0 = now_ns();
         auto hit = world.raycast(player_x, player_y, 1, 0,
                                  kLayerWall, kLayerWall, 280u);
