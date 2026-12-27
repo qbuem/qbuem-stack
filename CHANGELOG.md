@@ -51,7 +51,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   `Rs256JwtVerifier::verify()`, `HistogramMetrics::bucket_counts()`, `BackpressureMonitor`, `DynamicRouter()`, `Thread()` and `TiledBitset`, whose functions that make a tile
   can throw `std::bad_alloc` now. `tool/check_noexcept.py` finds such places in the code that clang makes, and the CI runs it.
 - Fixed: a WebSocket connection kept the memory of the largest burst that it had ever sent, to its end.
-- Fixed: a process that damaged the memory of an `SHMChannel` or an `SHMPublisher` could make the others look for a message for ever. They stop now, and a new fuzzer writes into that memory.
+- Fixed: a process that damaged the memory of an `SHMChannel` or an `SHMPublisher` could make the others look for a message for ever. They stop now. And a receiver that damaged the memory of a
+  `video::SharedOutput` could make the sender write outside of it. New fuzzers write into all of that memory.
 - Fixed: whoever sent two files at once over the socket of a link with shared memory could use up the files of the other side.
 - Changed: a `;` in the name or the value of `Response::set_cookie()` becomes a space. Text of a client could add attributes such as `Domain` before.
 - Changed: a request with HTTP/1.1 and without a `Host`, or with one that cannot be a host, is answered with 400, as RFC 9112 demands. The same with HTTP/2 ends the stream.
