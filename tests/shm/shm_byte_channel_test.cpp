@@ -300,6 +300,29 @@ TEST(SHMBytesProcesses, SendersThatAreKilled) {
   }
 }
 
+// Between the two words that say who it is. The name could never be used again otherwise.
+TEST(SHMBytesProcesses, KilledWhileItComesOrGoes) {
+  for (const bool here : {true, false}) { // the same namespace, or another
+    const Name name;
+    (void)sender(name, 256);
+    const pid_t p = in_child([&] {
+      auto seg = std::move(*SHMSegment::open(name));
+      auto &u = static_cast<SHMBytesHeader *>(seg.base())->sender;
+      auto me = shm::detail::this_process();
+      if (!here) me.who ^= uint64_t{1} << shm::detail::kPidBits;
+      u.who = me.who;
+      ::raise(SIGKILL);
+    });
+    EXPECT_EQ(exit_code(p), 1000 + SIGKILL);
+    EXPECT_EQ(SHMSender::create(name, 256).has_value(), here);
+  }
+  const Name name;
+  auto out = sender(name, 256);
+  auto seg = std::move(*SHMSegment::open(name));
+  static_cast<SHMBytesHeader *>(seg.base())->sender.where = 0; // as it is for a moment, though we run
+  EXPECT_EQ(SHMSender::create(name, 256).error(), std::errc::address_in_use);
+}
+
 TEST(SHMBytesProcesses, ReceiversThatAreKilled) {
   const Name name;
   auto out = sender(name, 4096);

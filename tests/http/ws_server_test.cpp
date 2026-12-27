@@ -742,6 +742,32 @@ TEST_F(WsStrain, AnySplitOfTheBytes) {
   }
 }
 
+// Messages that come together with the request, and take longer than one turn of the server.
+TEST_F(WsStrain, ManyMessagesWithTheRequest) {
+  for (const auto& [name, kind] : kinds()) {
+    start({.on_message =
+               [](auto c, WsMessage m) {
+                 std::this_thread::sleep_for(300us);
+                 c->send_text(m.text());
+               }},
+          {}, kind);
+    const int fd = dial();
+    std::string all = hello();
+    for (int i = 0; i < 20; ++i) all += frame(WsFrame::Opcode::Text, std::to_string(i));
+    put(fd, all);
+    BlockingWsClient c(fd);
+    std::string head;
+    ASSERT_TRUE(c.read_handshake(head));
+    for (int i = 0; i < 20; ++i) {
+      WsFrame f;
+      ASSERT_TRUE(c.recv(f)) << name << ' ' << i;
+      EXPECT_EQ(frame_text(f), std::to_string(i));
+    }
+    ::close(fd);
+    TearDown();
+  }
+}
+
 // The end of the connection may come together with the last message, and must not be missed.
 TEST_F(WsStrain, AMessageAndTheEndAtOnce) {
   for (const auto& [name, kind] : kinds()) {

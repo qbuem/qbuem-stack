@@ -121,11 +121,11 @@ void check_making(Make make) {
     EXPECT_EQ(open_files(), before) << call;
     EXPECT_FALSE(make(name)) << call << ", afterwards";
   }
-  // Somebody has begun and was killed: it is waited for a while.
+  // Somebody has begun and was killed: it is waited for a while, and then made again.
   const Name name;
   const auto begun = SHMSegment::create(name, 65536);
   ASSERT_TRUE(begun);
-  EXPECT_TRUE(make(name));
+  EXPECT_FALSE(make(name));
 }
 
 TEST(FailingSystem, MakingAChannel) {

@@ -153,9 +153,11 @@ Result<SharedLiveOutput> SharedLiveOutput::create(std::string_view name, Live &l
   if (!wishes) return std::unexpected(wishes.error());
   s->wishes = std::move(*wishes);
   auto about = shm::SHMSegment::open(about_name(name));
-  if (!about) about = shm::SHMSegment::create(about_name(name), sizeof(About));
+  if (!about || about->size() < sizeof(About)) { // none, or somebody was killed who made it: we are the only one now
+    (void)shm::SHMSegment::unlink(about_name(name));
+    about = shm::SHMSegment::create(about_name(name), sizeof(About));
+  }
   if (!about) return std::unexpected(about.error());
-  if (about->size() < sizeof(About)) return failed(std::errc::bad_message);
   s->about = std::move(*about);
   auto *a = static_cast<About *>(s->about.base());
   a->magic.store(0);

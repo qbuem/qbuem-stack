@@ -50,8 +50,8 @@
 
 namespace qbuem::shm {
 
-/// First bytes of the memory, "QBUEMRC1". Another layout has another number.
-inline constexpr uint64_t kSHMCallMagic = 0x3143524D45554251; // "QBUEMRC1": changes with the layout
+/// First bytes of the memory, "QBUEMRC2". Another layout has another number.
+inline constexpr uint64_t kSHMCallMagic = 0x3243524D45554251; // "QBUEMRC2": changes with the layout
 
 /** @brief What `SHMServer::create()` makes. The memory has room for all of it. */
 struct SHMCallOptions {
@@ -139,6 +139,7 @@ public:
     return CallMemory(std::move(*seg), o);
   }
   static Result<CallMemory> create(std::string_view name, const SHMCallOptions &o) {
+    const MakerLock lock(name);
     auto seg = SHMSegment::create(name, size_of(o));
     if (!seg) return std::unexpected(seg.error());
     CallMemory m(std::move(*seg), o);
@@ -235,7 +236,7 @@ public:
    */
   static Result<Ptr> create(std::string_view name, const Options &options = {}) {
     if (!detail::CallMemory::is_valid(options)) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    for (int i = 0;; ++i) {
+    for (detail::HalfMade half(name);;) {
       auto m = detail::CallMemory::open(name);
       if (!m && m.error() == std::errc::no_such_file_or_directory) m = detail::CallMemory::create(name, options);
       if (m) {
@@ -250,10 +251,8 @@ public:
       } else if (m.error() != std::errc::file_exists && m.error() != std::errc::resource_unavailable_try_again &&
                  m.error() != std::errc::invalid_argument) {
         return std::unexpected(m.error());
-      } else {
-        ::usleep(500); // another process is making it
       }
-      if (i == 200) return std::unexpected(std::make_error_code(std::errc::file_exists)); // half made, or something else
+      if (!half.look_again()) return std::unexpected(std::make_error_code(std::errc::file_exists));
     }
   }
   /** @brief Remove the name. Those who have it open can go on. */

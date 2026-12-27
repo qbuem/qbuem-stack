@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
@@ -122,6 +123,66 @@ inline void remove_fifo(std::string_view name, std::string_view side) noexcept {
 inline void remove_fifo(std::string_view name, std::string_view side, size_t number) noexcept {
   ::unlink((fifo_name(name) << side << number).c_str());
 }
+
+/// Held by whoever makes the memory of a name, until its first word is written. The system lets go of it if that process is
+/// killed. So what is only half made while nobody has this is nobody's.
+class MakerLock {
+public:
+  explicit MakerLock(std::string_view name) noexcept : path_(fifo_name(name)) {
+    path_ << "l";
+    for (int i = 0; i < 200; ++i) {
+      const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0) return;
+      const bool is_mine = ::flock(fd, LOCK_EX | LOCK_NB) == 0;
+      struct stat mine{};
+      struct stat there{};
+      if (is_mine && ::fstat(fd, &mine) == 0 && ::lstat(path_.c_str(), &there) == 0 && mine.st_ino == there.st_ino && mine.st_dev == there.st_dev) {
+        fd_ = fd;
+        return;
+      }
+      ::close(fd);
+      if (!is_mine) ::usleep(500); // otherwise the one before has just removed it
+    }
+  }
+  MakerLock(const MakerLock &) = delete;
+  MakerLock &operator=(const MakerLock &) = delete;
+  ~MakerLock() {
+    if (fd_ < 0) return;
+    ::unlink(path_.c_str());
+    ::close(fd_);
+  }
+  /// False if another one has it for a long time, or if there can be no file. To make something is possible all the same.
+  [[nodiscard]] bool is_held() const noexcept { return fd_ >= 0; }
+
+private:
+  FileName path_;
+  int fd_ = -1;
+};
+
+/// For those who find memory that is not complete yet: wait for its maker, but not for ever.
+class HalfMade {
+public:
+  explicit HalfMade(std::string_view name) noexcept : name_(name) {}
+  /// False if there is no point in looking again: the maker stands still, or it is something else.
+  [[nodiscard]] bool look_again() noexcept {
+    if (++looks_ > 400 || (looks_ == 200 && !remove())) return false;
+    ::usleep(500);
+    return true;
+  }
+
+private:
+  /// If its maker was killed.
+  bool remove() const noexcept {
+    const MakerLock lock(name_);
+    if (!lock.is_held()) return false;
+    const auto seg = SHMSegment::open(name_);
+    if (!seg && seg.error() != std::errc::invalid_argument) return seg.error() == std::errc::no_such_file_or_directory;
+    if (seg && (seg->size() < sizeof(uint64_t) || static_cast<const std::atomic<uint64_t> *>(seg->base())->load() != 0)) return false;
+    return SHMSegment::unlink(name_).has_value();
+  }
+  std::string_view name_;
+  int looks_ = 0;
+};
 
 /// Who waits through an object, and has to be told of its stop(). None of this needs memory, so it cannot fail.
 struct Sleeper : Reactor::Poller, Reactor::Soon {

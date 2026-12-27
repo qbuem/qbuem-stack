@@ -20,7 +20,7 @@ using detail::failed;
 
 namespace {
 
-constexpr uint64_t kMagic = 0x3130'4F45'4449'5651; // changes with the layout
+constexpr uint64_t kMagic = 0x3230'4F45'4449'5651; // changes with the layout
 constexpr uint32_t kSender = 1;   ///< The sender uses it.
 constexpr uint32_t kReceiver = 2; ///< It is on its way to the receiver, or in use there.
 

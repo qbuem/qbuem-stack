@@ -53,6 +53,10 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: a WebSocket connection kept the memory of the largest burst that it had ever sent, to its end.
 - Fixed: a process that damaged the memory of an `SHMChannel` or an `SHMPublisher` could make the others look for a message for ever. They stop now. And a receiver that damaged the memory of a
   `video::SharedOutput` could make the sender write outside of it. New fuzzers write into all of that memory.
+- Fixed: **a name of shared memory could be lost for ever** if a process was killed at the wrong moment: between the two steps in which it takes its place as sender or receiver, while it made
+  the memory, or while it removed an `SHMChannel`. The next one takes over now, after 0.2 s at most if the memory was only half made. The first word of all of this memory has changed: programs of
+  this version and of older ones do not see each other's, and memory that an older one has left must be removed with `unlink()`.
+- Fixed: **WebSocket messages that came together with the request could wait** until the client sent something else, if the first of them took longer than 100 us.
 - Fixed: whoever sent two files at once over the socket of a link with shared memory could use up the files of the other side.
 - Changed: a `;` in the name or the value of `Response::set_cookie()` becomes a space. Text of a client could add attributes such as `Domain` before.
 - Changed: a request with HTTP/1.1 and without a `Host`, or with one that cannot be a host, is answered with 400, as RFC 9112 demands. The same with HTTP/2 ends the stream.

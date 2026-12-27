@@ -191,7 +191,7 @@ TEST(MsgInbox, NoAnswerIsAnErrorAtOnce) {
 TEST(MsgInbox, TheTimeIsOver) {
   World w(0);
   w.run([&]() -> Task<void> {
-    const auto a = co_await w.to.ask(calc::AddSlowly{1, 2, 60ms}, 10ms);
+    const auto a = co_await w.to.ask(calc::AddSlowly{1, 2, 500ms}, 10ms);
     EXPECT_TRUE(is(a, std::errc::timed_out));
     // The module is still at it. A question that has to wait longer than its time is not begun at all.
     const auto b = co_await w.to.ask(calc::Add{1, 2}, 10ms);

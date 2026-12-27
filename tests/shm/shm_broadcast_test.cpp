@@ -351,7 +351,6 @@ TEST(SHMBroadcast, ForgedMemory) {
   h.capacity = 8;
   h.magic = 0;
   EXPECT_EQ(Subscriber::open(name).error(), std::errc::resource_unavailable_try_again);
-  EXPECT_FALSE(Publisher::create(name, 8)); // half made: gives up after a while
   h.magic = kSHMBroadcastMagic;
   auto in = subscriber(name);
   for (const uint64_t tail : {~0ULL, 1ULL << 63U, 12345678901ULL}) {

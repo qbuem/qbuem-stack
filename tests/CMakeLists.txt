@@ -80,7 +80,7 @@ qbuem_test(msg_retry msg/msg_retry_test.cpp)
 qbuem_test(msg_spread msg/msg_spread_test.cpp)
 
 # shm
-qbuem_test(shm shm/shm_broadcast_test.cpp shm/shm_byte_channel_test.cpp shm/shm_call_test.cpp shm/shm_channel_test.cpp)
+qbuem_test(shm shm/shm_broadcast_test.cpp shm/shm_byte_channel_test.cpp shm/shm_call_test.cpp shm/shm_channel_test.cpp shm/shm_killed_makers_test.cpp)
 
 # net
 qbuem_test(datagram net/datagram_test.cpp)

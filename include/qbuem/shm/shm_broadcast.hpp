@@ -53,8 +53,8 @@
 
 namespace qbuem::shm {
 
-/// First bytes of the memory, "QBUEMBC1". Another layout has another number.
-inline constexpr uint64_t kSHMBroadcastMagic = 0x3143424D45554251; // "QBUEMBC1": changes with the layout
+/// First bytes of the memory, "QBUEMBC2". Another layout has another number.
+inline constexpr uint64_t kSHMBroadcastMagic = 0x3243424D45554251; // "QBUEMBC2": changes with the layout
 
 /** @brief How many subscribers a publisher can have at a time. */
 inline constexpr size_t kSHMMaxSubscribers = 64;
@@ -217,7 +217,7 @@ public:
   static Result<Ptr> create(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > (SIZE_MAX / 4) / sizeof(typename Ring::Slot)) return error(std::errc::invalid_argument);
     capacity = std::bit_ceil(std::max<size_t>(capacity, 2));
-    for (int i = 0;; ++i) {
+    for (detail::HalfMade half(name);;) {
       auto ring = Ring::open(name);
       if (ring) {
         Ptr p(new SHMPublisher(name, std::move(*ring)));
@@ -225,6 +225,7 @@ public:
         return p;
       }
       if (ring.error() == std::errc::no_such_file_or_directory) {
+        const detail::MakerLock lock(name);
         ring = Ring::make(name, capacity);
         if (ring) {
           Ptr p;
@@ -243,8 +244,7 @@ public:
       } else if (ring.error() != std::errc::resource_unavailable_try_again && ring.error() != std::errc::invalid_argument) {
         return std::unexpected(ring.error());
       }
-      if (i == 200) return std::unexpected(ring.error()); // half made, by a process that was killed, or of another type
-      ::usleep(500);                                      // another process is making it
+      if (!half.look_again()) return std::unexpected(ring.error());
     }
   }
 

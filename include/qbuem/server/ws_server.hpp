@@ -255,12 +255,19 @@ private:
       receive({scratch.data(), static_cast<size_t>(n)});
       if (watched && static_cast<size_t>(n) < scratch.size() && !has_frames_) return; // it is empty, and what comes will be reported
     }
-    if (state_ == State::Closed) return;
+    if (state_ != State::Closed) go_on();
+  }
+  void go_on() {
     reactor_->post([self = this->shared_from_this()] {
       self->goes_on_ = false;
       self->safely([&] { self->on_readable(); });
     });
     goes_on_ = true;
+  }
+  /// What came together with the request. No event of the socket will tell of it.
+  void receive_early(std::span<uint8_t> bytes) {
+    receive(bytes);
+    if (has_frames_ && state_ != State::Closed) go_on();
   }
 
   /// Bytes may be changed: payloads are unmasked in place.
@@ -703,7 +710,7 @@ public:
     if (!early.empty())
       conn->safely([&] {
         std::vector<uint8_t> bytes(early.begin(), early.end());
-        conn->receive(bytes);
+        conn->receive_early(bytes);
       });
     return {};
   }

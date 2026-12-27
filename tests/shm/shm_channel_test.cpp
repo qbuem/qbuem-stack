@@ -751,7 +751,7 @@ TEST(SHMSecurity, OpenChecksTheHeader) {
   EXPECT_FALSE(f.opens());
   h.magic = 0;
   EXPECT_EQ(Channel::open(f.name).error(), std::errc::resource_unavailable_try_again);
-  EXPECT_FALSE(Channel::open_or_create(f.name, 8)); // half made: gives up after a while
+  EXPECT_TRUE(Channel::open_or_create(f.name, 8)); // half made, and nobody makes it: another takes its place
 }
 
 TEST(SHMSecurity, OpenChecksTheSize) {
