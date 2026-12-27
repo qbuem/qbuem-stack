@@ -79,7 +79,7 @@ int HttpParser::parse_head(std::string_view data, Request &req) {
       if (!ascii_iequals(name, "Host")) break;
       if (has_host) return 400;
       has_host = true;
-      if (value.find_first_of("/?#@\\,\"<> \t") != std::string_view::npos) return 400; // nor one that is none
+      if (!syntax::may_be_host(value)) return 400;
       break;
     case 14: // §6.3: two lengths are two opinions about where the request ends
       if (!ascii_iequals(name, "Content-Length")) break;

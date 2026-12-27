@@ -128,6 +128,10 @@ TEST(Http2Core, MalformedRequestsEndOnlyTheirStream) {
       with(get("/"), {{"transfer-encoding", "chunked"}}),
       with(get("/"), {{"te", "gzip"}}),
       with(get("/"), {{"host", "other"}}),
+      with(get("/"), {{"host", "other"}, {"host", "test"}}),
+      {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"host", "a"}, {"host", "a"}},
+      {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"host", "a/b"}},
+      {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {":authority", "user@test"}},
       with(get("/"), {{"content-length", "5"}}), // and no body
       with(get("/"), {{"content-length", "0"}, {"content-length", "1"}}),
       with(get("/"), {{"content-length", "-1"}}),

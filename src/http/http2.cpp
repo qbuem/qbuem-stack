@@ -1,3 +1,5 @@
+#include "syntax.hpp"
+
 #include <qbuem/http/http2.hpp>
 
 #include <algorithm>
@@ -428,7 +430,7 @@ bool Http2Session::read_request(Http2Stream &s, bool &malformed) {
       }
       s.content_length = n;
     }
-    if (name == "host") host = static_cast<uint32_t>(s.fields.size());
+    if (name == "host" && std::exchange(host, static_cast<uint32_t>(s.fields.size())) != UINT32_MAX) malformed = true; // which one counts?
     s.fields.push_back(keep(name, value));
   }
   if (malformed || s.too_large) return true;
@@ -438,12 +440,14 @@ bool Http2Session::read_request(Http2Stream &s, bool &malformed) {
   if (method == "CONNECT") malformed = scheme || s.path.name != 0 || s.authority.value == 0;
   else malformed = method.empty() || !scheme || s.path.value == 0 ||
                    (s.value(s.path).front() != '/' && !(method == "OPTIONS" && s.value(s.path) == "*"));
+  if (host != UINT32_MAX && !syntax::may_be_host(s.value(s.fields[host]))) malformed = true;
   if (malformed || s.authority.name == 0) return true;
   // Handlers look for "host", whatever the version of HTTP is.
   if (host != UINT32_MAX) {
     malformed = s.value(s.fields[host]) != s.value(s.authority);
   } else {
     const std::string authority(s.value(s.authority));
+    malformed = !syntax::may_be_host(authority);
     s.fields.push_back(keep("host", authority));
   }
   return true;
