@@ -208,7 +208,9 @@ TEST(MsgChaos, Shm) {
   };
   const size_t before = rings();
   chaos::run("shm:" + a_name());
-  EXPECT_LE(rings(), before + 1); // one that was made at the moment when both were killed
+  // One that was made at the moment when both were killed. Other tests that run now have some as well, while they connect:
+  // those are gone in no time, and what is left here stays.
+  EXPECT_TRUE(eventually([&] { return rings() <= before + 1; }));
 }
 TEST(MsgChaos, Unix) { chaos::run("unix:/tmp/" + a_name()); }
 TEST(MsgChaos, Tcp) {
