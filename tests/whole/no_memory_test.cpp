@@ -781,3 +781,27 @@ TEST(NoMemory, ATaskThatNobodyAwaits) {
   EXPECT_EQ(d.in_flight(), 0U);
   EXPECT_NE(testing::captured_stderr().find("nobody is there"), std::string::npos);
 }
+
+// What shared memory leaves behind stays until the machine starts again, so it can be removed without memory.
+TEST(NoMemory, NamesOfSharedMemoryAreRemovedWithoutAny) {
+  const std::string n = "nn" + std::to_string(::getpid());
+  const std::string ring = n + "r", channel = n + "c", bus = n + "b", server = n + "s";
+  ASSERT_TRUE(shm::SHMSender::create(ring, 4096));
+  ASSERT_TRUE(shm::SHMChannel<int>::create(channel, 4));
+  ASSERT_TRUE(shm::SHMPublisher<int>::create(bus, 4));
+  ASSERT_TRUE(shm::SHMServer::create(server, {.calls = 2, .max_request = 8, .max_response = 8}));
+  arm(-1);
+  const bool ok = shm::SHMSender::unlink(ring) && shm::SHMChannel<int>::unlink(channel) && shm::SHMPublisher<int>::unlink(bus) &&
+                  shm::SHMServer::unlink(server);
+  g_is_armed = false;
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(g_made.load(), 0);
+  for (const auto &name : {ring, channel, bus, server}) {
+    EXPECT_FALSE(shm::SHMSegment::open(name)) << name;
+    for (const char *side : {"r", "s", "q"}) EXPECT_NE(::access(shm::detail::fifo_path(name, side).c_str(), F_OK), 0) << name << side;
+  }
+  const std::string longer(600, 'x');
+  EXPECT_EQ(shm::SHMSegment::unlink(longer).error(), std::errc::filename_too_long);
+  EXPECT_EQ(shm::SHMSegment::create(longer, 10).error(), std::errc::filename_too_long);
+  EXPECT_FALSE(shm::SHMSender::create(longer, 4096));
+}

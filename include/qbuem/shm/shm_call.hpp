@@ -258,14 +258,10 @@ public:
   }
   /** @brief Remove the name. Those who have it open can go on. */
   static Result<void> unlink(std::string_view name) noexcept {
-    try {
-      if (const auto m = detail::CallMemory::open(name))
-        for (size_t i = 0; i < m->calls; ++i) ::unlink(detail::call_fifo(name, i).c_str());
-      ::unlink(detail::fifo_path(name, "q").c_str());
-      return SHMSegment::unlink(name);
-    } catch (const std::bad_alloc &) {
-      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
-    }
+    if (const auto m = detail::CallMemory::open(name))
+      for (size_t i = 0; i < m->calls; ++i) detail::remove_fifo(name, "c", i); // see call_fifo()
+    detail::remove_fifo(name, "q");
+    return SHMSegment::unlink(name);
   }
 
   SHMServer(const SHMServer &) = delete;

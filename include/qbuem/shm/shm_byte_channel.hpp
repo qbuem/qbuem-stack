@@ -182,13 +182,9 @@ public:
   }
   /** @brief Remove the name. Those who have it open can go on. */
   static Result<void> unlink(std::string_view name) noexcept {
-    try {
-      ::unlink(detail::fifo_path(name, "r").c_str());
-      ::unlink(detail::fifo_path(name, "s").c_str());
-      return SHMSegment::unlink(name);
-    } catch (const std::bad_alloc &) {
-      return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
-    }
+    detail::remove_fifo(name, "r");
+    detail::remove_fifo(name, "s");
+    return SHMSegment::unlink(name);
   }
 
   SHMSender(const SHMSender &) = delete;

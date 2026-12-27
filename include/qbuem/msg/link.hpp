@@ -960,9 +960,10 @@ private:
       const std::string from = msg::detail::ring_name(h.id, 'a');
       auto i = shm::SHMReceiver::open(from);
       if (!i) co_return std::unexpected(i.error());
-      auto o = shm::SHMSender::create(msg::detail::ring_name(h.id, 'b'), h.ring);
+      const std::string to = msg::detail::ring_name(h.id, 'b');
+      b.ring = msg::detail::RingName(to); // first: it may be made only half
+      auto o = shm::SHMSender::create(to, h.ring);
       if (!o) co_return std::unexpected(o.error());
-      b.ring = msg::detail::RingName(msg::detail::ring_name(h.id, 'b'));
       in = std::move(*i);
       out = std::move(*o);
       (void)shm::SHMSender::unlink(from); // both have it, so nothing is left if we are killed

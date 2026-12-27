@@ -249,12 +249,8 @@ public:
 
   /** @brief Remove the name. Those who have it open can go on. */
   static Result<void> unlink(std::string_view name) noexcept {
-    try {
-      for (size_t i = 0; i < kSHMMaxSubscribers; ++i) ::unlink(detail::fifo_path(name, detail::subscriber_suffix(i)).c_str());
-      return SHMSegment::unlink(name);
-    } catch (const std::bad_alloc &) {
-      return error(std::errc::not_enough_memory);
-    }
+    for (size_t i = 0; i < kSHMMaxSubscribers; ++i) detail::remove_fifo(name, "b", i); // see subscriber_suffix()
+    return SHMSegment::unlink(name);
   }
 
   SHMPublisher(const SHMPublisher &) = delete;

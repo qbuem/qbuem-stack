@@ -11,6 +11,7 @@
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/shm/shm_segment.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -96,17 +97,28 @@ private:
 /// For the FIFO of each subscriber of a broadcast.
 inline std::string subscriber_suffix(size_t number) { return "b" + std::to_string(number); }
 
-inline std::string fifo_path(std::string_view name, std::string_view side) {
+inline FileName fifo_name(std::string_view name) noexcept {
+  FileName p;
 #if defined(__ANDROID__)
-  std::string p = "/data/local/tmp/qbuem.";
+  p << "/data/local/tmp/qbuem.";
 #elif defined(__linux__)
-  std::string p = "/dev/shm/qbuem.";
+  p << "/dev/shm/qbuem.";
 #else
-  std::string p = "/tmp/qbuem." + std::to_string(::geteuid()) + '.';
+  p << "/tmp/qbuem." << size_t{::geteuid()} << '.';
 #endif
   if (name.starts_with('/')) name.remove_prefix(1);
-  for (const char c : name) p += c == '/' ? '_' : c;
-  return p.append(".").append(side);
+  for (const char c : name) p << (c == '/' ? '_' : c);
+  p << '.';
+  return p;
+}
+inline std::string fifo_path(std::string_view name, std::string_view side) {
+  return (fifo_name(name) << side).c_str();
+}
+/// Needs no memory.
+inline void remove_fifo(std::string_view name, std::string_view side) noexcept { ::unlink((fifo_name(name) << side).c_str()); }
+/// The same for one of many.
+inline void remove_fifo(std::string_view name, std::string_view side, size_t number) noexcept {
+  ::unlink((fifo_name(name) << side << number).c_str());
 }
 
 /// Who waits through an object, and has to be told of its stop(). None of this needs memory, so it cannot fail.
