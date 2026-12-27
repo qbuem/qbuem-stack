@@ -7,7 +7,8 @@
 | Body of a request | 1 MiB, then 413. No limit for `App::stream()` | `set_max_body_size()` |
 | Header | 8 KiB and 64 lines, then 431 | fixed |
 | Time for a request, from its first byte | 10 s, then 408 | `set_timeouts()` |
-| Connection without a request | 30 s | `set_timeouts()` |
+| Connection without a request, also if it sends HTTP/2 Pings | 30 s | `set_timeouts()` |
+| Files whose name begins with a dot, except `/.well-known/` | not found by `serve_static()` | `serve_file()` |
 | Client that takes no byte of the response | 10 s | `set_timeouts()` |
 | Streams of an HTTP/2 connection | 128 | fixed |
 | Connections | **no limit** | `set_max_connections()`, then 503 |

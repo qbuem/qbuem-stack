@@ -66,6 +66,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed (Linux): a `TcpStream::connect()` to a port of the same machine where nobody listens could be connected to itself, and the server could not have its port then. That is `connection_refused`.
 - Fixed (macOS): a client whose upload had stopped, and who did not take the answer either, kept its connection beyond the time limits.
 - Fixed: `with_timeout()` and `with_stop()` of a task that gives a `std::string` did not compile with GCC 14, which ended with an internal error.
+- Security: an HTTP/2 connection could stay open for ever without a request, with a Ping now and then, or with a header that never ended. `HttpTimeouts::idle` and `read` count for these too now.
+- Security: `serve_static()` gave files such as `.env` and `.git/config` to everybody. Names that begin with a dot are not found any more, except in `/.well-known/`. If you want to serve one, use `serve_file()`.
 - Fixed: warnings with `-Wall -Wextra` in programs that use the library: for configurations such as `{.workers = 4}`, for a log message without arguments (both GCC), and for `Align` (Clang).
 - Fixed (macOS): `AsyncFile::read_at()` could keep a reactor waiting for some milliseconds while the same file was written to and synced. Another thread reads then.
 - Fixed: a `SHMServer` ended with the first call that there was no memory for. Now only that call fails.

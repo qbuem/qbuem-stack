@@ -700,7 +700,7 @@ TEST_P(Http2Server, MiddlewaresAndErrors) {
 }
 
 TEST_P(Http2Server, FilesArriveWhole) {
-  const std::string path = testing::TempDir() + "qbuem_h2_file";
+  const std::string path = testing::TempDir() + "qbuem_h2_file_" + std::to_string(::getpid());
   std::string content(3'000'000, '\0');
   std::mt19937 g(1);
   for (char &ch : content) ch = static_cast<char>(g());
@@ -757,6 +757,66 @@ TEST_P(Http2Server, IdleConnectionsAreClosedAndStopLetsRequestsFinish) {
   EXPECT_EQ(busy.wait(id).body, "5");
   while (busy.step()) {}
   EXPECT_EQ(busy.went_away, 0);
+}
+
+// Slowloris: connections that cost the client nothing must not stay for ever.
+TEST_P(Http2Server, AlmostNothingIsNoRequest) {
+  app.set_timeouts({.idle = 600, .read = 200, .write = 5000});
+  const uint16_t port = run();
+  const std::string ping = frame(kPing, 0, 0, "12345678");
+  const std::string header = block(get("/hello"));
+  struct Way {
+    const char *name;
+    std::string first;
+    std::string again;
+    std::chrono::milliseconds limit;
+  };
+  const std::vector<Way> ways{
+      {.name = "pings", .first = "", .again = ping, .limit = 600ms},
+      {.name = "a block without an end", .first = frame(kHeaders, kEnd, 3, header), .again = frame(kContinuation, 0, 3), .limit = 200ms},
+      {.name = "a frame without an end", .first = frame(kHeaders, kEnd | kEndHeaders, 3, std::string(1000, 'x')).substr(0, 20), .again = "x", .limit = 200ms},
+      {.name = "nothing after a block has begun", .first = frame(kHeaders, kEnd, 3, header), .again = "", .limit = 200ms},
+  };
+  std::vector<std::thread> clients; // NOLINT: joined below
+  for (const Way &w : ways)
+    clients.emplace_back([&w, port] {
+      Client c(port);
+      EXPECT_EQ(c.ask(get("/hello")).body, "hi"); // also: no SETTINGS in the middle of a block
+      c.put(w.first);
+      std::atomic<bool> over{false};
+      std::thread more([&] {
+        while (!over) {
+          c.put(w.again);
+          std::this_thread::sleep_for(20ms);
+        }
+      });
+      const auto begun = std::chrono::steady_clock::now();
+      while (c.step()) {}
+      const auto took = std::chrono::steady_clock::now() - begun;
+      over = true;
+      more.join();
+      EXPECT_GE(took, w.limit - 20ms) << w.name;
+      EXPECT_LT(took, w.limit + 3s) << w.name;
+    });
+  for (auto &t : clients) t.join();
+}
+
+// But each request has its own time, and what is on its way when the server looks need not be the same as the last time.
+TEST_P(Http2Server, SlowClientsThatGetAheadStay) {
+  app.set_timeouts({.idle = 5000, .read = 1000, .write = 5000});
+  Client c(run());
+  const auto end = std::chrono::steady_clock::now() + 2500ms;
+  int done = 0;
+  for (; std::chrono::steady_clock::now() < end; ++done) {
+    uint32_t id = 0;
+    const std::string all = c.request(get("/echo/1", "POST"), id) + frame(kData, kEnd, id, "body");
+    for (size_t at = 0; at < all.size(); at += 8) {
+      c.put(std::string_view(all).substr(at, 8));
+      std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_EQ(c.wait(id).body, "body") << done;
+  }
+  EXPECT_GE(done, 3);
 }
 
 // Its windows are open, but the socket is full for a while.

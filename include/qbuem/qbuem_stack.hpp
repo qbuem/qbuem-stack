@@ -263,6 +263,7 @@ public:
    *   - Strong ETag (size, time of the last change, inode) and Last-Modified → 304
    *   - Names are decoded: /static/my%20file.txt is "my file.txt"
    *   - Paths with a part "..", in any spelling, are refused. Symbolic links are followed.
+   *   - Names that begin with a dot, such as .env and .git, are not found, except /.well-known/.
    *
    * Example:
    *   app.serve_static("/static", "./public");

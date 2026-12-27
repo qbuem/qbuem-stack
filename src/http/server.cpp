@@ -1156,7 +1156,9 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
   bool active = true;
   bool heard = true;
   bool asleep = false;           // the timer waits for the idle timeout only
-  int64_t idle_since = 0;
+  int64_t idle_since = 0;        // the last stream has ended then. Other frames do not count: a Ping is no request
+  int64_t in_the_middle_since = 0; // of a header, see Http2Session::is_in_the_middle(). 0: it is not
+  uint64_t in_the_middle_of = 0;
   int64_t closing_since = 0;
   int64_t heard_at = 0;          // the last time the client sent anything
   int64_t asked_at = 0;          // with a ping, if that was not answered
@@ -1238,7 +1240,12 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
     if (ok) to_start.clear();
     busy = outer;
     in.consume(input.size());
-    if (session.stream_count() == 0) idle_since = coarse_ms();
+    if (!session.is_in_the_middle()) {
+      in_the_middle_since = 0;
+    } else if (in_the_middle_since == 0 || in_the_middle_of != session.complete_count()) {
+      in_the_middle_since = coarse_ms();
+      in_the_middle_of = session.complete_count();
+    }
     return ok;
   }
 
@@ -1323,7 +1330,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
     pump();
     if (dead) return;
 
-    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0) {
+    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0 && in_the_middle_since == 0) {
       if (session.output().capacity() > kKeepBuffer) std::string().swap(session.output());
       if (!std::exchange(active, false)) { // so an idle connection wakes up once, not every second
         asleep = true;
@@ -1342,6 +1349,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
       session.new_second();
     }
     if (closing_since != 0 && now - closing_since >= 1000) return give_up();
+    if (in_the_middle_since != 0 && now - in_the_middle_since >= limit.read) return give_up();
     // A stream may be silent for hours. Whether the client is still there has to be asked.
     if (std::exchange(heard, false)) {
       heard_at = now;
@@ -1448,6 +1456,7 @@ struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
   }
 
   void on_closed(Http2Stream &s) override {
+    idle_since = coarse_ms();
     Call &call = *static_cast<Call *>(s.user);
     if (!call.running) return release(call);
     call.gone.store(true, std::memory_order_release); // the handler, in any thread, sees it with is_stream_open()

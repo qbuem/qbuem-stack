@@ -89,6 +89,13 @@ Http2Session::Http2Session(Http2Events &events, const Http2Limits &limits) : eve
 
 // ─── Receiving ───────────────────────────────────────────────────────────────
 
+bool Http2Session::is_in_the_middle() const noexcept {
+  if (in_block_) return true;
+  if (in_.empty()) return false;
+  if (!preface_done_) return true;
+  return in_.size() < 4 ? streams_.empty() : static_cast<uint8_t>(in_[3]) != kData; // a body may come as slowly as its handler allows
+}
+
 bool Http2Session::receive(std::span<const uint8_t> bytes) {
   if (failed_) return false;
   if (!released_.empty()) recycle();
@@ -121,6 +128,7 @@ bool Http2Session::receive(std::span<const uint8_t> bytes) {
       if (in_.size() < n) continue;
     }
     if (!take(have())) return false;
+    if (!in_block_) ++complete_count_;
     in_.clear();
   }
   while (!bytes.empty()) {
@@ -131,6 +139,7 @@ bool Http2Session::receive(std::span<const uint8_t> bytes) {
       break;
     }
     if (!take(bytes.first(n))) return false;
+    if (!in_block_) ++complete_count_;
     bytes = bytes.subspan(n);
   }
   if (nuisance_ > kNuisanceLimit) return fail(Http2Error::EnhanceYourCalm);

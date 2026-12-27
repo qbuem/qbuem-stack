@@ -1164,7 +1164,8 @@ TEST_P(Server, StaticFiles) {
   write("public/my file+1.txt", "SPACE");
   write("public/\xED\x95\x9C\xEA\xB8\x80.txt", "HANGUL");
   write("public/100%.txt", "PERCENT");
-  write("public/..data", "DOTS");
+  write("public/data..x", "DOTS");
+  write("public/..data", "HIDDEN");
   app.serve_static("/static", (root / "public").string());
   app.get("/x/:name", [](const Request &req, Response &res) { res.body(req.param("name")); });
   run();
@@ -1177,7 +1178,8 @@ TEST_P(Server, StaticFiles) {
   EXPECT_EQ(body_of(ask("GET /static/%ED%95%9C%ea%b8%80.txt")), "HANGUL");
   EXPECT_EQ(body_of(ask("GET /static/100%.txt")), "PERCENT") << "not a code, so it is itself";
   EXPECT_EQ(body_of(ask("GET /static/100%25.txt")), "PERCENT");
-  EXPECT_EQ(body_of(ask("GET /static/..data")), "DOTS");
+  EXPECT_EQ(body_of(ask("GET /static/data..x")), "DOTS");
+  EXPECT_TRUE(has(ask("GET /static/..data"), " 404 ")) << "climbs nowhere, but begins with a dot";
   for (const std::string path : {"no", "css", "css/a.css%00.txt", "css/a.css/", "%2525"}) {
     const std::string answer = ask("GET /static/" + path);
     EXPECT_TRUE(has(answer, " 404 ")) << path << answer;

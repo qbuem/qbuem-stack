@@ -129,6 +129,17 @@ TEST_P(AppTest, AMiddlewareForAPath) {
   for (const char *path : {"/x/../private/a.txt", "/x/%2e%2e/private/a.txt"}) EXPECT_FALSE(has(ask(port, std::string("GET ") + path), "secret")) << path;
   EXPECT_EQ(body_of(ask(port, "GET /b.txt")), "open");
   EXPECT_EQ(body_of(ask(port, "GET /privates")), "others");
+  for (const char *hidden : {".env", "sub/.key", ".git/config", ".well-known/.x", "sub/.well-known/x"}) {
+    std::filesystem::create_directories((root / hidden).parent_path());
+    std::ofstream(root / hidden) << "hidden";
+    EXPECT_TRUE(has(ask(port, std::string("GET /") + hidden), " 404 ")) << hidden;
+  }
+  for (const char *path : {"/%2eenv", "/./.env", "//.env", "/sub%2f.key", "/sub/%2Ekey"}) EXPECT_FALSE(has(ask(port, std::string("GET ") + path), "hidden")) << path;
+  std::ofstream(root / ".well-known" / "acme") << "for all";
+  std::ofstream(root / "a.b.txt") << "dots";
+  EXPECT_EQ(body_of(ask(port, "GET /.well-known/acme")), "for all");
+  EXPECT_EQ(body_of(ask(port, "GET /a.b.txt")), "dots");
+  EXPECT_EQ(body_of(ask(port, "GET /./b.txt")), "open");
   EXPECT_EQ(body_of(ask(port, "GET /early")), "e");
   EXPECT_EQ(late, 0);
   EXPECT_EQ(body_of(ask(port, "GET /late/x")), "x");

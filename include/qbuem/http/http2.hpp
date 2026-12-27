@@ -177,6 +177,10 @@ public:
 
   /// Streams that have not been released.
   [[nodiscard]] size_t stream_count() const noexcept { return streams_.size(); }
+  /// Is something waiting for its rest that is not part of a stream yet: the preface, a header, or a control frame?
+  [[nodiscard]] bool is_in_the_middle() const noexcept;
+  /// How many of these, and other frames, have been complete. So one can tell whether is_in_the_middle() is still about the same.
+  [[nodiscard]] uint64_t complete_count() const noexcept { return complete_count_; }
   /// Has go_away() been called, or has the connection failed?
   [[nodiscard]] bool is_going_away() const noexcept { return going_away_; }
   /// `f(Http2Stream &)` for each stream. It may release the one it gets.
@@ -237,6 +241,7 @@ private:
   bool in_block_ = false;
   bool block_end_stream_ = false;
 
+  uint64_t complete_count_ = 0;
   uint32_t last_id_ = 0;
   uint32_t receiving_ = 0; ///< Streams that are not complete.
   int64_t send_window_ = 65535;
