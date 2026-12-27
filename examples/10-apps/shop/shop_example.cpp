@@ -247,11 +247,13 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
   const auto [status, receipt] = co_await c.order({.id = 1, .item = 1, .quantity = 3});
   check(shape + ": an order", status == 201 && receipt.cents == 1350 && receipt.left == 997);
   const auto [again, same] = co_await c.order({.id = 1, .item = 1, .quantity = 3});
-  check(shape + ": the same once more changes nothing", again == 201 && same.left == 997 && co_await c.left(1) == 997);
+  const int64_t left = co_await c.left(1); // no co_await behind a &&: docs/guide/02-core-and-async.md, "What GCC does wrong"
+  check(shape + ": the same once more changes nothing", again == 201 && same.left == 997 && left == 997);
   sold.insert(1);
   check(shape + ": no such item, 422", (co_await c.order({.id = 2, .item = 9, .quantity = 1})).first == 422);
   const auto refused = co_await c.order({.id = 3, .item = 3, .quantity = 900});
-  check(shape + ": not paid, 402, and the stock is given back", refused.first == 402 && co_await c.left(3) == 1000);
+  const int64_t given_back = co_await c.left(3);
+  check(shape + ": not paid, 402, and the stock is given back", refused.first == 402 && given_back == 1000);
 
   // 150 want one of the last 100, at the same time.
   using Answer = std::pair<int, Receipt>;
@@ -266,7 +268,8 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
     no += s == 409 ? 1 : 0;
     if (s == 201) sold.insert(r.id);
   }
-  check(std::format("{}: 150 want the last 100: {} sold, {} sold out", shape, yes, no), yes == 100 && no == 50 && co_await c.left(2) == 0);
+  const int64_t nothing = co_await c.left(2);
+  check(std::format("{}: 150 want the last 100: {} sold, {} sold out", shape, yes, no), yes == 100 && no == 50 && nothing == 0);
 
   std::vector<double> times;
   for (int i = 0; i < 500; ++i) {
@@ -286,7 +289,8 @@ Task<void> ask(std::string shape, std::string port, std::string log, Process &sh
     check(shape + ": stock is killed: 503 or 504, and not after long", (away.first == 503 || away.first == 504) && Clock::now() - begin < 2500ms);
     stock->start();
     const bool back = co_await c.ready();
-    check(shape + ": stock is back, and the same order goes through", back && (co_await c.order({.id = 5, .item = 1, .quantity = 1})).first == 201);
+    const auto later = co_await c.order({.id = 5, .item = 1, .quantity = 1});
+    check(shape + ": stock is back, and the same order goes through", back && later.first == 201);
     sold.insert(5);
   }
   if (mail != nullptr) {

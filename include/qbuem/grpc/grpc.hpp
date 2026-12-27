@@ -478,7 +478,8 @@ private:
         }
       } else {
         const std::optional<Req> message = call.decode<Req>(co_await call.read_bytes());
-        const bool more = message && call.error().ok() && (co_await call.read_bytes());
+        bool more = false;
+        if (message && call.error().ok() && co_await call.read_bytes()) more = true;
         status = only(call, message.has_value(), more);
         if (status.ok()) {
           if constexpr (kManyOut) {

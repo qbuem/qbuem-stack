@@ -176,7 +176,8 @@ void connections() {
     co_await measure("TcpStream: connect, accept, one byte, close", 5000, [port]() -> Task<bool> {
       auto s = co_await TcpStream::connect(localhost(port));
       std::array<std::byte, 1> b{};
-      co_return s && co_await s->read_exact(b);
+      if (!s) co_return false;
+      co_return (co_await s->read_exact(b)).has_value();
     });
     co_await measure("FetchClient, a new connection for each request", 5000, [http]() -> Task<bool> {
       FetchClient f;

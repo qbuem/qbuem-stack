@@ -198,7 +198,9 @@ TEST(MsgJobs, TooMuch) {
       EXPECT_TRUE(s && s->state == JobState::Cancelled);
     }
     s = co_await f.client.start({"", 2});
-    EXPECT_TRUE(s && (co_await f.client.wait(s->id, 10s))->result.n == 4);
+    EXPECT_TRUE(s);
+    if (s) s = co_await f.client.wait(s->id, 10s);
+    EXPECT_TRUE(s && s->result.n == 4);
   });
 }
 TEST(MsgJobs, OldOnesAreForgotten) {

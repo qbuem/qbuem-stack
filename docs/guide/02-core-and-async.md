@@ -39,8 +39,25 @@ stateDiagram-v2
   or to stderr if there is no handler, and the program goes on. See [when your code throws](#when-your-code-throws).
 - Parameters by reference must live until the task has ended. This matters most for lambdas: a coroutine
   lambda refers to its captures, so the lambda object has to outlive the task. Pass values instead.
-- No `co_await` behind `&&` or `||` in the condition of a loop: `while (more && co_await f())`. GCC 13 and 14 run `f()`
-  even if `more` is false. In an `if` it is right, so put `if (!co_await f()) break;` into the loop.
+
+### What GCC does wrong
+
+**After `co_return a && co_await b;` GCC 13 and 14 run `b` even if `a` is false**, and give no warning. It is the same with
+`||` and `?:`, in the condition of a loop, in the arguments of a function, and in an `if` where something without a
+`co_await` comes last. If `a` was to protect `b`, the program reads what is not there. Clang is right everywhere, so a program
+that works on a Mac can fail on Linux. Safe with both is only the last operand of a plain `if`. Write everything else as
+two statements:
+
+```cpp
+Task<Result<int>> first_of(TcpStream *conn) {
+  std::array<std::byte, 1> b{};
+  if (conn != nullptr && !co_await conn->read_exact(b)) co_return -1; // right with all of them
+  if (conn == nullptr) co_return 0; // not: co_return conn ? co_await conn->read_exact(b) : ...
+  co_return static_cast<int>(b[0]);
+}
+```
+
+`tool/check_co_await.py src` of this repository finds such places in your code too.
 
 ## Threads
 

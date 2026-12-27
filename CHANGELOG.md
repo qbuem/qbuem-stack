@@ -23,6 +23,7 @@ Programs for 4.1.0 need no change. See [the guide](docs/guide/23-several-cpus.md
 - `RemoteClock`, `ClockModule`: the time of another machine in that of this one, with a limit for the error.
 - The example `several_chips`, and `bench_parallel`.
 - Channels are in `<qbuem/channel/...>`: they are used by much more than pipelines. The names in `<qbuem/pipeline/...>` stay as long as the version is 4.
+- `tool/check_co_await.py` instead of `check_coro_loops.py`: it finds all conditions such as `co_return a && co_await b`, **where GCC 13 and 14 run `b` even if `a` is false**. See [the guide](docs/guide/02-core-and-async.md#what-gcc-does-wrong).
 - In the repository: tests and examples are ordered by module, `tool/soak.py` lets a server and clients work for hours while some of them are killed.
 
 ### When things go wrong
@@ -147,7 +148,7 @@ Programs for 4.0.0 need no change.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 - Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
   stream the whole program ended.
-- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
+- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. A check in `tool/` finds that as well.
 - Every public class, function and value has a description. `doxygen` makes pages of them, and CI finds what has none.
 - Fixed: a signal that came right after `App` had said that it listens ended the program at once, without letting requests finish.
 - `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new

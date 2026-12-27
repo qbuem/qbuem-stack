@@ -161,8 +161,10 @@ TEST_P(SHMCalls, EveryKindOfHandler) {
            const auto r = co_await c.call(t);
            co_return !r && r.error() == e;
          };
-         const bool all = co_await fails("long", std::errc::message_size) && co_await fails("throw", std::errc::io_error) &&
-                          co_await fails("future", std::errc::io_error) && co_await fails("none", std::errc::no_such_file_or_directory);
+         bool all = co_await fails("long", std::errc::message_size);
+         if (!co_await fails("throw", std::errc::io_error)) all = false;
+         if (!co_await fails("future", std::errc::io_error)) all = false;
+         if (!co_await fails("none", std::errc::no_such_file_or_directory)) all = false;
          const auto r = co_await c.call("ok");
          co_return all && r && r->size() == 200;
        });
