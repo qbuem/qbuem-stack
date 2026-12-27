@@ -567,4 +567,40 @@ TEST(CancelStress, Channel) {
   EXPECT_EQ(received, 2 * kItems);
 }
 
+/// GCC 14 ended with an internal error at the first line of this that has a limit. So it is compiled for each awaiter.
+TEST(CancelText, EverythingThatCanBeAwaited) {
+  const auto reactor = make_reactor(ReactorKind::Default);
+  Reactor::set_current(reactor.get());
+  bool done = false;
+  OffloadPool pool(1);
+  auto all = [](OffloadPool &threads, bool &over) -> Task<void> {
+    const auto text = [](std::string s) -> Task<std::string> { co_return s; };
+    const auto slow = [](std::string s) -> Task<Result<std::string>> {
+      co_await sleep(1);
+      co_return s;
+    };
+    std::stop_source stop;
+    EXPECT_EQ(*co_await with_timeout(text("a"), 10s), "a");
+    EXPECT_EQ(*co_await with_timeout(slow("b"), 10s), "b");
+    EXPECT_EQ(*co_await with_stop(slow("c"), stop.get_token()), "c");
+    EXPECT_EQ(*co_await with_timeout(with_stop(text("d"), stop.get_token()), 10s), "d");
+    EXPECT_EQ(*co_await with_timeout(threads.run([] { return std::string("e"); }), 10s), "e");
+    AsyncChannel<std::string> many(4);
+    PriorityChannel<std::string> urgent(4);
+    SpscChannel<std::string> one(4);
+    EXPECT_TRUE(co_await with_timeout(many.send("f"), 10s));
+    EXPECT_TRUE(urgent.try_send("g"));
+    EXPECT_TRUE(co_await with_timeout(one.send("h"), 10s));
+    EXPECT_EQ(**co_await with_timeout(many.recv(), 10s), "f");
+    EXPECT_EQ(**co_await with_timeout(urgent.recv(), 10s), "g");
+    EXPECT_EQ(**co_await with_timeout(one.recv(), 10s), "h");
+    EXPECT_EQ((co_await with_timeout(many.recv(), 1ms)).error(), std::errc::timed_out);
+    over = true;
+  }(pool, done);
+  all.resume();
+  for (const auto end = std::chrono::steady_clock::now() + 30s; !done && std::chrono::steady_clock::now() < end;) (void)reactor->poll(1);
+  EXPECT_TRUE(done);
+  Reactor::set_current(nullptr);
+}
+
 } // namespace

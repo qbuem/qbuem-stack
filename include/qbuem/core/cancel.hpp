@@ -52,7 +52,8 @@ struct OrError<Result<T>> {
 
 /// Awaits a task and gives what it gives, or an error if it was given up.
 template <typename T>
-class [[nodiscard]] GivingUp : private Reactor::Soon {
+// Not [[nodiscard]], which with_timeout() and the like are: with it GCC 14 ends with an internal error if T is a std::string.
+class GivingUp : private Reactor::Soon {
 public:
   using Value = typename OrError<T>::Type;
 
