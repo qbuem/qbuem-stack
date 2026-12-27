@@ -99,6 +99,16 @@ inline OffloadPool &file_threads() {
   return pool;
 }
 
+/// How many files are being synced. On macOS a read of such a file that somebody writes to waits for that, some milliseconds, even
+/// if everything is in memory. So a reactor reads nothing itself meanwhile, of no file: nobody has to know which one it is.
+inline constinit std::atomic<int> files_syncing{0};
+struct Syncing {
+  Syncing() noexcept { files_syncing.fetch_add(1, std::memory_order_relaxed); }
+  ~Syncing() { files_syncing.fetch_sub(1, std::memory_order_relaxed); }
+  Syncing(const Syncing &) = delete;
+  Syncing &operator=(const Syncing &) = delete;
+};
+
 /// Larger reads go to a thread in any case: copying them would keep the reactor from its other work for too long.
 inline constexpr size_t kReadAtOnce = size_t{256} * 1024;
 
@@ -234,6 +244,9 @@ public:
     if (now_.size == 0) return true;
     if constexpr (!Write) {
       if (memory_ == nullptr || now_.size > kReadAtOnce) return false;
+#ifdef __APPLE__
+      if (files_syncing.load(std::memory_order_relaxed) != 0) return false;
+#endif
       if (qbuem::detail::io_turn_is_over()) { // others wait
         others_first_ = true;
         return false;
@@ -361,12 +374,17 @@ public:
     return {fd_, buf, offset, nullptr};
   }
 
-  /** @brief Wait until everything that was written is on the disk. */
+  /**
+   * @brief Wait until everything that was written is on the disk.
+   *
+   * On macOS whoever writes to the file or reads it meanwhile waits for that too. This happens in other threads, never in a reactor.
+   */
   [[nodiscard]] Task<Result<void>> sync() const {
     return in_thread([fd = fd_] {
       int r = 0;
       do {
 #ifdef __APPLE__
+        const detail::Syncing now;
         r = ::fcntl(fd, F_FULLFSYNC) == -1 ? ::fsync(fd) : 0; // fsync() alone stops at the disk's own cache
 #else
         r = ::fdatasync(fd);

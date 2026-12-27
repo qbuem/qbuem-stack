@@ -148,6 +148,25 @@ TEST_P(File, WhatIsInMemoryIsReadAtOnceWhateverHappensToTheFile) {
   }(path));
 }
 
+#ifdef __APPLE__
+/// There a read waits for the disk if the file is written to and synced at the same time. That must not happen in the reactor.
+TEST_P(File, NothingIsReadInTheReactorDuringASync) {
+  const std::string name = "/tmp/qbuem_file_syncing_" + std::to_string(getpid());
+  const int fd = ::open(name.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  ::unlink(name.c_str());
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "abcd", 4, 0), 4);
+  const AsyncFile file(fd);
+  std::array<std::byte, 4> b{};
+  EXPECT_TRUE(file.read_at(b, 0).await_ready()); // it is in memory
+  {
+    const detail::Syncing now;
+    EXPECT_FALSE(file.read_at(b, 0).await_ready());
+  }
+  EXPECT_TRUE(file.read_at(b, 0).await_ready());
+}
+#endif
+
 TEST_P(File, ReadByManyThreadsWhileItGrows) {
   const std::string data = noise(1 << 20);
   AsyncFile f(::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644));
