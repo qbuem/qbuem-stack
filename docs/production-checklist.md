@@ -35,6 +35,7 @@
 - [ ] `FetchClient` gets no address that a user has typed in, or the network keeps it away from what is inside. It connects to
       whatever it is told, also to `localhost` and to the address with the secrets of a cloud machine (169.254.169.254).
 - [ ] `tcp:` links are only in a network of your own: there is no login and no encryption.
+- [ ] `RudpConfig::max_connections` fits the memory: about 10 KB for each, and one client can take all of them.
 - [ ] A folder given to `serve_static()` has no symbolic links to somewhere else: they are followed.
 - [ ] Tokens: issuer, audience and expiry are demanded. Secrets are not in the code.
 - [ ] The build type is `Release`, the version of the library is fixed.

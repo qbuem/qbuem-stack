@@ -192,6 +192,7 @@ How it looks in bytes: [The bytes between modules](../message-format.md).
 
 - **`tcp:` has no encryption and no login.** Whoever reaches the port can send, and whoever sees the network can read. Use it only in a network of your own, or inside of a tunnel such as WireGuard, never on the internet. `tcp::7000` listens on this machine only; for others you have to say `tcp:0.0.0.0:7000`.
 - What arrives is checked: sizes, positions, counts, versions. Damaged bytes end the connection. Nobody can make this process read or write where it should not, and `max_message`, `window` and `max_blobs` limit what one connection can make it keep.
+- The sender chooses the priority of a message, and `High` goes before everything else, whatever waits. A client that never stops sending with `High` leaves the others without an answer. With the same priority all have their turn.
 - `shm:` and `unix:` belong to your user, and other users cannot open them. With `shm:` both sides write into the same memory: a program of yours that is broken on purpose could still stop the other one.
 
 ## Is it for you?
