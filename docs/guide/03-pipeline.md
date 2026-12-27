@@ -245,6 +245,10 @@ There are sources and sinks for [shared memory](11-shared-memory.md#in-a-pipelin
 
 `drain()` closes the first input and waits until everything is through. `stop()` throws away what has not been begun.
 
+`stop()` does not wait: a worker that is in the middle of an item, or waits for something there, ends after that. So if the threads end as well, end them
+with `dispatcher.drain()`, which waits for the workers. After `dispatcher.stop()` alone, those that still wait are never resumed, and what they hold is not
+destroyed.
+
 ```mermaid
 %% title: The life of a pipeline
 stateDiagram-v2

@@ -891,6 +891,7 @@ void through_mixed_stages(size_t threads, bool stops) {
       EXPECT_EQ(count, good);
       EXPECT_EQ(static_cast<uint64_t>(errors), kN - good);
     }
+    EXPECT_EQ(t.dispatcher.drain(20s), 0U); // a worker may still be asleep in mixed(): stop() alone would leave it behind, with all it has
   }
   EXPECT_EQ(g_alive, 0);
 }
