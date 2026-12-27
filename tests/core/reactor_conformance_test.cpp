@@ -675,6 +675,23 @@ TEST_P(ReactorTest, TimerSetBeforeSleepIsNotOverslept) {
   EXPECT_LT(ms_since(start), 1500);
 }
 
+// Whoever has much to do goes on after the others. That has to include the sockets and timers, not only other posts.
+TEST_P(ReactorTest, LongWorkThatGoesOnLeavesRoomForTheRest) {
+  int n = 0;
+  int ended = 0;
+  std::function<void()> work = [&] {
+    ++n;
+    const auto until = std::chrono::steady_clock::now() + 200us;
+    while (std::chrono::steady_clock::now() < until) {}
+    if (n < 100) r->post([&] { work(); });
+    else ++ended;
+  };
+  for (int i = 0; i < 5; ++i) r->post([&] { work(); });
+  ASSERT_TRUE(r->poll(0).has_value());
+  EXPECT_EQ(n, 5) << "each once";
+  while (ended < 5) ASSERT_TRUE(r->poll(0).has_value());
+}
+
 TEST_P(ReactorTest, PostFromACallbackRunsWithoutWaiting) {
   int depth = 0;
   std::function<void()> again = [&] {

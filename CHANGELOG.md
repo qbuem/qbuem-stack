@@ -68,6 +68,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: `with_timeout()` and `with_stop()` of a task that gives a `std::string` did not compile with GCC 14, which ended with an internal error.
 - Security: an HTTP/2 connection could stay open for ever without a request, with a Ping now and then, or with a header that never ended. `HttpTimeouts::idle` and `read` count for these too now.
 - Security: `serve_static()` gave files such as `.env` and `.git/config` to everybody. Names that begin with a dot are not found any more, except in `/.well-known/`. If you want to serve one, use `serve_file()`.
+- Security: with 20 WebSocket clients that send tiny messages without a pause, everything else in the thread waited 35 ms each time (now 2 ms, M1 Pro). Work that gives way to others was continued
+  up to 16 times before the loop looked at sockets and timers again. This went for all that is done in turns of 100 us, not only for WebSockets.
 - Security: `client_address()`, and with it `rate_limit()` and `quota()` with `trusted_proxies`, believed the first `X-Forwarded-For` line, which the client can write, behind proxies that add a line of their own
   (HAProxy) instead of adding to the last one. Now all lines count as one list, from its end. `Request::header_from_last()` is new.
 - Security: `rate_limit()` and `quota()` count an IPv6 network of 64 bits as one client. Everybody has one, and with another address of it for each request there was no limit.

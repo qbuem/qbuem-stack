@@ -721,11 +721,13 @@ Result<int> ReactorBase::poll(int timeout_ms) {
     n += dispatch_events();
     if (has_finished_) n += run_finished();
     // What these post in turn comes next, without asking the kernel in between, but not for ever.
+    // Whoever has had its 100 us and goes on in the next turn would otherwise have 16 of them now.
+    const detail::Stopwatch rounds;
     for (int round = 0; round < 16; ++round) {
       const int soon = run_soon_list();
       const int ran = soon + run_posted();
       n += ran;
-      if (ran == 0 || soon == kSoonAtOnce) break;
+      if (ran == 0 || soon == kSoonAtOnce || rounds.is_over()) break;
     }
     n += run_timers();
     const bool interrupted = interrupted_.exchange(false, std::memory_order_acq_rel);
