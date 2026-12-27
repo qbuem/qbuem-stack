@@ -391,7 +391,7 @@ TEST(VideoV4l2, TheDriverAlwaysKeepsOne) {
     auto next = r.source->next();
     const auto f = co_await next;
     later.join();
-    EXPECT_TRUE(f);
+    EXPECT_TRUE(f) << r.source->error().message();
     if (f) EXPECT_EQ(f->plane().data[0], 9);
     EXPECT_EQ(r.source->stats().dropped, 1U);
   });

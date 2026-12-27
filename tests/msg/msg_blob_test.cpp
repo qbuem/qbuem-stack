@@ -447,21 +447,27 @@ TEST_P(MsgBlob, FromTheKilledAllComesBack) {
   }
 }
 TEST_P(MsgBlob, SmallOnesNeedNotWait) {
-  Server s(where);
-  Client c(s.address);
+  Server s(where, {.dead_after = 60s}); // it adds up all the bytes in its loop
+  Client c(s.address, {.dead_after = 60s});
   ASSERT_TRUE(c.ready());
+  const Blob b = a_blob(200'000'000, 1); // not in the loop: it may take so long that the server gives the client up
   c.loop.run([&]() -> Task<void> {
     int last = 0;
-    const Blob b = a_blob(200'000'000, 1);
     auto large = [](Address<view::Api> to, Blob x, int &at, int &n) -> Task<Result<void>> {
-      EXPECT_TRUE(co_await to.ask(view::Hold{std::move(x)}, 30s));
+      const auto r = co_await to.ask(view::Hold{std::move(x)}, 30s);
+      EXPECT_TRUE(r) << (r ? "" : r.error().message()) << " after " << n;
       at = n;
       co_return Result<void>{};
     };
     int n = 0;
     TaskGroup all;
     if (!is_shm) all.spawn(large(c.to, b, last, n));
-    for (; n < 200; ++n) EXPECT_TRUE(co_await c.to.ask(view::Small{n}, 20s));
+    for (; n < 200; ++n) {
+      const auto r = co_await c.to.ask(view::Small{n}, 20s);
+      if (r) continue;
+      ADD_FAILURE() << n << ": " << r.error().message();
+      break;
+    }
     (void)co_await all.join();
     if (!is_shm) EXPECT_GT(last, 20); // many small ones have come and gone before it
   });

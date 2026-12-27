@@ -45,10 +45,12 @@ public:
     for (const int fd : idle_) ::close(fd);
   }
 
-  Result<void> open(const std::string &path, bool create) {
-    if (create && ::mkfifo(path.c_str(), 0600) != 0 && errno != EEXIST) return failure();
+  Result<void> open(const std::string &path, bool create) { return open(path.c_str(), create); }
+  /// Needs no memory.
+  Result<void> open(const char *path, bool create) {
+    if (create && ::mkfifo(path, 0600) != 0 && errno != EEXIST) return failure();
     // For reading and writing, so that it never looks closed.
-    fd_ = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    fd_ = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     struct stat st{};
     if (fd_ < 0 || ::fstat(fd_, &st) != 0) return failure();
     if (!S_ISFIFO(st.st_mode) || st.st_uid != ::geteuid())

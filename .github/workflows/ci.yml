@@ -202,9 +202,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 clang-18
       - run: cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_BUILD_TESTS=OFF -DQBUEM_BUILD_EXAMPLES=OFF -DQBUEM_BUILD_BENCH=OFF
       - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
+      - name: What must not throw does not need memory either
+        run: python3 tool/check_noexcept.py --cxx clang++-18
 
   # ── Benchmarks: they must run. Numbers of shared machines are printed, not judged. ──
   benchmarks:

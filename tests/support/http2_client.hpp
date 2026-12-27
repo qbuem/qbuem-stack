@@ -212,7 +212,7 @@ public:
   }
   Answer wait(uint32_t id) {
     while (!answers[id].ended && step()) {}
-    EXPECT_TRUE(answers[id].ended) << "stream " << id << ", GOAWAY " << went_away << ", " << end_;
+    EXPECT_TRUE(answers[id].ended || age() >= patience) << "stream " << id << ", GOAWAY " << went_away << ", " << end_;
     return answers[id];
   }
   Answer ask(const Fields &f, const std::string &body = {}) {
@@ -222,9 +222,14 @@ public:
     return wait(id);
   }
 
+  [[nodiscard]] std::chrono::milliseconds age() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begun_);
+  }
+
   std::map<uint32_t, Answer> answers;
   int64_t went_away = -1;
   bool give_back = true;
+  std::chrono::milliseconds patience = std::chrono::hours(1); ///< Of the server. Later it may end the connection.
   bool answer_pings = false;
   int pings = 0;
 

@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -305,9 +306,10 @@ private:
       const auto i = static_cast<size_t>(std::countr_zero(who));
       auto &fifo = fifos_[i];
       if (!fifo) {
-        fifo = std::make_unique<detail::WakeFifo>();
-        if (!fifo->open(detail::fifo_path(name_, detail::subscriber_suffix(i)), false)) {
-          fifo.reset(); // no more fds: it will look by itself
+        fifo.reset(new (std::nothrow) detail::WakeFifo);
+        if (!fifo) continue; // it will look by itself
+        if (!fifo->open((detail::fifo_name(name_) << "b" << i).c_str(), false)) {
+          fifo.reset(); // no more fds: the same
           continue;
         }
       }

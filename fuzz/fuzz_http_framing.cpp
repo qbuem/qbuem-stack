@@ -26,7 +26,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     require(req.body().data() >= in.data() &&
             req.body().data() + body.size() == in.data() + *used);
 
-  for (const char* tail : {"", "GET / HTTP/1.1\r\n\r\n", "\r\n", "0\r\n\r\n", "\0x"}) {
+  for (const char* tail : {"", "GET / HTTP/1.1\r\nHost: t\r\n\r\n", "\r\n", "0\r\n\r\n", "\0x"}) {
     const std::string again = in.substr(0, *used) + tail;
     qbuem::HttpParser p;
     qbuem::Request r;

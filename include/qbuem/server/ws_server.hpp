@@ -73,6 +73,12 @@
 
 namespace qbuem {
 
+namespace detail {
+/// `v = {}` and `v.clear()` keep it.
+template <typename Vector>
+void give_memory_back(Vector &v) noexcept { Vector().swap(v); }
+} // namespace detail
+
 /** @brief Close status codes (RFC 6455 §7.4.1). */
 enum class WsCloseCode : uint16_t {
   Normal          = 1000,
@@ -447,7 +453,7 @@ private:
     }
     out_.clear();
     sent_ = 0;
-    if (out_.capacity() > kKeepBuffer) out_ = {};
+    if (out_.capacity() > kKeepBuffer) detail::give_memory_back(out_);
     if (waiting_to_write_) {
       waiting_to_write_ = false;
       (void)reactor_->unregister_event(fd_, EventType::Write);
@@ -532,9 +538,9 @@ private:
     waiting_to_write_ = false;
     stop_timer();
     detail::shut(fd_); // the application may keep this object, and with it the socket
-    in_ = {};
-    message_ = {};
-    out_ = {};
+    detail::give_memory_back(in_);
+    detail::give_memory_back(message_);
+    detail::give_memory_back(out_);
     sent_ = 0;
     server_->on_finished(self, code);
   }

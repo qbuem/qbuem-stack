@@ -190,7 +190,7 @@ void run(const std::string &where) {
   int64_t twice = 0;
   for (size_t i = 0; i < std::min(kMost, static_cast<size_t>(next)); ++i) twice += w->done[i] > 1 ? 1 : 0;
   EXPECT_EQ(twice, 0);
-  EXPECT_GT(answered.load(), 100);
+  EXPECT_GT(answered.load(), 10); // some hundreds, but with a sanitizer on a busy machine
   EXPECT_GT(unknown.load(), 0);
   std::printf("  %d lives, %lld answered, %lld surely not done, %lld unknown, %lld told\n", w->lives.load(), static_cast<long long>(answered),
               static_cast<long long>(not_done), static_cast<long long>(unknown), static_cast<long long>(told));

@@ -163,8 +163,10 @@ public:
     /**
      * @brief Set layer `layer` at world position (wx, wy).
      *        Creates the tile on first write (one unique_lock; TLS-cached afterward).
+     *
+     * Without memory for a new tile it throws `std::bad_alloc`, and so do the others that create one. Nothing has changed then.
      */
-    void set(WorldCoord wx, WorldCoord wy, uint32_t layer) noexcept {
+    void set(WorldCoord wx, WorldCoord wy, uint32_t layer) {
         get_or_create(tile_x(wx), tile_y(wy))
             ->set(local_x(wx), local_y(wy), layer);
     }
@@ -176,7 +178,7 @@ public:
     }
 
     /** @brief OR `mask` into the layer column at (wx, wy).  Creates tile. */
-    void set_column(WorldCoord wx, WorldCoord wy, uint64_t mask) noexcept {
+    void set_column(WorldCoord wx, WorldCoord wy, uint64_t mask) {
         get_or_create(tile_x(wx), tile_y(wy))
             ->set_column(local_x(wx), local_y(wy), mask);
     }
@@ -185,7 +187,7 @@ public:
      * @brief Atomically XOR-toggle layer `layer` at (wx, wy).  Creates tile.
      * @returns true if the bit is now SET.
      */
-    bool toggle(WorldCoord wx, WorldCoord wy, uint32_t layer) noexcept {
+    bool toggle(WorldCoord wx, WorldCoord wy, uint32_t layer) {
         return get_or_create(tile_x(wx), tile_y(wy))
             ->toggle(local_x(wx), local_y(wy), layer);
     }
@@ -457,7 +459,7 @@ public:
     }
 
     /** @brief Ensure tile (tx, ty) is loaded (pre-allocates the tile). */
-    Tile* prefetch_tile(TileCoord tx, TileCoord ty) noexcept {
+    Tile* prefetch_tile(TileCoord tx, TileCoord ty) {
         return get_or_create(tx, ty);
     }
 
@@ -593,7 +595,7 @@ private:
     }
 
     // Get existing tile or create a new one (write path, unique_lock).
-    [[nodiscard]] Tile* get_or_create(TileCoord tx, TileCoord ty) noexcept {
+    [[nodiscard]] Tile* get_or_create(TileCoord tx, TileCoord ty) {
         const uint64_t key = make_key(tx, ty);
 
         // Fast path: tile already loaded (TLS cache hit).
@@ -603,9 +605,9 @@ private:
         Tile* ptr;
         {
             std::unique_lock lock(tiles_mutex_);
-            auto [it, inserted] = tiles_.emplace(key, nullptr);
-            if (inserted) {
-                it->second = std::make_unique<Tile>();
+            auto it = tiles_.find(key);
+            if (it == tiles_.end()) {
+                it = tiles_.emplace(key, std::make_unique<Tile>()).first; // never one without a tile
                 map_gen_.fetch_add(1u, std::memory_order_relaxed);
             }
             ptr = it->second.get();

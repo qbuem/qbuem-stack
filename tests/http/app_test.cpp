@@ -214,7 +214,7 @@ TEST_P(AppTest, ProbesAndMetrics) {
 
   // A connection that is under way while the server ends still gets answers: this one says "not ready".
   const int fd = connect_to(port);
-  put(fd, "GET /wait HTTP/1.1\r\n\r\nGET /ready HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "GET /wait HTTP/1.1\r\nHost: t\r\n\r\nGET /ready HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   std::this_thread::sleep_for(50ms);
   app.stop();
   const std::string last = read_to_end(fd);
@@ -393,7 +393,7 @@ TEST(App, ThreadsShareAUnixSocket) {
       std::this_thread::sleep_for(5ms);
       continue;
     }
-    put(fd, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    put(fd, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
     if (body_of(read_to_end(fd)) == "ok") ++good;
   }
   app.stop();
@@ -441,7 +441,7 @@ TEST_P(AppTest, WithoutDescriptors) {
   a.sin_port = htons(port);
   for (const int fd : clients) {
     EXPECT_EQ(::connect(fd, reinterpret_cast<const sockaddr *>(&a), sizeof(a)), 0);
-    put(fd, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+    put(fd, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
     std::this_thread::sleep_for(2ms); // one event for each
   }
   const std::clock_t cpu = std::clock();
@@ -473,7 +473,7 @@ TEST_P(AppTest, SignalsEndIt) {
   });
   uint16_t port = run();
   int fd = connect_to(port);
-  put(fd, "GET /slow HTTP/1.1\r\n\r\n");
+  put(fd, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n");
   while (!begun) std::this_thread::sleep_for(1ms);
   ASSERT_EQ(::kill(::getpid(), SIGTERM), 0); // requests may finish
   EXPECT_TRUE(has(read_to_end(fd), "done"));
@@ -481,7 +481,7 @@ TEST_P(AppTest, SignalsEndIt) {
 
   port = run();
   fd = connect_to(port);
-  put(fd, "POST /slow HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc"); // there is more to come
+  put(fd, "POST /slow HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nabc"); // there is more to come
   std::this_thread::sleep_for(50ms);
   const auto start = std::chrono::steady_clock::now();
   ASSERT_EQ(::kill(::getpid(), SIGINT), 0);
@@ -570,7 +570,7 @@ TEST_P(AppTest, StopHasALimit) {
     std::thread runs([&] { EXPECT_TRUE(one.listen(0)); });
     while (one.port() == 0) std::this_thread::sleep_for(1ms);
     const int fd = connect_to(one.port());
-    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc");
+    put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc");
     while (!reading) std::this_thread::sleep_for(1ms);
     const auto begin = std::chrono::steady_clock::now();
     one.stop(limit);

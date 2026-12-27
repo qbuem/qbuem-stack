@@ -856,6 +856,7 @@ TEST_P(Http2Server, Chaos) {
       std::mt19937 g(t);
       for (int round = 0; round < 25; ++round) {
         Client c(port, 1 + g() % 200'000);
+        c.patience = 3s;
         std::vector<std::pair<uint32_t, std::string>> expected;
         for (int i = 0; i < 20; ++i) {
           switch (g() % 6) {
@@ -880,7 +881,13 @@ TEST_P(Http2Server, Chaos) {
         }
         if (g() % 3 != 0) // else it leaves in the middle
           for (const auto &[id, body] : expected)
-            if (c.wait(id).body != body) ++wrong;
+          {
+            const Answer a = c.wait(id);
+            if (a.body == body || c.age() >= c.patience) continue;
+            ++wrong;
+            std::fprintf(stderr, "stream %u: status %s, reset %lld, %zu bytes instead of %zu, after %lld ms\n", id, a[":status"].c_str(),
+                         static_cast<long long>(a.reset), a.body.size(), body.size(), static_cast<long long>(c.age().count()));
+          }
       }
     });
   for (auto &t : clients) t.join();

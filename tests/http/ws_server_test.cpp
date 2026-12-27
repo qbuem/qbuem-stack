@@ -167,6 +167,12 @@ Task<void> serve_on_reactor(WsServer<>* server, int fd, Request req) {
 
 // ─── A) Pure units ───────────────────────────────────────────────────────────
 
+TEST(WsMemory, IsGivenBack) {
+  std::vector<std::byte> v(1000);
+  detail::give_memory_back(v);
+  EXPECT_EQ(v.capacity(), 0U);
+}
+
 TEST(WsUtf8, AcceptsValidSequences) {
   auto ok = [](std::string_view s) {
     return ws_is_valid_utf8(reinterpret_cast<const uint8_t*>(s.data()), s.size());

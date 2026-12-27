@@ -50,7 +50,7 @@ int parse_status(std::string_view wire) { // 0 = accepted and complete, -1 = inc
 } // namespace
 
 TEST(HttpFraming, HeaderNamesAreCaseInsensitive) {
-  const std::string wire = "POST / HTTP/1.1\r\ncontent-length: 5\r\nX-ToKeN:\t v \r\n\r\nhello";
+  const std::string wire = "POST / HTTP/1.1\r\nHost: t\r\ncontent-length: 5\r\nX-ToKeN:\t v \r\n\r\nhello";
   HttpParser parser;
   Request req;
   ASSERT_EQ(parser.parse(wire, req), wire.size());
@@ -61,21 +61,26 @@ TEST(HttpFraming, HeaderNamesAreCaseInsensitive) {
 }
 
 TEST(HttpFraming, AmbiguousFramingIsRejected) {
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n"), 400);
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\nab"), 400);
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 501);
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nContent-Length : 1\r\n\r\na"), 400);   // space before ':'
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nA: b\r\n Content-Length: 1\r\n\r\n"), 400); // obs-fold
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nContent-Length: 12\nA: b\r\n\r\n"), 400);   // bare LF
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nnocolon\r\nContent-Length: 1\r\n\r\na"), 400);
+  EXPECT_EQ(parse_status("GET / HTTP/1.1\r\n\r\n"), 400) << "no Host";
+  EXPECT_EQ(parse_status("GET / HTTP/1.0\r\n\r\n"), 0) << "was not invented yet";
+  EXPECT_EQ(parse_status("GET / HTTP/1.1\r\nHost:\r\n\r\n"), 0) << "may be empty";
+  EXPECT_EQ(parse_status("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n"), 0);
+  for (const std::string host : {"a b", "a/b", "me@a", "a,b", "a?", "a\\b", "\"a\""}) EXPECT_EQ(parse_status("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"), 400) << host;
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n"), 400);
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\nab"), 400);
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), 501);
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nContent-Length : 1\r\n\r\na"), 400);   // space before ':'
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nA: b\r\n Content-Length: 1\r\n\r\n"), 400); // obs-fold
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 12\nA: b\r\n\r\n"), 400);   // bare LF
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nnocolon\r\nContent-Length: 1\r\n\r\na"), 400);
   EXPECT_EQ(parse_status("garbage\r\n\r\n"), 400);
-  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n"), 0);
+  EXPECT_EQ(parse_status("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n"), 0);
 }
 
 TEST(HttpFraming, TooManyHeadersIsAnErrorNotSilentLoss) {
   auto with = [](int n) {
-    std::string w = "GET / HTTP/1.1\r\n";
-    for (int i = 0; i < n; ++i) w += "h" + std::to_string(i) + ": v\r\n";
+    std::string w = "GET / HTTP/1.1\r\nHost: t\r\n";
+    for (int i = 1; i < n; ++i) w += "h" + std::to_string(i) + ": v\r\n";
     return w + "\r\n";
   };
   EXPECT_EQ(parse_status(with(64)), 0);
@@ -84,7 +89,7 @@ TEST(HttpFraming, TooManyHeadersIsAnErrorNotSilentLoss) {
 
 TEST(HttpFraming, ChunkedTrailersAreFullyConsumed) {
   const std::string first =
-      "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nA: 1\r\nB: 2\r\n\r\n";
+      "POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nA: 1\r\nB: 2\r\n\r\n";
   HttpParser parser;
   Request req;
   EXPECT_EQ(parser.parse(first + "GET /next", req), first.size());
@@ -219,7 +224,7 @@ App *HttpConnection::app = nullptr;
 std::thread *HttpConnection::thread = nullptr;
 
 std::string slow(std::string_view id, std::string_view body) {
-  return "POST /slow/" + std::string(id) + " HTTP/1.1\r\nx-tag: t" + std::string(id) +
+  return "POST /slow/" + std::string(id) + " HTTP/1.1\r\nHost: t\r\nx-tag: t" + std::string(id) +
          "\r\ncontent-length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
 }
 
@@ -233,7 +238,7 @@ TEST_F(HttpConnection, ConnectionChurnNeverStalls) {
     clients.emplace_back([&] {
       for (int i = 0; i < 40; ++i) {
         Client c;
-        c.send("GET /hello HTTP/1.1\r\n\r\n");
+        c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
         if (c.recv() == "200 hi") ++good;
       }
     });
@@ -242,19 +247,19 @@ TEST_F(HttpConnection, ConnectionChurnNeverStalls) {
 }
 
 TEST_F(HttpConnection, LowercaseContentLengthBodyIsNotARequest) {
-  const std::string inner = "GET /hello HTTP/1.1\r\n\r\n";
+  const std::string inner = "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n";
   Client c;
-  c.send("POST /echo HTTP/1.1\r\ncontent-length: " + std::to_string(inner.size()) + "\r\n\r\n");
+  c.send("POST /echo HTTP/1.1\r\nHost: t\r\ncontent-length: " + std::to_string(inner.size()) + "\r\n\r\n");
   std::this_thread::sleep_for(50ms);
   c.send(inner);
   EXPECT_EQ(c.recv(), "200 " + inner);
-  c.send("GET /x HTTP/1.1\r\n\r\n"); // next response is for this, not for `inner`
+  c.send("GET /x HTTP/1.1\r\nHost: t\r\n\r\n"); // next response is for this, not for `inner`
   EXPECT_EQ(c.recv(), "200 x");
 }
 
 TEST_F(HttpConnection, PipelinedRequestsAllAnswered) {
   Client c;
-  c.send("GET /hello HTTP/1.1\r\n\r\nPOST /echo HTTP/1.1\r\nContent-Length: 3\r\n\r\nabcGET /x HTTP/1.1\r\n\r\n");
+  c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\nPOST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\nabcGET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "200 hi");
   EXPECT_EQ(c.recv(), "200 abc");
   EXPECT_EQ(c.recv(), "200 x");
@@ -265,7 +270,7 @@ TEST_F(HttpConnection, PipeliningBehindSuspendedHandler) {
   Client c;
   c.send(slow("1", "first") + slow("2", "second"));
   std::this_thread::sleep_for(20ms);
-  c.send("GET /x HTTP/1.1\r\n\r\n"); // arrives while /slow/1 is suspended
+  c.send("GET /x HTTP/1.1\r\nHost: t\r\n\r\n"); // arrives while /slow/1 is suspended
   EXPECT_EQ(c.recv(), "200 1|t1|first");
   EXPECT_EQ(c.recv(), "200 2|t2|second");
   EXPECT_EQ(c.recv(), "200 x");
@@ -273,7 +278,7 @@ TEST_F(HttpConnection, PipeliningBehindSuspendedHandler) {
 
 TEST_F(HttpConnection, ChunkedBodySurvivesSuspension) {
   Client c;
-  c.send("POST /slow/9 HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n"
+  c.send("POST /slow/9 HTTP/1.1\r\nHost: t\r\ntransfer-encoding: chunked\r\n\r\n"
          "20\r\n0123456789abcdef0123456789abcdef\r\n0\r\n\r\n");
   EXPECT_EQ(c.recv(), "200 9||0123456789abcdef0123456789abcdef");
 }
@@ -284,17 +289,17 @@ TEST_F(HttpConnection, ClientLeavingMidHandlerIsHarmless) {
     gone.send(slow("7", "bye"));
   }
   Client c; // likely reuses one of those descriptors on the server
-  c.send("GET /hello HTTP/1.1\r\n\r\n");
+  c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "200 hi");
   std::this_thread::sleep_for(150ms);
-  c.send("GET /x HTTP/1.1\r\n\r\n");
+  c.send("GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "200 x");
 }
 
 // Used to terminate the whole process.
 TEST_F(HttpConnection, ThrowingAsyncHandlerIsA500) {
   Client c;
-  c.send("GET /boom HTTP/1.1\r\n\r\nGET /boom?late=1 HTTP/1.1\r\n\r\nGET /x HTTP/1.1\r\n\r\n");
+  c.send("GET /boom HTTP/1.1\r\nHost: t\r\n\r\nGET /boom?late=1 HTTP/1.1\r\nHost: t\r\n\r\nGET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "500 Internal Server Error");
   EXPECT_EQ(c.recv(), "500 Internal Server Error");
   EXPECT_EQ(c.recv(), "200 x");
@@ -317,9 +322,9 @@ TEST_F(HttpConnection, LargeWebSocketMessageIsReadCompletely) {
 
 TEST_F(HttpConnection, ShortPathsAreNotTraversal) {
   Client c;
-  c.send("GET /x HTTP/1.1\r\n\r\n");
+  c.send("GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "200 x");
-  c.send("GET /a/.. HTTP/1.1\r\n\r\n");
+  c.send("GET /a/.. HTTP/1.1\r\nHost: t\r\n\r\n");
   EXPECT_EQ(c.recv(), "400 Bad Request");
 }
 
@@ -334,7 +339,7 @@ TEST_F(HttpConnection, PersistenceFollowsVersionAndConnectionHeader) {
     Client c;
     c.send("GET /x HTTP/1.0\r\nconnection: Keep-Alive\r\n\r\n");
     EXPECT_EQ(c.recv(), "200 x");
-    c.send("GET /hello HTTP/1.1\r\nCONNECTION: Close\r\n\r\n");
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\nCONNECTION: Close\r\n\r\n");
     EXPECT_EQ(c.recv(), "200 hi");
     EXPECT_EQ(c.recv(), "EOF");
   }
@@ -360,13 +365,13 @@ TEST(HttpConnectionMw, AsyncChainRejectionIsAnswered) {
   for (int i = 0; i < 100 && !Client{path.c_str()}.ok(); ++i) std::this_thread::sleep_for(20ms);
   {
     Client c{path.c_str()}; // the Unix listener shares the same connection loop
-    c.send("GET /hello HTTP/1.1\r\n\r\n");
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
     EXPECT_EQ(c.recv(), "401 denied");
-    c.send("GET /hello HTTP/1.1\r\nx-throw: 1\r\n\r\n");
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\nx-throw: 1\r\n\r\n");
     EXPECT_EQ(c.recv(), "500 Internal Server Error");
-    c.send("GET /hello HTTP/1.1\r\nauthorization: ok\r\nx-async-throw: 1\r\n\r\n");
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\nauthorization: ok\r\nx-async-throw: 1\r\n\r\n");
     EXPECT_EQ(c.recv(), "500 Internal Server Error");
-    c.send("POST /slow/3 HTTP/1.1\r\nauthorization: ok\r\nContent-Length: 1\r\n\r\nz");
+    c.send("POST /slow/3 HTTP/1.1\r\nHost: t\r\nauthorization: ok\r\nContent-Length: 1\r\n\r\nz");
     EXPECT_EQ(c.recv(), "200 3||z");
   }
   app.stop();
@@ -379,7 +384,7 @@ TEST(HttpConnectionUnix, TakesOnlyAFileThatNobodyUses) {
     for (int i = 0; i < 100; ++i, std::this_thread::sleep_for(20ms)) {
       Client c{path.c_str()};
       if (!c.ok()) continue;
-      c.send("GET /hello HTTP/1.1\r\n\r\n");
+      c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
       return c.recv();
     }
     return std::string("nobody");
@@ -495,11 +500,11 @@ TEST_P(Server, AnyFragmentationGivesTheSameAnswers) {
   run();
   const std::string big(100'000, 'b');
   const std::string wire = "GET /hello HTTP/1.1\r\nHost: a\r\n\r\n"
-                           "POST /echo HTTP/1.1\r\nAccept: */*\r\nContent-Length: 100000\r\n\r\n" + big +
-                           "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                           "POST /echo HTTP/1.1\r\nHost: t\r\nAccept: */*\r\nContent-Length: 100000\r\n\r\n" + big +
+                           "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
                            "5;x=\"y\"\r\nhello\r\nA\r\n0123456789\r\n0\r\nT: 1\r\n\r\n"
-                           "POST /slow/7 HTTP/1.1\r\nX-Tag: t\r\nContent-Length: 3\r\n\r\nabc"
-                           "GET /x HTTP/1.1\r\nConnection: close\r\n\r\n";
+                           "POST /slow/7 HTTP/1.1\r\nHost: t\r\nX-Tag: t\r\nContent-Length: 3\r\n\r\nabc"
+                           "GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
   std::mt19937 g(1);
   for (int round = 0; round < 25; ++round) {
     const int fd = connect();
@@ -536,7 +541,7 @@ TEST_P(Server, SlowReaderDoesNotHoldUpOthers) {
   app.set_timeouts({.idle = 30'000, .read = 10'000, .write = 400});
   run();
   const int slow = connect(4096);
-  put(slow, "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(slow, "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   std::this_thread::sleep_for(20ms);
   const auto start = std::chrono::steady_clock::now();
   for (int i = 0; i < 50; ++i) ASSERT_TRUE(has(ask("GET /hello"), "hi"));
@@ -544,7 +549,7 @@ TEST_P(Server, SlowReaderDoesNotHoldUpOthers) {
 
   // Slow but alive is fine: this takes longer than the timeout and arrives completely.
   const int steady = connect(4096);
-  put(steady, "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(steady, "GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   size_t got = 0;
   std::vector<char> buf(1 << 18);
   for (ssize_t n = 0; (n = read_some(steady, buf.data(), buf.size())) > 0;) {
@@ -576,10 +581,10 @@ TEST_P(Server, NextRequestAfterALargeResponse) {
     return end.ends_with(last);
   };
   for (int i = 0; i < 5; ++i) {
-    put(fd, "GET /big HTTP/1.1\r\n\r\n");
+    put(fd, "GET /big HTTP/1.1\r\nHost: t\r\n\r\n");
     std::this_thread::sleep_for(5ms); // the server has to wait
     ASSERT_TRUE(read_until("bbbb")) << i;
-    put(fd, "GET /x HTTP/1.1\r\n\r\n");
+    put(fd, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
     ASSERT_TRUE(read_until("\r\n\r\nx")) << i;
   }
   ::close(fd);
@@ -653,7 +658,7 @@ protected:
         std::vector<char> buf(65536);
         for (int i = 0; i < 40; ++i)
           for (const auto &[how, answer] : kWanderings) {
-            put(fd, "GET /wander?how=" + std::string(how) + " HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+            put(fd, "GET /wander?how=" + std::string(how) + " HTTP/1.1\r\nHost: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
             in.clear(); // both answers, in order
             while (!in.ends_with("\r\n\r\nhi")) {
               const ssize_t n = read_some(fd, buf.data(), buf.size());
@@ -719,7 +724,7 @@ TEST_P(Server, FlushedByTwoAtOnceAndGivenUp) {
   run();
   for (const int buffer : {0, 4096}) {
     const int fd = connect(buffer);
-    put(fd, "GET /two HTTP/1.1\r\nConnection: close\r\n\r\n");
+    put(fd, "GET /two HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
     const std::string all = read_to_end(fd);
     ::close(fd);
     size_t at = all.find("\r\n\r\n") + 4;
@@ -740,14 +745,14 @@ TEST_P(Server, FlushedByTwoAtOnceAndGivenUp) {
     EXPECT_EQ(all.substr(at), "\r\n");
   }
   const int late = connect(4096);
-  put(late, "GET /large HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(late, "GET /large HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   std::this_thread::sleep_for(50ms);
   const std::string large = read_to_end(late);
   ::close(late);
   EXPECT_EQ(std::ranges::count(large.substr(large.find("\r\n\r\n")), 'a'), 8'000'000 + 2) << "and in the length, 7a1200, twice";
   EXPECT_TRUE(large.ends_with("b\r\n0\r\n\r\n"));
   const int slow = connect(4096);
-  put(slow, "GET /impatient HTTP/1.1\r\n\r\n");
+  put(slow, "GET /impatient HTTP/1.1\r\nHost: t\r\n\r\n");
   std::this_thread::sleep_for(100ms);
   const std::string cut = read_to_end(slow);
   ::close(slow);
@@ -776,7 +781,7 @@ TEST_P(Server, Streaming) {
   run();
 
   const int fd = connect();
-  put(fd, "GET /hello HTTP/1.1\r\n\r\nGET /parts HTTP/1.1\r\n\r\nGET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\nGET /parts HTTP/1.1\r\nHost: t\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   std::string in;
   std::array<char, 4096> buf{};
   for (ssize_t n = 0; !has(in, "one\r\n") && (n = read_some(fd, buf.data(), buf.size())) > 0;)
@@ -799,9 +804,9 @@ TEST_P(Server, Streaming) {
   EXPECT_EQ(body_of(all), "onetwo");
 
   const int stalled = connect(4096);
-  put(stalled, "GET /endless HTTP/1.1\r\n\r\n");
+  put(stalled, "GET /endless HTTP/1.1\r\nHost: t\r\n\r\n");
   const int gone = connect(4096);
-  put(gone, "GET /endless HTTP/1.1\r\n\r\n");
+  put(gone, "GET /endless HTTP/1.1\r\nHost: t\r\n\r\n");
   std::this_thread::sleep_for(20ms);
   ::close(gone);
   for (int i = 0; i < 300 && ended < 2; ++i) std::this_thread::sleep_for(10ms);
@@ -865,9 +870,9 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
     chunks.append(line.data()).append(big, at, size).append("\r\n");
     at += size;
   }
-  const std::string all = "GET /hello HTTP/1.1\r\n\r\nPOST /up HTTP/1.1\r\nX-Tag: a\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks +
-                          "0\r\nX-Trailer: 1\r\n\r\nPOST /up HTTP/1.1\r\nX-Tag: b\r\nContent-Length: 3\r\n\r\nabc"
-                          "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n";
+  const std::string all = "GET /hello HTTP/1.1\r\nHost: t\r\n\r\nPOST /up HTTP/1.1\r\nHost: t\r\nX-Tag: a\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks +
+                          "0\r\nX-Trailer: 1\r\n\r\nPOST /up HTTP/1.1\r\nHost: t\r\nX-Tag: b\r\nContent-Length: 3\r\n\r\nabc"
+                          "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
   for (const size_t piece : {size_t{977}, size_t{70'001}, all.size()}) {
     const int fd = connect();
     std::thread writer([&] {
@@ -895,14 +900,14 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
       }
       return true;
     };
-    put(fd, "POST /echo-parts HTTP/1.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n");
+    put(fd, "POST /echo-parts HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n");
     std::string in;
     ASSERT_TRUE(until(in, "100 Continue\r\n\r\n"));
     for (const std::string word : {"one", "two", "six"}) {
       put(fd, "3\r\n" + word + "\r\n");
       ASSERT_TRUE(until(in, "3\r\n" + word + "\r\n")) << in;
     }
-    put(fd, "0\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+    put(fd, "0\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
     ASSERT_TRUE(until(in, "\r\n\r\nhi")) << in;
     ::close(fd);
   }
@@ -913,7 +918,7 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
   }
   { // The handler has seen enough. The rest cannot be told from a request, so this was the last.
     const int fd = connect();
-    put(fd, "POST /first HTTP/1.1\r\nContent-Length: 100000\r\n\r\nGET /hello HTTP/1.1\r\n\r\n");
+    put(fd, "POST /first HTTP/1.1\r\nHost: t\r\nContent-Length: 100000\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
     const std::string in = read_to_end(fd);
     ::close(fd);
     EXPECT_TRUE(has(in, "Connection: close\r\n"));
@@ -922,7 +927,7 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
   // Wrong, broken off, and silent for too long: the handler hears of each, and can answer.
   {
     const int fd = connect();
-    put(fd, "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+    put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n");
     std::this_thread::sleep_for(20ms); // all at once it would be refused without the handler
     put(fd, "3\r\nabcd\r\n");
     EXPECT_EQ(body_of(read_to_end(fd)), "cut");
@@ -930,7 +935,7 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
   }
   {
     const int fd = connect();
-    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+    put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabc");
     ::shutdown(fd, SHUT_WR);
     EXPECT_EQ(body_of(read_to_end(fd)), "cut");
     ::close(fd);
@@ -938,7 +943,7 @@ TEST_P(Server, UploadsAreReadAsTheyArrive) {
   EXPECT_EQ(body_of(ask("POST /up", "Content-Length: 10\r\n", "abc")), "cut");
   for (int i = 0; i < 20; ++i) {
     const int fd = connect();
-    put(fd, "POST /up HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc");
+    put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\nabc");
     ::close(fd);
   }
   for (int i = 0; i < 300 && cut < 23; ++i) std::this_thread::sleep_for(10ms);
@@ -992,7 +997,7 @@ TEST_P(Server, MiddlewaresSeeEveryRequest) {
     const std::string upgrade = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                                 "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
     // The connection stays usable after the refusal.
-    const std::string refused = talk(upgrade + "\r\nGET /hello HTTP/1.1\r\nAuthorization: ok\r\n\r\n", "\r\n\r\nhi");
+    const std::string refused = talk(upgrade + "\r\nGET /hello HTTP/1.1\r\nHost: t\r\nAuthorization: ok\r\n\r\n", "\r\n\r\nhi");
     EXPECT_TRUE(refused.starts_with("HTTP/1.1 401 ")) << refused;
     EXPECT_TRUE(refused.ends_with("hi")) << refused;
     EXPECT_EQ(opened, 0);
@@ -1003,7 +1008,7 @@ TEST_P(Server, MiddlewaresSeeEveryRequest) {
     EXPECT_TRUE(open.ends_with("\x81\x03hey"));
     EXPECT_EQ(opened, 1);
     // A path without a route.
-    const std::string missing = talk("GET /nowhere HTTP/1.1\r\nAuthorization: ok\r\nConnection: close\r\n\r\n", "\1");
+    const std::string missing = talk("GET /nowhere HTTP/1.1\r\nHost: t\r\nAuthorization: ok\r\nConnection: close\r\n\r\n", "\1");
     EXPECT_TRUE(missing.starts_with("HTTP/1.1 404 ")) << missing;
     EXPECT_EQ(has(missing, "X-Status: 404\r\n"), async) << missing;
     if (async) {
@@ -1021,9 +1026,9 @@ TEST_P(Server, Timeouts) {
   app.set_timeouts({.idle = 150, .read = 150, .write = 150});
   run();
   const int idle = connect();
-  put(idle, "GET /x HTTP/1.1\r\n\r\n");
+  put(idle, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   const int half = connect();
-  put(half, "GET /x HTTP/1.1\r\nHo");
+  put(half, "GET /x HTTP/1.1\r\nHost: t\r\nHo");
   const int drip = connect();
   std::thread dripping([&] { // a byte now and then must not extend the time
     for (int i = 0; i < 12; ++i) {
@@ -1053,7 +1058,7 @@ TEST_P(Server, AnUploadThatStopsAndDoesNotReadIsGivenUp) {
   app.set_timeouts({.idle = 150, .read = 150, .write = 150});
   run();
   const int fd = connect(4096);
-  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc");
+  put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nabc");
   const auto start = std::chrono::steady_clock::now();
   while (app.snapshot_metrics().active_connections == 0 && std::chrono::steady_clock::now() - start < 10s) std::this_thread::sleep_for(1ms);
   while (app.snapshot_metrics().active_connections > 0 && std::chrono::steady_clock::now() - start < 10s) std::this_thread::sleep_for(1ms);
@@ -1193,14 +1198,14 @@ TEST_P(Server, MethodsAndMalformedRequests) {
   const std::string wrong = ask("DELETE /hello");
   EXPECT_TRUE(has(wrong, "405") && has(wrong, "Allow: GET\r\n"));
   EXPECT_TRUE(has(ask("GET http://example.com/hello"), "\r\n\r\nhi"));
-  for (const std::string bad : {"GET /hello HTTP/2.0\r\n\r\n", "GET  HTTP/1.1\r\n\r\n", "\x16\x03\x01\r\n\r\n",
-                                "GET /hello HTTP/1.1\r\nA\x01: b\r\n\r\n", "GET /%2e%2e/x HTTP/1.1\r\n\r\n",
-                                "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n",
-                                "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5;\n\r\nhello\r\n0\r\n\r\n",
-                                "POST /echo HTTP/1.1\r\nContent-Length: 18446744073709551617\r\n\r\na",
-                                "POST /echo HTTP/1.1\r\nContent-Length: +1\r\n\r\na"}) {
+  for (const std::string bad : {"GET /hello HTTP/2.0\r\n\r\n", "GET  HTTP/1.1\r\nHost: t\r\n\r\n", "\x16\x03\x01\r\n\r\n",
+                                "GET /hello HTTP/1.1\r\nHost: t\r\nA\x01: b\r\n\r\n", "GET /%2e%2e/x HTTP/1.1\r\nHost: t\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\n\r\nhello\r\n0\r\n\r\n",
+                                "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 18446744073709551617\r\n\r\na",
+                                "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: +1\r\n\r\na"}) {
     const int fd = connect();
-    put(fd, bad + "GET /x HTTP/1.1\r\n\r\n"); // must not be answered
+    put(fd, bad + "GET /x HTTP/1.1\r\nHost: t\r\n\r\n"); // must not be answered
     const std::string all = read_to_end(fd);
     EXPECT_TRUE(has(all, "HTTP/1.1 4") || has(all, "HTTP/1.1 505")) << bad << all;
     EXPECT_FALSE(has(all, "200 OK")) << bad;
@@ -1215,7 +1220,7 @@ TEST_P(Server, ConnectionLimit) {
   std::vector<int> open;
   for (int i = 0; i < 3; ++i) {
     open.push_back(connect());
-    put(open.back(), "GET /x HTTP/1.1\r\n\r\n");
+    put(open.back(), "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
     char c = 0;
     ASSERT_EQ(read_some(open.back(), &c, 1), 1);
   }
@@ -1231,9 +1236,9 @@ TEST_P(Server, PipeliningFlood) {
   constexpr int kRequests = 50'000;
   std::thread writer([&] {
     std::string some;
-    for (int i = 0; i < 100; ++i) some += "GET /x HTTP/1.1\r\n\r\n";
+    for (int i = 0; i < 100; ++i) some += "GET /x HTTP/1.1\r\nHost: t\r\n\r\n";
     for (int i = 0; i < kRequests / 100; ++i) put(fd, some);
-    put(fd, "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+    put(fd, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   });
   const std::string all = read_to_end(fd);
   writer.join();
@@ -1251,8 +1256,8 @@ TEST_P(Server, PipelinedAnswersWaitForTheClient) {
   run();
   const int fd = connect();
   std::string all;
-  for (int i = 0; i < 1000; ++i) all += "GET /big HTTP/1.1\r\n\r\n";
-  all += "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n";
+  for (int i = 0; i < 1000; ++i) all += "GET /big HTTP/1.1\r\nHost: t\r\n\r\n";
+  all += "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
   put(fd, all);
   std::this_thread::sleep_for(100ms);
   const std::string answers = read_to_end(fd);
@@ -1268,9 +1273,9 @@ TEST_P(Server, ManySmallAnswersWaitForTheClient) {
   const int fd = connect();
   std::thread asking([fd] {
     std::string some;
-    for (int i = 0; i < 100; ++i) some += "GET /small HTTP/1.1\r\n\r\n";
+    for (int i = 0; i < 100; ++i) some += "GET /small HTTP/1.1\r\nHost: t\r\n\r\n";
     for (int i = 0; i < 300; ++i) put(fd, some);
-    put(fd, "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+    put(fd, "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   });
   std::this_thread::sleep_for(200ms);
   const std::string answers = read_to_end(fd);
@@ -1289,7 +1294,7 @@ TEST_P(Server, AFileThatGetsShorterBreaksTheConnection) {
   app.get("/file", [&](const Request &, Response &res) { res.sendfile_path(file, kSize); });
   run();
   const int fd = connect();
-  put(fd, "GET /file HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "GET /file HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   std::this_thread::sleep_for(50ms); // until the socket takes no more
   ASSERT_EQ(::truncate(file.c_str(), 10), 0);
   const std::string all = read_to_end(fd);
@@ -1309,8 +1314,8 @@ TEST_P(Server, ARequestRightBehindAnUpload) {
   }));
   run();
   const int fd = connect();
-  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 4\r\n\r\nbodyPOST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
-          "3\r\nabc\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 4\r\n\r\nbodyPOST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+          "3\r\nabc\r\n0\r\n\r\nGET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   const std::string all = read_to_end(fd);
   ::close(fd);
   EXPECT_TRUE(has(all, "<body>") && has(all, "<abc>") && all.ends_with("hi")) << all;
@@ -1326,7 +1331,7 @@ TEST_P(Server, ALargeUploadThatIsThereAtOnce) {
   }));
   run();
   const int fd = connect();
-  put(fd, "POST /up HTTP/1.1\r\nContent-Length: 100\r\n\r\n" + std::string(100, 'x') + "GET /hello HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "POST /up HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\n" + std::string(100, 'x') + "GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   const std::string all = read_to_end(fd);
   ::close(fd);
   EXPECT_TRUE(has(all, "\r\n\r\n100HTTP/1.1 200") && all.ends_with("hi")) << all;
@@ -1352,7 +1357,7 @@ TEST_P(Server, StopLetsRequestsFinish) {
   const int busy = connect();
   put(busy, slow("5", "work"));
   const int idle = connect();
-  put(idle, "GET /x HTTP/1.1\r\n\r\n");
+  put(idle, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
   std::this_thread::sleep_for(20ms);
   const auto start = std::chrono::steady_clock::now();
   app.stop();
@@ -1388,7 +1393,7 @@ TEST_P(Server, StoppingEndsHandlersThatWait) {
     std::array<int, 4> fds{};
     for (int &fd : fds) {
       fd = connect();
-      put(fd, "GET /events HTTP/1.1\r\n\r\n");
+      put(fd, "GET /events HTTP/1.1\r\nHost: t\r\n\r\n");
       std::string in;
       std::array<char, 4096> buf{};
       while (!has(in, "data: begin")) {
@@ -1471,7 +1476,7 @@ INSTANTIATE_TEST_SUITE_P(Reactors, ListenAgain, ::testing::ValuesIn(kinds()),
 TEST_P(ListenAgain, AfterARequestThatNeverCameToItsEnd) {
   run();
   const int fd = connect();
-  put(fd, "GET /hello HTTP/1.1\r\nX-Half: ");
+  put(fd, "GET /hello HTTP/1.1\r\nHost: t\r\nX-Half: ");
   while (app.snapshot_metrics().active_connections == 0) std::this_thread::sleep_for(1ms);
   std::this_thread::sleep_for(20ms); // it has been read
   end(30);
@@ -1490,7 +1495,7 @@ TEST_P(ListenAgain, WhileAHandlerOfTheLastTimeStillWaits) {
   }));
   run();
   const int fd = connect();
-  put(fd, "GET /long HTTP/1.1\r\nConnection: close\r\n\r\n");
+  put(fd, "GET /long HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
   while (waiting == 0) std::this_thread::sleep_for(1ms);
   end(20);
   ::close(fd);
@@ -1560,7 +1565,7 @@ TEST_P(Server, CanBeStoppedByAHandlerAndListenAgain) {
       a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
       a.sin_port = htons(app.port());
       if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0) {
-        put(fd, "GET /stop HTTP/1.1\r\nConnection: close\r\n\r\n");
+        put(fd, "GET /stop HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
         answer = read_to_end(fd);
       }
       ::close(fd);
@@ -1587,11 +1592,11 @@ TEST_P(Server, Chaos) {
         const int fd = connect();
         for (unsigned k = g() % 5; k > 0; --k) {
           switch (g() % 6) {
-          case 0: put(fd, "GET /hello HTTP/1.1\r\n\r\n"); break;
-          case 1: put(fd, "GET /later HTTP/1.1\r\n\r\nGET /later HTTP/1.1\r\n\r\n"); break;
-          case 2: put(fd, "POST /echo HTTP/1.1\r\nContent-Length: 50\r\n\r\nabc"); break;
+          case 0: put(fd, "GET /hello HTTP/1.1\r\nHost: t\r\n\r\n"); break;
+          case 1: put(fd, "GET /later HTTP/1.1\r\nHost: t\r\n\r\nGET /later HTTP/1.1\r\nHost: t\r\n\r\n"); break;
+          case 2: put(fd, "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 50\r\n\r\nabc"); break;
           case 3: put(fd, "nonsense\r\n\r\n"); break;
-          case 4: put(fd, "GET /boom?late=1 HTTP/1.1\r\n\r\n"); break;
+          case 4: put(fd, "GET /boom?late=1 HTTP/1.1\r\nHost: t\r\n\r\n"); break;
           default: {
             char buf[512];
             (void)::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);

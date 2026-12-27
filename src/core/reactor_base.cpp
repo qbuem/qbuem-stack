@@ -171,6 +171,8 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
     // epoll does not take regular files: they are always ready.
     w.generation[i] = generation;
     w.ticket[i] = 0;
+    // Later, when it is done again after each callback, there may be no memory. So there is room for one from everybody.
+    if (const size_t most = injected_.size() + callbacks_ + 1; !repeated && injected_.capacity() < most) injected_.reserve(2 * most);
     inject_event({.fd = fd, .generation = generation, .sides = side, .forced = true});
     return {};
   }

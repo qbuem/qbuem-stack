@@ -100,6 +100,7 @@ int Reference::parse_head(std::string_view data) {
       if (!ascii_iequals(name, "Host")) break;
       if (has_host) return 400;
       has_host = true;
+      if (std::ranges::any_of(value, [](char c) { return std::string_view("/?#@\\,\"<> \t").contains(c); })) return 400;
       break;
     case 14: // §6.3: two lengths are two opinions about where the request ends
       if (!ascii_iequals(name, "Content-Length")) break;
@@ -120,6 +121,7 @@ int Reference::parse_head(std::string_view data) {
   }
   if (at > HttpParser::MAX_HEADER_SIZE) return 431;
   if (chunked_ && (has_length || http_1_0_)) return 400;
+  if (!has_host && !http_1_0_) return 400;
 
   body_length_ = 0;
   if (has_length) {

@@ -6,10 +6,12 @@
 
 #include "msg_link_test.hpp"
 
+#include <qbuem/buf/tiled_bitset.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/db/connection_pool.hpp>
 #include <qbuem/http/fetch.hpp>
+#include <qbuem/middleware/token_auth.hpp>
 #include <qbuem/msg.hpp>
 #include <qbuem/net/rudp_socket.hpp>
 #include <qbuem/pipeline/batch_action.hpp>
@@ -783,6 +785,67 @@ TEST(NoMemory, ATaskThatNobodyAwaits) {
 }
 
 // What shared memory leaves behind stays until the machine starts again, so it can be removed without memory.
+// These are not allowed to throw, so without memory they have to do without.
+TEST(NoMemory, WhatMustNotThrowDoesNot) {
+  const std::string name = "nw" + std::to_string(::getpid());
+  auto out = shm::SHMPublisher<int>::create(name, 64);
+  auto in = shm::SHMSubscriber<int>::open(name);
+  ASSERT_TRUE(out && in);
+  Dispatcher d(1);
+  std::atomic<int> got{0};
+  d.spawn([](shm::SHMSubscriber<int> &s, std::atomic<int> &n, Dispatcher &all) -> Task<void> {
+    while (const auto v = co_await s.recv()) n = *v;
+    all.stop();
+  }(**in, got, d));
+  std::thread t([&] { d.run(); });
+  for (int i = 1; i <= 20; ++i) { // it sleeps, and has to be woken for the first time
+    std::this_thread::sleep_for(2ms);
+    arm(i <= 10 ? 0 : -1);
+    (*out)->publish(i);
+    g_is_armed = false;
+  }
+  const auto end = std::chrono::steady_clock::now() + 10s;
+  while (got != 20 && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(got, 20);
+  (*out)->close();
+  t.join();
+  EXPECT_TRUE(shm::SHMPublisher<int>::unlink(name));
+
+  struct Yes final : middleware::ITokenVerifier {
+    std::optional<middleware::TokenClaims> verify(std::string_view /*token*/) noexcept override {
+      middleware::TokenClaims c;
+      c.exp = -1;
+      return c;
+    }
+  };
+  middleware::CachingTokenVerifier tokens(std::make_shared<Yes>());
+  const std::string token(100, 't');
+  int refused = 0;
+  for (long n = 0; n < 6; ++n) {
+    arm(n);
+    refused += tokens.verify(token) ? 0 : 1;
+    g_is_armed = false;
+  }
+  EXPECT_GT(refused, 0);
+  EXPECT_TRUE(tokens.verify(token));
+
+  using Map = TiledBitset<64, 64>;
+  Map map;
+  int thrown = 0;
+  for (long n = 0; n < 6; ++n) {
+    arm(n);
+    try {
+      map.set(1000, 1000, 3);
+    } catch (const std::bad_alloc &) {
+      ++thrown;
+    }
+    g_is_armed = false;
+    EXPECT_EQ(map.evict_empty_tiles(), 0U); // looks at each of them
+  }
+  EXPECT_GT(thrown, 0);
+  EXPECT_TRUE(map.test(1000, 1000, 3));
+}
+
 TEST(NoMemory, NamesOfSharedMemoryAreRemovedWithoutAny) {
   const std::string n = "nn" + std::to_string(::getpid());
   const std::string ring = n + "r", channel = n + "c", bus = n + "b", server = n + "s";

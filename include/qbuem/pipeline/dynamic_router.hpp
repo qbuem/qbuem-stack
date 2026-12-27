@@ -51,7 +51,7 @@ template <typename T>
 class DynamicRouter {
 public:
   /// Without routes.
-  explicit DynamicRouter(RoutingMode mode = RoutingMode::AllMatch) noexcept : mode_(mode) {}
+  explicit DynamicRouter(RoutingMode mode = RoutingMode::AllMatch) : mode_(mode) {}
   DynamicRouter(const DynamicRouter &) = delete;
   DynamicRouter &operator=(const DynamicRouter &) = delete;
 

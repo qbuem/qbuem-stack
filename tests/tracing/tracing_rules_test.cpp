@@ -402,7 +402,7 @@ TEST(TraceMiddleware, AHandlerThatWaits) {
   for (const bool fails : {false, true}) {
     Request req;
     Response res;
-    const std::string raw = "GET /a HTTP/1.1\r\n\r\n";
+    const std::string raw = "GET /a HTTP/1.1\r\nHost: t\r\n\r\n";
     HttpParser().parse(raw, req);
     std::coroutine_handle<> waiting;
     struct Wait {

@@ -30,6 +30,7 @@ TEST(HttpParserTest, ChunkedBody) {
   // Chunked transfer: "hello" (5) + " world" (6) + last chunk (0)
   std::string raw =
       "POST /upload HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Transfer-Encoding: chunked\r\n"
       "\r\n"
       "5\r\nhello\r\n"
@@ -49,6 +50,7 @@ TEST(HttpParserTest, ChunkedPartialBody) {
   // Arrive in two parts; second call re-parses the full buffer
   std::string part1 =
       "POST /up HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Transfer-Encoding: chunked\r\n"
       "\r\n"
       "5\r\nhel";   // chunk data split
@@ -73,6 +75,7 @@ TEST(HttpParserTest, ChunkedWithExtension) {
   // Chunk extensions ("; name=value") must be silently ignored
   std::string raw =
       "POST / HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Transfer-Encoding: chunked\r\n"
       "\r\n"
       "3;ext=val\r\nabc\r\n"
@@ -91,6 +94,7 @@ TEST(HttpParserTest, PayloadTooLarge) {
   // Content-Length larger than MAX_BODY_SIZE → error_status 413
   std::string raw =
       "POST /big HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Content-Length: 2097152\r\n"  // 2 MiB > 1 MiB limit
       "\r\n";
 
@@ -108,6 +112,7 @@ TEST(HttpParserTest, HeaderInjectionRejected) {
   // downstream code that processes header values.
   std::string raw =
       "GET / HTTP/1.1\r\n"
+      "Host: t\r\n"
       "X-Evil: foo\r bar\r\n"   // bare \r embedded mid-value
       "\r\n";
 
@@ -122,6 +127,7 @@ TEST(HttpParserTest, HeadersCompleteBeforeBody) {
   // With Content-Length but no body data yet, headers_complete() == true
   std::string raw =
       "POST /data HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Content-Length: 10\r\n"
       "\r\n";  // body not included
 
@@ -154,6 +160,7 @@ TEST(HttpParserTest, RequestSmugglingRejected) {
   // Both Transfer-Encoding and Content-Length → 400
   std::string raw =
       "POST /data HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Content-Length: 5\r\n"
       "Transfer-Encoding: chunked\r\n"
       "\r\n";
@@ -168,6 +175,7 @@ TEST(HttpParserTest, RequestSmugglingRejected) {
 TEST(HttpParserTest, CookieParsing) {
   std::string raw =
       "GET /profile HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Cookie: session=abc123; theme=dark; lang=ko\r\n"
       "\r\n";
 
@@ -184,6 +192,7 @@ TEST(HttpParserTest, CookieParsing) {
 TEST(HttpParserTest, FormBodyParsing) {
   std::string raw =
       "POST /login HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Content-Type: application/x-www-form-urlencoded\r\n"
       "Content-Length: 28\r\n"
       "\r\n"
@@ -200,6 +209,7 @@ TEST(HttpParserTest, FormBodyParsing) {
   // form() returns empty for wrong Content-Type
   std::string raw2 =
       "POST /data HTTP/1.1\r\n"
+      "Host: t\r\n"
       "Content-Type: application/json\r\n"
       "Content-Length: 2\r\n"
       "\r\n"

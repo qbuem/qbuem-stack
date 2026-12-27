@@ -47,6 +47,11 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: without memory the names of shared memory were not removed, and it stayed until the machine started again. `unlink()` of all of them needs none now.
 - Fixed: **an HTTP/2 connection could be closed at once when the server had much to do**: if nothing had been sent by the first look at it, after a second at most,
   it counted as a client that does not read.
+- Fixed: **the program ended when memory ran out** in `CachingTokenVerifier::verify()`, in `SHMPublisher::publish()` when it woke a subscriber for the first time, in
+  `Rs256JwtVerifier::verify()`, `HistogramMetrics::bucket_counts()`, `BackpressureMonitor`, `DynamicRouter()`, `Thread()` and `TiledBitset`, whose functions that make a tile
+  can throw `std::bad_alloc` now. `tool/check_noexcept.py` finds such places in the code that clang makes, and the CI runs it.
+- Fixed: a WebSocket connection kept the memory of the largest burst that it had ever sent, to its end.
+- Changed: a request with HTTP/1.1 and without a `Host`, or with one that cannot be a host, is answered with 400, as RFC 9112 demands.
 - Fixed: `AcceptLoop::run()` did not return after `stop()` as long as a client did not take what was sent to it. It has `Config::stop_timeout_ms` now.
 - Fixed (Linux): a `TcpStream::connect()` to a port of the same machine where nobody listens could be connected to itself, and the server could not have its port then. That is `connection_refused`.
 - Fixed (macOS): a client whose upload had stopped, and who did not take the answer either, kept its connection beyond the time limits.
