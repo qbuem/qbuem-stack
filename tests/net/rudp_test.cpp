@@ -239,6 +239,47 @@ TEST(RudpLink, FloodsAreBounded) {
   EXPECT_EQ(m.error(), std::errc::message_size);
 }
 
+TEST(RudpLink, SegmentsLargerThanOursAreBoundedAndStillArrive) {
+  for (const bool ordered : {true, false}) {
+    // After a gap, as large as a datagram can be: what is kept has a limit.
+    const RudpConfig ours{.max_payload = 100, .window = 64, .max_message = 200'000, .ordered = ordered};
+    const auto now = Clock::time_point{1h};
+    Link l(ours, 1, 2, false, now);
+    const Bytes large(60'000);
+    Header h;
+    h.to = 1;
+    h.from = 2;
+    h.flags = rudp::Data | rudp::First | rudp::Last;
+    for (uint32_t i = 1; i < 64; ++i) {
+      h.seq = rudp::kFirstSeq + i;
+      l.receive(h, large, now);
+    }
+    h.seq = rudp::kFirstSeq;
+    l.receive(h, large, now);
+    size_t n = 0;
+    for (; l.front() != nullptr; l.pop()) ++n;
+    EXPECT_GE(n, 1U);
+    EXPECT_LE(n, 4U);
+
+    // And with a sender that keeps to the rules all of it arrives, also if some of it is lost and the reader is slow.
+    World w({.loss = 0.05, .jitter = 2ms}, {.max_payload = 20'000, .window = 64, .max_message = 200'000, .ordered = ordered});
+    w.b = Link(ours, w.b.local_id(), w.a.local_id(), false, w.now);
+    std::vector<uint32_t> got;
+    uint32_t sent = 0;
+    const auto until = w.now + 30min;
+    while (got.size() < 200 && w.now < until) {
+      while (sent < 200 && w.a.can_send()) w.a.send(numbered(sent++, 50'000));
+      for (int i = 0; i < 20; ++i) w.step();
+      if (w.b.front() != nullptr) got.push_back(number_of(w.b.take_front()));
+      ASSERT_FALSE(w.a.error());
+      ASSERT_FALSE(w.b.error());
+    }
+    std::ranges::sort(got);
+    ASSERT_EQ(got.size(), 200U);
+    for (uint32_t i = 0; i < 200; ++i) EXPECT_EQ(got[i], i);
+  }
+}
+
 TEST(RudpHeader, RoundTripAndRubbish) {
   Header h;
   h.flags = rudp::Data | rudp::Ack;
@@ -567,6 +608,35 @@ TEST_P(RudpSockets, ManyConnectionsOnOnePort) {
     EXPECT_EQ(finished, 100);
     listener.close();
     EXPECT_TRUE(serve.await_ready());
+  });
+}
+
+TEST_P(RudpSockets, NoMoreConnectionsThanAllowed) {
+  run([]() -> Task<void> {
+    auto listener = listen({.max_connections = 2});
+    const RudpConfig hasty{.connect_timeout = 300ms};
+    auto a = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    auto b = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    CO_ASSERT(a && b);
+    auto of_a = co_await listener.accept();
+    auto of_b = co_await listener.accept();
+    CO_ASSERT(of_a && of_b);
+    auto c = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    EXPECT_EQ(c.error_or(std::error_code{}), std::errc::timed_out);
+    a->abort();
+    of_a->abort();
+    co_await sleep(20);
+    auto d = co_await RudpSocket::connect(*listener.local_address(), hasty);
+    CO_ASSERT(d);
+    EXPECT_TRUE((co_await d->send(numbered(7, 10))).has_value());
+    auto next = co_await listener.accept();
+    CO_ASSERT(next);
+    auto m = co_await next->recv();
+    CO_ASSERT(m && *m);
+    EXPECT_TRUE((co_await of_b->send(numbered(3, 10))).has_value()); // those that were there are not disturbed
+    auto n = co_await b->recv();
+    CO_ASSERT(n && *n);
+    EXPECT_EQ(number_of(**n), 3U);
   });
 }
 

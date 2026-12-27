@@ -47,13 +47,14 @@ namespace qbuem {
 
 /** @brief Settings of a reliable UDP connection. */
 struct RudpConfig {
-  size_t max_payload = 1200;  ///< Bytes of a message per datagram. 1200 gets through practically everywhere.
+  size_t max_payload = 1200;  ///< Bytes of a message per datagram. 1200 gets through practically everywhere. Best the same on both sides.
   size_t window = 256;        ///< Segments that are buffered in each direction, at most 256, a power of two.
   size_t max_message = 1U << 20U; ///< Longest message that is accepted.
   bool ordered = true;        ///< False: a message is delivered as soon as it is complete, even if earlier ones are missing.
   std::chrono::milliseconds connect_timeout{5000}; ///< How long to try to connect.
   std::chrono::milliseconds keep_alive{5000};     ///< Ask for a sign of life after this much silence.
   std::chrono::milliseconds idle_timeout{20'000}; ///< Give up after this much silence.
+  size_t max_connections = 10'000; ///< Of a listener. Each needs about 10 KB without any message. More get no answer until there is room.
 };
 
 namespace rudp {
@@ -213,6 +214,7 @@ public:
   /// Remove the first message. There must be one.
   void pop() {
     waiting_ -= ready_.front().segments;
+    excess_ -= ready_.front().excess;
     ready_.pop_front();
     // Tell the other side when there is a good amount of room again.
     if (told_window_ < config_.window / 2 && window() >= config_.window / 2) ack_due_ = room_due_ = true;
@@ -351,13 +353,15 @@ private:
   };
   struct In {
     std::vector<std::byte> payload;
+    size_t excess = 0; ///< Bytes of it beyond `max_payload`.
     uint8_t flags = 0;
     bool here = false;
     bool delivered = false;
   };
   struct Message {
     std::vector<std::byte> bytes;
-    size_t segments;
+    size_t segments = 0;
+    size_t excess = 0; ///< Of its segments.
   };
 
   void fail(std::errc e) {
@@ -401,11 +405,17 @@ private:
       if (ahead == 0) deliver_ready(); // there was no memory for it last time
       return;
     }
+    // The window counts segments. If the other side makes them larger than we do, their bytes have a limit as well. The one
+    // that is needed next is always taken if nothing else waits, so it goes on in any case.
+    const size_t excess = payload.size() - std::min(payload.size(), config_.max_payload);
+    if (excess != 0 && excess_ + excess > config_.max_message && !(ahead == 0 && ready_.empty())) return;
     if (s.payload.capacity() == 0 && !spare_in_.empty()) {
       s.payload = std::move(spare_in_.back());
       spare_in_.pop_back();
     }
     s.payload.assign(payload.begin(), payload.end()); // if it throws the segment has not come, and is sent again
+    s.excess = excess;
+    excess_ += excess;
     s.here = true;
     s.delivered = false;
     s.flags = h.flags;
@@ -420,6 +430,8 @@ private:
   void deliver_ready() {
     const auto next = [this](In &n) {
       n.here = false;
+      excess_ -= std::exchange(n.excess, 0);
+      if (n.payload.capacity() > 2 * config_.max_payload) std::vector<std::byte>().swap(n.payload);
       --ahead_;
       ++next_in_;
     };
@@ -436,13 +448,14 @@ private:
         break;
       }
       ready_.reserve(ready_.size() + 1);
-      if ((n.flags & First) != 0) partial_ = {{}, 0};
+      if ((n.flags & First) != 0) excess_ -= std::exchange(partial_, {}).excess;
       if (partial_.bytes.size() + n.payload.size() > config_.max_message) return fail(std::errc::message_size);
       if (partial_.bytes.empty()) partial_.bytes.swap(n.payload);
       else partial_.bytes.insert(partial_.bytes.end(), n.payload.begin(), n.payload.end());
+      partial_.excess += std::exchange(n.excess, 0);
       next(n);
       ++partial_.segments;
-      if ((n.flags & Last) != 0) deliver(std::exchange(partial_, {{}, 0}));
+      if ((n.flags & Last) != 0) deliver(std::exchange(partial_, {}));
     }
   }
   void deliver(Message m) {
@@ -457,16 +470,18 @@ private:
     uint32_t to = seq;
     while ((slot(to).flags & Last) == 0)
       if (++to - next_in_ >= config_.window || !slot(to).here) return;
-    Message m{{}, 0};
+    Message m;
     for (uint32_t i = from; i != to + 1; ++i) {
       In &s = slot(i);
       if (s.delivered || (s.flags & Fin) != 0) return;
       m.bytes.insert(m.bytes.end(), s.payload.begin(), s.payload.end());
       ++m.segments;
+      m.excess += s.excess;
     }
     if (m.bytes.size() > config_.max_message) return fail(std::errc::message_size);
     ready_.reserve(ready_.size() + 1);
     for (uint32_t i = from; i != to + 1; ++i) slot(i).delivered = true;
+    excess_ += m.excess; // until the gap is closed there are two of them
     deliver(std::move(m));
   }
 
@@ -596,9 +611,10 @@ private:
   uint32_t next_in_ = kFirstSeq; ///< The first segment that is missing.
   uint32_t limit_ = 0;   ///< The other side may send up to here.
   size_t ahead_ = 0;     ///< Segments in `in_`.
-  Message partial_{{}, 0};
+  Message partial_;
   detail::RingQueue<Message> ready_;
   size_t waiting_ = 0; ///< Segments in `ready_`.
+  size_t excess_ = 0;  ///< Of all segments and messages that are here.
   size_t told_window_ = 0;
   bool peer_closed_ = false;
 };

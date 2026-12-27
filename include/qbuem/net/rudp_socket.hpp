@@ -472,7 +472,7 @@ private:
       return;
     }
     if ((h.flags & Syn) != 0 && h.to == 0) {
-      if (!listening_) return;
+      if (!listening_ || connections_.size() >= config_.max_connections) return; // so that connect() does not say it is open
       Header answer;
       answer.flags = Syn | Ack;
       answer.to = h.from;
@@ -492,7 +492,7 @@ private:
         answer.from = h.to;
         return say(answer, is_client_ ? nullptr : &from, size);
       }
-      if (accepted_.size() >= backlog_) return; // the client asks again
+      if (accepted_.size() >= backlog_ || connections_.size() >= config_.max_connections) return; // the client asks again
       auto c = std::make_shared<Connection>(config_, h.to, h.from, false, from, size);
       make_room();
       it = connections_.emplace(h.to, c).first;

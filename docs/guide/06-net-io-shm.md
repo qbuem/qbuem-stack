@@ -71,7 +71,7 @@ Host names are resolved in two threads of their own, because the system function
 
 `RudpSocket` sends messages over UDP that arrive once each, in order or not as you choose, with congestion
 control. It is a protocol of this library: both ends need it. **Nothing is encrypted**, and it does not
-find a way through NAT. For anything else use TCP, or a QUIC library.
+find a way through NAT. A listener has at most `RudpConfig::max_connections` at a time. For anything else use TCP, or a QUIC library.
 
 ## Unix sockets
 

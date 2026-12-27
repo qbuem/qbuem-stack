@@ -77,6 +77,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   could wait there for a client in place of a door that had not been opened yet. The socket is closed for others before the first one can connect, whatever the `umask` is.
 - Security: shared memory that belongs to another user is not opened: `permission_denied`. The same name, made before by somebody else, was taken for ours.
 - Security (macOS): `ParsedUrl` and `FetchClient` took anything after a `%` in an IPv6 address, also line ends: `http://[::1%\r\nX-Admin: 1]/` put a field into the request. Such an address is no URL now, as it always was on Linux.
+- Security: `RudpListener` has a limit for its connections, `RudpConfig::max_connections` (10,000). One client could open tens of thousands a second. And segments larger than
+  the own `max_payload` have a limit in bytes: 256 of 64 KB could wait in each connection.
 - Security: `FetchClient` does not follow a redirect from https to http, and returns it. With 307 and 308 the body would have been sent again, in the clear.
 - Fixed: warnings with `-Wall -Wextra` in programs that use the library: for configurations such as `{.workers = 4}`, for a log message without arguments (both GCC), and for `Align` (Clang).
 - Fixed (macOS): `AsyncFile::read_at()` could keep a reactor waiting for some milliseconds while the same file was written to and synced. Another thread reads then.
