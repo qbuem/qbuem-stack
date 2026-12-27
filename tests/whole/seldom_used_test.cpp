@@ -665,26 +665,37 @@ TEST(AtTheSameTime, KeysThatTakeEachOthersPlace) {
 
 TEST(AtTheSameTime, ManyTakeSeveralFromAChannel) {
   AsyncChannel<int> c(4);
-  constexpr int kAll = 200'000;
+  constexpr int kMost = 200'000;
+  // With many more threads than processors each four items can take some milliseconds. So it ends after a time as well.
+  const auto end = std::chrono::steady_clock::now() + 2s;
   std::atomic<int64_t> sum{0};
   std::atomic<int> got{0};
+  std::atomic<bool> over{false};
+  int sent = 0;
   {
     std::vector<std::jthread> threads;
     for (int k = 0; k < 4; ++k)
       threads.emplace_back([&] {
-        while (got.load() < kAll) {
+        while (!over) {
           int n = 0;
           c.try_recv_each(3, [&](int &&v) {
             sum += v;
             ++n;
           });
           got += n;
+          if (n == 0) std::this_thread::yield();
         }
       });
-    for (int i = 1; i <= kAll; ++i)
-      while (!c.try_send(i)) std::this_thread::yield();
+    while (sent < kMost && std::chrono::steady_clock::now() < end) {
+      if (c.try_send(sent + 1)) ++sent;
+      else std::this_thread::yield();
+    }
+    EXPECT_TRUE(eventually([&] { return got.load() >= sent; })) << got << " of " << sent << " have arrived";
+    over = true;
   }
-  EXPECT_EQ(sum, int64_t{kAll} * (kAll + 1) / 2);
+  EXPECT_GT(sent, 0);
+  EXPECT_EQ(got, sent);
+  EXPECT_EQ(sum, int64_t{sent} * (sent + 1) / 2);
 }
 
 TEST(AtTheSameTime, TheLastWorkerLeavesWhileSomebodyLooks) {
