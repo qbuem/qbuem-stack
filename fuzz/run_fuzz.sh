@@ -84,13 +84,14 @@ run_one() {
 # As many at a time as JOBS says (default: number of processors).
 HERE="$PWD"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
-fail=0
-pids=()
+failed="$(mktemp -d)" # a file for each: not all versions of bash can wait for one that has ended already
 for h in ${ONLY:-fuzz/fuzz_*.cpp}; do
   while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.2; done
-  run_one "$h" & pids+=($!)
+  { run_one "$h" || touch "$failed/$(basename "$h")"; } &
 done
-for p in "${pids[@]}"; do wait "$p" || fail=$((fail+1)); done
+wait
+fail="$(ls "$failed" | wc -l | tr -d ' ')"
+rm -rf "$failed"
 
 echo "fuzz: $fail target(s) failed."
 [ "$fail" -eq 0 ]

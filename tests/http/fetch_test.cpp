@@ -54,7 +54,7 @@ TEST(Url, Parse) {
   for (const char *bad :
        {"", "h", "/x", "ftp://h/", "http:/h", "http://", "http:///x", "http://:80/", "http://h:0/", "http://h:65536/", "http://h:8x/",
         "http://h:-1/", "http://h:80:80/", "http://u@h/", "http://u:p@h/", "http://h /", "http://h/a b", "http://h/\r\nX: y",
-        "http://h\r\n/", "http://h/\x7f", "http://[::1/", "http://[::g]/", "http://[::1]x/", "http://[]/", "http://h\\x/", "http://\xed\x95\x9c/"})
+        "http://h\r\n/", "http://h/\x7f", "http://[::1/", "http://[::g]/", "http://[::1]x/", "http://[]/", "http://[::1%en0]/", "http://[::1%\r\nX-Admin: 1]/", "http://[::1%25lo0]/", "http://h\\x/", "http://\xed\x95\x9c/"})
     EXPECT_EQ(parts(ParsedUrl::parse(bad)), "invalid") << bad;
   EXPECT_FALSE(ParsedUrl::parse(std::string_view("http://h/\0x", 11)));
   EXPECT_FALSE(ParsedUrl::parse(std::string_view("http://h\0x/", 11)));
