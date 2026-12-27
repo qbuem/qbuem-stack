@@ -56,7 +56,8 @@ namespace qbuem {
 struct FetchOptions {
   /** @brief For everything together: name lookup, connecting, redirects, the whole response. 0: no limit. */
   std::chrono::milliseconds timeout = std::chrono::seconds(30);
-  /** @brief How many redirects to follow. The next one is returned as it is. */
+  /** @brief How many redirects to follow. The next one is returned as it is, and so is one from https to http. To another
+   *         host `Authorization` and `Cookie` are not sent, but other fields are: with a key in one of those, take 0. */
   int max_redirects = 5;
   /** @brief A longer response is `errc::message_size`. */
   size_t max_body = 8 * 1024 * 1024;

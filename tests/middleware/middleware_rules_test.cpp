@@ -59,6 +59,38 @@ TEST(ClientAddress, OnlyYourOwnProxiesAreBelieved) {
   EXPECT_EQ(client_address(ask("", "GET", "10.0.0.1")->req, 1), "10.0.0.1");
 }
 
+TEST(ClientAddress, SeveralLinesAreOneList) { // HAProxy adds a line, and leaves alone what the client has sent
+  const auto a = ask("X-Forwarded-For: 6.6.6.6, 7.7.7.7\r\nX-Forwarded-For: 1.1.1.1\r\nx-forwarded-for: 2.2.2.2\r\n", "GET", "10.0.0.1");
+  EXPECT_EQ(client_address(a->req), "10.0.0.1");
+  EXPECT_EQ(client_address(a->req, 1), "2.2.2.2");
+  EXPECT_EQ(client_address(a->req, 2), "1.1.1.1");
+  EXPECT_EQ(client_address(a->req, 3), "7.7.7.7");
+  EXPECT_EQ(client_address(a->req, 9), "6.6.6.6");
+}
+
+TEST(RateLimit, AForgedLineDoesNotHelp) {
+  const auto m = rate_limit({.rate_per_sec = 0, .burst = 3, .trusted_proxies = 1});
+  int passed = 0;
+  for (int i = 0; i < 20; ++i)
+    passed += pass(m, ask("X-Forwarded-For: 1.1.1." + std::to_string(i) + "\r\nX-Forwarded-For: 9.9.9.9\r\n", "GET", "10.0.0.1")) ? 1 : 0;
+  EXPECT_EQ(passed, 3);
+}
+
+TEST(RateLimit, AllAddressesOfANetworkAreOneClient) {
+  const auto many = [](const Middleware &m, const std::string &before) {
+    int passed = 0;
+    for (int i = 0; i < 20; ++i) passed += pass(m, ask("", "GET", before + std::to_string(i))) ? 1 : 0;
+    return passed;
+  };
+  for (const auto &m : {rate_limit({.rate_per_sec = 0, .burst = 3}), quota({.limit = 3})}) {
+    EXPECT_EQ(many(m, "2001:db8:1:2::"), 3);
+    EXPECT_EQ(many(m, "2001:db8:1:3::"), 3) << "the neighbour";
+    EXPECT_EQ(many(m, "fe80::1%en"), 3);
+    EXPECT_EQ(many(m, "::ffff:1.2.3."), 20) << "these are IPv4";
+    EXPECT_EQ(many(m, "1.2.4."), 20);
+  }
+}
+
 TEST(RateLimit, AForgedHeaderDoesNotHelp) {
   const auto m = rate_limit({.rate_per_sec = 0, .burst = 3});
   int passed = 0;

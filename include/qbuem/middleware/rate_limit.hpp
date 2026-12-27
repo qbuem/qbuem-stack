@@ -19,6 +19,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -44,7 +45,8 @@ struct RateLimitConfig {
   /// Requests that may come at once.
   double burst = 20.0;
 
-  /// Who a request counts for. By default the address of the client, see `client_address()`.
+  /// Who a request counts for. By default the address of the client, see `client_address()`; with
+  /// IPv6 its network of 64 bits, for a client can have all addresses of that.
   std::function<std::string(const Request &)> key_fn{};
 
   /// Another rate and burst for some keys; nothing for the usual ones.
@@ -81,10 +83,12 @@ struct RateShape {
           proxies = cfg.trusted_proxies](const Request &req, Response &res) -> bool {
     std::string own;
     std::string_view key;
+    std::string_view address;
+    std::array<char, 16> network; // NOLINT(cppcoreguidelines-pro-type-member-init)
     if (key_fn)
       key = own = key_fn(req);
     else
-      key = client_address(req, proxies);
+      address = key = client_address(req, proxies);
     detail::RateShape shape = usual;
     if (override_fn) {
       if (!key_fn)
@@ -92,6 +96,9 @@ struct RateShape {
       if (const auto o = override_fn(own))
         shape = detail::RateShape(o->first, o->second);
     }
+
+    if (!address.empty())
+      key = detail::limited_as(address, network);
 
     // The number of a client is the time at which all of its requests are paid for (GCRA). It is
     // a full bucket if that time has passed.

@@ -470,6 +470,8 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
     if (!redirect || location.empty() || redirects >= data->options.max_redirects) co_return std::move(x.response);
     auto next = url.resolve(location);
     if (!next) co_return std::unexpected(wrong());
+    // What was asked for over TLS is not sent in the clear because somebody says so.
+    if (url.scheme == "https" && next->scheme != "https") co_return std::move(x.response);
     if (!next->same_origin(url)) step.same_origin = false; // and stays so
     moved = std::move(*next); // `url` may have been this one
     step.url = &moved;

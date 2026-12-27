@@ -74,7 +74,7 @@ public:
    * container has 64 MiB) is an error here, and not a signal when it is written to.
    */
   static Result<SHMSegment> create(std::string_view name, size_t size) { return make(name, size, O_CREAT | O_EXCL | O_RDWR); }
-  /** @brief Existing memory. */
+  /** @brief Existing memory. `permission_denied` if it is of another user, who could write anything into it. */
   static Result<SHMSegment> open(std::string_view name) { return make(name, 0, O_RDWR); }
   /** @brief Take the name away. The memory stays for those who have it mapped. */
   static Result<void> unlink(std::string_view name) noexcept {
@@ -106,6 +106,10 @@ private:
     struct stat st{};
     void *base = MAP_FAILED;
     if ((size == 0 || resize(fd, size)) && ::fstat(fd, &st) == 0) {
+      if ((flags & O_CREAT) == 0 && st.st_uid != ::geteuid()) {
+        ::close(fd);
+        return std::unexpected(std::make_error_code(std::errc::permission_denied));
+      }
       if (size == 0) size = static_cast<size_t>(st.st_size);
       base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); // EINVAL if still empty
     }

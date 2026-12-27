@@ -54,6 +54,7 @@
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
+#include <qbuem/net/unix_socket.hpp>
 #include <qbuem/channel/priority_channel.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
@@ -163,6 +164,30 @@ struct Where {
     return SocketAddr::from_unix(name.c_str());
   }
 };
+
+/// The file is closed for others before anybody can connect.
+inline Result<TcpListener> listen_for_this_user(const SocketAddr &address, const std::string &path) {
+  sockaddr_storage a{};
+  socklen_t size = 0;
+  if (const auto r = address.to_sockaddr(a, size); !r) return std::unexpected(r.error());
+  TcpListener l(net::make_socket(AF_UNIX, SOCK_STREAM, 0));
+  if (l.fd() < 0 || ::bind(l.fd(), reinterpret_cast<const sockaddr *>(&a), size) != 0 || ::chmod(path.c_str(), 0600) != 0 || ::listen(l.fd(), SOMAXCONN) != 0)
+    return std::unexpected(std::error_code(errno, std::system_category()));
+  return l;
+}
+/// Who is at the other end of a socket in the file system? In a folder for all, such as /tmp, another user can have put one
+/// there under our name. The administrator may do everything anyway.
+inline bool is_same_user(int fd) noexcept {
+  UnixSocket s(fd);
+  const auto peer = s.peer();
+  (void)s.release(); // it is not ours
+  return peer && (peer->uid == ::geteuid() || peer->uid == 0);
+}
+inline Task<Result<TcpStream>> connect(const Where &where, const SocketAddr &address) {
+  auto s = co_await TcpStream::connect(address);
+  if (s && where.kind != Where::Kind::Tcp && !is_same_user(s->fd())) co_return std::unexpected(std::make_error_code(std::errc::permission_denied));
+  co_return s;
+}
 
 // ─── How a connection begins ─────────────────────────────────────────────────
 
@@ -812,9 +837,8 @@ public:
       address = SocketAddr::from_unix(w->name.c_str());
     }
     if (!address) return std::unexpected(address.error());
-    auto l = TcpListener::bind(*address);
+    auto l = w->kind == Where::Kind::Tcp ? TcpListener::bind(*address) : msg::detail::listen_for_this_user(*address, w->name);
     if (!l) return std::unexpected(l.error());
-    if (w->kind != Where::Kind::Tcp && ::chmod(w->name.c_str(), 0600) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
     c->listener = std::move(*l);
     return Door(std::move(c));
   }
@@ -919,7 +943,7 @@ private:
       try {
         auto s = co_await with_stop(core->listener.accept(), core->stop.get_token());
         if (core->stop.stop_requested()) break;
-        if (s) all.spawn(one(core, std::move(*s)));
+        if (s && (core->path.empty() || msg::detail::is_same_user(s->fd()))) all.spawn(one(core, std::move(*s)));
         well = s.has_value();
       } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): this client is gone and will come again
       if (!well) co_await sleep(10); // too many files, for example
@@ -1209,7 +1233,7 @@ private:
     const auto limits = [&o](const msg::detail::Hello &other) { return msg::detail::limits_for(o.max_message, o.max_blobs, o.dead_after, other); };
     const auto address = co_await core->where.address();
     if (!address) co_return std::unexpected(address.error());
-    auto stream = co_await TcpStream::connect(*address);
+    auto stream = co_await msg::detail::connect(core->where, *address);
     if (!stream) co_return std::unexpected(stream.error());
     msg::detail::Hello mine{.max_message = o.max_message, .max_blobs = o.max_blobs};
     if (const auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&mine.id), sizeof(mine.id)}); !r) co_return std::unexpected(r.error());
@@ -1259,7 +1283,7 @@ private:
   static Task<Result<TcpStream>> connect_lane(std::shared_ptr<Core> core) {
     const auto address = co_await core->where.address();
     if (!address) co_return std::unexpected(address.error());
-    auto stream = co_await TcpStream::connect(*address);
+    auto stream = co_await msg::detail::connect(core->where, *address);
     if (!stream) co_return std::unexpected(stream.error());
     if (const auto r = co_await msg::detail::exchange(*stream, {.kind = msg::detail::Hello::Lane, .id = core->id}); !r) co_return std::unexpected(r.error());
     co_return std::move(*stream);

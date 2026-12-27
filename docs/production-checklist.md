@@ -32,6 +32,10 @@
 - [ ] Nothing blocks a reactor: files, databases without an asynchronous driver, `password_hash()`. Use `OffloadPool`.
 - [ ] If `set_busy_poll()` is used: every such thread has a CPU of its own, also within the limits of the container.
 - [ ] WebSockets check `Origin` if they rely on cookies.
+- [ ] `FetchClient` gets no address that a user has typed in, or the network keeps it away from what is inside. It connects to
+      whatever it is told, also to `localhost` and to the address with the secrets of a cloud machine (169.254.169.254).
+- [ ] `tcp:` links are only in a network of your own: there is no login and no encryption.
+- [ ] A folder given to `serve_static()` has no symbolic links to somewhere else: they are followed.
 - [ ] Tokens: issuer, audience and expiry are demanded. Secrets are not in the code.
 - [ ] The build type is `Release`, the version of the library is fixed.
 - [ ] Your own tests have run with ASan, UBSan and TSan (`-fsanitize=address,undefined`, `-fsanitize=thread`),

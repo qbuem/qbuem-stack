@@ -5,6 +5,12 @@
 
 #include "msg_link_test.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -309,6 +315,89 @@ TEST_P(MsgLink, ThroughAnotherProcess) { // a door may open to a module that is 
     EXPECT_EQ(s.module.noted.load(), 2000);
   }
   door->close();
+}
+
+// ─── Another user of this machine ────────────────────────────────────────────
+
+TEST(MsgLinkUsers, NobodyElseCanConnect) {
+  if (::geteuid() != 0) SKIP_TEST() << "only root can become somebody else";
+  for (const std::string kind : {"unix", "shm"}) {
+    const std::string where = place(kind, a_name());
+    const std::string path = msg::detail::Where::parse(where)->name;
+    Server<> s(where);
+    struct stat st{};
+    ASSERT_EQ(::stat(path.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777U, 0600U);
+    ASSERT_EQ(::chmod(path.c_str(), 0777), 0); // as if that did not help
+    const pid_t child = ::fork();
+    if (child == 0) {
+      if (::setuid(65534) != 0) ::_exit(2);
+      const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      sockaddr_un a{};
+      a.sun_family = AF_UNIX;
+      path.copy(a.sun_path, sizeof(a.sun_path) - 1);
+      if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) ::_exit(3);
+      msg::detail::Hello hello{.id = 7, .ring = 65536, .max_message = 65536, .max_blobs = 65536};
+      (void)!::send(fd, &hello, sizeof(hello), MSG_NOSIGNAL);
+      char c = 0;
+      ::_exit(::recv(fd, &c, 1, 0) > 0 ? 1 : 0); // an answer
+    }
+    int status = -1;
+    ::waitpid(child, &status, 0);
+    EXPECT_EQ(status, 0) << where;
+    Client<> c(where);
+    EXPECT_TRUE(c.ready()) << "we still can";
+  }
+}
+
+TEST(MsgLinkUsers, NobodyElseCanPretend) {
+  if (::geteuid() != 0) SKIP_TEST() << "only root can become somebody else";
+  for (const std::string kind : {"unix", "shm"}) {
+    const std::string where = place(kind, a_name());
+    const std::string path = msg::detail::Where::parse(where)->name;
+    ::unlink(path.c_str());
+    const pid_t child = ::fork();
+    if (child == 0) {
+      ::umask(0);
+      if (::setuid(65534) != 0) ::_exit(2);
+      const int l = ::socket(AF_UNIX, SOCK_STREAM, 0);
+      sockaddr_un a{};
+      a.sun_family = AF_UNIX;
+      path.copy(a.sun_path, sizeof(a.sun_path) - 1);
+      if (::bind(l, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(l, 8) != 0) ::_exit(3);
+      const int fd = ::accept(l, nullptr, nullptr);
+      char c = 0;
+      ::_exit(::recv(fd, &c, 1, 0) > 0 ? 1 : 0); // it has begun to talk
+    }
+    struct stat st{};
+    for (int i = 0; i < 2000 && ::stat(path.c_str(), &st) != 0; ++i) std::this_thread::sleep_for(1ms);
+    {
+      Client<> c(where);
+      int status = -1;
+      ::waitpid(child, &status, 0);
+      EXPECT_EQ(status, 0) << where;
+    }
+    ::unlink(path.c_str());
+  }
+}
+
+TEST(MsgLinkUsers, MemoryOfSomebodyElseIsNotOpened) {
+  if (::geteuid() != 0) SKIP_TEST() << "only root can become somebody else";
+  const std::string name = "theirs" + std::to_string(::getpid());
+  const pid_t child = ::fork();
+  if (child == 0) {
+    ::umask(0);
+    if (::setuid(65534) != 0) ::_exit(2);
+    const int fd = ::shm_open(("/" + name).c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+    ::_exit(fd >= 0 && ::ftruncate(fd, 65536) == 0 && ::fchmod(fd, 0666) == 0 ? 0 : 3);
+  }
+  int status = -1;
+  ::waitpid(child, &status, 0);
+  ASSERT_EQ(status, 0);
+  const auto r = shm::SHMSegment::open(name);
+  EXPECT_FALSE(r);
+  if (!r) EXPECT_EQ(r.error(), std::errc::permission_denied);
+  EXPECT_TRUE(shm::SHMSegment::unlink(name));
 }
 
 TEST_P(MsgLink, AProcessThatIsKilled) {

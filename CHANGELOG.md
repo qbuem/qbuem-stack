@@ -68,6 +68,13 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: `with_timeout()` and `with_stop()` of a task that gives a `std::string` did not compile with GCC 14, which ended with an internal error.
 - Security: an HTTP/2 connection could stay open for ever without a request, with a Ping now and then, or with a header that never ended. `HttpTimeouts::idle` and `read` count for these too now.
 - Security: `serve_static()` gave files such as `.env` and `.git/config` to everybody. Names that begin with a dot are not found any more, except in `/.well-known/`. If you want to serve one, use `serve_file()`.
+- Security: `client_address()`, and with it `rate_limit()` and `quota()` with `trusted_proxies`, believed the first `X-Forwarded-For` line, which the client can write, behind proxies that add a line of their own
+  (HAProxy) instead of adding to the last one. Now all lines count as one list, from its end. `Request::header_from_last()` is new.
+- Security: `rate_limit()` and `quota()` count an IPv6 network of 64 bits as one client. Everybody has one, and with another address of it for each request there was no limit.
+- Security: `Link` and `Door` with `unix:` and `shm:` look at which user is at the other end, and only talk to the same one or to root. The names are in a folder for all (`/dev/shm`, `/tmp`), and another user
+  could wait there for a client in place of a door that had not been opened yet. The socket is closed for others before the first one can connect, whatever the `umask` is.
+- Security: shared memory that belongs to another user is not opened: `permission_denied`. The same name, made before by somebody else, was taken for ours.
+- Security: `FetchClient` does not follow a redirect from https to http, and returns it. With 307 and 308 the body would have been sent again, in the clear.
 - Fixed: warnings with `-Wall -Wextra` in programs that use the library: for configurations such as `{.workers = 4}`, for a log message without arguments (both GCC), and for `Align` (Clang).
 - Fixed (macOS): `AsyncFile::read_at()` could keep a reactor waiting for some milliseconds while the same file was written to and synced. Another thread reads then.
 - Fixed: a `SHMServer` ended with the first call that there was no memory for. Now only that call fails.

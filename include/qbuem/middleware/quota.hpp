@@ -22,6 +22,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -69,12 +70,14 @@ struct QuotaConfig {
           proxies = cfg.trusted_proxies](const Request &req, Response &res) -> bool {
     std::string own;
     std::string_view key;
+    std::string_view address;
+    std::array<char, 16> network; // NOLINT(cppcoreguidelines-pro-type-member-init)
     if (key_fn) {
       key = own = key_fn(req);
     } else {
       key = req.attribute("X-Auth-Sub");
       if (key.empty())
-        key = client_address(req, proxies);
+        address = key = client_address(req, proxies);
     }
     int64_t limit = usual;
     if (override_fn) {
@@ -83,6 +86,8 @@ struct QuotaConfig {
       limit = override_fn(own).value_or(usual);
     }
     limit = std::clamp<int64_t>(limit, 0, kMax);
+    if (!address.empty())
+      key = detail::limited_as(address, network);
 
     // The number of a key: the second in which its window started, and how many came since.
     const auto now = static_cast<uint32_t>(detail::ticks() / 1'000'000'000 + 1);

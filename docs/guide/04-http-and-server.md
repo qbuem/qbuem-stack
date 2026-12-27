@@ -168,6 +168,7 @@ flowchart LR
 | `compress(encoder)` | you bring the encoder, for example with zlib |
 | `http::make_trace_middleware()` | [tracing](08-db-tracing-config.md#tracing) |
 
+With IPv6, all addresses of a network of 64 bits count as one client.
 `trusted_proxies` says how many proxies of your own stand in front. Left at 0 behind a proxy, all clients
 share one limit; too high, a client can invent its address.
 

@@ -809,7 +809,8 @@ TEST_P(Http2Server, SlowClientsThatGetAheadStay) {
   int done = 0;
   for (; std::chrono::steady_clock::now() < end; ++done) {
     uint32_t id = 0;
-    const std::string all = c.request(get("/echo/1", "POST"), id) + frame(kData, kEnd, id, "body");
+    std::string all = c.request(get("/echo/1", "POST"), id);
+    all += frame(kData, kEnd, id, "body"); // not in one expression: which side is first is up to the compiler
     for (size_t at = 0; at < all.size(); at += 8) {
       c.put(std::string_view(all).substr(at, 8));
       std::this_thread::sleep_for(5ms);

@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -15,7 +16,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <netinet/in.h>
 #include <string_view>
 
 #include <qbuem/crypto/random.hpp>
@@ -31,23 +34,53 @@ namespace qbuem::middleware {
  * @param trusted_proxies How many proxies of your own a request comes through. Each of them adds
  *        the address that it sees to the end of `X-Forwarded-For`, so with one proxy the last
  *        address is right, with two the last but one. What stands before that was sent by the
- *        client, who can write anything. With 0, the header is not looked at.
+ *        client, who can write anything. With 0, the header is not looked at. Proxies that add a
+ *        line of their own instead, as HAProxy does, are understood as well.
  */
 [[nodiscard]] inline std::string_view client_address(const Request &req,
                                                      unsigned trusted_proxies = 0) noexcept {
   if (trusted_proxies != 0) {
-    std::string_view list = req.header("X-Forwarded-For");
-    for (unsigned i = 1; !list.empty(); ++i) {
-      const size_t comma = list.rfind(',');
-      if (i == trusted_proxies || comma == std::string_view::npos)
-        return trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
-      list = list.substr(0, comma);
+    // All lines of that name are one list (RFC 9110 §5.3), and only its end can be believed.
+    std::string_view found;
+    unsigned seen = 0;
+    for (size_t line = 0;; ++line) {
+      std::string_view list = req.header_from_last("X-Forwarded-For", line);
+      if (list.empty())
+        break;
+      while (true) {
+        const size_t comma = list.rfind(',');
+        found = trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
+        if (++seen == trusted_proxies)
+          return found;
+        if (comma == std::string_view::npos)
+          break;
+        list = list.substr(0, comma);
+      }
     }
+    if (!found.empty())
+      return found;
   }
   return req.remote_addr();
 }
 
 namespace detail {
+
+/**
+ * What limits count an address as. With IPv6 a customer has at least a network of 64 bits, so whoever
+ * takes another address of it for each request is still the same one. @p to keeps the result.
+ */
+[[nodiscard]] inline std::string_view limited_as(std::string_view address, std::array<char, 16> &to) noexcept {
+  std::array<char, INET6_ADDRSTRLEN> text{};
+  address = address.substr(0, address.find('%'));
+  if (address.find(':') == std::string_view::npos || address.size() >= text.size())
+    return address;
+  std::memcpy(text.data(), address.data(), address.size());
+  in6_addr a{};
+  if (::inet_pton(AF_INET6, text.data(), &a) != 1 || IN6_IS_ADDR_V4MAPPED(&a))
+    return address;
+  std::memcpy(to.data(), &a, 8);
+  return {to.data(), 8};
+}
 
 /**
  * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock,

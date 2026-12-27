@@ -392,6 +392,23 @@ TEST_P(Fetch, HttpsOverWhateverIsGiven) {
   }());
 }
 
+TEST_P(Fetch, NotFromHttpsToHttp) {
+  run([]() -> Task<void> {
+    Script open({ok("read by all")});
+    Script s({moved(307, open.url("/"))});
+    FetchClient client;
+    client.set_tls([&s](std::string, uint16_t) -> Task<Result<std::unique_ptr<ITransport>>> {
+      auto to = co_await TcpStream::connect(*SocketAddr::from_ipv4("127.0.0.1", s.port));
+      if (!to) co_return std::unexpected(to.error());
+      co_return std::make_unique<Disguise>(std::move(*to));
+    });
+    auto r = co_await client.request("https://api.example/x").post().body("the password").send();
+    CO_ASSERT(r);
+    EXPECT_EQ(r->status(), 307);
+    EXPECT_TRUE(open.requests.empty());
+  }());
+}
+
 TEST_P(Fetch, Redirects) {
   run([]() -> Task<void> {
     Script other({ok("there"), ok("there")});
