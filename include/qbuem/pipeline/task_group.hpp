@@ -187,7 +187,7 @@ private:
 
   public:
     explicit Joining(const std::shared_ptr<TaskGroup::State> &st) noexcept : Holds{st}, Idle(st->running) {}
-    Result<T> await_resume() const { return give(*this->state); }
+    Result<T> await_resume() const { return give(*this->state); } // NOLINT(modernize-use-nodiscard): it may be only waited for
     /// For what takes a Step or a Task. This one needs memory.
     operator Step<Result<T>>() && { return later(this->state); } // NOLINT(google-explicit-constructor)
 

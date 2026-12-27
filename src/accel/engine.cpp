@@ -164,11 +164,12 @@ Result<std::shared_ptr<Engine>> Engine::make(std::shared_ptr<Model> model, Engin
   const std::size_t bytes = context_bytes + model->memory();
   if (options.budget && !options.budget->take(bytes)) return failed(std::errc::not_enough_memory);
 
+  const auto budget = options.budget;
   std::shared_ptr<Engine> e;
   try {
-    e.reset(new Engine(options, n)); // gives the memory back if something fails later
+    e.reset(new Engine(std::move(options), n)); // gives the memory back if something fails later
   } catch (...) {
-    if (options.budget) options.budget->give_back(bytes);
+    if (budget) budget->give_back(bytes);
     throw;
   }
   e->context_bytes_ = context_bytes;

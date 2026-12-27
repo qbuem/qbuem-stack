@@ -161,6 +161,9 @@ public:
     p->width = 1280;
     p->height = 720;
     p->taken = video::Frame::Clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (n_ > 0) longest_ = std::max(longest_, std::chrono::ceil<std::chrono::milliseconds>(now - last_));
+    last_ = now;
     live_.publish(0, p);
     ++n_;
   }
@@ -171,11 +174,15 @@ public:
     }
   }
   [[nodiscard]] int taken() const noexcept { return n_; }
+  /// The longest time between two pictures: a machine with much to do is late.
+  [[nodiscard]] std::chrono::milliseconds longest() const noexcept { return longest_; }
 
 private:
   Live &live_;
   int every_;
   int n_ = 0;
+  std::chrono::steady_clock::time_point last_{};
+  std::chrono::milliseconds longest_{0};
 };
 
 /// `body` while `recorder` runs, and then its end.
@@ -397,8 +404,8 @@ TEST(VideoRecorder, BeginsBeforeTheTrigger) {
   });
   ASSERT_EQ(told.size(), 1U);
   EXPECT_EQ(told[0].why, "door, window");
-  EXPECT_GE(told[0].length, 580ms);
-  EXPECT_LE(told[0].length, 900ms);
+  EXPECT_GE(told[0].length, 600ms - 2 * camera.longest());
+  EXPECT_LE(told[0].length, 850ms + 10 * camera.longest()) << "a key comes with each tenth picture";
   EXPECT_EQ(r.numbers().lost, 0U);
   const auto all = samples_of(load(told[0].path));
   EXPECT_EQ(all.size(), told[0].pictures);

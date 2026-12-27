@@ -371,7 +371,7 @@ Task<Result<void>> Recorder::run() {
     std::optional<LiveMessage> m;
     std::optional<microseconds> asked;
     bool no_memory = false;
-    bool was_open = s.open;
+    bool was_open = false;
     try {
     // It only looks, and so has it compressed, while there is a reason.
     const bool wanted = s.always != 0 || s.before > 0 || s.open || [&] {

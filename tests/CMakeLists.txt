@@ -113,6 +113,10 @@ add_executable(qbuem_msg_retry_tests msg_retry_test.cpp ${QBUEM_TLS_FIX})
 target_link_libraries(qbuem_msg_retry_tests PRIVATE qbuem-stack::qbuem qbuem_test_main)
 add_test(NAME qbuem_msg_retry_tests COMMAND qbuem_msg_retry_tests)
 
+# Goes on for hours, see tool/soak.py. No test for CTest.
+add_executable(qbuem_soak soak.cpp ${QBUEM_TLS_FIX})
+target_link_libraries(qbuem_soak PRIVATE qbuem-stack::qbuem)
+
 if(TARGET qbuem-stack::video)
     add_executable(qbuem_failing_media_tests failing_media_test.cpp ${QBUEM_TLS_FIX})
     target_link_libraries(qbuem_failing_media_tests PRIVATE qbuem-stack::video qbuem-stack::accel qbuem_test_main ${CMAKE_DL_LIBS})

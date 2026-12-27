@@ -480,7 +480,12 @@ TEST_P(Cancel, WhatIsReadyIsNotGivenUp) {
   std::stop_source source;
   source.request_stop();
   auto r = run([](std::stop_token s) -> Task<Result<int>> {
-    EXPECT_TRUE(co_await with_stop(sleep(0), s));
+    bool is_ready = false; // sleep(0) lets others go first if the time of this turn is over, and then it can be given up
+    for (int i = 0; i < 100 && !is_ready; ++i) {
+      co_await yield();
+      is_ready = (co_await with_stop(sleep(0), s)).has_value();
+    }
+    EXPECT_TRUE(is_ready);
     EXPECT_EQ(*co_await with_timeout(Step<int>(4), 0ms), 4);
     EXPECT_EQ((co_await with_stop(Step<Result<int>>(std::unexpected(std::make_error_code(std::errc::io_error))), s)).error(), std::errc::io_error);
     co_return co_await with_timeout(with_stop(Step<Result<int>>(5), s), 0ms);

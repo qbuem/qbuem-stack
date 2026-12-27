@@ -231,7 +231,7 @@ private:
     // Other connections get their turn after this many reads, or 100 us.
     const detail::Stopwatch turn;
     if (std::exchange(has_frames_, false)) receive({});
-    for (int i = 0; i < 16 && !has_frames_ && !(i > 0 && turn.is_over()); ++i) {
+    for (int i = 0; i < 16 && !has_frames_ && (i == 0 || !turn.is_over()); ++i) {
       if (state_ == State::Closed) return;
       const bool watched = reactor_->is_watching(fd_, EventType::Read, read_ticket_); // not any more if the end has come
       const ssize_t n = detail::recv_now(fd_, scratch.data(), scratch.size());
