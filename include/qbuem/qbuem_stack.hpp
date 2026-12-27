@@ -456,7 +456,8 @@ public:
    * @brief Start listening on a port (blocks until stop() is called).
    *
    * Linux: every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections. Elsewhere one
-   * thread accepts, and gives them to all in turn.
+   * thread accepts, and gives them to all in turn. So a second program can listen on this port, too, and
+   * takes some of the connections, or all: make sure that the old one has ended.
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.

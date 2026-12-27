@@ -303,6 +303,9 @@ stateDiagram-v2
   Ended --> [*]: listen() returns
 ```
 
+Several threads share the port, so a second program can listen there as well, without an error, and then takes some of the
+connections or all of them. When you replace a server, wait until the old one has ended.
+
 SIGINT or SIGTERM stop accepting, let requests finish for up to 5 seconds, and then `listen()` returns.
 
 ## Templates

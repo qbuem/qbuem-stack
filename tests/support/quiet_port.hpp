@@ -13,7 +13,7 @@
 /// one of these may belong to another test a moment after it was closed, or for the other kind of address all the while.
 /// 0 if there is none.
 inline uint16_t quiet_port() {
-  static std::atomic<int> next{::getpid() * 16}; // several tests may run at once
+  static std::atomic<int> next{::getpid() % 10'000 * 631}; // several tests may run at once, and their numbers follow each other
   const auto is_free = [](int family, const auto &address) {
     const int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) return true; // no such addresses here

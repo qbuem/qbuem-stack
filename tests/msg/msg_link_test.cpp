@@ -534,8 +534,8 @@ TEST_P(MsgLink, StrictOnEitherSide) {
 // ─── Doors ───────────────────────────────────────────────────────────────────
 
 TEST(MsgDoor, OnlyOneAtATime) {
-  for (const char *kind : {"unix", "shm"}) {
-    const std::string where = place(kind, a_name());
+  for (const std::string &kind : link_kinds()) {
+    const std::string where = kind == "tcp" ? "tcp:127.0.0.1:" + std::to_string(quiet_port()) : place(kind, a_name());
     auto a = Door::listen(where);
     ASSERT_TRUE(a) << a.error().message();
     EXPECT_TRUE(is(Door::listen(where), std::errc::address_in_use));

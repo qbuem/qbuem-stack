@@ -76,6 +76,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   port is left out now, and `::ffff:1.2.3.4` counts as 1.2.3.4.
 - Changed: `connect_tcp()`, and with it `fetch()`, waited up to 2 s for an address that does not answer before it tried the next one. Now that is 250 ms, the first one goes on meanwhile, and IPv6 and IPv4
   come in turn (RFC 8305).
+- Fixed: two processes could open a `Door` at the same `tcp:` address, and each got some of the connections. Large blobs then often broke a link off, because its second connection came to
+  the other process. The second door gets `address_in_use` now, as with `unix:` and `shm:`. New: `TcpListener::bind(address, false)`.
 - Fixed: a `Link` to `tcp:NAME:PORT` tried only the first address of the name. If the door was at another one, such as `[::1]` for `localhost`, it never connected.
 - Fixed: the second connection of such a link, for large blobs, asked for the name again, and could come to another server if the name stands for several.
 - Security: `rate_limit()` and `quota()` count an IPv6 network of 64 bits as one client. Everybody has one, and with another address of it for each request there was no limit.

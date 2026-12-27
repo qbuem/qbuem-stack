@@ -836,7 +836,7 @@ public:
       address = SocketAddr::from_unix(w->name.c_str());
     }
     if (!address) return std::unexpected(address.error());
-    auto l = w->kind == Where::Kind::Tcp ? TcpListener::bind(*address) : msg::detail::listen_for_this_user(*address, w->name);
+    auto l = w->kind == Where::Kind::Tcp ? TcpListener::bind(*address, false) : msg::detail::listen_for_this_user(*address, w->name);
     if (!l) return std::unexpected(l.error());
     c->listener = std::move(*l);
     return Door(std::move(c));

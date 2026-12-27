@@ -89,12 +89,14 @@ public:
   /**
    * @brief Bind to the specified address and create a listening socket.
    *
-   * With SO_REUSEPORT and SO_REUSEADDR. As many connections as the system allows wait to be accepted.
+   * With SO_REUSEADDR. As many connections as the system allows wait to be accepted.
    *
    * @param addr Local address to bind to.
+   * @param share_port With SO_REUSEPORT: others can listen there as well, also in another process, and each gets some
+   *                   of the connections. If false, the second one gets `address_in_use`.
    * @returns TcpListener on success, or an error code on failure.
    */
-  [[nodiscard]] static Result<TcpListener> bind(SocketAddr addr) noexcept {
+  [[nodiscard]] static Result<TcpListener> bind(SocketAddr addr, bool share_port = true) noexcept {
     const int domain = addr.family() == SocketAddr::Family::IPv6   ? AF_INET6
                        : addr.family() == SocketAddr::Family::Unix ? AF_UNIX
                                                                    : AF_INET;
@@ -105,8 +107,7 @@ public:
     if (fd < 0)
       return unexpected(std::error_code(errno, std::system_category()));
 
-    // SO_REUSEPORT: allow multiple workers to share the port
-    {
+    if (share_port) { // several threads, a listener for each
       int opt = 1;
       ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
     }
