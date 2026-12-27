@@ -22,7 +22,7 @@
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 
 #include <algorithm>
 #include <atomic>

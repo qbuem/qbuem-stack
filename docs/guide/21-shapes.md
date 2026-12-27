@@ -1,6 +1,6 @@
 # One shop, three shapes
 
-[Monolith or services](16-architecture.md) is about how to choose. This chapter shows both, with a program that you can start: [`shop`](../../examples/11-advanced-apps/shop/shop_example.cpp) takes orders, keeps the stock and sends mails. The same three modules run as one process, as three processes that share memory, or as three services on several machines.
+[Monolith or services](16-architecture.md) is about how to choose. This chapter shows both, with a program that you can start: [`shop`](../../examples/10-apps/shop/shop_example.cpp) takes orders, keeps the stock and sends mails. The same three modules run as one process, as three processes that share memory, or as three services on several machines.
 
 ```sh
 cmake -B build && cmake --build build --target shop_example
@@ -21,9 +21,9 @@ flowchart LR
 
 | File | What is in it | Changes with the shape? |
 | :-- | :-- | :-- |
-| [`domain.hpp`](../../examples/11-advanced-apps/shop/domain.hpp) | messages, stock, mail, the pipeline of an order | no |
-| [`web.hpp`](../../examples/11-advanced-apps/shop/web.hpp) | the way in for customers, with JSON | no |
-| [`shop_example.cpp`](../../examples/11-advanced-apps/shop/shop_example.cpp) | who starts what | here you choose |
+| [`domain.hpp`](../../examples/10-apps/shop/domain.hpp) | messages, stock, mail, the pipeline of an order | no |
+| [`web.hpp`](../../examples/10-apps/shop/web.hpp) | the way in for customers, with JSON | no |
+| [`shop_example.cpp`](../../examples/10-apps/shop/shop_example.cpp) | who starts what | here you choose |
 
 An order goes the same way in all of them:
 
@@ -139,12 +139,12 @@ shop_example mail tcp:0.0.0.0:9002
 shop_example orders 8080 tcp:localhost:9001 tcp:localhost:9002
 ```
 
-Or as three containers, with [`compose.yml`](../../examples/11-advanced-apps/shop/compose.yml):
+Or as three containers, with [`compose.yml`](../../examples/10-apps/shop/compose.yml):
 
 ```sh
-docker compose -f examples/11-advanced-apps/shop/compose.yml up --build
+docker compose -f examples/10-apps/shop/compose.yml up --build
 curl -d '{"id":1,"item":1,"quantity":2}' http://localhost:8080/orders
-docker compose -f examples/11-advanced-apps/shop/compose.yml kill stock     # and ask again
+docker compose -f examples/10-apps/shop/compose.yml kill stock     # and ask again
 ```
 
 The code is that of shape 2: only the text of the address is another one.

@@ -50,7 +50,7 @@
 #include <qbuem/msg/errors.hpp>
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/wire.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 
 #include <algorithm>

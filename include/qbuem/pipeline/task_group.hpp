@@ -20,7 +20,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/channel_wait.hpp>
+#include <qbuem/channel/channel_wait.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/stream.hpp>
 

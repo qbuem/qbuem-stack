@@ -184,4 +184,4 @@ flowchart LR
 Programs to read: [`async_sensors`](https://github.com/qbuem/qbuem-stack/tree/main/examples/05-pipeline/async_sensors),
 [`record_replay`](https://github.com/qbuem/qbuem-stack/tree/main/examples/05-pipeline/record_replay),
 [`sensor_fusion`](https://github.com/qbuem/qbuem-stack/tree/main/examples/05-pipeline/sensor_fusion),
-[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/fusion_station).
+[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/10-apps/fusion_station).

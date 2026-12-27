@@ -37,7 +37,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/shm/shm_broadcast.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
 #include <qbuem/shm/shm_channel.hpp>

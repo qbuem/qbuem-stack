@@ -17,7 +17,7 @@
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/windowed_action.hpp>
 

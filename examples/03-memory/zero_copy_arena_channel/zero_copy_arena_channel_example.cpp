@@ -6,7 +6,7 @@
  * - zero_copy::sendfile()      — sendfile(2)-based file→socket zero-copy
  * - zero_copy::splice()        — splice(2)-based pipe-based zero-copy
  *
- * ## Coverage — pipeline/arena_channel.hpp
+ * ## Coverage — channel/arena_channel.hpp
  * - ArenaChannel<T>            — reactor-local zero-alloc channel
  * - ArenaChannel::push()       — O(1) non-blocking send (FixedPoolResource-based)
  * - ArenaChannel::pop()        — O(1) non-blocking receive
@@ -25,7 +25,7 @@
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/io/zero_copy.hpp>
-#include <qbuem/pipeline/arena_channel.hpp>
+#include <qbuem/channel/arena_channel.hpp>
 
 #include <array>
 #include <atomic>

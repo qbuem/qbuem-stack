@@ -447,7 +447,7 @@ and has serial ports and more kinds of completion.
 
 ### The format of messages
 
-[The bytes between modules](design/messaging.md), Cap'n Proto 1.1.0 and FlatBuffers 23.5.26: from the struct of a program to
+[The bytes between modules](message-format.md), Cap'n Proto 1.1.0 and FlatBuffers 23.5.26: from the struct of a program to
 bytes, and back into the struct with everything checked. Debian 13 for arm64 in a virtual machine on an M1 Pro, GCC 14.2, `-O2`, the
 middle of 15. Nanoseconds:
 

@@ -148,7 +148,7 @@ ResNet 50, FastViT and SSD MobileNet. How a network wants its colours no file sa
 For anything else there are the parts: `video::ToTensor` makes the input, and `accel/results.hpp` has `best()`, `softmax()`, `yolo_boxes()`,
 `boxes_of()` and `keep_best()`.
 
-[detector](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/detector/detector_example.cpp) is a complete program:
+[detector](https://github.com/qbuem/qbuem-stack/tree/main/examples/10-apps/detector/detector_example.cpp) is a complete program:
 `detector_example YOLOv3Tiny.mlmodel dog.jpg out=seen.jpg`, or with `camera:`.
 
 Models to begin with: [Apple's](https://developer.apple.com/machine-learning/models/). Mind the licences: models of Ultralytics
@@ -336,4 +336,4 @@ One after the other without a pause most are faster, because the devices do not 
 Core ML called directly needs the same, within 0.4 ms.
 
 A complete program with a camera, motion sensors, two devices and models that change:
-[perception](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/perception/perception_example.cpp).
+[perception](https://github.com/qbuem/qbuem-stack/tree/main/examples/10-apps/perception/perception_example.cpp).

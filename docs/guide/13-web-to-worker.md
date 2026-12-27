@@ -19,7 +19,7 @@ struct Deliver { shm::SHMPublisher<News> &news; Result<void> init() { return {};
 
 The parts of this library are made to work together. This chapter follows one order: from a browser through the router and shared memory into a
 pipeline of another process, and back. All of it is one program that you can start,
-[`order_service`](../../examples/11-advanced-apps/order_service/order_service_example.cpp), and CI does so with every change.
+[`order_service`](../../examples/10-apps/order_service/order_service_example.cpp), and CI does so with every change.
 
 ```sh
 cmake -B build && cmake --build build --target order_service_example

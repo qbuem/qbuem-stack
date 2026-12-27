@@ -5,7 +5,7 @@
 
 #include <qbuem/compat/print.hpp>
 #include <qbuem/core/dispatcher.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/dynamic_router.hpp>
 
 #include <string>

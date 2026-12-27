@@ -26,7 +26,7 @@
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/pipeline/action.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/stage.hpp>

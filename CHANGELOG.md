@@ -22,6 +22,8 @@ Programs for 4.1.0 need no change. See [the guide](docs/guide/23-several-cpus.md
   another one is asked. A question that was under way is repeated only if its type says that it may be.
 - `RemoteClock`, `ClockModule`: the time of another machine in that of this one, with a limit for the error.
 - The example `several_chips`, and `bench_parallel`.
+- Channels are in `<qbuem/channel/...>`: they are used by much more than pipelines. The names in `<qbuem/pipeline/...>` stay as long as the version is 4.
+- In the repository: tests and examples are ordered by module, `tool/soak.py` lets a server and clients work for hours while some of them are killed.
 
 ### When things go wrong
 
@@ -61,7 +63,7 @@ Programs for 4.0.0 need no change.
 - `Jobs`: work that takes long, with states, progress, keys against doing it twice, attempts, time limits and cancelling. It was the code of an example.
   See [the guide](docs/guide/19-long-work.md).
 - `expose()`: a message as a route with JSON, with the JSON library of your choice.
-- A [binary format](docs/design/messaging.md) for structs, without macros, schema files or generated code.
+- A [binary format](docs/message-format.md) for structs, without macros, schema files or generated code.
 - `PriorityChannel::try_send_from()`: like `try_send()`, but if there is no room you still have the value.
 - The examples `shop`, `modules` and `jobs` use all that. The three hundred lines with which they did it before are gone.
 - Fixed: **a coroutine that reads a channel which is never empty kept its thread for ever**: no timer, no socket and no other coroutine there had its turn.

@@ -31,7 +31,7 @@ use(transport      "return 0;" transport/plain_transport.hpp)
 use(codec          "return 0;" codec/line_codec.hpp)
 use(server-base    "return 0;" server/connection_handler.hpp)
 use(context        "Context c; return 0;" pipeline/context.hpp)
-use(channel        "AsyncChannel<int> c(4); return c.try_send(1) ? 0 : 1;" pipeline/async_channel.hpp)
+use(channel        "AsyncChannel<int> c(4); return c.try_send(1) ? 0 : 1;" channel/async_channel.hpp pipeline/async_channel.hpp) # the second is its name before 4.2
 use(pipeline       "return 0;" pipeline/static_pipeline.hpp pipeline/dynamic_pipeline.hpp)
 use(pipeline-graph "return 0;" pipeline/pipeline_graph.hpp pipeline/message_bus.hpp)
 use(resilience     "return 0;" pipeline/circuit_breaker.hpp pipeline/saga.hpp)

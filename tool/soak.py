@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lets a server and three clients work for hours, kills some of them on the way, and judges: `tool/soak.py BUILD [--hours 1]`.
 
-The programs are tests/soak.cpp. Client "steady" is never killed, so that what grows in it is seen. Every --kill-every seconds one
+The programs are tests/whole/soak.cpp. Client "steady" is never killed, so that what grows in it is seen. Every --kill-every seconds one
 of these happens: a client gets SIGKILL, the server gets SIGKILL, the server stands still for some seconds (SIGSTOP), the server is
 asked to end (SIGTERM) and has to do so with exit code 0. Then all must work again within 15 seconds, over each way.
 

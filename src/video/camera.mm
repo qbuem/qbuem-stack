@@ -4,7 +4,7 @@
 #include "pixel_buffer.hpp"
 
 #include <qbuem/core/cancel.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 
 #import <AVFoundation/AVFoundation.h>
 

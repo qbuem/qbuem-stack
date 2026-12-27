@@ -119,7 +119,7 @@ auto deciding(std::atomic<double> &shown) {
 ```
 
 How such a class looks: [Beginning and end](03-pipeline.md#beginning-and-end). A complete program of this kind is
-[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/fusion_station).
+[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/10-apps/fusion_station).
 
 ## Which part for which task
 

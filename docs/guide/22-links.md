@@ -186,7 +186,7 @@ Numbers, `bool`, `char`, `enum class`, `std::string`, `std::vector`, `std::array
 
 Local structs and those in unnamed namespaces need a name that is the same everywhere: `static constexpr std::string_view kName = "shop::Order";`.
 
-How it looks in bytes: [The bytes between modules](../design/messaging.md).
+How it looks in bytes: [The bytes between modules](../message-format.md).
 
 ## Who may connect
 

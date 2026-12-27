@@ -21,7 +21,7 @@
  * @{
  */
 
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>

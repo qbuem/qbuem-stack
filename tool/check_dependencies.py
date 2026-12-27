@@ -11,8 +11,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Headers with a / or .h that belong to the C library, the kernel, the compiler or macOS. Those without either are C++'s.
 SYSTEM = re.compile(r"""^(
-    (arpa|dispatch|linux|mach|net|netinet|objc|pthread|sys)/[\w/]+\.h |
-    (crt_externs|dlfcn|fcntl|ifaddrs|locale|netdb|poll|pthread|sched|signal|spawn|string|termios|unistd|xlocale)\.h |
+    (arpa|dispatch|linux|mach|malloc|net|netinet|objc|pthread|sys)/[\w/]+\.h |
+    (crt_externs|dlfcn|fcntl|ifaddrs|locale|malloc|netdb|poll|pthread|sched|signal|spawn|string|termios|unistd|xlocale)\.h |
     (arm_neon|cpuid|emmintrin|immintrin|x86intrin)\.h | sanitizer/\w+\.h
 )$""", re.X)
 FRAMEWORKS = {"AVFoundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreML", "CoreVideo", "Foundation", "Metal",
@@ -35,7 +35,7 @@ for file in files:
         for m in INCLUDE.finditer(text):
             kind, name = m.groups()
             if kind == '"':
-                ok = any((d / name).is_file() for d in (file.parent, ROOT / "include", ROOT / "tests", ROOT / "src" / "accel", ROOT / "src" / "video"))
+                ok = any((d / name).is_file() for d in (file.parent, ROOT / "include", ROOT / "tests" / "support", ROOT / "src" / "accel", ROOT / "src" / "video"))
             elif name.startswith("qbuem/"):
                 ok = (ROOT / "include" / name).is_file()
             else:

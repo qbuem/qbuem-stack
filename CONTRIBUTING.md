@@ -119,7 +119,7 @@ python3 tool/coverage.py run build-cov macos.json            # and linux.json th
 python3 tool/coverage.py report --lines macos.json linux.json
 ```
 
-A line that no test can run gets its reason: `// not covered: only with a processor that ...`. `tests/faults.hpp` makes system calls and
+A line that no test can run gets its reason: `// not covered: only with a processor that ...`. `tests/support/faults.hpp` makes system calls and
 allocations fail. A line that was run is not proven to be right, and templates that no test uses do not show up at all.
 
 ### Test Requirements

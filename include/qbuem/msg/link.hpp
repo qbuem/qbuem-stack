@@ -54,7 +54,7 @@
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
-#include <qbuem/pipeline/priority_channel.hpp>
+#include <qbuem/channel/priority_channel.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
 #include <qbuem/shm/shm_wait.hpp>

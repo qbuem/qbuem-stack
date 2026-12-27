@@ -35,4 +35,4 @@ Reference
   api/ All classes and functions
   performance.md Performance
   production-checklist.md Before production
-  design/messaging.md The bytes between modules
+  message-format.md The bytes between modules

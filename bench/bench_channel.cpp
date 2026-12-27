@@ -11,9 +11,9 @@
 
 #include "bench_common.hpp"
 
-#include <qbuem/pipeline/async_channel.hpp>
-#include <qbuem/pipeline/arena_channel.hpp>
-#include <qbuem/pipeline/spsc_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
+#include <qbuem/channel/arena_channel.hpp>
+#include <qbuem/channel/spsc_channel.hpp>
 
 #include <cstdint>
 #include <thread>

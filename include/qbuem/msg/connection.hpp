@@ -24,7 +24,7 @@
 #include <qbuem/msg/blob.hpp>
 #include <qbuem/msg/errors.hpp>
 #include <qbuem/net/tcp_stream.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/shm/shm_byte_channel.hpp>
 

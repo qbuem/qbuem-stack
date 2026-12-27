@@ -44,8 +44,8 @@
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
-#include <qbuem/pipeline/priority_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
+#include <qbuem/channel/priority_channel.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 

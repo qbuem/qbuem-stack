@@ -31,7 +31,8 @@ C++23, Linux and macOS. What the library does: [README.md](README.md), [docs/gui
 | `include/qbuem/version.hpp` | the version; CMake reads it |
 | `include/qbuem/`, `src/` | headers; reactors, dispatcher, HTTP, server |
 | `CMakeLists.txt` | one `qbuem_module()` per component, with what it depends on |
-| `tests/`, `tests/conformance`, `tests/package` | unit tests; h2spec and curl; the installed library from outside |
+| `tests/`, one directory per module | `support/`: what tests are written with; `whole/`: questions to all modules; `conformance/`: h2spec and curl; `package/`: the installed library from outside |
+| `tests/whole/soak.cpp`, `tool/soak.py` | hours of work with processes that are killed |
 | `fuzz/run_fuzz.sh` | all fuzzers: `CXX=clang++ TIME=30 fuzz/run_fuzz.sh` |
 | `bench/` | `cmake --build build --target run_bench` |
 | `tool/` | checks that CI runs |
@@ -46,7 +47,7 @@ tool/check_headers.sh && python3 tool/check_docs.py
 ```
 
 A bug gets a test that fails without the fix. A parser gets a fuzzer. A reactor feature is tested with every
-reactor: `tests/reactor_kinds.hpp`. A change of behaviour gets a line in `CHANGELOG.md`.
+reactor: `tests/support/reactor_kinds.hpp`. A change of behaviour gets a line in `CHANGELOG.md`.
 
 To release, set the version in `version.hpp`, add its section to `CHANGELOG.md`, and push a tag `vX.Y.Z`:
 `release.yml` tests again and builds the packages.
