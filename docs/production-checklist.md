@@ -45,5 +45,6 @@
 - io_uring is often forbidden in containers. The library then uses epoll; the log at the start does not tell, but
   `Reactor::name()` does.
 - What has been tested: every change runs the tests with GCC 13 and 14, Clang 18 and Apple clang, on x86-64 and
-  arm64, with ASan, UBSan, leak detection and TSan, h2spec, `curl` and `h2load`, and a short round of fuzzing. What
-  has **not**: months in production, a security audit from outside, machines with more than one socket, BSD.
+  arm64, with ASan, UBSan, leak detection and TSan, h2spec, `curl` and `h2load`, and a short round of fuzzing. By hand,
+  not with every change: every allocation of the tests was made to fail once, and servers worked for two hours while
+  clients and helpers were killed. What has **not**: days or months without a pause, use in production, a security audit from outside, machines with more than one socket, BSD.

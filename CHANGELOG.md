@@ -64,6 +64,7 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: `AcceptLoop::run()` did not return after `stop()` as long as a client did not take what was sent to it. It has `Config::stop_timeout_ms` now.
 - Fixed (Linux): a `TcpStream::connect()` to a port of the same machine where nobody listens could be connected to itself, and the server could not have its port then. That is `connection_refused`.
 - Fixed (macOS): a client whose upload had stopped, and who did not take the answer either, kept its connection beyond the time limits.
+- Fixed: `with_timeout()` and `with_stop()` of a task that gives a `std::string` did not compile with GCC 14, which ended with an internal error.
 - Fixed: a `SHMServer` ended with the first call that there was no memory for. Now only that call fails.
 - Fixed: `App::stop()` without memory did not close the WebSockets and waited for them until its time was over.
 - Fixed, of the kind "ended the program": logger, access log, DNS cache, tracing, video encoders, `ServiceRegistry`, connection pool, large data in a message through shared memory, destructors of recorder and streamer.
