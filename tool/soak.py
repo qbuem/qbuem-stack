@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 
-WAYS = ("shm", "unix", "tcp", "http")
+WAYS = ("shm", "unix", "tcp", "http", "ws", "jobs", "call", "ticks")
 
 
 class Program:
@@ -133,6 +133,8 @@ def main():
         for q in (*clients, server):
             if (code := q.end(signal.SIGTERM)) != 0:
                 wrong(f"{q.role} at the end: {code}")
+        if subprocess.run([exe, "remove", *args[1:]]).returncode != 0:
+            wrong("the names of the shared memory cannot be removed")
 
     everything = [l for q in (server, *clients) for l in q.lines]
     if n := sum(1 for q in (server, *clients) for e in q.errors if e.startswith("WRONG")):
