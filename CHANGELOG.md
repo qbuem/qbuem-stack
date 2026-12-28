@@ -30,6 +30,7 @@ Programs for 4.1.0 need no change, unless two servers shall be at one port, see 
 
 Every allocation of every part was made to fail once, and what hung, crashed or got lost in silence was mended. See [the guide](docs/guide/24-failures.md).
 
+- A `BlobPool` finds the memory of a killed process again also if it has a free piece that is much larger. Before, each kill could cost some file descriptors for ever.
 - `retry()`: ask a module or a service again when that is safe, with pauses that grow, one time limit for all tries, and a `CircuitBreaker`.
 - `OffloadPool::set_most_waiting()`: refuses what is too much instead of letting it wait longer and longer.
 - **Changed**: an exception of a coroutine that nobody awaits (`spawn()`, `detach()`) without a handler is a line on stderr, and the program goes on. It used to end it. For that behaviour set a handler that calls

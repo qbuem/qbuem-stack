@@ -225,6 +225,28 @@ TEST(MsgBlobAlone, TwoFilesAtOnceAreRefused) {
   EXPECT_EQ(::poll(&p, 1, 1000), 1); // the end of the pipe: nobody has the other side any more
   for (const int fd : {sockets[0], sockets[1], pipe[0]}) ::close(fd);
 }
+// Those that a killed process had are found again also if there is a free one that is much too large.
+TEST(MsgBlobAlone, SmallOnesOfTheKilledAreUsedAgain) {
+  msg::detail::Blocks pool(size_t{64} << 20U);
+  const auto large = pool.take(300'000);
+  ASSERT_TRUE(large);
+  pool.give_back(*large);
+  size_t used = 0;
+  for (int life = 0; life < 20; ++life) {
+    std::array<int, 2> ends{};
+    ASSERT_EQ(::pipe(ends.data()), 0);
+    const auto lease = std::make_shared<const msg::detail::Lease>(msg::detail::Fd(ends[0]));
+    for (int i = 0; i < 3; ++i) {
+      const auto small = pool.take(1000);
+      ASSERT_TRUE(small);
+      EXPECT_GE(pool.lend(*small, lease), 0);
+      pool.give_back(*small);
+    }
+    ::close(ends[1]); // it is killed, and has given nothing back
+    if (life == 0) used = pool.used();
+    EXPECT_EQ(pool.used(), used) << "after " << life + 1;
+  }
+}
 TEST(MsgBlobAlone, OutlivesItsPool) {
   Blob b;
   {

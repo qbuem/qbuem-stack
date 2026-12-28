@@ -187,13 +187,14 @@ public:
     const size_t capacity = (whole + step - 1) / step * step - SharedBlock::kHead;
     const std::lock_guard lock(mu_);
     collect(false);
+    // One that is much too large may be needed for something else.
+    const auto fits = [capacity](const Entry *e) { return e != nullptr && e->block->capacity() / 4 <= capacity; };
     Entry *found = smallest_free(size);
-    if (found == nullptr) { // perhaps because somebody was killed, but to look for that takes a system call for each
+    if (!fits(found)) { // perhaps because somebody was killed, but to look for that takes a system call for each
       collect(true);
       found = smallest_free(size);
     }
-    // One that is much too large may be needed for something else.
-    if (found == nullptr || found->block->capacity() / 4 > capacity) {
+    if (!fits(found)) {
       if (used_ + capacity > limit_) drop_free(used_ + capacity - limit_);
       if (used_ + capacity <= limit_) {
         auto b = SharedBlock::create(capacity);
