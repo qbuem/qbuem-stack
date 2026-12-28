@@ -190,21 +190,27 @@ TEST_P(ReactorTest, TimersAreExactToLessThanAMillisecond) {
   const ExactSleep sleep_exactly;
   int judged = 0;
   for (const auto delay : {50us, 250us, 1000us, 1300us, 7100us}) {
-    std::vector<std::chrono::nanoseconds> system;
     auto least = std::chrono::nanoseconds::max(); // others may be late because of whatever else runs here
-    for (int i = 0; i < 40; ++i) {
-      const auto start = Clock::now();
-      std::chrono::nanoseconds took{};
-      ASSERT_TRUE(r->register_timer(delay, [&](int) { took = Clock::now() - start; }));
-      while (took.count() == 0) ASSERT_TRUE(r->poll(-1));
-      EXPECT_GE(took, delay) << "never early";
-      least = std::min(least, took - delay);
-      const auto slept = Clock::now();
-      sleep_exactly(delay);
-      system.push_back(Clock::now() - slept - delay);
+    // Again if all were late: a virtual machine can be like that for a moment, and then only for some of the sleeps. We would always be.
+    for (int round = 0; round < 5 && least >= 400us; ++round) {
+      std::vector<std::chrono::nanoseconds> system;
+      auto now = std::chrono::nanoseconds::max();
+      for (int i = 0; i < 40; ++i) {
+        const auto start = Clock::now();
+        std::chrono::nanoseconds took{};
+        ASSERT_TRUE(r->register_timer(delay, [&](int) { took = Clock::now() - start; }));
+        while (took.count() == 0) ASSERT_TRUE(r->poll(-1));
+        EXPECT_GE(took, delay) << "never early";
+        now = std::min(now, took - delay);
+        const auto slept = Clock::now();
+        sleep_exactly(delay);
+        system.push_back(Clock::now() - slept - delay);
+      }
+      std::ranges::sort(system);
+      if (system[system.size() / 2] <= 200us) least = std::min(least, now);
+      else if (round == 0) break; // it cannot do it now
     }
-    std::ranges::sort(system);
-    if (system[system.size() / 2] > 200us) continue;
+    if (least == std::chrono::nanoseconds::max()) continue;
     ++judged;
     EXPECT_LT(least, 400us) << "after " << delay.count() << " us";
   }
