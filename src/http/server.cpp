@@ -2134,8 +2134,10 @@ void App::forget_stop_in_advance() {
 Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   begin_run();
-  std::vector<int> fds;
+  std::vector<int> fds; // all memory before the first socket: if there is none, nothing is left open
   fds.reserve(dispatcher_.thread_count());
+  std::string where;
+  where.reserve(64);
 #ifdef __linux__
   const size_t sockets = dispatcher_.thread_count();
 #else
@@ -2160,20 +2162,22 @@ Result<void> App::listen(int port, bool ipv6) {
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
-  return serve(fds, std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(workers_.size()) + " threads)");
+  where.append("http://").append(ipv6 ? "[::]:" : "0.0.0.0:").append(std::to_string(port)); // both numbers are short enough to need none
+  where.append(" (").append(std::to_string(workers_.size())).append(" threads)");
+  return serve(fds, where);
 }
 
 Result<void> App::listen_unix(std::string_view path) {
   begin_run();
+  const std::string name(path); // all memory before there is a file
+  const std::string where = "unix:" + name;
+  std::vector<int> fds{-1};
   auto socket = UnixSocket::bind(path);
   if (!socket) return std::unexpected(socket.error());
-  const std::string name(path);
   struct stat ours{};
   const bool is_file = ::lstat(name.c_str(), &ours) == 0;
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
-  std::vector<int> fds{-1};
-  const std::string where = "unix:" + name;
   fds[0] = socket->release();
   auto r = serve(fds, where);
   struct stat now{}; // another server may have put its own there meanwhile

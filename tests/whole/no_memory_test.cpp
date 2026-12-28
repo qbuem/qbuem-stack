@@ -34,7 +34,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <functional>
 #include <numeric>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -602,6 +604,52 @@ TEST(NoMemory, ConnectingToOneOfSeveralAddresses) {
     const auto s = co_await qbuem::detail::ConnectRace::run(all, std::move(first), 2ms);
     co_return s ? End::Well : End::Failed;
   });
+}
+
+/// It says so, or throws, and nothing of it is left: no socket, no port and no file.
+void start_a_server(const char *what, const std::function<Result<void>(App &)> &listen, const std::string &file) {
+  const auto files = [] {
+    int n = 0;
+    for (int fd = 0; fd < 1024; ++fd) n += ::fcntl(fd, F_GETFD) >= 0 ? 1 : 0;
+    return n;
+  };
+  Watch watch(what);
+  App app(2);
+  app.set_signal_handling(false);
+  const auto start = [&](long which) {
+    watch.round(which);
+    app.stop(); // in advance: so it ends as soon as it is there
+    bool is_well = false;
+    arm(which);
+    try {
+      const auto r = listen(app);
+      g_is_armed = false;
+      is_well = r.has_value();
+      if (!r) EXPECT_EQ(r.error(), std::errc::not_enough_memory) << which;
+    } catch (const std::bad_alloc &) {
+      g_is_armed = false;
+    }
+    EXPECT_EQ(app.port(), 0) << which;
+    EXPECT_TRUE(file.empty() || ::access(file.c_str(), F_OK) != 0) << which;
+    return is_well;
+  };
+  ASSERT_TRUE(start(-1));
+  ASSERT_TRUE(start(-1));
+  const long places = g_made;
+  const int before = files();
+  long failed = 0;
+  for (long n = 0; n < places; ++n) {
+    failed += start(n) ? 0 : 1;
+    ASSERT_EQ(files(), before) << "when allocation " << n << " fails";
+    ASSERT_TRUE(start(-1)) << "after allocation " << n << " had failed";
+  }
+  std::printf("             %s: %ld allocations, %ld were noticed\n", what, places, failed);
+  EXPECT_GT(failed, 0);
+}
+TEST(NoMemory, StartingAServer) {
+  start_a_server("starting at a port", [](App &app) { return app.listen(0); }, "");
+  const std::string file = "/tmp/qbuem-no-memory-" + std::to_string(::getpid()) + ".socket"; // longer than a string has room for
+  start_a_server("starting at a file", [&](App &app) { return app.listen_unix(file); }, file);
 }
 
 /// A server that is told to stop closes its WebSockets, whether or not there is memory for it.
