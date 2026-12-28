@@ -141,11 +141,17 @@ def main():
         wrong(f"{n} wrong answers")
     if (more := grows([l["heap"] for l in steady.lines])) > 256 * 1024:
         wrong(f"the heap of the steady client has grown by {more / 1024:.0f} KiB")
-    if (more := grows([l["files"] for l in steady.lines])) > 2:
+    # A pool of blobs keeps a file for each piece, and has as many as were ever needed at a time: some come late.
+    if (more := grows([l["files"] for l in steady.lines])) > 8:
         wrong(f"the steady client has {more:.0f} more files")
     longest = max(({}, *[[l for l in server.lines if l["pid"] == pid] for pid in {l["pid"] for l in server.lines}]), key=len)
     if longest and (more := grows([l["heap"] for l in longest])) > 1024 * 1024:
         wrong(f"the heap of the server has grown by {more / 1024:.0f} KiB")
+    if longest and (more := grows([l["files"] for l in longest])) > 8:
+        wrong(f"the server has {more:.0f} more files")
+    if longest:
+        n = len(longest) // 8 or 1
+        print("  server heap KiB", *(l["heap"] // 1024 for l in longest[::n]), "files", *(l["files"] for l in longest[::n]))
     print(f"{done}; {sum(w['ok'] for l in everything for w in l['ways'].values())} right answers")
     for w in WAYS:
         seen = [l["ways"][w] for l in steady.lines if l["ways"][w]["ok"]]
