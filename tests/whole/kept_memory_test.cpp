@@ -49,18 +49,15 @@ size_t heap() {
 #endif
 }
 
-/// The system may count the last large block that each processor has given back as in use: some versions of macOS do. After this it
-/// does so before the test already, and what is there in addition afterwards is ours.
-void fill_caches(size_t block) {
-  const size_t before = heap();
-  {
-    std::vector<std::jthread> all;
-    for (unsigned i = 0; i < 2 * std::max(1U, std::thread::hardware_concurrency()); ++i)
-      all.emplace_back([block] {
-        for (int k = 0; k < 50; ++k) std::vector<char>(block, 'x').swap(*std::make_unique<std::vector<char>>());
-      });
-  }
-  if (const size_t now = heap(); now > before + block / 2) std::printf("  the system keeps %zu bytes that have been given back\n", now - before);
+/// macOS 15 counts the last large block that each processor has given back as in use, also in a program that calls nothing but
+/// malloc() and free(). This puts smaller ones in their place, so that a large one that is still there is ours.
+constexpr size_t kSmaller = 200'000;
+void push_out_large_blocks() {
+  std::vector<std::jthread> all;
+  for (unsigned i = 0; i < 2 * std::max(1U, std::thread::hardware_concurrency()); ++i)
+    all.emplace_back([] {
+      for (int k = 0; k < 20; ++k) std::vector<char>(kSmaller, 'x').swap(*std::make_unique<std::vector<char>>());
+    });
 }
 
 class KeptMemory : public testing::TestWithParam<std::string> {};
@@ -74,7 +71,7 @@ TEST_P(KeptMemory, OfALink) {
   ClientOf<kept::Api> client(server.address, options);
   ASSERT_TRUE(client.ready());
   ASSERT_TRUE(client.to.ask_blocking(kept::Turn{"small"}, 20s));
-  fill_caches(kSize);
+  push_out_large_blocks();
   const size_t before = heap();
   int well = 0;
   client.loop.run([&]() -> Task<void> {
@@ -88,7 +85,10 @@ TEST_P(KeptMemory, OfALink) {
     (void)co_await all.join();
   });
   EXPECT_GT(well, 0); // the others found no room
-  EXPECT_TRUE(eventually([&] { return heap() < before + 200'000; })) << heap() << " bytes, and " << before << " before";
+  EXPECT_TRUE(eventually([&] {
+    push_out_large_blocks();
+    return heap() < before + 9 * kSize / 10; // not one of them
+  })) << heap() << " bytes, and " << before << " before";
   EXPECT_TRUE(client.to.ask_blocking(kept::Turn{std::string(kSize, 'y')}, 20s)); // and it still takes them
 }
 
