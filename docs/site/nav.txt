@@ -10,7 +10,10 @@ Start
   guide/16-architecture.md Monolith or services
   guide/21-shapes.md One shop, three shapes
   guide/17-modules.md Modules and events
+  guide/22-links.md Modules in other processes
+  guide/23-several-cpus.md Several CPUs, several chips
   guide/19-long-work.md Requests that take long
+  guide/24-failures.md When things go wrong
   guide/20-orchestration.md Orchestration
   guide/18-fit.md Is it enough for you?
 Main features
@@ -32,3 +35,4 @@ Reference
   api/ All classes and functions
   performance.md Performance
   production-checklist.md Before production
+  message-format.md The bytes between modules

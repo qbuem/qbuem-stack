@@ -9,8 +9,8 @@
 #include <qbuem/core/timer_wheel.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
 #include <qbuem/pipeline/message_bus.hpp>
-#include <qbuem/pipeline/priority_channel.hpp>
-#include <qbuem/pipeline/spsc_channel.hpp>
+#include <qbuem/channel/priority_channel.hpp>
+#include <qbuem/channel/spsc_channel.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/shm/shm_channel.hpp>
 

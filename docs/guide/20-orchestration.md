@@ -35,7 +35,7 @@ flowchart LR
 | A new listener, such as statistics | a change in the conductor | nobody has to know |
 | Take it for | steps in an order, with money or goods | what follows from something and may come later |
 
-**Rule:** a way of more than two steps, or one that has to be undone, gets a conductor. All others hear of the result by [`broadcast`](17-modules.md#four-ways-to-send).
+**Rule:** a way of more than two steps, or one that has to be undone, gets a conductor. All others hear of the result by [`Group::tell`](17-modules.md#ways-to-send).
 
 ## A conductor is a coroutine
 

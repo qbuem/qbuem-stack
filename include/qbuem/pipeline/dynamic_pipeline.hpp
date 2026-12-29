@@ -21,7 +21,7 @@
  */
 
 #include <qbuem/pipeline/action.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/stage.hpp>
@@ -46,7 +46,7 @@ struct DynamicPipelineConfig {
   size_t default_channel_cap = 256;    ///< Per stage, unless add_stage() says otherwise; and the output.
   size_t default_workers = 2;          ///< Per stage. More than one gives up the order of the items.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
-  ItemErrorFn on_error;                ///< A stage failed; the item is lost.
+  ItemErrorFn on_error{};              ///< A stage failed; the item is lost.
 };
 
 /// Stages for one type of item that can be added, removed and exchanged while items pass. From any thread.
@@ -89,11 +89,12 @@ public:
 
     const std::lock_guard lock(shared_->mu);
     if (!shared_->to_output) return; // drain() or stop() has been called
+    shared_->stages.reserve(shared_->stages.size() + 1);
     stage->change([&](Plan &p) { p = {std::move(full), shared_->to_output}; });
+    if (shared_->dispatcher != nullptr) launch(shared_, stage); // may throw, and then nothing has changed
     if (shared_->stages.empty()) shared_->first = std::move(to_stage);
     else shared_->stages.back()->change([&](Plan &p) { p.next = std::move(to_stage); });
-    shared_->stages.push_back(stage);
-    if (shared_->dispatcher != nullptr) launch(shared_, stage);
+    shared_->stages.push_back(std::move(stage));
   }
 
   /// False if there is none with that name.
@@ -103,6 +104,7 @@ public:
     auto &stages = shared_->stages;
     const auto it = find(name);
     if (it == stages.end()) return false;
+    shared_->removed.reserve(shared_->removed.size() + 1);
     // The stage before sends to the one after. When nobody is left who could send to the removed
     // one its input is closed; its workers finish what is there and end.
     const auto next = (*it)->plan().next;
@@ -150,10 +152,15 @@ public:
 
   /// Start all stages; those that are added later start at once. Only the first call does something.
   void start(Dispatcher &dispatcher) {
-    const std::lock_guard lock(shared_->mu);
-    if (shared_->dispatcher != nullptr) return;
-    shared_->dispatcher = &dispatcher;
-    for (auto &s : shared_->stages) launch(shared_, s);
+    try {
+      const std::lock_guard lock(shared_->mu);
+      if (shared_->dispatcher != nullptr) return;
+      shared_->dispatcher = &dispatcher;
+      for (auto &s : shared_->stages) launch(shared_, s);
+    } catch (...) { // a stage has no worker
+      stop();
+      throw;
+    }
   }
 
   /**
@@ -169,14 +176,20 @@ public:
     shared_->stop.request_stop();
     std::shared_ptr<Sender> first; // let go of after the lock
     std::shared_ptr<Sender> to_output;
-    std::vector<std::shared_ptr<Stage>> stages;
     {
       const std::lock_guard lock(shared_->mu);
       first.swap(shared_->first);
       to_output.swap(shared_->to_output);
-      stages = shared_->stages;
     }
-    for (const auto &s : stages) s->in->close();
+    // Not with the lock, which whoever is woken may want. From the end, so that none is left out if one is removed meanwhile.
+    for (size_t i = stage_count(); i-- > 0;) {
+      std::shared_ptr<Stage> s;
+      {
+        const std::lock_guard lock(shared_->mu);
+        if (i < shared_->stages.size()) s = shared_->stages[i];
+      }
+      if (s) s->in->close();
+    }
     shared_->output->close();
   }
 
@@ -282,11 +295,22 @@ private:
     co_return co_await to->channel->send(std::move(item));
   }
 
-  /// With the lock held.
+  /// With the lock held. Throws if not even one worker can be started; with fewer than wanted the stage works, but slower.
   static void launch(const std::shared_ptr<Shared> &sh, const std::shared_ptr<Stage> &stage) {
     stage->running.store(stage->workers, std::memory_order_relaxed);
     sh->workers.enter(stage->workers);
-    for (size_t i = 0; i < stage->workers; ++i) sh->dispatcher->spawn(worker(sh, stage, i));
+    size_t i = 0;
+    try {
+      for (; i < stage->workers; ++i) sh->dispatcher->spawn(worker(sh, stage, i));
+    } catch (...) {
+      const bool none = i == 0;
+      for (; i < stage->workers; ++i) worker_gone(*sh, *stage);
+      if (none) throw;
+    }
+  }
+  static void worker_gone(Shared &sh, Stage &stage) {
+    if (stage.running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage.change([](Plan &p) { p.next.reset(); });
+    sh.workers.leave();
   }
 
   static Task<void> worker(std::shared_ptr<Shared> sh, std::shared_ptr<Stage> stage, size_t number) {
@@ -297,7 +321,7 @@ private:
     Plan plan;
     uint64_t version = 0;
     for (;;) {
-      auto item = stage->in->try_recv();
+      auto item = stage->in->receiver_goes_on_too_long() ? std::nullopt : stage->in->try_recv(); // recv() lets the others go first
       if (!item) {
         plan = {}; // whoever removes the next stage waits for this one to let go
         item = co_await stage->in->recv();
@@ -323,8 +347,7 @@ private:
       else detail::tell(cfg.on_error, result->error(), env.ctx);
     }
     plan = {};
-    if (stage->running.fetch_sub(1, std::memory_order_acq_rel) == 1) stage->change([](Plan &p) { p.next.reset(); });
-    sh->workers.leave();
+    worker_gone(*sh, *stage);
   }
 
   static Task<void> drain(std::shared_ptr<Shared> sh) {

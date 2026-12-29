@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -52,8 +53,8 @@
 
 namespace qbuem::shm {
 
-/// First bytes of the memory, "QBUEMBC1". Another layout has another number.
-inline constexpr uint64_t kSHMBroadcastMagic = 0x3143424D45554251; // "QBUEMBC1": changes with the layout
+/// First bytes of the memory, "QBUEMBC2". Another layout has another number.
+inline constexpr uint64_t kSHMBroadcastMagic = 0x3243424D45554251; // "QBUEMBC2": changes with the layout
 
 /** @brief How many subscribers a publisher can have at a time. */
 inline constexpr size_t kSHMMaxSubscribers = 64;
@@ -216,38 +217,49 @@ public:
   static Result<Ptr> create(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > (SIZE_MAX / 4) / sizeof(typename Ring::Slot)) return error(std::errc::invalid_argument);
     capacity = std::bit_ceil(std::max<size_t>(capacity, 2));
-    for (int i = 0;; ++i) {
+    for (detail::HalfMade half(name);;) {
       auto ring = Ring::open(name);
       if (ring) {
-        if (!detail::become_user(ring->header->publisher)) return error(std::errc::address_in_use);
-        return Ptr(new SHMPublisher(name, std::move(*ring)));
+        Ptr p(new SHMPublisher(name, std::move(*ring)));
+        if (!p->begin()) return error(std::errc::address_in_use);
+        return p;
       }
       if (ring.error() == std::errc::no_such_file_or_directory) {
+        const detail::MakerLock lock(name);
         ring = Ring::make(name, capacity);
         if (ring) {
-          (void)detail::become_user(ring->header->publisher);
-          ring->header->magic.store(kSHMBroadcastMagic, std::memory_order_release);
-          return Ptr(new SHMPublisher(name, std::move(*ring)));
+          Ptr p;
+          try {
+            p.reset(new SHMPublisher(name, std::move(*ring)));
+          } catch (...) { // otherwise the name would stay for something that is only half made
+            (void)unlink(name);
+            throw;
+          }
+          SHMBroadcastHeader &h = *p->ring_.header;
+          (void)p->begin();
+          h.magic.store(kSHMBroadcastMagic, std::memory_order_release);
+          return p;
         }
         if (ring.error() != std::errc::file_exists) return std::unexpected(ring.error());
       } else if (ring.error() != std::errc::resource_unavailable_try_again && ring.error() != std::errc::invalid_argument) {
         return std::unexpected(ring.error());
       }
-      if (i == 200) return std::unexpected(ring.error()); // half made, by a process that was killed, or of another type
-      ::usleep(500);                                      // another process is making it
+      if (!half.look_again()) return std::unexpected(ring.error());
     }
   }
 
   /** @brief Remove the name. Those who have it open can go on. */
-  static Result<void> unlink(std::string_view name) {
-    for (size_t i = 0; i < kSHMMaxSubscribers; ++i) ::unlink(detail::fifo_path(name, detail::subscriber_suffix(i)).c_str());
+  static Result<void> unlink(std::string_view name) noexcept {
+    for (size_t i = 0; i < kSHMMaxSubscribers; ++i) detail::remove_fifo(name, "b", i); // see subscriber_suffix()
     return SHMSegment::unlink(name);
   }
 
   SHMPublisher(const SHMPublisher &) = delete;
   SHMPublisher &operator=(const SHMPublisher &) = delete;
   /** @brief Subscribers go on waiting, for another publisher. Call close() if they shall not. */
-  ~SHMPublisher() { detail::leave_user(ring_.header->publisher); }
+  ~SHMPublisher() {
+    if (has_begun_) detail::leave_user(ring_.header->publisher);
+  }
 
   /** @brief Tell all. Never waits. */
   void publish(const T &msg) noexcept {
@@ -276,21 +288,28 @@ private:
   using Ring = detail::BroadcastRing<T>;
   static std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std::make_error_code(e)); }
 
-  SHMPublisher(std::string_view name, Ring ring) : name_(name), ring_(std::move(ring)) {
+  SHMPublisher(std::string_view name, Ring ring) : name_(name), ring_(std::move(ring)) {}
+  /// False if there is another.
+  bool begin() noexcept {
+    if (!detail::become_user(ring_.header->publisher)) return false;
+    has_begun_ = true;
     next_ = ring_.header->tail.load();
     // The one before was killed after it completed a message and before it counted it.
     if (ring_[next_].seq.load() == 2 * next_ + 2) ring_.header->tail.store(++next_);
     ring_.header->closed.store(0);
+    return true;
   }
+  bool has_begun_ = false;
 
   void wake() noexcept {
     for (uint64_t who = ring_.header->asleep.exchange(0); who != 0; who &= who - 1) {
       const auto i = static_cast<size_t>(std::countr_zero(who));
       auto &fifo = fifos_[i];
       if (!fifo) {
-        fifo = std::make_unique<detail::WakeFifo>();
-        if (!fifo->open(detail::fifo_path(name_, detail::subscriber_suffix(i)), false)) {
-          fifo.reset(); // no more fds: it will look by itself
+        fifo.reset(new (std::nothrow) detail::WakeFifo);
+        if (!fifo) continue; // it will look by itself
+        if (!fifo->open((detail::fifo_name(name_) << "b" << i).c_str(), false)) {
+          fifo.reset(); // no more fds: the same
           continue;
         }
       }
@@ -334,7 +353,9 @@ public:
     if (!ring) return std::unexpected(ring.error());
     for (size_t i = 0; i < kSHMMaxSubscribers; ++i) {
       if (!detail::become_user(ring->header->subscribers[i])) continue;
+      detail::UserGuard me(ring->header->subscribers[i]);
       Ptr s(new SHMSubscriber(std::move(*ring), i));
+      me.keep(); // the subscriber leaves now
       if (auto r = s->fifo_.open(detail::fifo_path(name, detail::subscriber_suffix(i)), true); !r) return std::unexpected(r.error());
       const uint64_t tail = s->ring_.header->tail.load(std::memory_order_acquire);
       s->next_ = from == From::Next ? tail : tail - std::min(tail, s->ring_.mask / 2 + 1);
@@ -353,7 +374,8 @@ public:
   /** @brief The next message if there is one. */
   std::optional<T> try_recv() noexcept {
     std::optional<T> out;
-    for (;;) {
+    // So many times it cannot be overtaken by a publisher that works. If somebody has damaged the memory it would go on for ages.
+    for (uint64_t left = 4 * ring_.mask + 64; left > 0; --left) {
       auto &slot = ring_[next_];
       const uint64_t want = 2 * next_ + 2;
       const uint64_t seq = slot.seq.load();
@@ -374,6 +396,7 @@ public:
       next_ += skip;
       lost_ += skip;
     }
+    return out;
   }
 
   /** @brief The newest message, if there is one that has not been received. Those before it are left out. */
@@ -381,7 +404,7 @@ public:
     const uint64_t tail = ring_.header->tail.load(std::memory_order_acquire);
     if (static_cast<int64_t>(tail - next_) > 1) next_ = tail - 1;
     auto out = try_recv();
-    while (out) {
+    for (uint64_t left = ring_.mask; out && left > 0; --left) { // or a fast publisher would keep it here
       auto newer = try_recv();
       if (!newer) break;
       out = newer;

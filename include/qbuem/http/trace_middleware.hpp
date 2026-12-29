@@ -39,7 +39,7 @@ namespace qbuem::http {
 /// Settings of the tracing middleware.
 struct TraceMiddlewareConfig {
   /// Asked before the sampler of the tracer. nullptr: only that one is asked.
-  std::shared_ptr<tracing::Sampler> sampler;
+  std::shared_ptr<tracing::Sampler> sampler{};
   /// Tell the caller the name of the span, in the header `traceresponse`.
   bool add_traceresponse = true;
   /// Without `traceparent`, look for the headers of Zipkin: `X-B3-TraceId`, `-SpanId`, `-Sampled`.

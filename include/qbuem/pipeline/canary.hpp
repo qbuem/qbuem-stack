@@ -34,6 +34,7 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/striped.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 
 #include <atomic>
@@ -146,7 +147,7 @@ public:
     std::function<void(std::string_view reason)> on_rollback;
 
     /// Callback invoked on step completion (current step %)
-    std::function<void(uint32_t step_pct)> on_step_complete;
+    std::function<void(uint32_t step_pct)> on_step_complete{};
   };
 
   // Pipeline push interface
@@ -189,7 +190,13 @@ public:
 
     if (send_to_canary && canary_push_) {
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = canary_push_(item);
+      bool ok = false;
+      try {
+        ok = canary_push_(std::move(item));
+      } catch (...) {
+        canary_metrics_.record_error();
+        throw;
+      }
       auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - t0).count();
       if (ok) canary_metrics_.record_success(static_cast<uint64_t>(dt));
@@ -199,7 +206,13 @@ public:
 
     if (stable_push_) {
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = stable_push_(item);
+      bool ok = false;
+      try {
+        ok = stable_push_(std::move(item));
+      } catch (...) {
+        stable_metrics_.record_error();
+        throw;
+      }
       auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - t0).count();
       if (ok) stable_metrics_.record_success(static_cast<uint64_t>(dt));
@@ -235,22 +248,28 @@ public:
       canary_metrics_.reset();
 
       // Poll metrics every 100ms for step_duration
-      auto deadline = std::chrono::steady_clock::now() + cfg_.step_duration;
+      auto deadline = detail::later(std::chrono::steady_clock::now(), cfg_.step_duration);
       while (std::chrono::steady_clock::now() < deadline) {
         co_await sleep(100);  // 100ms poll interval via AsyncSleep
 
         if (!rollout_active_.load()) co_return;
 
         // Check automatic rollback conditions
-        if (auto reason = check_rollback_condition()) {
-          rollout_active_.store(false);
-          set_canary_percent(0);
-          if (cfg_.on_rollback) cfg_.on_rollback(*reason);
+        std::optional<std::string> reason;
+        try {
+          reason = check_rollback_condition();
+        } catch (...) { // nobody would watch the canary any more
+          rollback_to_stable();
+          throw;
+        }
+        if (reason) {
+          rollback_to_stable();
+          if (cfg_.on_rollback) (void)detail::guarded([&] { cfg_.on_rollback(*reason); });
           co_return;
         }
       }
 
-      if (cfg_.on_step_complete) cfg_.on_step_complete(step_pct);
+      if (cfg_.on_step_complete) (void)detail::guarded([&] { cfg_.on_step_complete(step_pct); });
     }
 
     // 100% reached — rollout complete

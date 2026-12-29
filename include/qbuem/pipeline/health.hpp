@@ -156,7 +156,7 @@ struct PipelineHealth {
   /// See recompute().
   HealthStatus   status{HealthStatus::HEALTHY};
   /// Its stages.
-  std::vector<ActionHealth> actions;
+  std::vector<ActionHealth> actions{};
 
   // Recompute pipeline status from action states.
   /// Set `status`: unhealthy if the circuit breakers of all stages are open, degraded if some are.

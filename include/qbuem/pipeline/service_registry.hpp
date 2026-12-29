@@ -67,12 +67,14 @@ public:
   [[nodiscard]] T &get_or_create() {
     if (void *p = peek(typeid(T)); p != nullptr) return *static_cast<T *>(p);
     if (auto p = get<T>()) return *p;
-    std::shared_ptr<Service> service;
+    // Before it is entered: without memory for it there would be an entry with nothing in it.
+    auto service = std::make_shared<Service>([]() -> std::shared_ptr<void> { return std::make_shared<T>(); });
     {
       const std::lock_guard lock(mu_);
-      auto &place = services_[typeid(T)];
-      if (!place) place = std::make_shared<Service>([]() -> std::shared_ptr<void> { return std::make_shared<T>(); });
-      service = place;
+      auto &place = services_.try_emplace(typeid(T), service).first->second;
+      const auto *made = place->made();
+      if (made != nullptr && *made == nullptr) place = service;
+      else service = place;
     }
     return *std::static_pointer_cast<T>(service->get());
   }
@@ -86,10 +88,13 @@ private:
     explicit Service(std::shared_ptr<void> instance) : instance_(std::move(instance)), is_made_(true) {}
     explicit Service(std::function<std::shared_ptr<void>()> factory) : factory_(std::move(factory)) {}
     const std::shared_ptr<void> &get() {
-      std::call_once(once_, [this] {
+      if (is_made_.load(std::memory_order_acquire)) return instance_;
+      // No std::call_once: if the factory throws the next one shall try again, and not all of those can do that.
+      const std::lock_guard lock(making_);
+      if (!is_made_.load(std::memory_order_relaxed)) {
         if (factory_) instance_ = factory_();
         is_made_.store(true, std::memory_order_release);
-      });
+      }
       return instance_;
     }
     /// Null if the factory has not run yet.
@@ -98,7 +103,7 @@ private:
     }
 
   private:
-    std::once_flag once_;
+    std::mutex making_;
     std::function<std::shared_ptr<void>()> factory_;
     std::shared_ptr<void> instance_;
     std::atomic<bool> is_made_{false};
@@ -106,7 +111,7 @@ private:
 
   void set(std::type_index type, std::shared_ptr<Service> service) {
     const std::lock_guard lock(mu_);
-    services_[type].swap(service);
+    services_[type].swap(service); // if there is no memory for the entry it has not been made
   }
 
   [[nodiscard]] std::shared_ptr<void> lookup(std::type_index type) const {

@@ -31,7 +31,9 @@ if ! $CXX $COMMON $SAN "$OUT/probe.cpp" -o "$OUT/probe" 2>"$OUT/probe.err"; then
 fi
 
 core_src() {
-  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/thread.cpp src/core/$([ "$(uname)" = Linux ] && echo epoll || echo kqueue)_reactor.cpp"
+  local waits="src/core/kqueue_reactor.cpp"
+  [ "$(uname)" = Linux ] && waits="src/core/epoll_reactor.cpp src/core/io_uring_reactor.cpp -DQBUEM_HAS_IOURING"
+  echo "src/core/reactor.cpp src/core/reactor_base.cpp src/core/dispatcher.cpp src/core/thread.cpp $waits"
 }
 
 mac_video() {
@@ -48,7 +50,8 @@ extra_src() {
     http_parser) echo "src/http/parser.cpp src/http/request.cpp" ;;
     url) echo "src/http/url.cpp" ;;
     response) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
-    shm_call) echo "$(core_src)" ;;
+    app) echo "$(ls src/http/*.cpp) src/qbuem_stack.cpp $(core_src)" ;;
+    shm_call|shm_rings|msg_link|checkpoint|reactor|channel) echo "$(core_src)" ;;
     hpack) echo "src/http/hpack.cpp" ;;
     http2) echo "src/http/hpack.cpp src/http/http2.cpp" ;;
     grpc) echo "src/qbuem_stack.cpp $(ls src/http/*.cpp) $(core_src)" ;;
@@ -81,13 +84,14 @@ run_one() {
 # As many at a time as JOBS says (default: number of processors).
 HERE="$PWD"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}"
-fail=0
-pids=()
+failed="$(mktemp -d)" # a file for each: not all versions of bash can wait for one that has ended already
 for h in ${ONLY:-fuzz/fuzz_*.cpp}; do
   while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 0.2; done
-  run_one "$h" & pids+=($!)
+  { run_one "$h" || touch "$failed/$(basename "$h")"; } &
 done
-for p in "${pids[@]}"; do wait "$p" || fail=$((fail+1)); done
+wait
+fail="$(ls "$failed" | wc -l | tr -d ' ')"
+rm -rf "$failed"
 
 echo "fuzz: $fail target(s) failed."
 [ "$fail" -eq 0 ]

@@ -17,6 +17,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 
@@ -44,7 +45,7 @@ struct CircuitBreakerConfig {
   size_t success_threshold = 2;
   /// How long it stays open before something is tried.
   std::chrono::milliseconds timeout{30000};
-  /// Called with (from, to), by the thread whose call made the change. Must not throw.
+  /// Called with (from, to), by the thread whose call made the change. What it throws is only reported.
   std::function<void(CircuitBreakerState, CircuitBreakerState)> on_state_change = nullptr;
 };
 
@@ -72,7 +73,7 @@ public:
       const auto now = Clock::now();
       if (state_ == State::Closed) return true;
       // Also when tests were let through and nothing has been heard of them since.
-      if (now - since_ >= cfg_.timeout) {
+      if (now - since_ >= detail::in_nanoseconds(cfg_.timeout)) {
         change = to(State::HalfOpen);
         since_ = now;
       }
@@ -144,7 +145,7 @@ private:
   }
   /// Without the lock, so that the callback may use the breaker.
   void tell(const Change &c) const noexcept {
-    if (c && cfg_.on_state_change) cfg_.on_state_change(c->first, c->second);
+    if (c && cfg_.on_state_change) (void)detail::guarded([&] { cfg_.on_state_change(c->first, c->second); });
   }
 
   Config cfg_;
@@ -188,7 +189,7 @@ public:
 
 private:
   Result<Out> counted(Result<Out> r) noexcept(std::is_nothrow_move_constructible_v<Out>) {
-    if (r) cb_->record_success();
+    if (r || is_no_result(r.error())) cb_->record_success();
     else cb_->record_failure();
     return r;
   }

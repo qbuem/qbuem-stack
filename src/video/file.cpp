@@ -114,7 +114,7 @@ private:
 /// Reads from an fd, also from a pipe where nothing comes, until it is cancelled.
 class Input {
 public:
-  explicit Input(int fd) noexcept : fd_(fd) {
+  explicit Input(int fd) : fd_(fd) {
     if (::pipe(wake_.data()) != 0) wake_ = {-1, -1};
     for (const int w : wake_) (void)::fcntl(w, F_SETFD, FD_CLOEXEC);
   }
@@ -202,7 +202,7 @@ Result<std::optional<std::string>> read_line(Input &in) {
 
 class Y4mReader final : public Reader {
 public:
-  explicit Y4mReader(int fd) noexcept : in_(fd) {}
+  explicit Y4mReader(int fd) : in_(fd) {}
 
   Result<void> begin(uint32_t buffers) {
     const auto line = read_line(in_);
@@ -283,7 +283,7 @@ private:
 
 class MjpegReader final : public Reader {
 public:
-  MjpegReader(int fd, double fps) noexcept : in_(fd), fps_(fps) {}
+  MjpegReader(int fd, double fps) : in_(fd), fps_(fps) {}
 
   Result<void> begin(uint32_t buffers) {
     const auto size = picture();

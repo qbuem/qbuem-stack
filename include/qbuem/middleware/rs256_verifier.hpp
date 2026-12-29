@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -129,6 +130,15 @@ public:
   [[nodiscard]] size_t key_count() const { return keys()->size(); }
 
   std::optional<TokenClaims> verify(std::string_view token) noexcept override {
+    try {
+      return check(token);
+    } catch (const std::bad_alloc &) { // if in doubt, no
+      return std::nullopt;
+    }
+  }
+
+private:
+  std::optional<TokenClaims> check(std::string_view token) {
     const auto parts = crypto::split_jwt(token);
     if (!parts)
       return std::nullopt;
@@ -153,7 +163,6 @@ public:
     return std::nullopt;
   }
 
-private:
   struct Key {
     std::string kid;
     crypto::RsaPublicKey key;

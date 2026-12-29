@@ -279,4 +279,4 @@ For pictures there is [`video::SharedOutput`](10-video.md#to-another-process), w
 | memory is left after all have ended | that is on purpose, so that programs can come back. `unlink()` removes it |
 
 Programs to read: [`06-ipc-messaging`](https://github.com/qbuem/qbuem-stack/tree/main/examples/06-ipc-messaging) has all four kinds, and
-[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/11-advanced-apps/fusion_station) a whole system.
+[`fusion_station`](https://github.com/qbuem/qbuem-stack/tree/main/examples/10-apps/fusion_station) a whole system.

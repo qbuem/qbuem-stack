@@ -40,6 +40,7 @@ set(programs
     06-ipc-messaging/scatter_send/scatter_send_example.cpp
     06-ipc-messaging/shm_channel/shm_channel_example.cpp
     06-ipc-messaging/modules/modules_example.cpp
+    06-ipc-messaging/several_chips/several_chips_example.cpp
     06-ipc-messaging/shm_calls/shm_calls_example.cpp
     06-ipc-messaging/shm_prices_and_log/shm_prices_and_log_example.cpp
     07-resilience/jobs/jobs_example.cpp
@@ -49,32 +50,32 @@ set(programs
     07-resilience/resilience/resilience_example.cpp
     07-resilience/saga/saga_example.cpp
     07-resilience/scatter_gather/scatter_gather_example.cpp
-    08-observability/task_group/task_group_example.cpp
-    08-observability/timer_wheel/timer_wheel_example.cpp
+    01-foundation/task_group/task_group_example.cpp
+    01-foundation/timer_wheel/timer_wheel_example.cpp
     08-observability/tracing/tracing_example.cpp
     09-database/smart_cache/smart_cache_example.cpp
-    11-advanced-apps/autonomous_driving/autonomous_driving_fusion.cpp
-    11-advanced-apps/fusion_station/fusion_station_example.cpp
-    11-advanced-apps/hft_matching/hft_matching.cpp
-    11-advanced-apps/io_metrics_dashboard/io_metrics_dashboard.cpp
-    11-advanced-apps/open_world/open_world_example.cpp
-    11-advanced-apps/sensor_fusion/sensor_fusion_example.cpp
-    11-advanced-apps/spatial_fusion/spatial_fusion_example.cpp
-    12-saas/otlp_export/otlp_export_example.cpp
-    12-saas/quota/quota_example.cpp
-    12-saas/rs256_auth/rs256_auth_example.cpp
+    10-apps/autonomous_driving/autonomous_driving_fusion.cpp
+    10-apps/fusion_station/fusion_station_example.cpp
+    10-apps/hft_matching/hft_matching.cpp
+    10-apps/io_metrics_dashboard/io_metrics_dashboard.cpp
+    10-apps/open_world/open_world_example.cpp
+    10-apps/sensor_fusion/sensor_fusion_example.cpp
+    10-apps/spatial_fusion/spatial_fusion_example.cpp
+    08-observability/otlp_export/otlp_export_example.cpp
+    04-codec-security/quota/quota_example.cpp
+    04-codec-security/rs256_auth/rs256_auth_example.cpp
     # with json.hpp
     09-database/coro_json/coro_json.cpp
     09-database/db_session/db_session_example.cpp
-    11-advanced-apps/game_server/game_server.cpp
-    11-advanced-apps/middleware/middleware_example.cpp
-    11-advanced-apps/order_service/order_service_example.cpp
-    11-advanced-apps/shop/shop_example.cpp
-    11-advanced-apps/trading_platform/trading_platform.cpp
-    12-saas/entity/entity_example.cpp
+    10-apps/game_server/game_server.cpp
+    10-apps/middleware/middleware_example.cpp
+    10-apps/order_service/order_service_example.cpp
+    10-apps/shop/shop_example.cpp
+    10-apps/trading_platform/trading_platform.cpp
+    09-database/entity/entity_example.cpp
 )
 if(APPLE)
-    list(APPEND programs 10-hardware/kqueue_sophistication/kqueue_sophistication.cpp)
+    list(APPEND programs 01-foundation/kqueue_sophistication/kqueue_sophistication.cpp)
 endif()
 foreach(source IN LISTS programs)
     get_filename_component(name ${source} NAME_WE)
@@ -84,20 +85,20 @@ endforeach()
 
 # With a neural network, on whatever there is.
 foreach(source IN ITEMS
-    11-advanced-apps/perception/perception_example.cpp
-    11-advanced-apps/vision/vision_example.cpp
+    10-apps/perception/perception_example.cpp
+    10-apps/vision/vision_example.cpp
 )
     get_filename_component(name ${source} NAME_WE)
     add_executable(${name} ${source})
     target_link_libraries(${name} PRIVATE qbuem-stack::qbuem qbuem-stack::accel)
 endforeach()
 
-add_executable(video_station_example 11-advanced-apps/video_station/video_station_example.cpp)
+add_executable(video_station_example 10-apps/video_station/video_station_example.cpp)
 target_link_libraries(video_station_example PRIVATE qbuem-stack::video-web)
 
-add_executable(watch_station_example 11-advanced-apps/watch_station/watch_station_example.cpp)
+add_executable(watch_station_example 10-apps/watch_station/watch_station_example.cpp)
 target_link_libraries(watch_station_example PRIVATE qbuem-stack::video-web qbuem-stack::accel)
-add_executable(detector_example 11-advanced-apps/detector/detector_example.cpp)
+add_executable(detector_example 10-apps/detector/detector_example.cpp)
 target_link_libraries(detector_example PRIVATE qbuem-stack::video-detect)
-add_executable(media_server_example 11-advanced-apps/media_server/media_server_example.cpp)
+add_executable(media_server_example 10-apps/media_server/media_server_example.cpp)
 target_link_libraries(media_server_example PRIVATE qbuem-stack::video-web)

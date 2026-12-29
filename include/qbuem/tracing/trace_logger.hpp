@@ -83,6 +83,24 @@ public:
   explicit StderrLogSink(std::FILE *out = stderr) noexcept : out_(out) {}
   /// Adds a line, which flush() writes.
   void write(const TraceLogRecord &r) noexcept override {
+    const size_t before = buffer_.size();
+    try {
+      append(r);
+    } catch (...) { // no memory: flush() says so
+      buffer_.resize(before);
+      ++lost_;
+    }
+    if (buffer_.size() >= size_t{64} * 1024) flush();
+  }
+  void flush() noexcept override {
+    std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
+    if (lost_ != 0) std::fprintf(out_, "(%llu records lost: no memory)\n", static_cast<unsigned long long>(std::exchange(lost_, 0)));
+    std::fflush(out_);
+    buffer_.clear();
+  }
+
+private:
+  void append(const TraceLogRecord &r) {
     buffer_ += '[';
     times_.append(buffer_, std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
                                std::chrono::nanoseconds(r.timestamp_ns))), 6);
@@ -95,15 +113,9 @@ public:
     buffer_ += "] ";
     detail::append_line(buffer_, r.message());
     buffer_ += '\n';
-    if (buffer_.size() >= size_t{64} * 1024) flush();
-  }
-  void flush() noexcept override {
-    std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
-    std::fflush(out_);
-    buffer_.clear();
   }
 
-private:
+  uint64_t lost_ = 0;
   std::FILE *out_;
   detail::Timestamps times_;
   std::string buffer_;

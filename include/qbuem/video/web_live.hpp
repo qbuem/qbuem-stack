@@ -63,14 +63,25 @@ bool number_of(std::string_view text, T &to) {
 }
 
 /// One WebSocket. All of it runs on the thread of the connection. Ends with it, also if it waits for a picture.
-struct LiveSession {
+struct LiveSession : private Reactor::Soon {
   using Conn = std::shared_ptr<WsConnection<>>;
   std::optional<Live::Viewer> viewer;
   bool open = true;
   bool sends = false; ///< In run(), which must not be destroyed then.
   std::optional<Task<void>> running; // after what it uses
+  std::shared_ptr<LiveSession> keep_; ///< Until it is out of run().
 
   static Task<void> run(LiveSession *self, WsConnection<> *conn, Live *live) {
+    try {
+      co_await send_all(self, conn, live);
+    } catch (...) { // no memory: the player would wait for ever, but it can come again
+      qbuem::detail::report_exception();
+      self->sends = true;
+      if (self->open) (void)qbuem::detail::guarded([&] { conn->close(WsCloseCode::InternalError); });
+      self->sends = false;
+    }
+  }
+  static Task<void> send_all(LiveSession *self, WsConnection<> *conn, Live *live) {
     std::size_t profile = SIZE_MAX;
     while (self->open) {
       auto coming = self->viewer->next();
@@ -92,7 +103,11 @@ struct LiveSession {
   /// The connection has gone.
   static void end(std::shared_ptr<LiveSession> self) { // NOLINT(performance-unnecessary-value-param)
     self->open = false;
-    if (self->sends) Reactor::current()->post([self] {}); // the last handle, a little later
+    if (!self->sends) return;
+    LiveSession *const me = self.get();
+    me->run_ = [](Reactor::Soon *s) { const auto last = std::move(static_cast<LiveSession *>(s)->keep_); };
+    me->keep_ = std::move(self); // a little later
+    Reactor::current()->run_soon(me);
   }
 
   void hear(const Conn &conn, Live *live, std::string_view text) {

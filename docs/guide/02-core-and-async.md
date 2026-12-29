@@ -36,11 +36,28 @@ stateDiagram-v2
 - **A `Task` that nobody awaits does nothing.** Start it with `Dispatcher::spawn()`, a `TaskGroup`, or
   `resume()`. `detach()` does not start it; it only says that the coroutine cleans up after itself.
 - An exception goes to whoever awaits. If nobody does, it goes to `set_unhandled_exception_handler()`,
-  and without a handler it ends the program.
+  or to stderr if there is no handler, and the program goes on. See [when your code throws](#when-your-code-throws).
 - Parameters by reference must live until the task has ended. This matters most for lambdas: a coroutine
   lambda refers to its captures, so the lambda object has to outlive the task. Pass values instead.
-- No `co_await` behind `&&` or `||` in the condition of a loop: `while (more && co_await f())`. GCC 13 and 14 run `f()`
-  even if `more` is false. In an `if` it is right, so put `if (!co_await f()) break;` into the loop.
+
+### What GCC does wrong
+
+**After `co_return a && co_await b;` GCC 13 and 14 run `b` even if `a` is false**, and give no warning. It is the same with
+`||` and `?:`, in the condition of a loop, in the arguments of a function, and in an `if` where something without a
+`co_await` comes last. If `a` was to protect `b`, the program reads what is not there. Clang is right everywhere, so a program
+that works on a Mac can fail on Linux. Safe with both is only the last operand of a plain `if`. Write everything else as
+two statements:
+
+```cpp
+Task<Result<int>> first_of(TcpStream *conn) {
+  std::array<std::byte, 1> b{};
+  if (conn != nullptr && !co_await conn->read_exact(b)) co_return -1; // right with all of them
+  if (conn == nullptr) co_return 0; // not: co_return conn ? co_await conn->read_exact(b) : ...
+  co_return static_cast<int>(b[0]);
+}
+```
+
+`tool/check_co_await.py src` of this repository finds such places in your code too.
 
 ## Threads
 
@@ -262,6 +279,28 @@ There and back takes some 5 to 20 µs, so it is not worth it for less than about
 
 Work that comes in small pieces can stay on the thread: `co_await yield()` after every 100 µs or so lets sockets, timers
 and other coroutines have a turn.
+
+Loops over a channel, a stream, an `Inbox` or a socket do that by themselves: `co_await` lets the others go first after
+about 100 µs, even if the next item is there already. One that only calls `try_recv()` does not, and neither does a single
+item that takes long.
+
+### When your code throws
+
+What you hand to the library is of two kinds.
+
+| It throws | What happens |
+| :-- | :-- |
+| A handler of a route, a stage of a pipeline, a handler of a message | an error of that request, item or message, and nothing else |
+| `on_message`, `on_open` of a WebSocket | that connection ends with code 1011 |
+| `on_request` of a WebSocket | the client gets status 500 |
+| What only looks on: `on_error`, `on_state_change`, `on_rollback`, observers, access logs, `on_close`, the output of a `Logger` | it is reported, and everything goes on |
+| `spawn(task)`, and nobody awaits it | that coroutine ends, it is reported, and everything else goes on |
+| `post()`, a callback of a timer or an fd that you have registered yourself | it is reported, and the next one runs. If you call `poll()` yourself, it comes out there |
+
+"Reported" means `set_unhandled_exception_handler()`, or a line on stderr if there is none. A program that has to stay up
+should set one in any case.
+
+A limit such as `std::chrono::milliseconds::max()` means for ever, everywhere where a duration is asked for.
 
 ## Regular work
 

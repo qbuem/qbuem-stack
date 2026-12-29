@@ -25,6 +25,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/recycler.hpp>
@@ -97,6 +98,16 @@ inline OffloadPool &file_threads() {
   static OffloadPool &pool = *new OffloadPool(16); // NOLINT(cppcoreguidelines-owning-memory)
   return pool;
 }
+
+/// How many files are being synced. On macOS a read of such a file that somebody writes to waits for that, some milliseconds, even
+/// if everything is in memory. So a reactor reads nothing itself meanwhile, of no file: nobody has to know which one it is.
+inline constinit std::atomic<int> files_syncing{0};
+struct Syncing {
+  Syncing() noexcept { files_syncing.fetch_add(1, std::memory_order_relaxed); }
+  ~Syncing() { files_syncing.fetch_sub(1, std::memory_order_relaxed); }
+  Syncing(const Syncing &) = delete;
+  Syncing &operator=(const Syncing &) = delete;
+};
 
 /// Larger reads go to a thread in any case: copying them would keep the reactor from its other work for too long.
 inline constexpr size_t kReadAtOnce = size_t{256} * 1024;
@@ -204,6 +215,13 @@ class [[nodiscard]] FileOp {
       }
     }
   };
+  /// Shared with the thread that does it.
+  struct Later : State, qbuem::detail::ComesBack<Later> {
+    explicit Later(const State &s) noexcept : State{.fd = s.fd, .data = s.data, .size = s.size, .offset = s.offset, .done = s.done, .stage = {}, .waiter = {}} {}
+    void come_back() const {
+      if (this->waiter) this->waiter.resume();
+    }
+  };
 
 public:
   /// @param memory To try without a thread first, or null.
@@ -226,6 +244,14 @@ public:
     if (now_.size == 0) return true;
     if constexpr (!Write) {
       if (memory_ == nullptr || now_.size > kReadAtOnce) return false;
+#ifdef __APPLE__
+      if (files_syncing.load(std::memory_order_relaxed) != 0) return false;
+#endif
+      if (qbuem::detail::io_turn_is_over()) { // others wait
+        others_first_ = true;
+        return false;
+      }
+      ++qbuem::detail::t_immediate_io;
 #if defined(__linux__) && defined(RWF_NOWAIT)
       while (!memory_->is_needed.load(std::memory_order_relaxed)) {
         const iovec v{now_.data + now_.done, now_.size - now_.done};
@@ -248,23 +274,33 @@ public:
       now_.work();
       return false;
     }
-    later_ = std::allocate_shared<State>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_.fd, now_.data, now_.size, now_.offset, now_.done);
-    later_->waiter = h;
-    file_threads().submit([state = later_, link = reactor->link()]() mutable {
-      auto expected = Stage::Queued;
-      if (!state->stage.compare_exchange_strong(expected, Stage::Running, std::memory_order_acq_rel)) return;
-      state->work();
-      state->stage.store(Stage::Done, std::memory_order_release);
-      state->stage.notify_all();
-      (void)link->post([s = std::move(state)] {
-        if (s->waiter) s->waiter.resume();
+    if (std::exchange(others_first_, false)) {
+      waiting_.yield(reactor, this, h, +[](FileOp *me, std::coroutine_handle<> handle) {
+        if (me->await_ready() || !me->await_suspend(handle)) handle.resume();
       });
-    });
+      return true;
+    }
+    try {
+      later_ = std::allocate_shared<Later>(qbuem::detail::RecyclingAllocator<std::byte>{}, now_);
+      later_->waiter = h;
+      file_threads().submit([state = later_, link = reactor->link()]() mutable {
+        auto expected = Stage::Queued;
+        if (!state->stage.compare_exchange_strong(expected, Stage::Running, std::memory_order_acq_rel)) return;
+        state->work();
+        state->stage.store(Stage::Done, std::memory_order_release);
+        state->stage.notify_all();
+        (void)Later::to(*link, std::move(state));
+      });
+    } catch (const std::exception &) { // neither memory nor a thread for it: slower, but done
+      later_.reset();
+      now_.work();
+      return false;
+    }
     return true;
   }
   Result<size_t> await_resume() noexcept {
-    const std::shared_ptr<State> later = std::move(later_);
-    const State &s = later ? *later : now_;
+    const std::shared_ptr<Later> later = std::move(later_);
+    const State &s = later ? static_cast<const State &>(*later) : now_;
     if (s.error != 0) return std::unexpected(std::error_code(s.error, std::system_category()));
     if (Write && s.done < s.size) return std::unexpected(std::make_error_code(std::errc::no_space_on_device));
     return s.done;
@@ -277,7 +313,9 @@ public:
 private:
   State now_;
   InMemory *memory_;
-  std::shared_ptr<State> later_;
+  std::shared_ptr<Later> later_;
+  qbuem::detail::Waiting<EventType::Read> waiting_;
+  bool others_first_ = false;
 };
 
 } // namespace detail
@@ -336,12 +374,17 @@ public:
     return {fd_, buf, offset, nullptr};
   }
 
-  /** @brief Wait until everything that was written is on the disk. */
+  /**
+   * @brief Wait until everything that was written is on the disk.
+   *
+   * On macOS whoever writes to the file or reads it meanwhile waits for that too. This happens in other threads, never in a reactor.
+   */
   [[nodiscard]] Task<Result<void>> sync() const {
     return in_thread([fd = fd_] {
       int r = 0;
       do {
 #ifdef __APPLE__
+        const detail::Syncing now;
         r = ::fcntl(fd, F_FULLFSYNC) == -1 ? ::fsync(fd) : 0; // fsync() alone stops at the disk's own cache
 #else
         r = ::fdatasync(fd);

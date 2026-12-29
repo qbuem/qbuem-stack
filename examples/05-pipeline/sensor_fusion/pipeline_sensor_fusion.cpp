@@ -17,7 +17,7 @@
 #include <qbuem/core/task.hpp>
 #include <qbuem/pipeline/action.hpp>
 #include <qbuem/pipeline/action_env.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/service_registry.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>

@@ -21,6 +21,7 @@
  *    deterministic `state = f(seed, tick)` simulation never skips a tick. Per
  *    wakeup, catch-up is bounded by `max_catchup` to prevent a spiral of death;
  *    remaining ticks run on the next wakeup (`behind()` reports the backlog).
+ *    If old ticks are of no use, set `forget_after`.
  * 3. **Observability.** Per-tick *jitter* (scheduled-vs-actual fire time) and
  *    *work* duration are recorded into fixed-bucket histograms with atomic
  *    counters — so `stats()` can be read from another thread (e.g. an HTTP
@@ -62,6 +63,7 @@
 #include <cstdint>
 
 #include <qbuem/core/micro_ticker.hpp>
+#include <qbuem/core/ticks.hpp>
 
 namespace qbuem {
 
@@ -126,6 +128,7 @@ struct TickStats {
   uint64_t overruns = 0;         ///< Ticks whose work exceeded one interval.
   uint64_t catchups = 0;         ///< Catch-up ticks run after late wakeups.
   uint64_t backlog_events = 0;   ///< Wakeups that hit the max_catchup cap (falling behind).
+  uint64_t forgotten = 0;        ///< Ticks left out because of `forget_after`.
   uint64_t max_lateness_ns = 0;  ///< Worst scheduled-vs-fire lateness seen.
   uint64_t max_work_ns = 0;      ///< Worst callback duration seen.
   uint64_t jitter_p50_ns = 0;    ///< How late ticks began: the median.
@@ -150,6 +153,11 @@ struct TickConfig {
    *  Bounds per-wakeup work so a late wakeup cannot trigger a spiral of death;
    *  any further due ticks run on the next wakeup. */
   uint32_t max_catchup = 8;
+
+  /** @brief If it is later than that, the missed ticks are left out and it goes on with the next one. 0: never, each tick
+   *  runs, as a simulation needs it. For sensors, pictures and the like say one second, for example: when a machine has slept
+   *  for eight hours, a loop of 1 ms has 28.8 million ticks to run otherwise, and none of them is of use. */
+  std::chrono::nanoseconds forget_after{0};
 
   /** @brief (run_pinned only) Busy-spin window before the deadline, ns. The
    *  coarse wait is `nanosleep`; the final `spin_window` is a PAUSE spin to
@@ -193,9 +201,15 @@ public:
   template <std::invocable<TickInfo> F>
   uint32_t advance(Clock::time_point now, F&& fn) {
     if (!started_) {
-      next_deadline_ = now + interval_;
+      next_deadline_ = detail::later(now, interval_);
       started_ = true;
       return 0;
+    }
+
+    if (cfg_.forget_after > std::chrono::nanoseconds::zero() && now - next_deadline_ > cfg_.forget_after) {
+      const auto missed = (now - next_deadline_) / interval_; // the tick that is due now still runs
+      next_deadline_ += missed * interval_;
+      forgotten_.fetch_add(static_cast<uint64_t>(missed), std::memory_order_relaxed);
     }
 
     uint32_t fired = 0;
@@ -228,7 +242,7 @@ public:
       ++tick_;
       ++fired;
       if (fired > 1) catchups_.fetch_add(1, std::memory_order_relaxed);
-      next_deadline_ += interval_;
+      next_deadline_ = detail::later(next_deadline_, interval_);
       // `now` is fixed for this call: all ticks due as of the supplied clock
       // reading fire back-to-back (bounded by the budget). Any further ticks
       // that come due while this batch runs are picked up on the next call,
@@ -293,7 +307,7 @@ public:
   template <std::invocable<TickInfo> F>
   void run_pinned(F&& fn) {
     const detail::LoopSwitch::Run running(switch_);
-    next_deadline_ = Clock::now() + interval_;
+    next_deadline_ = detail::later(Clock::now(), interval_);
     started_ = true;
     while (running.wait(next_deadline_, cfg_.spin_window)) advance(Clock::now(), fn);
   }
@@ -319,6 +333,7 @@ public:
     s.overruns = overruns_.load(std::memory_order_relaxed);
     s.catchups = catchups_.load(std::memory_order_relaxed);
     s.backlog_events = backlog_events_.load(std::memory_order_relaxed);
+    s.forgotten = forgotten_.load(std::memory_order_relaxed);
     s.max_lateness_ns = max_lateness_ns_.load(std::memory_order_relaxed);
     s.max_work_ns = max_work_ns_.load(std::memory_order_relaxed);
     // A percentile is the upper end of its bucket, which may be more than there ever was.
@@ -369,6 +384,7 @@ private:
   std::atomic<uint64_t> overruns_{0};
   std::atomic<uint64_t> catchups_{0};
   std::atomic<uint64_t> backlog_events_{0};
+  std::atomic<uint64_t> forgotten_{0};
   std::atomic<uint64_t> max_lateness_ns_{0};
   std::atomic<uint64_t> max_work_ns_{0};
   std::atomic<double>   load_{0.0};

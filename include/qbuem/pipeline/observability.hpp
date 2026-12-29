@@ -91,7 +91,7 @@ public:
    *
    * @returns Vector of bucket counts. Size = `upper_bounds.size() + 1`.
    */
-  [[nodiscard]] std::vector<uint64_t> bucket_counts() const noexcept {
+  [[nodiscard]] std::vector<uint64_t> bucket_counts() const {
     std::vector<uint64_t> counts(buckets_.size());
     for (size_t i = 0; i < buckets_.size(); ++i)
       counts[i] = buckets_[i].val.load(std::memory_order_relaxed);

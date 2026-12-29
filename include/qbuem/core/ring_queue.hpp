@@ -51,6 +51,10 @@ public:
   [[nodiscard]] const T &front() const noexcept { return (*this)[0]; }
   [[nodiscard]] T &back() noexcept { return (*this)[size_ - 1]; }
 
+  /// The next push_back() until there are @p n need no memory. That for a few stays even if the queue is empty in between.
+  void reserve(size_t n) {
+    while (capacity_ < n) grow();
+  }
   void push_back(T value) {
     if (size_ == capacity_) grow();
     std::construct_at(&(*this)[size_], std::move(value));
@@ -99,7 +103,13 @@ private:
     first_ = 0;
   }
   void shrink() noexcept {
-    if (capacity_ * sizeof(T) > kKeep) [[unlikely]] free();
+    if (capacity_ * sizeof(T) <= kKeep || capacity_ == kFirst) [[likely]] return;
+    try {
+      T *const few = std::allocator<T>().allocate(kFirst);
+      free();
+      data_ = few;
+      capacity_ = kFirst;
+    } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): it keeps what it has
   }
   void free() noexcept {
     if (data_ != nullptr) std::allocator<T>().deallocate(data_, capacity_);

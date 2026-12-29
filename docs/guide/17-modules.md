@@ -2,160 +2,127 @@
 
 In a larger program the parts should not call into each other's insides. This chapter shows a shape that has proved itself: **each part has a queue of its own, and the others know only its address**. It is often called *actors* or *active objects*.
 
-All code here is from [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. Its helpers in [`inbox.hpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/inbox.hpp), about 130 lines, are not a part of the library: take them, and change them as you need.
+The classes are in `<qbuem/msg.hpp>`. The code here is close to that of [`modules_example.cpp`](https://github.com/qbuem/qbuem-stack/blob/main/examples/06-ipc-messaging/modules/modules_example.cpp), which runs and checks itself. The same modules can be in other processes and on other machines: that is [the next chapter](22-links.md).
+
+<!-- cpp-all:
+namespace stock {
+struct Left { int32_t left; };
+struct Reserve { using Answer = Left; int64_t order = 0; int32_t item = 0; int32_t quantity = 1; };
+struct Restocked { int32_t item; int32_t quantity; };
+using Api = Protocol<Reserve, Restocked>;
+}
+struct Stock {
+  Result<stock::Left> on(stock::Reserve &);
+  void on(stock::Restocked &);
+};
+-->
 
 ## The idea
 
 ```mermaid
-%% title: Each module has a queue and one coroutine that empties it
+%% title: Each module has an inbox and one coroutine that empties it
 flowchart LR
-  w[Web] -->|ask| e
+  w[Web] -->|ask| q1
+  t[Clock] -->|tell| q1
   subgraph stock [Stock]
-    e[Entry] --> q1[(queue)]
-    e --> q2[(queue)]
-    q1 --> s1[Shelf 0]
-    q2 --> s2[Shelf 1]
+    q1[(inbox)] --> s1[on Reserve<br/>on Restocked]
   end
-  t[Clock] -->|tell| e
+  s1 -->|tell| q2
+  subgraph mail [Mail]
+    q2[(inbox)] --> s2[on Placed]
+  end
 ```
 
 - **One message after the other.** Only the module's own coroutine touches its data. So it needs no lock, and there is no race.
 - **No thread waits.** Who asks is a coroutine that sleeps, and its thread does something else meanwhile.
-- **Messages have types.** The queue knows which ones the module understands. Any other does not compile, and nothing has to be parsed.
+- **Messages have types.** Any that the module does not understand does not compile, and nothing has to be parsed.
 
-## Four ways to send
+Where threads meet, and what is safe there:
 
-| | One receiver | Many receivers |
-| :-- | :-- | :-- |
-| **No answer** | `tell` | `broadcast` |
-| **With an answer** | `ask` | `ask_all` |
+| | |
+| :-- | :-- |
+| Many threads send to one inbox | safe: each claims its own place in the queue, without a lock |
+| The message | belongs to the module alone, which may change it. What a *pointer* in it leads to is still shared: do not change that after sending |
+| The answer | has a place of its own for each question. If it comes too late it is dropped |
+| `serve(module, 8)`, several at a time | all on one thread, so there is no race. But after a `co_await` another `on()` may have changed the module: look again |
+| One `Reply` | may move to another thread, but two threads must not call it at once |
 
-### A module
+## A module from beginning to end
 
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+**1. What it understands.** Messages are plain structs. One with an `Answer` is a question, any other is an event:
+
+<!-- cpp-top:
+#define stock another_stock
+-->
 ```cpp
-using ShelfBox = Inbox<Ask<Reserve, Reserved>, PriceChanged, Picture, Halt>; // all that it understands
-
-Task<void> Shelf::run() {
-  while (auto message = co_await box_->recv()) {                 // sleeps until there is one
-    if (std::holds_alternative<Halt>(*message)) break;
-    if (auto *a = std::get_if<Ask<Reserve, Reserved>>(&*message)) reserve(*a);
-    else if (auto *price = std::get_if<PriceChanged>(&*message)) cents.store(price->cents);
-    // …
-  }
+namespace stock {
+struct Left      { int32_t left; };
+struct Reserve   { using Answer = Left; int64_t order; int32_t item; int32_t quantity = 1; };
+struct Restocked { int32_t item, quantity; };
+using Api = Protocol<Reserve, Restocked>;
 }
 ```
 
-`Inbox` is a [`PriorityChannel`](03-pipeline.md#channels) of a `std::variant`. `dispatcher.spawn_on(2, shelf.run())` puts the module on a thread of your choice. Several modules can share one.
+**2. What it does.** One function for each message. If one is missing, it does not compile:
 
-### Tell
-
-`address.tell(PriceChanged{950})` puts a message into the queue and returns at once. It fails if the queue is full or the module has ended. **Decide what full means**, for each kind of message:
-
-| What is sent | If the queue is full |
-| :-- | :-- |
-| orders, commands | refuse, and tell the caller; or wait with `co_await send()` |
-| measurements, positions | leave it out: the next one is better anyway. A slow function that only needs the newest: [`Beside`](03-pipeline.md#branches-and-joins) |
-
-### Ask
-
-```mermaid
-%% title: Ask. The coroutine waits, its thread does not
-sequenceDiagram
-  participant A as Caller
-  participant Q as Queue of the module
-  participant M as Module
-  A->>Q: question, with a channel for the answer
-  Note over A: sleeps, the thread goes on with others
-  Q->>M: takes it
-  M-->>A: answer
-  Note over A: goes on in its own thread
-```
-
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+<!-- cpp-top:
+#define Stock AnotherStock
+-->
 ```cpp
-Result<Reserved> r = co_await ask<Reserved>(shelf, Reserve{3}, 1s);
+class Stock {
+public:
+  Result<stock::Left> on(stock::Reserve &m) {
+    // no lock: only this module comes here
+    int32_t &left = items_[m.item];
+    if (left < m.quantity) return unexpected(std::make_error_code(std::errc::result_out_of_range));
+    return stock::Left{left -= m.quantity};
+  }
+  void on(stock::Restocked &m) { items_[m.item] += m.quantity; }
+
+private:
+  std::map<int32_t, int32_t> items_;
+};
 ```
 
-With the question goes a channel with one place. If the module drops the question or ends, the channel is closed, and the caller hears of it at once. There are three ways to fail, and they mean different things:
+**3. Where it runs.** On a thread of your choice, which several modules may share:
 
-| Error | It means |
-| :-- | :-- |
-| `not_connected`, `no_buffer_space` | not done, for certain: it never got into the queue |
-| `connection_reset` | the module has ended or dropped it |
-| `timed_out` | **nobody knows**: it may still be done |
-
-### Ask all
-
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+<!-- cpp: Dispatcher dispatcher; -->
 ```cpp
-std::vector<Result<Reserved>> counts = co_await ask_all<Reserved>(shelves, Reserve{0}, 1s);
+Stock stock;
+// so many may wait, for each priority
+Inbox<stock::Api> inbox(1024);
+dispatcher.spawn(inbox.serve(stock));
 ```
 
-All are asked at the same time, with one time limit for all. There is a result for each: the answer, or why there is none. So one module that is down does not spoil the answers of the others, and the caller decides whether two of three are enough.
+**4. Who uses it** has the address, and nothing else. It may be copied, and used from any thread:
 
-## A request from beginning to end
-
-One request from a browser, through a module, and back:
-
-```mermaid
-%% title: Six steps. While one of them waits, no thread does
-sequenceDiagram
-  participant B as Browser
-  participant H as Handler
-  participant M as Module
-  B->>H: 1 bytes, JSON
-  Note over H: 2 makes a struct of it
-  H->>M: 3 ask
-  Note over M: 4 takes it, does it
-  M-->>H: 5 reply
-  H-->>B: 6 status, JSON
-```
-
-**1. Define it.** A request and its answer are plain structs. `Ask<Reserve, Reserved>` says that they belong together:
-
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+<!-- cpp-top: std::string to_json(const stock::Left &); Result<stock::Reserve> reserve_from(std::string_view); -->
+<!-- cpp: App app; Address<stock::Api> address; -->
 ```cpp
-struct Reserve { int32_t quantity; };        // the question
-struct Reserved { int32_t shelf, left; };    // its answer
-using ShelfBox = Inbox<Ask<Reserve, Reserved>, PriceChanged, Halt>;   // what the module understands
-```
-
-**2, 3 and 6. Make it, send it, use the answer.** This is all that the web handler does:
-
-<!-- cpp-top: struct Reserved { int32_t shelf, left; }; struct Stock { Task<Result<Reserved>> reserve(int32_t); }; Result<int32_t> quantity_of(std::string_view); std::string to_json(const Reserved &); -->
-<!-- cpp: App app; Stock stock; -->
-```cpp
-app.post("/reserve", [&stock](const Request &req, Response &res) -> Task<void> {
-  const auto quantity = quantity_of(req.body());          // with the JSON library of your choice
-  if (!quantity) {
+app.post("/reserve", [address](const Request &req, Response &res) -> Task<void> {
+  // with the JSON library of your choice
+  const auto question = reserve_from(req.body());
+  if (!question) {
     res.status(400);
     co_return;
   }
-  const auto r = co_await stock.reserve(*quantity);       // sleeps until the answer is there, or its time is over
+  // sleeps until the answer is there, or its time is over
+  const auto r = co_await address.ask(*question, 300ms);
   if (r) res.status(200).body(to_json(*r));
-  else if (r.error() == std::errc::timed_out) res.status(504);
-  else if (r.error() == std::errc::no_buffer_space) res.status(503);
+  // may be sent again
+  else if (surely_not_done(r.error())) res.status(503);
+  else if (r.error() == std::errc::timed_out) res.status(504);    // nobody knows
   else res.status(409);
 });
 ```
 
-**4 and 5. Take it, do it, answer.** `reply` is a function that came with the question. It knows the way back:
-
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
-```cpp
-void Shelf::reserve(Ask<Reserve, Reserved> &a) {
-  if (a.question.quantity > left_) return a.reply(unexpected(error(std::errc::result_out_of_range)));
-  left_ -= a.question.quantity;
-  a.reply(Reserved{number_, left_});
-}
-```
+This handler looks nearly the same for every question. So there is [`expose()`](#from-the-web), which writes it for you.
 
 ### Does `co_await` block?
 
 It stops **this one request** at this line. It stops no thread:
 
-| While a handler is at `co_await ask(…)` | |
+| While a handler is at `co_await stock.ask(…)` | |
 | :-- | :-- |
 | the lines after it | wait. They need the answer |
 | the thread | goes on with other connections and coroutines |
@@ -165,25 +132,90 @@ It stops **this one request** at this line. It stops no thread:
 
 So a thousand requests can wait at the same time on one thread. What does block is a call *without* `co_await` that takes long: `sleep_for`, reading a file, a long calculation. Then everything on this thread stands still.
 
-Two questions that do not depend on each other need not wait for each other: [`TaskGroup`](02-core-and-async.md#several-things-at-once), or `ask_all`.
+Two questions that do not depend on each other need not wait for each other: [`TaskGroup`](02-core-and-async.md#several-things-at-once), or `Group::ask`.
+
+## Ways to send
+
+| | One receiver | Many receivers |
+| :-- | :-- | :-- |
+| **No answer** | `address.tell(event)` | `group.tell(event)` |
+| **No answer, but wait for room** | `co_await address.send(event, limit)` | |
+| **With an answer** | `co_await address.ask(question, limit)` | `co_await group.ask(question, limit)` |
+| **From a thread without a reactor**, such as `main()` | `address.ask_blocking(question, limit)` | |
+
+### Tell
+
+`tell` puts a message into the inbox and returns at once. It fails if the inbox is full or the module has ended. **Decide what full means**, for each kind of message:
+
+| What is sent | If the inbox is full |
+| :-- | :-- |
+| orders, commands | refuse, and tell the caller; or wait with `co_await address.send()` |
+| measurements, positions | leave it out: the next one is better anyway. A slow function that only needs the newest: [`Beside`](03-pipeline.md#branches-and-joins) |
+
+### Ask
+
+```mermaid
+%% title: Ask. The coroutine waits, its thread does not
+sequenceDiagram
+  participant A as Caller
+  participant Q as Inbox
+  participant M as Module
+  A->>Q: question, with the right to answer
+  Note over A: sleeps, the thread goes on with others
+  Q->>M: takes it
+  M-->>A: answer
+  Note over A: goes on in its own thread
+```
+
+There is always an answer, and always in time. If the module drops the question or ends, the caller hears of it at once. What an error means decides what you may do next:
+
+| Error | It means | Send it again? |
+| :-- | :-- | :-- |
+| `not_connected`, `no_buffer_space` from the library | **surely not done**: it never got in. `surely_not_done(error)` is true | yes |
+| `timed_out` | **nobody knows**: it may still be done | only if twice is like once |
+| `connection_reset` | nobody knows: the module has ended or dropped it | only if twice is like once |
+| any other | the module says so | that depends on what it says |
+
+So do not use `no_buffer_space` and `not_connected` for errors of your own: for "sold out", for example, take `result_out_of_range`. The library never sends anything a second time by itself.
+
+A question whose time is over before the module has seen it is not begun any more.
+
+### Many at once
+
+<!-- cpp: Address<stock::Api> north, south; -->
+```cpp
+Group<stock::Api> all({north, south});
+size_t heard = all.tell(stock::Restocked{.item = 7, .quantity = 100});
+std::vector<Result<stock::Left>> answers = co_await all.ask(stock::Reserve{.quantity = 0}, 300ms);
+```
+
+All are asked at the same time, with one time limit for all. There is a result for each: the answer, or why there is none. So one module that is down does not spoil the answers of the others, and the caller decides whether two of three are enough. Members can be added and removed at any time, also while others send.
 
 ## What takes long
 
-A module works on one message at a time. If one takes a second, all behind it wait for a second. So it must not do such work in its loop. There are two ways, depending on how long.
+A module works on one message at a time. If one takes a second, all behind it wait for a second. There are three ways out, depending on how long it takes.
 
-### Up to some seconds: answer later
+**It only waits**, for a database or another module. Then `on()` is a coroutine, and `serve(module, 16)` lets 16 of them wait at the same time. They still share one thread, so between two `co_await` nobody disturbs them; but after a `co_await` the data of the module may have changed.
 
-The module gives the reply away and takes the next message at once. Who has the reply answers when it is ready:
+**It computes, up to some seconds: answer later.** The module takes the right to answer, gives it away, and takes the next message at once:
 
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+<!-- cpp-top: struct Audit { using Answer = int32_t; }; int32_t count(int32_t); -->
 ```cpp
-// In the loop: begin it, and go on.
-work_.spawn(audit(*pool_, left_, std::move(slow->reply)));   // work_ is a TaskGroup
+class Shelf {
+public:
+  void on(Audit &, Reply<int32_t> reply) { work_.spawn(audit(pool_, left_, std::move(reply))); }
 
-static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<Audited> reply) {
-  reply(co_await pool.run([left] { return count(left); }));  // blocks a thread of the pool, not this one
-  co_return Result<void>{};
-}
+private:
+  // a copy of what it needs
+  static Task<Result<void>> audit(OffloadPool &pool, int32_t left, Reply<int32_t> reply) {
+    // blocks a thread of the pool, not this one
+    reply(co_await pool.run([left] { return count(left); }));
+    co_return Result<void>{};
+  }
+  OffloadPool pool_{2};
+  TaskGroup work_;
+  int32_t left_ = 0;
+};
 ```
 
 ```mermaid
@@ -200,88 +232,77 @@ sequenceDiagram
   P-->>A: result
 ```
 
-For the caller nothing changes: `co_await ask<Audited>(…)`. Give the work a **copy** of the data that it needs. The module goes on meanwhile, and its data changes.
+For the caller nothing changes. If a reply is forgotten, the caller hears `connection_reset`: nobody waits for ever.
 
-### Longer: a job
-
-Nobody should hold a connection for minutes. So the first answer is only a number, and the rest comes as messages to a queue of the one who asked:
-
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
-```cpp
-struct Progress { int32_t job, percent; };
-struct Finished { int32_t job; Audited result; };
-using ReportBox = Inbox<Progress, Finished>;
-struct StartAudit { Address<ReportBox> report_to; };         // the way back is a part of the request
-
-auto job = co_await ask<Started>(shelf, StartAudit{Address<ReportBox>(reports)}, 1s);   // a number, at once
-while (auto m = co_await reports->recv()) { /* Progress, Progress, Finished */ }
-```
-
-If the one who asked is gone, `tell` fails, and the work can end early.
+**Longer: a job.** Nobody should hold a connection for minutes. So the first answer is only a number, and the caller asks with it how far it is: `Jobs`, in [Requests that take long](19-long-work.md).
 
 | How long | In the module | For the browser |
 | :-- | :-- | :-- |
-| microseconds | in its loop | 200 with the result |
-| up to some seconds | reply later | 200, a little later; the time limit of `ask` is above it |
-| longer | a job | **202** with the number. Then `GET /jobs/17`, or [`SseStream`](04-http-and-server.md) or a [WebSocket](04-http-and-server.md#websocket) that passes on each `Progress` |
-
-That is only the good case. What if there is too much to do, the work fails, or the client goes away? **[Requests that take long](19-long-work.md)** goes through all of it.
+| microseconds | in `on()` | 200 with the result |
+| up to some seconds | `Reply`, later | 200, a little later; the time limit of `ask` is above it |
+| longer | `Jobs` | **202** with the number. Then `GET /jobs/17`, or [`SseStream`](04-http-and-server.md) |
 
 ## When something must really wait
 
 Sometimes the next step may only begin when the one before is done. That is an **order**, not a reason to stop a thread: `co_await` gives the order, and the thread stays free.
 
-While a module waits with `co_await` inside of its loop, its *own* queue stands still, so nothing changes under its hands. That is often what you want. But then beware:
+While a module waits with `co_await` inside of `on()`, its *own* queue stands still, so nothing changes under its hands. That is often what you want. But then beware:
 
 - **Two that ask each other** wait for ever. The time limit of `ask` ends it. Better let questions go in one direction only, from the outside to the inside, and use `tell` for the way back.
 - **A long wait** delays all that is in the queue. Give such work a coroutine of its own, and let that `tell` the module the result.
 
-A thread that is not one of a reactor, such as `main()`, can wait with a `std::future`, as at the end of the example. Never do that in a thread that runs a reactor: all its coroutines would stand still.
+A thread that is not one of a reactor, such as `main()`, can wait with `ask_blocking()`. Never do that in a thread that runs a reactor: all its coroutines would stand still.
 
 ## One way in
 
-A group of modules is a layer, or later a service. Give it **one entry**, and give nobody the addresses behind it:
+A group of modules is a layer, or later a service. Give it **one entry**, a module as well, and give nobody the addresses behind it:
 
-<!-- cpp: skip, an excerpt of modules_example.cpp, which is compiled and run -->
+<!-- cpp-top: std::vector<Address<stock::Api>> shelves_; size_t next_ = 0; -->
 ```cpp
-class Stock { // others get this one and never the address of a shelf
-public:
-  Task<Result<Reserved>> reserve(int32_t quantity) {
-    if (quantity <= 0) co_return unexpected(error(std::errc::invalid_argument)); // checked once for all shelves
-    co_return co_await ask<Reserved>(shelves_[next_.fetch_add(1) % shelves_.size()], Reserve{quantity}, 1s);
+struct Entry {
+  Task<Result<stock::Left>> on(stock::Reserve &m) {
+    // checked once for all shelves
+    if (m.quantity <= 0) co_return unexpected(std::make_error_code(std::errc::invalid_argument));
+    co_return co_await shelves_[next_++ % shelves_.size()].ask(m, 1s);
   }
-  // …
 };
 ```
 
-What is checked at the entry (rights, limits, sizes) need not be checked behind it. How many shelves there are, and who does what, can change without anyone noticing. And when the layer moves to another process, only the entry changes.
+What is checked at the entry (rights, limits, sizes) need not be checked behind it. How many shelves there are, and who does what, can change without anyone noticing. Let such an entry `serve(entry, 64)`, or it asks one shelf after the other.
 
 ## Small messages and large data
 
-Send commands and large data in different ways, or a picture holds up the command to stop.
+A picture must not hold up the command to stop. So large data goes into a [`Blob`](22-links.md#large-data): the message stays small, and within a process nothing is copied. And `Priority::High` lets a message overtake all others that wait:
 
-| | Commands, events | Pictures, tensors, files |
-| :-- | :-- | :-- |
-| In a process | the queue; `Priority::High` for what must overtake | a `shared_ptr` in the message: only the owner changes, nothing is copied |
-| Between processes | [`SHMChannel`, `SHMClient`](11-shared-memory.md#which-one) | pictures: [`SharedOutput`](10-video.md#to-another-process); others: a channel of their own |
-| Between machines | a connection for them alone | a second connection, in pieces |
+<!-- cpp-top: namespace view { struct Picture { int32_t width, height; Blob pixels; }; struct Stop {}; using Api = Protocol<Picture, Stop>; } -->
+<!-- cpp: Address<view::Api> viewer; Blob pixels; -->
+```cpp
+(void)viewer.tell(view::Picture{.width = 1920, .height = 1080, .pixels = pixels}, Priority::Low);
+(void)viewer.tell(view::Stop{}, Priority::High);
+```
 
-The order of messages holds for one sender, one receiver and one priority. Nothing is promised beyond that.
+What one thread sends to one inbox with one priority arrives in that order. Nothing is promised beyond that.
 
-## In which form?
+## From the web
 
-| Where to | Form | Why |
-| :-- | :-- | :-- |
-| the same process | the struct itself | nothing to convert |
-| another process on this machine | a struct without pointers | as above: it lies in memory that both see |
-| another machine, own program | bytes with a length before them ([frames](07-buffers-codecs-middleware.md#codecs)), or JSON | JSON is easier to keep compatible, and slower |
-| browsers, others | JSON | everybody can read it |
+JSON is only for those outside. This library has none. Bring one, as a type with two functions:
 
-JSON costs its time in **each** message, on both sides. For a message with 12 numbers, writing and reading took 250 ns with qbuem-json and 3 ns as a struct; for 1000 `float` about 30 µs and 0.06 µs (M1 Pro, one thread, without a network). A way through sockets takes 3 to 28 µs, so for *small* messages JSON is not what makes a service slow. For large lists, or if a message is converted again at each of five stations, it is.
+<!-- cpp: skip, needs a JSON library -->
+```cpp
+#include <qbuem/msg/expose.hpp>
 
-This library prefers no JSON library. Where it needs one, as in `EntityRouter`, you give it a struct with two functions, `write` and `read`.
+struct Json { // here with qbuem-json. Any other will do
+  template <typename T> static Result<T> read(std::string_view text) { return qbuem::json::read<T>(text); }
+  template <typename T> static std::string write(const T &value) { return qbuem::json::write(value); }
+};
 
-**If structs change**, both sides have to notice. In shared memory `open()` refuses if the size differs. That is not enough: a new small field can lie in the unused bytes at the end of the old struct, and the size stays the same. So put a version into the name, such as `orders.v2`, whenever a struct changes.
+// POST: JSON in, ask, JSON out
+expose<stock::Reserve, Json>(app, "/reserve", address, 300ms);
+```
+
+A question gives 200 and its answer, an event 202. Errors become the status that fits: 503 with `Retry-After` if it was surely not done, 504 if nobody knows, 422, 403, 404 or 409 for what the module says, and 500 without details for all else. It takes only `application/json`, because forms on other websites can send all else in the name of a visitor.
+
+**Everybody who reaches the server can call it.** Who may do that is for [middleware](05-crypto-and-security.md) to decide, as with every route.
 
 ## Name or address?
 
@@ -294,14 +315,10 @@ This library prefers no JSON library. Where it needs one, as in `EntityRouter`, 
 | Put in and taken out, in one thread | 10 ns | 53 ns |
 | For | commands, questions | events that anybody may want to hear |
 
-Waking the other thread takes microseconds, so the difference in time rarely matters. In the example a question to a module in a sleeping thread and its answer take 3.3 µs (p50) and 8 to 15 µs (p99) on an M1 Pro.
+Waking the other thread takes microseconds, so the difference in time rarely matters: a question and its answer take 0.3 µs within a thread and 3.3 µs to another one that sleeps (p50, M1 Pro). See [Performance](../performance.md#messages-between-modules).
 
-> `MessageBus` gives a message to **all** subscribers, `SHMBus` to **one** of them. For all, between processes, take [`SHMPublisher`](11-shared-memory.md#one-tells-all).
+> `MessageBus` gives a message to **all** subscribers, `SHMBus` to **one** of them. For all, between processes, take a `Group`, or [`SHMPublisher`](11-shared-memory.md#one-tells-all) if some may be lost.
 
-## What is not here yet
+## The end
 
-Said plainly, so that you can plan:
-
-- `Inbox`, `Address`, `ask` and `ask_all` are code of the example, not classes of the library.
-- They work within one process. Between processes there are [calls](11-shared-memory.md#question-and-answer) and channels, with other names and other functions.
-- Between machines there is HTTP, gRPC as a server, WebSocket, TCP and [reliable UDP](06-net-io-shm.md), but no bus and nothing that stores messages on disk until they are done. See [the message bus](16-architecture.md#the-message-bus).
+Close from the outside to the inside: first the web server, then each inbox. `close()` takes nothing new, `serve()` returns when all that waited is done, and `Dispatcher::drain()` waits for that. Who asks a module that has ended hears `not_connected`.

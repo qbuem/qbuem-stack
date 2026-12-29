@@ -101,12 +101,25 @@ private:
 
   private:
     void submit() noexcept {
+      bool sent = false;
+      try {
+        sent = send();
+      } catch (...) {} // NOLINT(bugprone-empty-catch): of Metal, before the commands were sent
+      if (sent) return;
+      const Done finished = pending_.take(); // nobody else would say anything
+      gpu_->running.fetch_sub(1, std::memory_order_relaxed);
+      finished(std::make_error_code(std::errc::not_enough_memory));
+    }
+    bool send() {
       @autoreleasepool {
         if (in_.copy) std::memcpy(in_.buffer.contents, in_.memory.data(), in_.memory.size());
         MPSCommandBuffer *commands = [MPSCommandBuffer commandBufferFromCommandQueue:gpu_->queue];
+        if (commands == nil) return false;
         [program_ encodeToCommandBuffer:commands inputsArray:ins_ resultsArray:outs_ executionDescriptor:nil];
+        const id<MTLCommandBuffer> last = commands.rootCommandBuffer;
+        if (last == nil) return false;
         MetalWork *const me = this; // is there until `done` is called
-        [commands.rootCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> over) { // in a thread of Metal
+        [last addCompletedHandler:^(id<MTLCommandBuffer> over) { // in a thread of Metal
           const Done finished = me->pending_.take();
           const bool ok = over.status == MTLCommandBufferStatusCompleted;
           if (ok && me->out_.copy) std::memcpy(me->out_.memory.data(), me->out_.buffer.contents, me->out_.memory.size());
@@ -114,6 +127,7 @@ private:
           finished(ok ? std::error_code{} : std::make_error_code(std::errc::io_error));
         }];
         [commands commit];
+        return true;
       }
     }
 

@@ -2,6 +2,7 @@
 struct Order { std::array<char, 24> item; int32_t quantity; };
 struct Receipt { uint64_t number; int64_t cents; int64_t micros; int32_t core; };
 struct News { uint64_t orders; int64_t cents; int32_t core; };
+#define Reply OrderReply
 struct Reply { std::shared_ptr<AsyncChannel<Result<Receipt>>> to; explicit Reply(std::shared_ptr<AsyncChannel<Result<Receipt>>> t) : to(std::move(t)) {} ~Reply() { to->close(); } };
 struct Job { Order order{}; Receipt receipt{}; std::shared_ptr<Reply> reply; };
 inline Result<Job> check(Job j) { return j; }
@@ -18,7 +19,7 @@ struct Deliver { shm::SHMPublisher<News> &news; Result<void> init() { return {};
 
 The parts of this library are made to work together. This chapter follows one order: from a browser through the router and shared memory into a
 pipeline of another process, and back. All of it is one program that you can start,
-[`order_service`](../../examples/11-advanced-apps/order_service/order_service_example.cpp), and CI does so with every change.
+[`order_service`](../../examples/10-apps/order_service/order_service_example.cpp), and CI does so with every change.
 
 ```sh
 cmake -B build && cmake --build build --target order_service_example
@@ -205,7 +206,7 @@ Task<void> serve(shm::SHMServer &calls, Pipeline &orders) {
 }
 ```
 
-`Reply` closes the channel in its destructor. So if an order gets lost on its way, because a step has failed, the one who waits hears of it at once and does
+`Reply` is a small struct of the example. It closes the channel in its destructor. So if an order gets lost on its way, because a step has failed, the one who waits hears of it at once and does
 not sleep for ever.
 
 **How the steps are divided:** `check` and `price` only compute, so they are one stage. `store` waits, so it has many workers. When all of them are busy the channel

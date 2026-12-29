@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -50,7 +51,7 @@ struct TokenClaims {
   int64_t nbf = -1;     ///< Seconds since 1970; -1 if there is none
 
   /// Other claims that the verifier passes on.
-  std::unordered_map<std::string, std::string> custom;
+  std::unordered_map<std::string, std::string> custom{};
 };
 
 /** @brief Decides about tokens. Is called from several threads at the same time. */
@@ -87,6 +88,15 @@ public:
       : inner_(std::move(inner)), max_age_(max_age), sets_(capacity / kWays + 1) {}
 
   std::optional<TokenClaims> verify(std::string_view token) noexcept override {
+    try {
+      return look_up(token);
+    } catch (const std::bad_alloc &) { // if in doubt, no
+      return std::nullopt;
+    }
+  }
+
+private:
+  std::optional<TokenClaims> look_up(std::string_view token) {
     Set &set = sets_[std::hash<std::string_view>{}(token) % sets_.size()];
     const auto now = std::chrono::steady_clock::now();
     const int64_t today = unix_time();
@@ -119,7 +129,6 @@ public:
     return fresh;
   }
 
-private:
   static constexpr size_t kWays = 4;
   struct Entry {
     std::string token;

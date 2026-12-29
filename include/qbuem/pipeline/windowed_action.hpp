@@ -19,6 +19,7 @@
  * @{
  */
 
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/pipeline/stage.hpp>
 
 #include <algorithm>
@@ -118,12 +119,15 @@ struct WindowedActionConfig {
   std::function<Out(Key, Acc, system_clock::time_point)> emit_fn; ///< The result; the time is the window's start.
   Acc init_acc{}; ///< What each window begins with.
   size_t channel_cap = 256; ///< Items that the input has room for.
+  ItemErrorFn on_error{}; ///< A function threw: the item, or the result of a key in a window, is lost. The others go on.
   /**
    * @brief For tests, see ManualClock. Null: the real time.
    *
    * Items without an event time belong to its time then, counted from its own beginning and not from 1970.
    */
   std::shared_ptr<TimeSource> time{};
+  /// The time of items without an event time, instead of `system_clock::now()` or that of `time`.
+  std::function<system_clock::time_point()> wall_clock{};
 };
 
 /// What a WindowedAction shares with its worker.
@@ -164,8 +168,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
-    this->state_->enter();
-    dispatcher.spawn(run(this->state_));
+    this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_); });
   }
 
   /// For event times: nothing earlier will come. Has no effect if it is not later than what is known.
@@ -199,13 +202,17 @@ private:
 
     [[nodiscard]] bool empty() const noexcept { return open.empty(); }
 
-    /// Those that ended at or before `t`, the earliest first.
-    std::vector<Window> take_until(Time t) {
+    /// How many have ended at or before `t`. So often take() gives one of them, the earliest first. Needs no memory.
+    size_t ended(Time t) {
       const auto done = std::ranges::stable_partition(open, [&](const Window &w) { return w.desc.end > t; });
-      std::vector<Window> out(std::make_move_iterator(done.begin()), std::make_move_iterator(done.end()));
-      open.erase(done.begin(), done.end());
-      std::ranges::stable_sort(out, {}, [](const Window &w) { return w.desc.start; });
-      return out;
+      std::ranges::reverse(done);
+      std::ranges::stable_sort(done, std::ranges::greater{}, [](const Window &w) { return w.desc.start; });
+      return done.size();
+    }
+    Window take() {
+      Window w = std::move(open.back());
+      open.pop_back();
+      return w;
     }
 
   private:
@@ -235,17 +242,20 @@ private:
     std::vector<Window> open;
   };
 
-  static Task<void> emit(State &st, std::vector<Window> done) {
-    if (!st.out) co_return;
-    for (Window &w : done)
-      for (auto &[key, acc] : w.values)
-        (void)co_await st.out->send(ContextualItem<Out>{st.cfg.emit_fn(key, std::move(acc), w.desc.start), {}});
+  static std::optional<ContextualItem<Out>> result_of(const Config &cfg, const Window &w, const Key &key, Acc &acc) {
+    try {
+      return ContextualItem<Out>{cfg.emit_fn(key, std::move(acc), w.desc.start), {}};
+    } catch (...) {
+      detail::tell(cfg.on_error, detail::error_of(std::current_exception()), {});
+      return std::nullopt;
+    }
   }
 
   static Task<void> run(std::shared_ptr<State> st) {
     const Config &cfg = st->cfg;
     const auto clock = [&cfg] { return cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(); };
     const auto today = [&cfg] {
+      if (cfg.wall_clock) return cfg.wall_clock();
       return cfg.time ? Time(std::chrono::duration_cast<Time::duration>(cfg.time->now().time_since_epoch())) : system_clock::now();
     };
     const milliseconds interval = cfg.type == WindowType::Tumbling  ? cfg.size
@@ -253,18 +263,24 @@ private:
                                                                     : SessionWindow{cfg.gap}.tick_interval();
     Windows windows(cfg);
     Time watermark = Time::min();
+    Time last_today = Time::min();
     bool by_clock = false; // the last item had no event time
+    bool no_timer = false;
     auto next_look = clock() + interval;
     for (;;) {
-      auto item = st->in->try_recv();
+      auto item = st->in->receiver_goes_on_too_long() ? std::nullopt : st->in->try_recv(); // what follows lets the others go first
       if (!item) {
         if (windows.empty()) {
           item = co_await st->in->recv();
           next_look = std::max(next_look, clock()); // an item may have waited for nothing long
-        } else if (cfg.time) {
-          item = co_await detail::recv_until(*st->in, *cfg.time, next_look);
         } else {
-          item = co_await st->in->recv_until(next_look);
+          try {
+            if (cfg.time) item = co_await detail::recv_until(*st->in, *cfg.time, next_look);
+            else item = co_await st->in->recv_until(next_look);
+          } catch (const std::bad_alloc &) { // no timer: look again soon
+            no_timer = true;
+          }
+          if (std::exchange(no_timer, false)) co_await sleep(1);
         }
         if (!item && st->in->is_closed()) {
           item = st->in->try_recv(); // closed at the moment the time was over
@@ -276,16 +292,38 @@ private:
         const auto *event = item->ctx.template get_ptr<EventTime>();
         by_clock = event == nullptr;
         const Time at = by_clock ? today() : event->at;
-        windows.add(item->value, at);
+        try {
+          windows.add(item->value, at);
+        } catch (...) {
+          detail::tell(cfg.on_error, detail::error_of(std::current_exception()), item->ctx);
+        }
         watermark = std::max(watermark, at);
       }
       if (clock() < next_look) continue;
       next_look = clock() + interval;
-      if (by_clock) watermark = std::max(watermark, today());
+      bool is_back = false;
+      if (by_clock) {
+        // If somebody has set the clock back, windows must not end before their time until it is as late again, and those of
+        // before not wait for it. All that is there ends now, and it begins anew.
+        const Time now = today();
+        is_back = now < last_today && last_today - now > interval;
+        watermark = is_back ? Time::max() : std::max(watermark, now);
+        last_today = now;
+      }
       watermark = std::max(watermark, Time(Time::duration(st->watermark.load(std::memory_order_relaxed))));
-      if (auto done = windows.take_until(watermark); !done.empty()) co_await emit(*st, std::move(done));
+      for (size_t n = windows.ended(watermark); n > 0; --n) {
+        Window w = windows.take();
+        if (!st->out) continue;
+        for (auto &[key, acc] : w.values)
+          if (auto r = result_of(cfg, w, key, acc)) (void)co_await st->out->send(std::move(*r));
+      }
+      if (is_back) watermark = last_today;
     }
-    if (!st->stop.stop_requested()) co_await emit(*st, windows.take_until(Time::max()));
+    for (size_t n = st->stop.stop_requested() || !st->out ? 0 : windows.ended(Time::max()); n > 0; --n) {
+      Window w = windows.take();
+      for (auto &[key, acc] : w.values)
+        if (auto r = result_of(cfg, w, key, acc)) (void)co_await st->out->send(std::move(*r));
+    }
     st->leave();
   }
 };

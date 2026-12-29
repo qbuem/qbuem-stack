@@ -65,14 +65,42 @@ namespace rudp {
 
 struct Connection;
 
-/// A coroutine that waits for something to happen to a connection.
+/// A coroutine that waits for something. It is in one list at a time, and that needs no memory.
 struct Waiter {
-  /// Who waits. Null: nobody yet.
-  std::coroutine_handle<> handle;
-  /// For what connection.
-  Connection *connection = nullptr;
-  /// Has it happened?
-  bool (*is_over)(Connection &) = nullptr;
+  std::coroutine_handle<> handle;  ///< Itself.
+  Connection *connection = nullptr; ///< On which it waits.
+  bool (*is_over)(Connection &) = nullptr; ///< Null: once it is to be resumed, it is.
+  Waiter *next = nullptr;          ///< In the list.
+  Waiter *before = nullptr;        ///< In the list.
+  class WaitList *list = nullptr;  ///< Where it is, or null.
+};
+/// Those that wait, the longest first.
+class WaitList {
+public:
+  WaitList() = default;
+  WaitList(const WaitList &) = delete;
+  WaitList &operator=(const WaitList &) = delete;
+  /// Who has waited longest, or null.
+  [[nodiscard]] Waiter *front() const noexcept { return first_; }
+  /// It is in no list now.
+  void push_back(Waiter &w) noexcept {
+    w.list = this;
+    w.next = nullptr;
+    w.before = last_;
+    (last_ != nullptr ? last_->next : first_) = &w;
+    last_ = &w;
+  }
+  /// From wherever it is. Does nothing if that is nowhere.
+  static void remove(Waiter &w) noexcept {
+    WaitList *const l = std::exchange(w.list, nullptr);
+    if (l == nullptr) return;
+    (w.before != nullptr ? w.before->next : l->first_) = w.next;
+    (w.next != nullptr ? w.next->before : l->last_) = w.before;
+  }
+
+private:
+  Waiter *first_ = nullptr;
+  Waiter *last_ = nullptr;
 };
 
 /// A connection and what its Endpoint needs to know about it.
@@ -89,7 +117,7 @@ struct Connection : std::enable_shared_from_this<Connection> {
   /// Bytes of `address`.
   socklen_t address_size;
   /// Coroutines that wait for something.
-  std::vector<Waiter *> waiters;
+  WaitList waiters;
   /// In the reactor, -1 for none.
   int timer = -1;
   /// When `timer` will go off.
@@ -157,6 +185,8 @@ public:
     e->backlog_ = backlog;
     e->listening_ = remote == nullptr;
     e->reactor_ = reactor;
+    e->scratch_.resize(rudp::Link(config, 0, 0, false, Clock::now()).max_datagram()); // now, so that later nothing can fail for it
+    e->unsent_.reserve(e->scratch_.size());
     if (auto r = reactor->register_event(e->fd_, EventType::Read, [e](int) { e->on_readable(); }); !r)
       return std::unexpected(r.error());
     return e;
@@ -176,7 +206,7 @@ public:
     /// Where.
     Endpoint *endpoint;
     /// Who waits.
-    std::coroutine_handle<> handle;
+    Waiter me{};
     /// Number of the connection here.
     uint32_t id = 0;
     /// In the reactor, -1 for none.
@@ -190,15 +220,15 @@ public:
 
     [[nodiscard]] bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) {
-      handle = h;
+      me.handle = h;
       endpoint->opening_ = this;
-      until = Clock::now() + endpoint->config_.connect_timeout;
+      until = detail::later(Clock::now(), endpoint->config_.connect_timeout);
       id = static_cast<uint32_t>(endpoint->key_[0]);
       knock();
     }
     Result<ConnectionPtr> await_resume() noexcept { return std::move(result); }
     ~Opening() {
-      endpoint->do_not_resume(handle);
+      WaitList::remove(me);
       if (endpoint->opening_ != this) return;
       endpoint->opening_ = nullptr;
       stop_timer();
@@ -224,14 +254,19 @@ public:
         else finish(std::unexpected(std::make_error_code(std::errc::timed_out)));
       });
       if (t) timer = *t;
-      else endpoint->reactor_->post([this, e = t.error()] { finish(std::unexpected(e)); });
+      else { // without one it might wait for ever
+        endpoint->opening_ = nullptr;
+        result = std::unexpected(t.error());
+        endpoint->resume_.push_back(me);
+        endpoint->go_on_later();
+      }
     }
     /// Resume who waits. It may destroy this.
     void finish(Result<ConnectionPtr> r) {
       endpoint->opening_ = nullptr;
       stop_timer();
       result = std::move(r);
-      handle.resume(); // last
+      me.handle.resume(); // last
     }
   };
 
@@ -241,18 +276,15 @@ public:
   struct Accept {
     /// Where.
     Endpoint *endpoint;
-    /// Who waits. Null: nobody yet.
-    std::coroutine_handle<> handle;
+    /// Who waits. Without a handle: nobody yet.
+    Waiter me{};
     [[nodiscard]] bool await_ready() const noexcept { return !endpoint->accepted_.empty() || !endpoint->listening_; }
-    void await_suspend(std::coroutine_handle<> h) {
-      handle = h;
-      endpoint->accepting_.push_back(this);
+    void await_suspend(std::coroutine_handle<> h) noexcept {
+      me.handle = h;
+      endpoint->accepting_.push_back(me);
     }
     void await_resume() const noexcept {}
-    ~Accept() {
-      std::erase(endpoint->accepting_, this);
-      if (handle) endpoint->do_not_resume(handle);
-    }
+    ~Accept() { WaitList::remove(me); }
   };
   /// The next connection, or null: wait for `Accept`.
   ConnectionPtr take_accepted() {
@@ -267,9 +299,8 @@ public:
   void stop_listening() {
     const auto self = shared_from_this();
     if (!std::exchange(listening_, false)) return;
-    for (const auto &c : std::exchange(accepted_, {})) abort(*c);
-    for (const Accept *a : accepting_) resume_.push_back({a->handle});
-    accepting_.clear();
+    while (const auto c = take_accepted()) abort(*c);
+    while (Waiter *const a = accepting_.front()) to_resume(*a);
     finish();
   }
 
@@ -293,9 +324,7 @@ public:
     Call(const Call &) = delete;
     Call &operator=(const Call &) = delete;
     ~Call() {
-      if (!handle) return; // it has not waited
-      std::erase(connection->waiters, static_cast<Waiter *>(this));
-      endpoint_->do_not_resume(handle);
+      if (handle) WaitList::remove(*this); // otherwise it has not waited
     }
 
     [[nodiscard]] bool await_ready() {
@@ -305,7 +334,7 @@ public:
     void await_suspend(std::coroutine_handle<> h) {
       keep_endpoint_ = endpoint_->shared_from_this();
       keep_connection_ = connection->shared_from_this();
-      connection->waiters.push_back(this);
+      connection->waiters.push_back(*this);
       handle = h;
     }
     T await_resume() {
@@ -327,10 +356,6 @@ public:
     Ptr keep_endpoint_; // while it waits
     ConnectionPtr keep_connection_;
   };
-  /// It was to be resumed, but has gone.
-  void do_not_resume(std::coroutine_handle<> h) {
-    resume_.erase_if([h](const Ready &r) { return r.handle == h; });
-  }
 
   /// Send what the connection has to send, and wake up who waits for it.
   void update(Connection &c) {
@@ -396,12 +421,14 @@ private:
     std::error_code refused;
     bool is_more = true;
     for (int n = 0; n < kDatagramsPerTurn && fd_ >= 0; ++n) {
-      if (accepted_.size() >= backlog_ && !resume_.empty()) break; // accept() can make room
+      if (accepted_.size() >= backlog_ && resume_.front() != nullptr) break; // accept() can make room
       sockaddr_storage from{};
       socklen_t size = sizeof(from);
       const ssize_t got = ::recvfrom(fd_, buffer.data(), buffer.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&from), &size);
       if (got >= 0) {
-        take({buffer.data(), static_cast<size_t>(got)}, from, size);
+        try {
+          take({buffer.data(), static_cast<size_t>(got)}, from, size);
+        } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): as if it had been lost on the way, so it comes again
         continue;
       }
       if (detail::would_block(errno)) {
@@ -410,22 +437,18 @@ private:
       }
       if (errno != EINTR) refused = {errno, std::system_category()}; // reported once, the next call goes on
     }
-    if (is_more) // let the others have a turn
-      reactor_->post([weak = weak_from_this()] {
-        if (const auto e = weak.lock(); e && e->fd_ >= 0) e->on_readable();
-      });
+    if (is_more) go_on_later(); // let the others have a turn
     if (opening_ != nullptr && refused) return opening_->finish(std::unexpected(refused));
     // First those who wait for a message: if they answer at once, the confirmation goes with that.
-    std::vector<ConnectionPtr> touched = std::exchange(touched_, {});
-    for (const auto &c : touched) {
+    turn_.swap(touched_);
+    for (const auto &c : turn_) {
       c->touched = false;
       wake(*c);
     }
     finish();
-    for (const auto &c : touched) pump(*c);
+    for (const auto &c : turn_) pump(*c);
+    turn_.clear();
     finish();
-    touched.clear();
-    if (touched_.empty()) touched_ = std::move(touched); // keep the memory
   }
 
   void take(Bytes datagram, const sockaddr_storage &from, socklen_t size) {
@@ -439,16 +462,17 @@ private:
         return;
       }
       auto c = std::make_shared<Connection>(config_, h.to, h.from, true, sockaddr_storage{}, 0);
+      make_room();
       connections_.emplace(h.to, c);
       touch(c);
       opening_->result = c;
-      resume_.push_back({opening_->handle});
+      resume_.push_back(opening_->me);
       opening_->stop_timer();
       opening_ = nullptr;
       return;
     }
     if ((h.flags & Syn) != 0 && h.to == 0) {
-      if (!listening_) return;
+      if (!listening_ || connections_.size() >= config_.max_connections) return; // so that connect() does not say it is open
       Header answer;
       answer.flags = Syn | Ack;
       answer.to = h.from;
@@ -468,14 +492,17 @@ private:
         answer.from = h.to;
         return say(answer, is_client_ ? nullptr : &from, size);
       }
-      if (accepted_.size() >= backlog_) return; // the client asks again
+      if (accepted_.size() >= backlog_ || connections_.size() >= config_.max_connections) return; // the client asks again
       auto c = std::make_shared<Connection>(config_, h.to, h.from, false, from, size);
+      make_room();
       it = connections_.emplace(h.to, c).first;
-      accepted_.push_back(std::move(c));
-      if (!accepting_.empty()) {
-        resume_.push_back({accepting_.front()->handle});
-        accepting_.erase(accepting_.begin());
+      try {
+        accepted_.push_back(std::move(c));
+      } catch (...) {
+        connections_.erase(it);
+        throw;
       }
+      if (Waiter *const a = accepting_.front()) to_resume(*a);
     }
     const auto &c = it->second;
     if (!is_client_ && !same_address(from, c->address)) return;
@@ -483,7 +510,20 @@ private:
     touch(c);
   }
   void touch(const ConnectionPtr &c) {
-    if (!std::exchange(c->touched, true)) touched_.push_back(c);
+    if (!std::exchange(c->touched, true)) touched_.push_back(c); // there is room for all, see make_room()
+  }
+  /// For one more in the lists into which each connection can come. Later it could not be told that something has arrived.
+  void make_room() {
+    for (auto *list : {&touched_, &turn_})
+      if (list->capacity() <= connections_.size()) list->reserve(2 * connections_.size() + 4);
+  }
+  void to_resume(Waiter &w) noexcept {
+    WaitList::remove(w);
+    resume_.push_back(w);
+  }
+  /// From the reactor, once more.
+  void go_on_later() {
+    if (fd_ >= 0 && !std::exchange(goes_on_, true)) reactor_->run_next_turn(&go_on_);
   }
 
   /// @returns false if it has to wait; the datagram is kept.
@@ -528,7 +568,10 @@ private:
       connection->timer = -1;
       self->update(*connection);
     });
-    if (!t) return;
+    if (!t) { // it would never look again: neither send anything twice, nor notice that the other side is gone
+      no_timer_ = true;
+      return go_on_later();
+    }
     c.timer = *t;
     c.timer_at = at;
   }
@@ -536,11 +579,11 @@ private:
     if (c.timer >= 0) (void)reactor_->unregister_timer(std::exchange(c.timer, -1));
   }
   void wake(Connection &c) {
-    std::erase_if(c.waiters, [&](Waiter *w) {
-      if (!w->is_over(c)) return false;
-      resume_.push_back({w->handle, w});
-      return true;
-    });
+    for (Waiter *w = c.waiters.front(); w != nullptr;) {
+      Waiter *const next = w->next;
+      if (w->is_over(c)) to_resume(*w);
+      w = next;
+    }
   }
   void forget(Connection &c) {
     stop_timer(c);
@@ -548,11 +591,14 @@ private:
     if (!is_client_) { // so that a datagram that comes late does not open it again
       const auto epoch = Clock::now().time_since_epoch() / kEpoch;
       if (epoch != epoch_) {
-        closed_before_ = epoch == epoch_ + 1 ? std::move(closed_now_) : std::unordered_set<uint32_t>{};
+        closed_before_.clear();
+        if (epoch == epoch_ + 1) closed_before_.swap(closed_now_);
         closed_now_.clear();
         epoch_ = epoch;
       }
-      closed_now_.insert(id);
+      try {
+        closed_now_.insert(id);
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): then a late one may open it again, until it times out
     }
     connections_.erase(id);
   }
@@ -566,12 +612,14 @@ private:
       const auto self = shared_from_this();
       is_blocked_ = false;
       (void)reactor_->unregister_event(fd_, EventType::Write);
-      std::vector<ConnectionPtr> all;
-      all.reserve(connections_.size());
-      for (const auto &[id, connection] : connections_) all.push_back(connection);
-      for (const auto &connection : all) pump(*connection);
+      pump_all();
       self->finish();
     }).has_value();
+  }
+  void pump_all() {
+    for (const auto &[id, connection] : connections_) turn_.push_back(connection); // pump() may remove some
+    for (const auto &connection : turn_) pump(*connection);
+    turn_.clear();
   }
 
   /// Resume the coroutines whose time has come. The last thing to do: they may do anything.
@@ -579,11 +627,10 @@ private:
     if (!listening_ && connections_.empty() && opening_ == nullptr && fd_ >= 0) close();
     if (is_resuming_) return;
     is_resuming_ = true;
-    while (!resume_.empty()) {
-      const Ready next = resume_.front();
-      resume_.pop_front();
-      if (Waiter *w = next.waiter; w != nullptr && !w->is_over(*w->connection)) w->connection->waiters.push_back(w); // another one was faster
-      else next.handle.resume();
+    while (Waiter *const w = resume_.front()) {
+      WaitList::remove(*w);
+      if (w->is_over != nullptr && !w->is_over(*w->connection)) w->connection->waiters.push_back(*w); // another one was faster
+      else w->handle.resume();
     }
     is_resuming_ = false;
   }
@@ -594,6 +641,7 @@ public:
     const int fd = std::exchange(fd_, -1);
     if (fd < 0) return;
     const auto self = shared_from_this();
+    if (std::exchange(goes_on_, false)) reactor_->cancel_soon(&go_on_);
     if (std::exchange(is_blocked_, false)) (void)reactor_->unregister_event(fd, EventType::Write);
     (void)reactor_->unregister_event(fd, EventType::Read);
     ::close(fd);
@@ -607,12 +655,22 @@ private:
   bool is_client_ = false;
   std::unordered_map<uint32_t, ConnectionPtr> connections_;
   std::vector<ConnectionPtr> touched_;
+  std::vector<ConnectionPtr> turn_; ///< Those of this turn. Empty in between.
+  struct GoOn : Reactor::Soon {
+    explicit GoOn(Endpoint *e) noexcept : endpoint(e) {
+      this->run_ = [](Reactor::Soon *s) {
+        const auto me = static_cast<GoOn *>(s)->endpoint->shared_from_this();
+        me->goes_on_ = false;
+        if (std::exchange(me->no_timer_, false)) me->pump_all();
+        me->on_readable();
+      };
+    }
+    Endpoint *endpoint;
+  } go_on_{this};
+  bool goes_on_ = false;
+  bool no_timer_ = false; ///< One of them has none.
   std::vector<std::byte> scratch_;
-  struct Ready {
-    std::coroutine_handle<> handle;
-    Waiter *waiter = nullptr; ///< If it waits for a connection.
-  };
-  detail::RingQueue<Ready> resume_;
+  WaitList resume_; ///< Whose time has come.
   bool is_resuming_ = false;
 
   Opening *opening_ = nullptr;
@@ -620,7 +678,7 @@ private:
   bool listening_ = false;
   size_t backlog_ = 0;
   std::deque<ConnectionPtr> accepted_;
-  std::vector<Accept *> accepting_;
+  WaitList accepting_;
   std::unordered_set<uint32_t> closed_now_;
   std::unordered_set<uint32_t> closed_before_;
   Clock::rep epoch_ = 0;
@@ -664,7 +722,7 @@ public:
         if (endpoint) endpoint->close();
       }
     } closer{*e};
-    auto c = co_await rudp::Endpoint::Opening{.endpoint = e->get(), .handle = {}, .until = {}};
+    auto c = co_await rudp::Endpoint::Opening{.endpoint = e->get(), .until = {}};
     if (!c) co_return std::unexpected(c.error());
     closer.endpoint.reset();
     co_return RudpSocket(std::move(*e), std::move(*c), remote);
@@ -838,7 +896,7 @@ public:
         co_return RudpSocket(e, std::move(c), remote);
       }
       if (!e->is_listening()) co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-      co_await rudp::Endpoint::Accept{e.get(), {}};
+      co_await rudp::Endpoint::Accept{.endpoint = e.get()};
     }
   }
   /** @brief Accept no more. Connections that were accepted go on. */

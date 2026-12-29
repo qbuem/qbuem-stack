@@ -20,7 +20,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/channel_wait.hpp>
+#include <qbuem/channel/channel_wait.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/stream.hpp>
 
@@ -43,7 +43,8 @@ public:
   TaskGroup() : state_(std::allocate_shared<State>(detail::RecyclingAllocator<State>())) {}
 
   /// `T` is `void`, or the type that join_all() collects. The task begins at once, in this thread,
-  /// and costs no memory beyond its own if it ends without having to wait.
+  /// and costs no allocation beyond its own, once some have ended here. If there is no memory it has not begun, the group
+  /// has failed with `not_enough_memory`, and this throws std::bad_alloc.
   template <typename T>
   void spawn(Task<Result<T>> task) {
     spawn(Step<Result<T>>(std::move(task)));
@@ -60,25 +61,38 @@ public:
       else if (!state_->is_mixed) static_cast<ValuesOf<T> &>(*state_->values).all.resize(place + 1);
     }
     state_->running.enter();
-    if (task.start()) {
+    if (task.await_ready()) { // it is only a value
       ended(task, *state_, place);
       state_->running.leave();
-    } else {
-      detail::start_here(run(std::move(task), state_, place));
+      return;
+    }
+    try {
+      // First all the memory, then the task: one that has begun may have others that refer to it, and must not be destroyed.
+      Task<void> all = run(std::move(task), state_, place);
+      const auto h = all.handle;
+      all.detach();
+      h.resume();
+    } catch (...) {
+      state_->cancel(std::make_error_code(std::errc::not_enough_memory));
+      state_->running.leave();
+      throw;
     }
   }
 
-  /// Wait until all have ended. The first error, if there was one.
-  Step<Result<void>> join() {
-    if (state_->running.size() == 0) return state_->result();
-    return join(state_);
+  /// `co_await` it: waits until all have ended, and gives the first error, if there was one. Needs no memory: what the
+  /// tasks refer to can be gone afterwards in any case.
+  [[nodiscard]] auto join() noexcept {
+    return Joining<void>(state_);
   }
 
+  /// `co_await` it: the same without the result. Needs no memory, so it cannot fail.
+  [[nodiscard]] auto wait() noexcept { return state_->running.idle(); }
+
   /// join(), and the values in the order of spawn(). All tasks that have one must have type `T`.
+  /// If there is no memory for the values it throws, but not before all have ended.
   template <typename T>
-  Step<Result<std::vector<T>>> join_all() {
-    if (state_->running.size() == 0) return values_of<T>(*state_);
-    return collect<T>(state_);
+  [[nodiscard]] auto join_all() noexcept {
+    return Joining<std::vector<T>>(state_);
   }
 
   /// Ask all tasks to stop.
@@ -159,21 +173,35 @@ private:
   };
   template <typename T>
   static Task<void> run(Step<Result<T>> task, std::shared_ptr<State> st, size_t place) {
-    co_await Ended<T>{task};
+    co_await Ended<T>{task}; // begins it
     ended(task, *st, place);
     st->running.leave();
   }
 
-  static Task<Result<void>> join(std::shared_ptr<State> st) {
-    co_await st->running.idle();
-    co_return st->result();
-  }
-
+  struct Holds { // a base, so that it is there longer than the one that waits
+    std::shared_ptr<State> state;
+  };
   template <typename T>
-  static Task<Result<std::vector<T>>> collect(std::shared_ptr<State> st) {
-    co_await st->running.idle();
-    co_return values_of<T>(*st);
-  }
+  class [[nodiscard]] Joining : Holds, public decltype(std::declval<detail::WorkerCount &>().idle()) {
+    using Idle = decltype(std::declval<detail::WorkerCount &>().idle());
+
+  public:
+    explicit Joining(const std::shared_ptr<TaskGroup::State> &st) noexcept : Holds{st}, Idle(st->running) {}
+    Result<T> await_resume() const { return give(*this->state); } // NOLINT(modernize-use-nodiscard): it may be only waited for
+    /// For what takes a Step or a Task. This one needs memory.
+    operator Step<Result<T>>() && { return later(this->state); } // NOLINT(google-explicit-constructor)
+
+  private:
+    static Result<T> give(TaskGroup::State &st) {
+      if constexpr (std::is_void_v<T>) return st.result();
+      else return values_of<typename T::value_type>(st);
+    }
+    static Task<Result<T>> later(std::shared_ptr<TaskGroup::State> st) {
+      co_await st->running.idle();
+      co_return give(*st);
+    }
+  };
+
   template <typename T>
   static Result<std::vector<T>> values_of(State &st) {
     const std::lock_guard lock(st.mu);

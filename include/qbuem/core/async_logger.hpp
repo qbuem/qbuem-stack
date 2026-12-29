@@ -131,6 +131,16 @@ private:
   };
 
   void format(const Entry &e) {
+    const size_t before = buffer_.size();
+    try {
+      append(e);
+    } catch (...) { // no memory: write() says so
+      buffer_.resize(before);
+      ++lost_;
+    }
+    if (buffer_.size() >= size_t{64} * 1024) write();
+  }
+  void append(const Entry &e) {
     std::array<std::string_view, kTexts> texts;
     const char *from = e.text.data();
     for (size_t i = 0; i < kTexts; ++i) {
@@ -165,18 +175,18 @@ private:
       }
       buffer_ += '\n';
     }
-    if (buffer_.size() >= size_t{64} * 1024) write();
   }
   void json(std::string_view before, std::string_view text) {
     buffer_ += before;
     detail::append_json(buffer_, text);
   }
   void write() {
-    if (const uint64_t all = queue_.dropped(); all != reported_) {
-      const std::string n = std::to_string(all - std::exchange(reported_, all));
-      buffer_ += format_ == LogFormat::Json ? "{\"dropped\":" + n + "}\n" : "(" + n + " records dropped)\n";
-    }
     std::fwrite(buffer_.data(), 1, buffer_.size(), out_);
+    if (const uint64_t all = queue_.dropped() + lost_; all != reported_) { // needs no memory
+      const auto n = static_cast<unsigned long long>(all - std::exchange(reported_, all));
+      if (format_ == LogFormat::Json) std::fprintf(out_, "{\"dropped\":%llu}\n", n);
+      else std::fprintf(out_, "(%llu records dropped)\n", n);
+    }
     std::fflush(out_);
     buffer_.clear();
   }
@@ -187,6 +197,7 @@ private:
   // Of the thread:
   detail::Timestamps times_;
   std::string buffer_;
+  uint64_t lost_ = 0; ///< Taken from the queue, and then there was no memory for the text.
   uint64_t reported_ = 0;
 };
 

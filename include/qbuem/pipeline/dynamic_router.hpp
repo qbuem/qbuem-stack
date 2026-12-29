@@ -22,7 +22,7 @@
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -51,7 +51,7 @@ template <typename T>
 class DynamicRouter {
 public:
   /// Without routes.
-  explicit DynamicRouter(RoutingMode mode = RoutingMode::AllMatch) noexcept : mode_(mode) {}
+  explicit DynamicRouter(RoutingMode mode = RoutingMode::AllMatch) : mode_(mode) {}
   DynamicRouter(const DynamicRouter &) = delete;
   DynamicRouter &operator=(const DynamicRouter &) = delete;
 

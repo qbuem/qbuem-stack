@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <new>
 #include <span>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -37,8 +38,6 @@
 namespace qbuem {
 
 namespace detail {
-
-inline constexpr int kMaxImmediateIo = 128;
 
 #ifdef MSG_NOSIGNAL
 inline constexpr int kNoSignal = MSG_NOSIGNAL;
@@ -57,6 +56,10 @@ inline bool would_block(int e) noexcept {
 
 namespace detail {
 
+/// What a call of `AsyncIo` returns that has more to do but has gone on for 100 us. It is called again when the others
+/// have had their turn. Not EAGAIN: the reactor would not tell a second time that the fd is ready.
+inline constexpr ssize_t kOthersFirst = -2;
+
 // Run `io.attempt()` whenever the fd is ready, until it returns true; then resume. An error is
 // returned if the reactor does not take the fd.
 template <EventType Type, typename Io>
@@ -65,6 +68,8 @@ int wait_for(Reactor *reactor, int fd, Io *io, std::coroutine_handle<> handle, u
     if (!io->attempt()) return;
     reactor->unregister_event(ready, Type);
     io->waiting.reactor = nullptr;
+    if constexpr (requires { io->pauses(reactor, handle); })
+      if (io->pauses(reactor, handle)) return;
     handle.resume(); // last: it may destroy the awaiter
   };
   const auto r = ticket != nullptr ? reactor->wait_event(fd, Type, callback, *ticket)
@@ -77,33 +82,53 @@ int wait_for(Reactor *reactor, int fd, Io *io, std::coroutine_handle<> handle, u
 
 /// Takes back a wait that is not over when the coroutine is destroyed.
 template <EventType Type>
-struct Waiting {
+struct Waiting : private Reactor::Soon {
   Reactor *reactor = nullptr;
   int fd = -1; ///< Or -1: the reactor has been asked to call back soon.
 
   Waiting() = default;
-  Waiting(const Waiting &) noexcept {} // of an awaiter that has not begun to wait
+  Waiting(const Waiting & /*other*/) noexcept : Reactor::Soon() {} // of an awaiter that has not begun to wait
   Waiting &operator=(const Waiting &) = delete;
   ~Waiting() {
     if (reactor != nullptr) [[unlikely]] cancel();
   }
-  /// Let the others have a turn, then call `f`.
-  template <typename F>
-  void yield(Reactor *r, F f) {
+  /// Let the others have a turn, then call `f(self, handle)`. Needs no memory, so it cannot fail.
+  template <typename Self>
+  void yield(Reactor *r, Self *self, std::coroutine_handle<> handle, void (*f)(Self *, std::coroutine_handle<>)) {
     reactor = r;
     fd = -1;
-    r->post([this, r, f] {
-      if (r->was_cancelled(this)) return;
-      reactor = nullptr;
-      f();
-    });
+    self_ = self;
+    handle_ = handle;
+    then_ = reinterpret_cast<void (*)()>(f);
+    this->run_ = [](Reactor::Soon *s) {
+      auto *const me = static_cast<Waiting *>(s);
+      me->reactor = nullptr;
+      reinterpret_cast<void (*)(Self *, std::coroutine_handle<>)>(me->then_)(static_cast<Self *>(me->self_), me->handle_); // last
+    };
+    r->run_next_turn(this);
   }
 
 private:
   [[gnu::noinline]] void cancel() {
     if (fd >= 0) (void)reactor->unregister_event(fd, Type);
-    else reactor->cancel_posted(this);
+    else reactor->cancel_soon(this);
   }
+  void *self_ = nullptr;
+  std::coroutine_handle<> handle_;
+  void (*then_)() = nullptr;
+};
+
+/// Lets everything else of this thread have its turn. Does nothing without a reactor.
+class [[nodiscard]] NextTurn {
+public:
+  [[nodiscard]] static bool await_ready() noexcept { return Reactor::current() == nullptr; }
+  void await_suspend(std::coroutine_handle<> h) {
+    waiting_.yield(Reactor::current(), this, h, +[](NextTurn * /*me*/, std::coroutine_handle<> handle) { handle.resume(); });
+  }
+  void await_resume() const noexcept {}
+
+private:
+  Waiting<EventType::Read> waiting_;
 };
 
 } // namespace detail
@@ -129,12 +154,13 @@ enum class IoStart : uint8_t {
  * reach the caller. A reactor may report an fd that turns out not to be ready; that is not an
  * error, and the wait goes on.
  *
- * A coroutine whose I/O never has to wait goes through the loop after 128 calls, so that it
+ * A coroutine whose I/O never has to wait goes through the loop after 100 us, or 128 calls, so that it
  * cannot keep the other connections of its thread from running.
  *
  * Without a reactor on the calling thread the call is made once and its result returned.
  *
- * @tparam Op `ssize_t(int fd)`, a system call: -1 and `errno` on failure.
+ * @tparam Op `ssize_t(int fd)`, a system call: -1 and `errno` on failure. If it is a loop of them that has gone on for
+ *            long, `detail::kOthersFirst`.
  */
 template <EventType Type, IoStart Start, typename Op>
 class [[nodiscard]] AsyncIo {
@@ -144,27 +170,36 @@ public:
 
   bool await_ready() {
     if constexpr (Start == IoStart::Wait) return false;
-    if (detail::t_immediate_io >= detail::kMaxImmediateIo) {
+    if (detail::io_turn_is_over()) {
       yield_ = true;
       return false;
     }
     ++detail::t_immediate_io;
-    return attempt();
+    if (!attempt()) return false;
+    yield_ = result_.value == detail::kOthersFirst;
+    return !yield_;
   }
 
   bool await_suspend(std::coroutine_handle<> handle) {
     Reactor *reactor = Reactor::current();
     if (reactor == nullptr) {
-      if (Start == IoStart::Wait || yield_) attempt();
+      if (Start == IoStart::Wait || yield_)
+        do attempt();
+        while (result_.value == detail::kOthersFirst);
       return false;
     }
     if (yield_) {
-      waiting.yield(reactor, [this, handle] {
-        if (attempt() || !wait(Reactor::current(), handle)) handle.resume();
-      });
+      yield(reactor, handle);
       return true;
     }
     return wait(reactor, handle);
+  }
+
+  /// Internal. If the call is not done, but others are to have their turn.
+  bool pauses(Reactor *reactor, std::coroutine_handle<> handle) {
+    if (result_.value != detail::kOthersFirst) return false;
+    yield(reactor, handle);
+    return true;
   }
 
   IoResult await_resume() const noexcept { return result_; } // NOLINT(modernize-use-nodiscard)
@@ -174,13 +209,28 @@ public:
   /// Make the call. True if it is over, one way or the other.
   bool attempt() {
     do {
-      result_.value = op_(fd_);
-      result_.error = result_.value < 0 ? errno : 0;
+      if constexpr (noexcept(op_(fd_))) {
+        result_.value = op_(fd_);
+      } else {
+        try {
+          result_.value = op_(fd_);
+        } catch (const std::bad_alloc &) { // in the reactor, where nobody could tell the one who waits
+          result_.value = -1;
+          errno = ENOMEM;
+        }
+      }
+      result_.error = result_.value == -1 ? errno : 0;
     } while (result_.error == EINTR);
     return !detail::would_block(result_.error);
   }
 
 private:
+  void yield(Reactor *reactor, std::coroutine_handle<> handle) {
+    waiting.yield(reactor, this, handle, +[](AsyncIo *me, std::coroutine_handle<> h) {
+      Reactor *const r = Reactor::current();
+      if (me->attempt() ? !me->pauses(r, h) : !me->wait(r, h)) h.resume();
+    });
+  }
   bool wait(Reactor *reactor, std::coroutine_handle<> handle) {
     const int error = detail::wait_for<Type>(reactor, fd_, this, handle);
     if (error != 0) result_ = {.value = -1, .error = error};
@@ -269,7 +319,7 @@ public:
       : fd_(fd), op_(op), wanted_(wanted), state_(&state) {}
 
   bool await_ready() {
-    if (detail::t_immediate_io >= detail::kMaxImmediateIo) {
+    if (detail::io_turn_is_over()) {
       yield_ = true;
       return false;
     }
@@ -291,8 +341,8 @@ public:
       return false;
     }
     if (yield_) {
-      waiting.yield(reactor, [this, handle] {
-        if (attempt() || !wait(Reactor::current(), handle)) handle.resume();
+      waiting.yield(reactor, this, handle, +[](StreamIo *me, std::coroutine_handle<> h) {
+        if (me->attempt() || !me->wait(Reactor::current(), h)) h.resume();
       });
       return true;
     }
@@ -535,11 +585,13 @@ struct Rest {
   const char *buf;
   size_t left;
   ssize_t operator()(int fd) noexcept {
+    const Stopwatch turn;
     while (left > 0) {
-      const ssize_t n = Write{}(fd, buf, left);
+      const ssize_t n = Write{}(fd, buf, std::min(left, kMaxAtOnce));
       if (n < 0) return -1;
       buf += n;
       left -= static_cast<size_t>(n);
+      if (left > 0 && turn.is_over()) return kOthersFirst;
     }
     return 0;
   }
@@ -582,7 +634,7 @@ using SendAll = detail::Everything<detail::CallSend>;
 /**
  * @brief Awaiter for asynchronous sleep.
  */
-struct AsyncSleep {
+struct AsyncSleep : private Reactor::Soon {
   /// How long.
   std::chrono::nanoseconds time;
   /// The one that has the timer while this waits.
@@ -594,28 +646,66 @@ struct AsyncSleep {
   explicit AsyncSleep(int ms) noexcept : time(int64_t{ms} * 1'000'000) {}
   /// Any duration.
   explicit AsyncSleep(std::chrono::nanoseconds t) noexcept : time(t) {}
-  AsyncSleep(const AsyncSleep &) = default; // before it is awaited
+  AsyncSleep(const AsyncSleep &o) noexcept : Reactor::Soon(), time(o.time) {} // before it is awaited
   AsyncSleep &operator=(const AsyncSleep &) = delete;
 
-  [[nodiscard]] bool await_ready() const noexcept { return time.count() <= 0; }
+  /// Without a time it only lets others go first if this coroutine has gone on for 100 us.
+  [[nodiscard]] bool await_ready() const noexcept {
+    if (time.count() > 0 || detail::io_turn_is_over()) return false;
+    ++detail::t_immediate_io;
+    return true;
+  }
 
-  /// Goes on at once if there is no reactor or it cannot take another timer.
+  /// Goes on at once if there is no reactor. If that has no memory for a timer, this looks at the clock in every turn until it has.
   [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) {
     reactor = Reactor::current();
     if (reactor == nullptr) return false;
-    const auto id = reactor->register_timer(time, [this, handle](int) {
-      timer = -1;
-      handle.resume();
-    });
-    if (id) timer = *id;
-    return id.has_value();
+    handle_ = handle;
+    if (!start(time)) [[unlikely]] {
+      until_ = std::chrono::steady_clock::now() + std::min<std::chrono::nanoseconds>(time, std::chrono::hours(24 * 365));
+      look_again();
+    }
+    return true;
   }
 
   void await_resume() const noexcept {}
 
   ~AsyncSleep() {
-    if (timer >= 0) [[unlikely]] (void)reactor->unregister_timer(timer);
+    if (timer != kNone) [[unlikely]] take_back();
   }
+
+private:
+  static constexpr int kNone = -1;
+  static constexpr int kLooks = -2;
+
+  bool start(std::chrono::nanoseconds t) {
+    const auto id = reactor->register_timer(t, [this](int) {
+      timer = kNone;
+      handle_.resume(); // last
+    });
+    if (id) timer = *id;
+    return id.has_value();
+  }
+  [[gnu::noinline]] void look_again() {
+    timer = kLooks;
+    this->run_ = [](Reactor::Soon *s) {
+      auto *const me = static_cast<AsyncSleep *>(s);
+      const auto left = me->until_ - std::chrono::steady_clock::now();
+      if (left.count() <= 0) {
+        me->timer = kNone;
+        return me->handle_.resume(); // last
+      }
+      if (!me->start(left)) me->look_again();
+    };
+    reactor->run_next_turn(this);
+  }
+  [[gnu::noinline]] void take_back() {
+    if (timer == kLooks) reactor->cancel_soon(this);
+    else (void)reactor->unregister_timer(timer);
+  }
+
+  std::coroutine_handle<> handle_;
+  std::chrono::steady_clock::time_point until_;
 };
 
 /**

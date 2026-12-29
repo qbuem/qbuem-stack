@@ -55,7 +55,8 @@ public:
     /// As in std::thread.
     using native_handle_type = std::thread::native_handle_type;
 
-    Thread() noexcept = default;
+    /// None. As with std::jthread it cannot be asked to end.
+    Thread() noexcept : ss_(std::nostopstate) {}
 
     /// Start it. The function gets a std::stop_token first if it takes one.
     template <class Fn, class... Args,

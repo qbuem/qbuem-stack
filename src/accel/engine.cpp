@@ -164,7 +164,14 @@ Result<std::shared_ptr<Engine>> Engine::make(std::shared_ptr<Model> model, Engin
   const std::size_t bytes = context_bytes + model->memory();
   if (options.budget && !options.budget->take(bytes)) return failed(std::errc::not_enough_memory);
 
-  std::shared_ptr<Engine> e(new Engine(std::move(options), n)); // gives the memory back if something fails
+  const auto budget = options.budget;
+  std::shared_ptr<Engine> e;
+  try {
+    e.reset(new Engine(std::move(options), n)); // gives the memory back if something fails later
+  } catch (...) {
+    if (budget) budget->give_back(bytes);
+    throw;
+  }
   e->context_bytes_ = context_bytes;
   e->model_bytes_ = model->memory();
   for (std::size_t i = 0; i < n; ++i)
@@ -226,9 +233,15 @@ Result<void> Engine::inject(std::shared_ptr<Model> model) {
   if (!same_sizes(model->inputs(), old->inputs()) || !same_sizes(model->outputs(), old->outputs())) return failed(std::errc::invalid_argument);
   const std::size_t bytes = model->memory();
   if (options_.budget && !options_.budget->take(bytes)) return failed(std::errc::not_enough_memory);
+  std::vector<std::unique_ptr<Job>> before;
   auto jobs = [&]() -> Result<std::vector<std::unique_ptr<Job>>> {
-    if (auto r = try_out(*model); !r) return std::unexpected(r.error());
-    return jobs_for(*model);
+    try {
+      before.reserve(slots_.size());
+      if (auto r = try_out(*model); !r) return std::unexpected(r.error());
+      return jobs_for(*model);
+    } catch (const std::bad_alloc &) {
+      return failed(std::errc::not_enough_memory);
+    }
   }();
   if (!jobs) {
     if (options_.budget) options_.budget->give_back(bytes);
@@ -236,8 +249,6 @@ Result<void> Engine::inject(std::shared_ptr<Model> model) {
   }
 
   // From here on nothing can fail.
-  std::vector<std::unique_ptr<Job>> before;
-  before.reserve(slots_.size());
   for (std::size_t i = 0; i < slots_.size(); ++i) before.emplace_back(slots_[i]->job.exchange((*jobs)[i].release()));
   std::size_t old_bytes = 0;
   {
@@ -304,7 +315,7 @@ Result<Verdict> Engine::compete(const std::shared_ptr<Model> &challenger, const 
   Verdict v;
   std::vector<std::chrono::nanoseconds> theirs;
   std::vector<std::chrono::nanoseconds> ours;
-  const auto until = Clock::now() + options.patience;
+  const auto until = qbuem::detail::later(Clock::now(), options.patience);
   std::optional<std::error_code> error;
   while (v.runs < options.runs && !error) {
     wanted_.store(&sample, std::memory_order_release);
@@ -424,31 +435,43 @@ Task<Result<void>> Engine::finish(std::shared_ptr<Engine> self, Slot &slot, Step
 
 namespace {
 
-struct Race {
+struct Race : Reactor::Soon {
+  Race() noexcept {
+    this->run_ = [](Reactor::Soon *s) {
+      if (const auto w = std::exchange(static_cast<Race *>(s)->waiter, nullptr)) w.resume();
+    };
+  }
   std::optional<std::size_t> winner;
   std::error_code error;
   std::size_t left = 0;
   std::coroutine_handle<> waiter;
+  bool told = false;
 
   [[nodiscard]] bool decided() const noexcept { return winner.has_value() || left == 0; }
 };
 
 Task<void> runner(Context &context, std::size_t i, std::chrono::nanoseconds delay, std::shared_ptr<Race> race) {
-  if (delay.count() > 0) co_await sleep(delay);
-  const auto r = co_await context.run();
+  Result<void> r;
+  try {
+    if (delay.count() > 0) co_await sleep(delay);
+    r = co_await context.run();
+  } catch (...) { // the others may still win
+    r = std::unexpected(qbuem::detail::error_of(std::current_exception()));
+  }
   --race->left;
   if (r && !race->winner) race->winner = i;
   if (!r) race->error = r.error();
-  if (!race->decided() || !race->waiter) co_return;
+  if (!race->decided() || !race->waiter || std::exchange(race->told, true)) co_return;
   // Not from here: the one who waits destroys this coroutine.
-  Reactor::current()->post([race] {
-    if (const auto w = std::exchange(race->waiter, nullptr)) w.resume();
-  });
+  Reactor::current()->run_soon(race.get()); // needs no memory
 }
 
 struct Decision {
   Race &race;
-  ~Decision() { race.waiter = nullptr; }
+  ~Decision() {
+    if (race.waiter && race.told) Reactor::current()->cancel_soon(&race);
+    race.waiter = nullptr;
+  }
   [[nodiscard]] bool await_ready() const noexcept { return race.decided(); }
   void await_suspend(std::coroutine_handle<> h) const noexcept { race.waiter = h; }
   void await_resume() const noexcept {}

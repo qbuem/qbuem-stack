@@ -72,7 +72,11 @@ std::vector<Profile> usual_profiles(Codec codec) {
 // ─── Ladder ───────────────────────────────────────────────────────────────────
 
 Ladder::Ladder(std::size_t steps, std::size_t at, const LadderOptions &options) noexcept
-    : options_(options), steps_(std::max<std::size_t>(steps, 1)), at_(std::min(at, steps_ - 1)), wait_(options.up_after) {}
+    : options_(options), steps_(std::max<std::size_t>(steps, 1)), at_(std::min(at, steps_ - 1)) {
+  constexpr std::chrono::milliseconds kForEver = std::chrono::years(10); // twice that fits into nanoseconds
+  for (auto *t : {&options_.settle, &options_.up_after, &options_.up_most}) *t = std::min(*t, kForEver);
+  wait_ = options_.up_after;
+}
 
 void Ladder::wait_longer() noexcept { wait_ = std::min(wait_ * 2, options_.up_most); }
 
@@ -411,6 +415,18 @@ struct Live::Viewer::Self {
     return true;
   }
 
+  /// Null if there is no room.
+  [[nodiscard]] std::unique_ptr<Seat> take_seat(std::size_t lane, std::optional<std::size_t> from) const {
+    if (!sit(lane, from)) return nullptr;
+    try {
+      return std::make_unique<Seat>(live, lane, options.local);
+    } catch (...) { // it was counted, and would be for ever
+      if (options.local) --live->lanes[lane]->locals;
+      else live->stand_up(lane);
+      throw;
+    }
+  }
+
   static std::vector<std::size_t> steps_for(const State &s, const JoinOptions &o) {
     std::vector<std::size_t> all;
     for (std::size_t i = 0; i < s.lanes.size(); ++i)
@@ -443,8 +459,8 @@ struct Live::Viewer::Self {
       if (now == wanted[i]) {
         next_seat.reset();
       } else {
-        if (!sit(wanted[i], now)) continue;
-        auto s = std::make_unique<Seat>(live, wanted[i], options.local);
+        auto s = take_seat(wanted[i], now);
+        if (!s) continue;
         if (seat) {
           next_seat = std::move(s);
           asked = live->time->now();
@@ -475,8 +491,8 @@ struct Live::Viewer::Self {
     if (to == from) return;
     // Down: the first with room. Up: that one or none.
     for (std::size_t i = to; i < steps.size() && i != from; ++i) {
-      if (sit(steps[i], seat->lane)) {
-        next_seat = std::make_unique<Seat>(live, steps[i], options.local);
+      if (auto s = take_seat(steps[i], seat->lane)) {
+        next_seat = std::move(s);
         asked = now;
         return;
       }
@@ -488,8 +504,9 @@ struct Live::Viewer::Self {
 
   LiveMessage give(PacketPtr p, TimePoint now) {
     started = true;
-    withheld = false;
+    withheld = true; // if the next line throws, this one is missing
     if (options.acknowledges) under_way.push_back({.number = p->number, .when = now});
+    withheld = false;
     return LiveMessage(std::move(p));
   }
 
@@ -701,16 +718,22 @@ Frame LiveEncoder::operator()(Frame frame) {
       if (e) s.error = e;
       if (--s.busy == 0) s.idle.notify_all();
     };
-    const bool taken = threads_.submit([state = state_, live = &live_, i, frame, profile = now[i], squeeze, over]() mutable {
+    bool taken = false;
+    std::error_code why = std::make_error_code(std::errc::operation_canceled);
+    try {
+      taken = threads_.submit([state = state_, live = &live_, i, frame, profile = now[i], squeeze, over]() mutable {
       std::error_code e;
       try {
         if (const auto r = state->encode(*live, i, std::move(frame), profile, squeeze); !r) e = r.error();
-      } catch (const std::bad_alloc &) {
-        e = std::make_error_code(std::errc::not_enough_memory);
+      } catch (...) {
+        e = qbuem::detail::error_of(std::current_exception());
       }
       over(*state, *state->lanes[i], e);
     });
-    if (!taken) over(*state_, l, std::make_error_code(std::errc::operation_canceled));
+    } catch (const std::bad_alloc &) { // this picture is left out, and the next one is not
+      why = std::make_error_code(std::errc::not_enough_memory);
+    }
+    if (!taken) over(*state_, l, why);
   }
   return frame;
 }

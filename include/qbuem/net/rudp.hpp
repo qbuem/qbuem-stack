@@ -28,6 +28,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/ring_queue.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <array>
@@ -46,13 +47,14 @@ namespace qbuem {
 
 /** @brief Settings of a reliable UDP connection. */
 struct RudpConfig {
-  size_t max_payload = 1200;  ///< Bytes of a message per datagram. 1200 gets through practically everywhere.
+  size_t max_payload = 1200;  ///< Bytes of a message per datagram. 1200 gets through practically everywhere. Best the same on both sides.
   size_t window = 256;        ///< Segments that are buffered in each direction, at most 256, a power of two.
   size_t max_message = 1U << 20U; ///< Longest message that is accepted.
   bool ordered = true;        ///< False: a message is delivered as soon as it is complete, even if earlier ones are missing.
   std::chrono::milliseconds connect_timeout{5000}; ///< How long to try to connect.
   std::chrono::milliseconds keep_alive{5000};     ///< Ask for a sign of life after this much silence.
   std::chrono::milliseconds idle_timeout{20'000}; ///< Give up after this much silence.
+  size_t max_connections = 10'000; ///< Of a listener. Each needs about 10 KB without any message. More get no answer until there is room.
 };
 
 namespace rudp {
@@ -155,6 +157,9 @@ public:
     config_.window = std::bit_floor(std::clamp<size_t>(config_.window, 2, kMaxWindow)); // so that numbers can wrap
     config_.max_payload = std::clamp<size_t>(config_.max_payload, 1, 65'507 - kMaxHeader);
     in_.resize(config_.window);
+    out_.reserve(1); // for close()
+    spare_.reserve(kSpare);
+    spare_in_.reserve(kSpare);
     limit_ = next_in_ + static_cast<uint32_t>(config_.window);
     ack_due_ = true; // tells the other side that this one is there
   }
@@ -167,6 +172,8 @@ public:
   /** @brief Queue a message. Not after `close()`. */
   void send(Bytes message) {
     size_t at = 0;
+    size_t added = 0;
+    try {
     do {
       const Bytes part = message.subspan(at, std::min(config_.max_payload, message.size() - at));
       Out o;
@@ -177,15 +184,21 @@ public:
       o.flags = static_cast<uint8_t>(Data | (at == 0 ? First : 0) | (at + part.size() == message.size() ? Last : 0));
       o.payload.assign(part.begin(), part.end());
       out_.push_back(std::move(o));
+      ++added;
       at += part.size();
     } while (at < message.size());
+    out_.reserve(out_.size() + 1); // so that close() needs no memory
+    } catch (...) { // all of it, or nothing
+      for (; added > 0; --added) out_.pop_back();
+      throw;
+    }
   }
   /** @brief Queue the end of the connection. */
   void close() {
     if (std::exchange(closing_, true)) return;
     Out o;
     o.flags = Fin;
-    out_.push_back(std::move(o));
+    out_.push_back(std::move(o)); // there is always room for one more
   }
   /// Has close() been called?
   [[nodiscard]] bool is_closing() const noexcept { return closing_; }
@@ -201,6 +214,7 @@ public:
   /// Remove the first message. There must be one.
   void pop() {
     waiting_ -= ready_.front().segments;
+    excess_ -= ready_.front().excess;
     ready_.pop_front();
     // Tell the other side when there is a good amount of room again.
     if (told_window_ < config_.window / 2 && window() >= config_.window / 2) ack_due_ = room_due_ = true;
@@ -285,16 +299,16 @@ public:
   /** @brief When to call `on_time()`, at the latest. */
   [[nodiscard]] Clock::time_point deadline() const noexcept {
     if (error_) return Clock::time_point::max();
-    auto t = heard_ + config_.idle_timeout;
+    auto t = detail::later(heard_, config_.idle_timeout);
     if (timer_) t = std::min(t, *timer_);
     if (must_ask()) t = std::min(t, said_ + timeout());
-    return std::min(t, std::max(heard_, said_) + config_.keep_alive);
+    return std::min(t, detail::later(std::max(heard_, said_), config_.keep_alive));
   }
 
   /// To be called at the time that deadline() says.
   void on_time(Clock::time_point now) {
     if (error_) return;
-    if (now >= heard_ + config_.idle_timeout) return fail(std::errc::timed_out);
+    if (now >= detail::later(heard_, config_.idle_timeout)) return fail(std::errc::timed_out);
     if (timer_ && now >= *timer_) {
       ++timeouts_;
       if (peer_closed_ && closing_ && timeouts_ >= 8) return drop_rest(); // nobody is there to confirm the end
@@ -313,7 +327,7 @@ public:
       ++timeouts_;
       ping_due_ = true;
     }
-    if (now >= std::max(heard_, said_) + config_.keep_alive) ping_due_ = true;
+    if (now >= detail::later(std::max(heard_, said_), config_.keep_alive)) ping_due_ = true;
   }
 
   // ── Numbers ──────────────────────────────────────────────────────────────
@@ -339,13 +353,15 @@ private:
   };
   struct In {
     std::vector<std::byte> payload;
+    size_t excess = 0; ///< Bytes of it beyond `max_payload`.
     uint8_t flags = 0;
     bool here = false;
     bool delivered = false;
   };
   struct Message {
     std::vector<std::byte> bytes;
-    size_t segments;
+    size_t segments = 0;
+    size_t excess = 0; ///< Of its segments.
   };
 
   void fail(std::errc e) {
@@ -385,37 +401,61 @@ private:
     const uint32_t ahead = h.seq - next_in_;
     if (peer_closed_ || static_cast<int32_t>(h.seq - next_in_) < 0 || ahead >= limit_ - next_in_) return;
     In &s = slot(h.seq);
-    if (s.here) return;
-    s.here = true;
-    s.delivered = false;
-    s.flags = h.flags;
+    if (s.here) {
+      if (ahead == 0) deliver_ready(); // there was no memory for it last time
+      return;
+    }
+    // The window counts segments. If the other side makes them larger than we do, their bytes have a limit as well. The one
+    // that is needed next is always taken if nothing else waits, so it goes on in any case.
+    const size_t excess = payload.size() - std::min(payload.size(), config_.max_payload);
+    if (excess != 0 && excess_ + excess > config_.max_message && (ahead != 0 || !ready_.empty())) return;
     if (s.payload.capacity() == 0 && !spare_in_.empty()) {
       s.payload = std::move(spare_in_.back());
       spare_in_.pop_back();
     }
-    s.payload.assign(payload.begin(), payload.end());
+    s.payload.assign(payload.begin(), payload.end()); // if it throws the segment has not come, and is sent again
+    s.excess = excess;
+    excess_ += excess;
+    s.here = true;
+    s.delivered = false;
+    s.flags = h.flags;
     ++ahead_;
     if (ahead != 0) {
       if (!config_.ordered) deliver_early(h.seq);
       return;
     }
+    deliver_ready();
+  }
+  /// If it throws, the segment for which there was no memory is not confirmed, so it comes again.
+  void deliver_ready() {
+    const auto next = [this](In &n) {
+      n.here = false;
+      excess_ -= std::exchange(n.excess, 0);
+      if (n.payload.capacity() > 2 * config_.max_payload) std::vector<std::byte>().swap(n.payload);
+      --ahead_;
+      ++next_in_;
+    };
     while (!peer_closed_ && !error_) {
       In &n = slot(next_in_);
       if (!n.here) break;
-      n.here = false;
-      --ahead_;
-      ++next_in_;
-      if (n.delivered) continue;
+      if (n.delivered) {
+        next(n);
+        continue;
+      }
       if ((n.flags & Fin) != 0) {
+        next(n);
         peer_closed_ = true;
         break;
       }
-      if ((n.flags & First) != 0) partial_ = {{}, 0};
+      ready_.reserve(ready_.size() + 1);
+      if ((n.flags & First) != 0) excess_ -= std::exchange(partial_, {}).excess;
       if (partial_.bytes.size() + n.payload.size() > config_.max_message) return fail(std::errc::message_size);
       if (partial_.bytes.empty()) partial_.bytes.swap(n.payload);
       else partial_.bytes.insert(partial_.bytes.end(), n.payload.begin(), n.payload.end());
+      partial_.excess += std::exchange(n.excess, 0);
+      next(n);
       ++partial_.segments;
-      if ((n.flags & Last) != 0) deliver(std::exchange(partial_, {{}, 0}));
+      if ((n.flags & Last) != 0) deliver(std::exchange(partial_, {}));
     }
   }
   void deliver(Message m) {
@@ -430,15 +470,18 @@ private:
     uint32_t to = seq;
     while ((slot(to).flags & Last) == 0)
       if (++to - next_in_ >= config_.window || !slot(to).here) return;
-    Message m{{}, 0};
+    Message m;
     for (uint32_t i = from; i != to + 1; ++i) {
       In &s = slot(i);
       if (s.delivered || (s.flags & Fin) != 0) return;
       m.bytes.insert(m.bytes.end(), s.payload.begin(), s.payload.end());
       ++m.segments;
+      m.excess += s.excess;
     }
     if (m.bytes.size() > config_.max_message) return fail(std::errc::message_size);
+    ready_.reserve(ready_.size() + 1);
     for (uint32_t i = from; i != to + 1; ++i) slot(i).delivered = true;
+    excess_ += m.excess; // until the gap is closed there are two of them
     deliver(std::move(m));
   }
 
@@ -568,9 +611,10 @@ private:
   uint32_t next_in_ = kFirstSeq; ///< The first segment that is missing.
   uint32_t limit_ = 0;   ///< The other side may send up to here.
   size_t ahead_ = 0;     ///< Segments in `in_`.
-  Message partial_{{}, 0};
+  Message partial_;
   detail::RingQueue<Message> ready_;
   size_t waiting_ = 0; ///< Segments in `ready_`.
+  size_t excess_ = 0;  ///< Of all segments and messages that are here.
   size_t told_window_ = 0;
   bool peer_closed_ = false;
 };

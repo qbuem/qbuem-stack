@@ -24,8 +24,9 @@
  * @{
  */
 
+#include <qbuem/core/awaiters.hpp>
 #include <qbuem/pipeline/action.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/stage.hpp>
@@ -91,6 +92,18 @@ private:
   std::shared_ptr<Link<Out>> out_;
 };
 
+/// Counted from before it starts until it calls leave(), but not if it cannot be started.
+template <typename F>
+void start_one(Dispatcher &d, WorkerCount &count, F make) {
+  count.enter();
+  try {
+    d.spawn(make());
+  } catch (...) {
+    count.leave();
+    throw;
+  }
+}
+
 template <typename T, typename Source>
 class SourceStage final : public AnyStage {
   struct State {
@@ -106,8 +119,7 @@ public:
       : state_(std::make_shared<State>(std::move(s), std::move(out), std::move(on_error))) {}
   Result<void> start(Dispatcher &d) override {
     if (auto r = state_->source.init(); !r) return unexpected(r.error());
-    state_->running.enter();
-    d.spawn(run(state_));
+    start_one(d, state_->running, [this] { return run(state_); });
     return {};
   }
   /// What has been taken from the source is still handed on.
@@ -123,7 +135,7 @@ public:
 private:
   void end() {
     state_->ending.store(true, std::memory_order_relaxed);
-    if constexpr (requires(Source &s) { s.close(); }) state_->source.close();
+    if constexpr (requires(Source &s) { s.close(); }) (void)guarded([this] { state_->source.close(); });
   }
 
   static Task<void> run(std::shared_ptr<State> st) {
@@ -142,8 +154,9 @@ private:
       }
       return true;
     };
-    try {
-      for (bool more = true; more && !st->ending.load(std::memory_order_relaxed);) {
+    for (bool more = true; more && !st->ending.load(std::memory_order_relaxed);) {
+      std::error_code failed;
+      try {
         if (items.empty()) {
           wanted = pace.others() + 1;
           pace.begin(wanted - 1);
@@ -161,19 +174,29 @@ private:
           had_to_wait = true;
         }
         if (had_to_wait) {
-          if (!items.empty() && !co_await hand_on(*st->out, items)) break;
+          while (some_are_left(*st->out, items))
+            if (!co_await st->out->send(items.pop())) more = false;
+          if (!more) break;
           auto item = co_await std::forward<decltype(next)>(next);
           more = take(item);
         }
         if (!items.empty() && (had_to_wait || !more || items.size() >= wanted)) {
           if (!had_to_wait && more) pace.end();
-          if (!co_await hand_on(*st->out, items)) break;
+          while (some_are_left(*st->out, items))
+            if (!co_await st->out->send(items.pop())) more = false;
         }
+      } catch (const std::bad_alloc &) { // that does not have to be the end
+        failed = std::make_error_code(std::errc::not_enough_memory);
+      } catch (...) { // the end of the source, but not like any other
+        failed = error_of(std::current_exception());
+        more = false;
       }
-    } catch (...) { // the end of the source, but not like any other
-      if (st->on_error) st->on_error(error_of(std::current_exception()), {});
+      if (!failed) continue;
+      tell(st->on_error, failed, {});
+      if (more) co_await sleep(1);
     }
-    if (!items.empty()) (void)co_await hand_on(*st->out, items);
+    while (some_are_left(*st->out, items))
+      if (!co_await st->out->send(items.pop())) items.drop(items.size());
     st->out->close();
     st->running.leave();
   }
@@ -196,8 +219,7 @@ public:
       : state_(std::make_shared<State>(std::move(s), std::move(in), std::move(on_error))) {}
   Result<void> start(Dispatcher &d) override {
     if (auto r = state_->sink.init(); !r) return unexpected(r.error());
-    state_->running.enter();
-    d.spawn(run(state_));
+    start_one(d, state_->running, [this] { return run(state_); });
     return {};
   }
   Task<void> drain() override { return wait(state_); }
@@ -229,7 +251,7 @@ private:
       } catch (...) {
         error = error_of(std::current_exception());
       }
-      if (error && st->on_error) st->on_error(error, item->ctx);
+      if (error) tell(st->on_error, error, item->ctx);
     }
     if constexpr (requires(Sink &s) { s.finish(); }) {
       std::error_code error;
@@ -238,7 +260,7 @@ private:
       } catch (...) {
         error = error_of(std::current_exception());
       }
-      if (error && st->on_error) st->on_error(error, {});
+      if (error) tell(st->on_error, error, {});
     }
     st->running.leave();
   }
@@ -285,11 +307,16 @@ public:
     if (!shared_->state.compare_exchange_strong(expected, State::Starting))
       return unexpected(std::make_error_code(std::errc::operation_not_permitted));
     // From the end, so that the first item finds everything in place.
-    for (auto it = shared_->stages.rbegin(); it != shared_->stages.rend(); ++it) {
-      if (auto r = (*it)->start(dispatcher); !r) {
-        stop();
-        return r;
+    try {
+      for (auto it = shared_->stages.rbegin(); it != shared_->stages.rend(); ++it) {
+        if (auto r = (*it)->start(dispatcher); !r) {
+          stop();
+          return r;
+        }
       }
+    } catch (...) { // from init(), or no memory
+      stop();
+      throw;
     }
     expected = State::Starting;
     shared_->state.compare_exchange_strong(expected, State::Running);
@@ -341,7 +368,13 @@ private:
     State expected = State::Running;
     if (!s->state.compare_exchange_strong(expected, State::Draining)) co_return;
     // The first stage ends when its input is closed and empty, and then closes that of the second.
-    for (auto &stage : s->stages) co_await stage->drain();
+    try {
+      for (auto &stage : s->stages) co_await stage->drain();
+    } catch (...) { // no memory: it can be called again
+      expected = State::Draining;
+      s->state.compare_exchange_strong(expected, State::Running);
+      throw;
+    }
     expected = State::Draining;
     s->state.compare_exchange_strong(expected, State::Stopped);
   }

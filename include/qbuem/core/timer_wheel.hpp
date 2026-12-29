@@ -74,7 +74,7 @@ public:
     if (i == kNil) [[unlikely]] return kInvalid;
     Node &n = nodes_[i];
     n.fn = std::move(fn);
-    n.expiry = current_ms_ + delay_ms;
+    n.expiry = delay_ms < kNever - 1 - current_ms_ ? current_ms_ + delay_ms : kNever - 1;
     first_ = std::min(first_, n.expiry);
     if (delay_ms == 0) link(kDue, i);
     else wake_at_ = std::min(wake_at_, place(i));
@@ -149,6 +149,11 @@ public:
   [[nodiscard]] TimerId id_at(uint32_t index) const noexcept {
     return nodes_.used(index) ? make_id(index) : kInvalid;
   }
+
+  /** @returns What will be called for the waiting timer at an index, or nullptr. */
+  [[nodiscard]] Callback *callback_at(uint32_t index) noexcept { return nodes_.used(index) ? &nodes_[index].fn : nullptr; }
+  /** @brief All indexes are below this. Never becomes smaller. */
+  [[nodiscard]] size_t capacity() const noexcept { return nodes_.capacity(); }
 
   /** @brief The wheel's clock: the sum of all ticks. */
   [[nodiscard]] uint64_t now_ms() const noexcept { return current_ms_; }

@@ -30,6 +30,14 @@ struct RunState {
   // Written before `Awaited` is set, read after that and before `Over`.
   std::coroutine_handle<> waiter;
   decltype(std::declval<Reactor &>().link()) reactor;
+  /// To resume it when there is no memory to post that.
+  struct Wake : Reactor::Soon {
+    explicit Wake(RunState *s) noexcept;
+    RunState *state;
+    std::atomic<uint32_t> run{0}; ///< Plus one. 0: it is free.
+    std::coroutine_handle<> waiter;
+    std::shared_ptr<RunState> keep;
+  } wake{this};
 
   [[nodiscard]] bool over() const noexcept { return (word.load(std::memory_order_acquire) & Over) != 0; }
 };
@@ -84,6 +92,36 @@ void tell(RunState &s, uint32_t run, std::coroutine_handle<> waiter) {
   waiter.resume();
 }
 
+} // namespace
+RunState::Wake::Wake(RunState *s) noexcept : state(s) {
+  this->run_ = [](Reactor::Soon *soon) {
+    Wake &me = *static_cast<Wake *>(soon);
+    const auto s = std::move(me.keep);
+    const auto w = me.waiter;
+    tell(*s, me.run.exchange(0, std::memory_order_acq_rel) - 1, w);
+  };
+}
+namespace {
+/// False if the reactor is gone.
+bool post(const std::shared_ptr<RunState> &s, Reactor::Link &reactor, uint32_t run, std::coroutine_handle<> waiter) noexcept {
+  while (true) {
+    try {
+      return reactor.post([s, run, waiter] { tell(*s, run, waiter); });
+    } catch (const std::bad_alloc &) {
+      uint32_t none = 0;
+      if (s->wake.run.compare_exchange_strong(none, run + 1, std::memory_order_acq_rel)) {
+        s->wake.waiter = waiter;
+        s->wake.keep = s;
+        if (reactor.run_soon(&s->wake)) return true;
+        s->wake.keep.reset();
+        s->wake.run.store(0, std::memory_order_release);
+        return false;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1)); // it is still on its way for a run that was given up
+  }
+}
+
 Result<void> result_of(std::error_code error) {
   if (error) return std::unexpected(error);
   return {};
@@ -111,7 +149,7 @@ void Done::operator()(std::error_code error) const noexcept {
   if ((now & RunState::Awaited) == 0) return;
 
   const uint32_t run = now / RunState::Run;
-  if (reactor) (void)reactor->post([s, run, waiter] { detail::tell(*s, run, waiter); });
+  if (reactor) (void)detail::post(s, *reactor, run, waiter);
   else detail::tell(*s, run, waiter);
 }
 

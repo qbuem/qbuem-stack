@@ -155,7 +155,11 @@ private:
   static void on_output(void *me, void * /*frame*/, OSStatus status, VTEncodeInfoFlags /*flags*/, CMSampleBufferRef sample) {
     auto *self = static_cast<ToolboxEncoder *>(me);
     (void)self->turn_.load(std::memory_order_acquire);
-    self->status_ = status == noErr && sample != nullptr ? self->take(sample) : status;
+    try {
+      self->status_ = status == noErr && sample != nullptr ? self->take(sample) : status;
+    } catch (const std::bad_alloc &) { // this is called by the system, which cannot catch it
+      self->status_ = kVTAllocationFailedErr;
+    }
     self->turn_.store(2, std::memory_order_release);
   }
 

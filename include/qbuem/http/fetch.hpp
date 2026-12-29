@@ -56,7 +56,8 @@ namespace qbuem {
 struct FetchOptions {
   /** @brief For everything together: name lookup, connecting, redirects, the whole response. 0: no limit. */
   std::chrono::milliseconds timeout = std::chrono::seconds(30);
-  /** @brief How many redirects to follow. The next one is returned as it is. */
+  /** @brief How many redirects to follow. The next one is returned as it is, and so is one from https to http. To another
+   *         host `Authorization` and `Cookie` are not sent, but other fields are: with a key in one of those, take 0. */
   int max_redirects = 5;
   /** @brief A longer response is `errc::message_size`. */
   size_t max_body = 8 * 1024 * 1024;
@@ -79,13 +80,13 @@ struct FetchStream {
 class FetchPool {
 public:
   std::optional<FetchStream> take(const ParsedUrl &to);
-  void put(const ParsedUrl &to, FetchStream s);
+  void put(const ParsedUrl &to, FetchStream s) noexcept;
 
   /// What a TLS record holds. Those that wait for an answer have one each.
   static constexpr size_t kRecord = size_t{16} * 1024;
   using Record = std::unique_ptr<std::array<char, kRecord>>;
   [[nodiscard]] Record record();
-  void give_back(Record r);
+  void give_back(Record r) noexcept;
   void clear() noexcept { idle_.clear(); }
   [[nodiscard]] size_t size() const noexcept;
 
@@ -118,6 +119,7 @@ private:
       return a.port == b.port && a.host == b.host && a.scheme == b.scheme;
     }
   };
+  void keep(const ParsedUrl &to, FetchStream s);
   void drop_old(Clock::time_point now);
 
   std::unordered_map<Origin, std::vector<Idle>, Hash, Equal> idle_;

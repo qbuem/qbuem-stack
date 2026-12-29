@@ -139,10 +139,10 @@ Response &Response::chunk(std::string_view data) {
 
 Response &Response::end_chunks() {
   if (ended_) return *this;
+  if (framed_) chunk_buf_ += "0\r\n"; // encode_trailers() has what comes after it. First: it may throw
   ended_ = true;
   if (!framed_) return *this;
   chunked_ = true;
-  chunk_buf_ += "0\r\n"; // encode_trailers() has what comes after it
   return *this;
 }
 
@@ -234,9 +234,11 @@ Response &Response::set_cookie(std::string_view name, std::string_view value,
                                 const CookieOptions& opts) {
   names_ |= detail::name_bit("Set-Cookie");
   fields_ += "Set-Cookie: ";
+  const size_t at = fields_.size();
   append_text(fields_, name);
   fields_ += '=';
   append_text(fields_, value);
+  std::replace(fields_.begin() + static_cast<std::ptrdiff_t>(at), fields_.end(), ';', ' ');
   const auto attribute = [this](std::string_view label, std::string_view v) {
     if (v.empty()) return;
     fields_ += label;

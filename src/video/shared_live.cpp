@@ -153,9 +153,11 @@ Result<SharedLiveOutput> SharedLiveOutput::create(std::string_view name, Live &l
   if (!wishes) return std::unexpected(wishes.error());
   s->wishes = std::move(*wishes);
   auto about = shm::SHMSegment::open(about_name(name));
-  if (!about) about = shm::SHMSegment::create(about_name(name), sizeof(About));
+  if (!about || about->size() < sizeof(About)) { // none, or somebody was killed who made it: we are the only one now
+    (void)shm::SHMSegment::unlink(about_name(name));
+    about = shm::SHMSegment::create(about_name(name), sizeof(About));
+  }
   if (!about) return std::unexpected(about.error());
-  if (about->size() < sizeof(About)) return failed(std::errc::bad_message);
   s->about = std::move(*about);
   auto *a = static_cast<About *>(s->about.base());
   a->magic.store(0);
@@ -169,13 +171,14 @@ Result<SharedLiveOutput> SharedLiveOutput::create(std::string_view name, Live &l
 
 Task<void> SharedLiveOutput::run() {
   const auto s = state_;
+  const std::size_t count = s->live->profiles().size();
   while (!s->stopped) {
     auto coming = s->wishes->recv();
     const auto wish = co_await coming;
     if (!wish) break;
     const Wish w = *wish->get();
     s->live->want_for_others(w.looked_at, std::chrono::steady_clock::now() + kWishLasts);
-    for (std::size_t i = 0; i < s->live->profiles().size(); ++i)
+    for (std::size_t i = 0; i < count; ++i)
       if ((w.keys >> i & 1) != 0) s->live->want_key(i);
   }
 }
@@ -246,7 +249,11 @@ struct SharedLive::State {
           m.broken = true;
         }
       }
-      s.take(*piece);
+      try {
+        s.take(*piece);
+      } catch (const std::bad_alloc &) { // the next key makes it whole again
+        if (piece->profile < s.coming.size()) s.coming[piece->profile] = {};
+      }
     }
   }
 };
@@ -313,13 +320,22 @@ Task<Result<void>> SharedLive::run() {
     }
     if (again) {
       last = now;
-      const auto there = understand(*static_cast<const About *>(s->about.base()));
+      std::vector<Profile> there;
+      try {
+        there = understand(*static_cast<const About *>(s->about.base()));
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): it looks again soon
       if (!there.empty() && !are_same(there, s->profiles)) {
         result = failed(std::errc::protocol_error);
         break;
       }
     }
-    (void)co_await with_stop(sleep(10ms), stopping);
+    bool no_memory = false;
+    try {
+      (void)co_await with_stop(sleep(10ms), stopping);
+    } catch (const std::bad_alloc &) {
+      no_memory = true;
+    }
+    if (no_memory) co_await sleep(10ms); // needs none
   }
   s->pieces->stop();
   co_await receiving;

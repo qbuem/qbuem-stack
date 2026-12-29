@@ -20,7 +20,7 @@ using detail::failed;
 
 namespace {
 
-constexpr uint64_t kMagic = 0x3130'4F45'4449'5651; // changes with the layout
+constexpr uint64_t kMagic = 0x3230'4F45'4449'5651; // changes with the layout
 constexpr uint32_t kSender = 1;   ///< The sender uses it.
 constexpr uint32_t kReceiver = 2; ///< It is on its way to the receiver, or in use there.
 
@@ -59,8 +59,8 @@ std::string notes_of_name(std::string_view name) { return "qn." + std::string(na
 void let_go(Header &h, uint32_t index, uint32_t who) noexcept { h.places[index].users.fetch_and(~who, std::memory_order_acq_rel); }
 
 /// What a receiver that has ended had. The channel may still have notes; their pictures are not theirs any more.
-void forget_receiver(Header &h) noexcept {
-  for (uint32_t i = 0; i < h.count; ++i) let_go(h, i, kReceiver);
+void forget_receiver(Header &h, std::size_t count) noexcept {
+  for (uint32_t i = 0; i < count; ++i) let_go(h, i, kReceiver);
 }
 
 } // namespace
@@ -86,18 +86,22 @@ struct SharedOutput::State : std::enable_shared_from_this<SharedOutput::State> {
     if (notes) notes->close();
     shm::detail::leave_user(header->sender);
     // Only the names: a receiver may be looking at the last pictures.
-    (void)shm::SHMSegment::unlink(pixels_of_name(name));
-    (void)Notes::unlink(notes_of_name(name));
+    (void)shm::SHMSegment::unlink(pixels_name);
+    (void)Notes::unlink(notes_name);
   }
   [[nodiscard]] uint8_t *memory(uint32_t i) const noexcept {
-    return static_cast<uint8_t *>(segment.base()) + header->first + i * header->each;
+    return static_cast<uint8_t *>(segment.base()) + first + i * each;
   }
 
-  std::string name;
+  std::string pixels_name;
+  std::string notes_name;
   shm::SHMSegment segment;
   Header *header = nullptr;
   Notes::Ptr notes;
+  // Not read from the memory again: the other process could have damaged it.
   Format format{};
+  std::size_t first = 0;
+  std::size_t each = 0;
   std::vector<Slot> slots;
   std::atomic<uint64_t> dropped{0};
 };
@@ -123,10 +127,13 @@ Result<SharedOutput> SharedOutput::create(std::string_view name, const Format &f
     return std::unexpected(notes.error());
   }
   auto s = std::make_shared<State>();
-  s->name = name;
+  s->pixels_name = pixels;
+  s->notes_name = notes_of_name(name);
   s->segment = std::move(*segment);
   s->notes = std::move(*notes);
   s->format = format;
+  s->first = first;
+  s->each = each;
   auto *h = static_cast<Header *>(s->segment.base()); // all 0 so far
   h->width = format.width;
   h->height = format.height;
@@ -158,7 +165,7 @@ Frame SharedOutput::room() noexcept {
     }
     // Perhaps the receiver has ended with all of them, or left while one was sent.
     if (has_receiver() && !shm::detail::user_has_ended(s.header->receiver)) break;
-    forget_receiver(*s.header);
+    forget_receiver(*s.header, s.slots.size());
   }
   return {};
 }
@@ -169,7 +176,7 @@ bool SharedOutput::send(const Frame &frame) noexcept {
   const auto at = reinterpret_cast<uintptr_t>(frame.plane().data);
   const auto begin = reinterpret_cast<uintptr_t>(s.memory(0));
   Frame ours;
-  if (at >= begin && at < begin + s.header->each * s.header->count) {
+  if (at >= begin && at < begin + s.each * s.slots.size()) {
     ours = frame;
   } else {
     ours = room();
@@ -185,7 +192,7 @@ bool SharedOutput::send(const Frame &frame) noexcept {
         for (uint32_t y = 0; y < from.rows; ++y) std::memcpy(to.row(y), from.row(y), from.row_bytes);
     }
   }
-  const auto index = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ours.plane().data) - begin) / s.header->each);
+  const auto index = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(ours.plane().data) - begin) / s.each);
   Place &p = s.header->places[index];
   const bool again = (p.users.fetch_or(kReceiver, std::memory_order_acq_rel) & kReceiver) != 0; // the same picture as before
   const Note note{.index = index,
@@ -226,7 +233,7 @@ struct Received {
   Received &operator=(const Received &) = delete;
   ~Received() {
     if (header == nullptr) return;
-    forget_receiver(*header);
+    forget_receiver(*header, count);
     shm::detail::leave_user(header->receiver);
   }
 
@@ -295,9 +302,10 @@ private:
   }
 
   Task<std::optional<Frame>> wait() {
-    const auto limit = stall_.count() > 0 ? std::chrono::nanoseconds(stall_) : std::chrono::nanoseconds::max();
+    detail::Patience patience(stall_);
     while (!stopped_.load(std::memory_order_relaxed)) {
-      auto r = co_await with_timeout(receive(*notes_), limit);
+      auto r = co_await with_timeout(receive(*notes_), patience.quarter());
+      if (!r && r.error() == std::errc::timed_out && patience.goes_on()) continue;
       if (!r) co_return stopped_.load() ? std::nullopt : fail(r.error());
       if (!*r) break; // the sender has ended
       auto f = understand(**r);
@@ -341,18 +349,18 @@ std::optional<Result<SourcePtr>> detail::open_shared(const std::string &what, co
   all->count = h->count;
   all->each = h->each;
   all->first = h->first;
-  if (h->pixels > static_cast<uint32_t>(Pixels::Jpeg) || !all->format.valid() || all->count == 0 || all->count > FramePool::kMost ||
+  if (all->format.pixels > Pixels::Jpeg || !all->format.valid() || all->count == 0 || all->count > FramePool::kMost ||
       all->each < all->format.bytes() || all->first < sizeof(Header) || all->first > all->segment.size() ||
       (all->segment.size() - all->first) / all->count < all->each)
     return failed(std::errc::bad_message);
   auto notes = Notes::open(notes_of_name(name));
   if (!notes) return std::unexpected(notes.error());
   if (!shm::detail::become_user(h->receiver)) return failed(std::errc::device_or_resource_busy);
-  forget_receiver(*h); // of the one before
+  all->header = h; // which leaves again, whatever happens
+  forget_receiver(*h, all->count); // of the one before
   while ((*notes)->try_recv()) {}
   all->slots = std::vector<Received::Slot>(all->count);
   for (uint32_t i = 0; i < all->count; ++i) all->slots[i].index = i;
-  all->header = h;
   return std::make_shared<SharedSource>(what, std::move(all), std::move(*notes), options);
 }
 

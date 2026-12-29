@@ -4,7 +4,7 @@
 #include "pixel_buffer.hpp"
 
 #include <qbuem/core/cancel.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 
 #import <AVFoundation/AVFoundation.h>
 
@@ -59,6 +59,10 @@ class MacCamera final : public Base {
 public:
   explicit MacCamera(const Options &o) : options_(o), waiting_(std::clamp<std::size_t>(o.buffers, 2, 32)) {}
   ~MacCamera() override {
+    {
+      const std::scoped_lock lock(here_->mutex); // waits for a notification that is being handled
+      here_->camera = nullptr;
+    }
     stop();
     starter_.shutdown();
     @autoreleasepool {
@@ -95,13 +99,16 @@ public:
     receiver_.lost = &on_lost_;
     queue_ = dispatch_queue_create("qbuem.video.camera", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     [output_ setSampleBufferDelegate:receiver_ queue:queue_];
-    auto *const self = this;
+    here_->camera = this;
+    const auto here = here_;
     unplugged_ = [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasDisconnectedNotification
                                                                  object:device
                                                                   queue:nil
                                                              usingBlock:^(NSNotification *) {
-                                                               (void)self->fail(std::make_error_code(std::errc::no_such_device));
-                                                               self->waiting_.close();
+                                                               const std::scoped_lock lock(here->mutex);
+                                                               if (here->camera == nullptr) return;
+                                                               (void)here->camera->fail(std::make_error_code(std::errc::no_such_device));
+                                                               here->camera->waiting_.close();
                                                              }];
     add_controls();
     return {};
@@ -148,6 +155,11 @@ public:
 
 private:
   using Item = std::optional<Frame>;
+  /// For the notification, which comes in any thread, also while the camera is destroyed.
+  struct Here {
+    std::mutex mutex;
+    MacCamera *camera = nullptr;
+  };
 
   /// The format of the camera that is nearest to the wishes.
   void choose() {
@@ -247,8 +259,9 @@ private:
       }
       ready_ = true;
     }
-    const auto limit = options_.stall.count() > 0 ? std::chrono::nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
-    auto f = co_await with_timeout(waiting_.recv(), limit);
+    Patience patience(options_.stall);
+    auto f = co_await with_timeout(waiting_.recv(), patience.quarter());
+    while (!f && f.error() == std::errc::timed_out && !stopped_.load() && patience.goes_on()) f = co_await with_timeout(waiting_.recv(), patience.quarter());
     if (stopped_.load()) co_return std::nullopt;
     if (!f) {
       waiting_.close();
@@ -269,6 +282,7 @@ private:
   QbuemVideoReceiver *receiver_ = nil;
   dispatch_queue_t queue_ = nil;
   id unplugged_ = nil;
+  const std::shared_ptr<Here> here_ = std::make_shared<Here>();
   std::function<void(CMSampleBufferRef)> on_picture_ = [this](CMSampleBufferRef s) { take(s); };
   std::function<void()> on_lost_ = [this] { drop(); };
   uint64_t number_ = 0;

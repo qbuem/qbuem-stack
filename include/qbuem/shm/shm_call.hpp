@@ -50,8 +50,8 @@
 
 namespace qbuem::shm {
 
-/// First bytes of the memory, "QBUEMRC1". Another layout has another number.
-inline constexpr uint64_t kSHMCallMagic = 0x3143524D45554251; // "QBUEMRC1": changes with the layout
+/// First bytes of the memory, "QBUEMRC2". Another layout has another number.
+inline constexpr uint64_t kSHMCallMagic = 0x3243524D45554251; // "QBUEMRC2": changes with the layout
 
 /** @brief What `SHMServer::create()` makes. The memory has room for all of it. */
 struct SHMCallOptions {
@@ -139,6 +139,7 @@ public:
     return CallMemory(std::move(*seg), o);
   }
   static Result<CallMemory> create(std::string_view name, const SHMCallOptions &o) {
+    const MakerLock lock(name);
     auto seg = SHMSegment::create(name, size_of(o));
     if (!seg) return std::unexpected(seg.error());
     CallMemory m(std::move(*seg), o);
@@ -235,12 +236,13 @@ public:
    */
   static Result<Ptr> create(std::string_view name, const Options &options = {}) {
     if (!detail::CallMemory::is_valid(options)) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
-    for (int i = 0;; ++i) {
+    for (detail::HalfMade half(name);;) {
       auto m = detail::CallMemory::open(name);
       if (!m && m.error() == std::errc::no_such_file_or_directory) m = detail::CallMemory::create(name, options);
       if (m) {
-        if (!detail::become_user(m->header->server)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
         Ptr s(new SHMServer(std::move(*m), name));
+        if (!detail::become_user(s->memory_.header->server)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+        s->is_server_ = true;
         if (auto r = s->requests_.open(detail::fifo_path(name, "q"), true); !r) return std::unexpected(r.error());
         s->take_over();
         const auto &has = s->memory_;
@@ -249,17 +251,15 @@ public:
       } else if (m.error() != std::errc::file_exists && m.error() != std::errc::resource_unavailable_try_again &&
                  m.error() != std::errc::invalid_argument) {
         return std::unexpected(m.error());
-      } else {
-        ::usleep(500); // another process is making it
       }
-      if (i == 200) return std::unexpected(std::make_error_code(std::errc::file_exists)); // half made, or something else
+      if (!half.look_again()) return std::unexpected(std::make_error_code(std::errc::file_exists));
     }
   }
   /** @brief Remove the name. Those who have it open can go on. */
-  static Result<void> unlink(std::string_view name) {
+  static Result<void> unlink(std::string_view name) noexcept {
     if (const auto m = detail::CallMemory::open(name))
-      for (size_t i = 0; i < m->calls; ++i) ::unlink(detail::call_fifo(name, i).c_str());
-    ::unlink(detail::fifo_path(name, "q").c_str());
+      for (size_t i = 0; i < m->calls; ++i) detail::remove_fifo(name, "c", i); // see call_fifo()
+    detail::remove_fifo(name, "q");
     return SHMSegment::unlink(name);
   }
 
@@ -267,6 +267,7 @@ public:
   SHMServer &operator=(const SHMServer &) = delete;
   /** @brief Those who wait get `connection_refused`. */
   ~SHMServer() {
+    if (!is_server_) return;
     detail::leave_user(memory_.header->server); // first: whoever asks after this sees that nobody is there
     for (size_t i = 0; i < memory_.calls; ++i) {
       const uint64_t s = memory_.request(i).state.load();
@@ -328,6 +329,7 @@ private:
   static constexpr bool is_handler = std::is_invocable_v<F &, Arg> || std::is_invocable_v<F &, Arg, std::span<std::byte>>;
   static Stage stage(uint64_t state) noexcept { return static_cast<Stage>(state & 7U); }
 
+  bool is_server_ = false; ///< Not if there was another.
   SHMServer(detail::CallMemory m, std::string_view name) : memory_(std::move(m)), name_(name), answers_(memory_.calls) {}
 
   /// What another server has left behind.
@@ -458,7 +460,11 @@ private:
         }
       }
       if constexpr (detail::CallResult<Returned>::is_task) {
-        running.spawn(run_task<Arg>(f, *c, size));
+        try {
+          running.spawn(run_task<Arg>(f, *c, size));
+        } catch (const std::bad_alloc &) { // it has not begun, and the next one may
+          finish(*c, 0, static_cast<int32_t>(std::errc::not_enough_memory));
+        }
       } else {
         try {
           Held<Arg> arg = argument<Arg>(*c, size);
@@ -475,7 +481,7 @@ private:
         }
       }
     }
-    (void)co_await running.join();
+    co_await running.wait(); // needs no memory
   }
 
   void look_for_ended() noexcept {} // a client that has ended waits for nothing

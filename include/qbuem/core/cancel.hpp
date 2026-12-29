@@ -23,6 +23,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,8 @@ struct OrError<Result<T>> {
 
 /// Awaits a task and gives what it gives, or an error if it was given up.
 template <typename T>
-class [[nodiscard]] GivingUp {
+// Not [[nodiscard]], which with_timeout() and the like are: with it GCC 14 ends with an internal error if T is a std::string.
+class GivingUp : private Reactor::Soon {
 public:
   using Value = typename OrError<T>::Type;
 
@@ -85,12 +87,28 @@ public:
     reactor_ = Reactor::current();
     if (reactor_ != nullptr) {
       waiter_ = h;
+      this->run_ = [](Reactor::Soon *s) {
+        auto *const me = static_cast<GivingUp *>(s);
+        me->forget_stop(); // it may not have come back yet, and only then writes is_told_
+        me->is_told_ = false;
+        me->give_up(std::errc::operation_canceled);
+      };
       if (limit_ != std::chrono::nanoseconds::max()) {
         if (auto t = reactor_->register_timer(limit_, [this](int) {
               timer_ = -1;
               give_up(std::errc::timed_out);
-            }))
+            })) {
           timer_ = *t;
+        } else { // it might wait for ever: it gives up as soon as it is this one's turn, which needs no memory
+          this->run_ = [](Reactor::Soon *s) {
+            auto *const me = static_cast<GivingUp *>(s);
+            me->is_told_ = false;
+            me->give_up(std::errc::not_enough_memory);
+          };
+          is_told_ = true;
+          reactor_->run_soon(this);
+          return task_->await_suspend(h);
+        }
       }
       if (stop_.stop_possible()) {
         on_stop_ = std::construct_at(reinterpret_cast<Callback *>(memory_.data()), stop_, OnStop{reactor_->link(), this});
@@ -118,10 +136,7 @@ private:
     std::shared_ptr<Reactor::Link> reactor;
     GivingUp *waiting; // disarm() waits for this call
     void operator()() const {
-      waiting->self_ = std::make_shared<GivingUp *>(waiting);
-      (void)reactor->post([s = waiting->self_] {
-        if (*s != nullptr) (*s)->give_up(std::errc::operation_canceled);
-      });
+      waiting->is_told_ = reactor->run_soon(waiting);
     }
   };
 
@@ -132,12 +147,14 @@ private:
     drop_task();
     waiter_.resume(); // last
   }
+  /// Waits for OnStop if it is running.
+  void forget_stop() noexcept {
+    if (on_stop_ != nullptr) std::destroy_at(std::exchange(on_stop_, nullptr));
+  }
   void disarm() noexcept {
     if (timer_ >= 0) (void)reactor_->unregister_timer(std::exchange(timer_, -1));
-    if (on_stop_ != nullptr) {
-      std::destroy_at(std::exchange(on_stop_, nullptr)); // waits for one that is running
-      if (self_) *self_ = nullptr;
-    }
+    forget_stop();
+    if (std::exchange(is_told_, false)) reactor_->cancel_soon(this);
   }
 
   std::optional<Step<T>> task_;
@@ -147,7 +164,7 @@ private:
   std::coroutine_handle<> waiter_;
   int timer_ = -1;
   std::optional<std::errc> error_;
-  std::shared_ptr<GivingUp *> self_; ///< For what was posted by OnStop; it may come when this is gone.
+  bool is_told_ = false; ///< By OnStop, or without a timer: this is in the list of the reactor.
   using Callback = std::stop_callback<OnStop>;
   Callback *on_stop_ = nullptr;
   alignas(Callback) std::array<std::byte, sizeof(Callback)> memory_{}; ///< Of on_stop_. GCC warns of a std::optional.
@@ -179,15 +196,6 @@ auto to_step(A &&from) { // not by value: those of the channels cannot be moved
     using Value = std::remove_cvref_t<decltype(awaitable.await_resume())>;
     return Step<Value>(static_cast<Task<Value>>(std::move(awaitable)));
   }
-}
-/// The longest there is instead of an overflow.
-template <typename Rep, typename Period>
-std::chrono::nanoseconds in_nanoseconds(std::chrono::duration<Rep, Period> d) noexcept {
-  using Ns = std::chrono::nanoseconds;
-  const std::chrono::duration<double> s(d);
-  if (s >= std::chrono::duration<double>(Ns::max())) return Ns::max();
-  if (s <= std::chrono::duration<double>(Ns::min())) return Ns::min();
-  return std::chrono::duration_cast<Ns>(d);
 }
 template <typename T>
 auto give_up(Step<T> task, std::chrono::nanoseconds limit, std::stop_token stop) {

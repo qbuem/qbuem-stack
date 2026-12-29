@@ -263,6 +263,7 @@ public:
    *   - Strong ETag (size, time of the last change, inode) and Last-Modified → 304
    *   - Names are decoded: /static/my%20file.txt is "my file.txt"
    *   - Paths with a part "..", in any spelling, are refused. Symbolic links are followed.
+   *   - Names that begin with a dot, such as .env and .git, are not found, except /.well-known/.
    *
    * Example:
    *   app.serve_static("/static", "./public");
@@ -432,6 +433,14 @@ public:
    */
   void set_signal_handling(bool on) noexcept { handle_signals_ = on; }
 
+  /**
+   * @brief Whether other servers may be at the same TCP port. Default: no, and `listen()` gives `address_in_use`.
+   *
+   * For a new version that begins before the old one ends: both need this. Linux spreads the connections over them,
+   * and lets only programs of the same user in. macOS gives all connections to one of them. Before `listen()`.
+   */
+  void set_port_sharing(bool on) noexcept { shares_port_ = on; }
+
   /** @brief The TCP port, while `listen()` listens, otherwise 0. Of interest with `listen(0)`. */
   [[nodiscard]] uint16_t port() const noexcept { return port_.load(std::memory_order_acquire); }
 
@@ -456,11 +465,11 @@ public:
    *
    * Linux: every thread has its own socket (SO_REUSEPORT), and the kernel spreads the connections. Elsewhere one
    * thread accepts, and gives them to all in turn.
+   * If another server is at this port the error is `address_in_use`, see `set_port_sharing()`.
    * SIGTERM and SIGINT call `stop()`, see `set_signal_handling()`.
    *
    * @param port   TCP port to bind, 0 to have one chosen: see `port()`.
-   * @param ipv6   If true, listen on IPv6 (dual-stack when IPV6_V6ONLY=0).
-   *               Default: false (IPv4 only).
+   * @param ipv6   true: IPv6 and IPv4. An error if the machine has no IPv6. false: only IPv4.
    */
   [[nodiscard]] Result<void> listen(int port, bool ipv6 = false);
 
@@ -538,6 +547,8 @@ private:
   void end_run();
   void forget_stop_in_advance();
   Result<void> serve(const std::vector<int> &listen_fds, const std::string &where);
+  Result<void> serve_until_stopped(size_t sockets, const std::string &where, std::vector<int> &signals);
+  void ask_to_drain(uint64_t run, int drain_timeout_ms);
   void one_less_alive();
 
   // The dispatcher runs what is still posted when it is destroyed, so it goes first.
@@ -574,6 +585,7 @@ private:
   bool http2_ = true;
   HttpTimeouts timeouts_;
   bool handle_signals_ = true;
+  bool shares_port_ = false;
   std::function<void()> on_signal_; // instead of stop(), for StackController
   std::atomic<uint16_t> port_{0};
   int stop_timer_ = -1;            // of the first thread

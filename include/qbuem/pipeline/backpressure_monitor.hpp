@@ -354,7 +354,7 @@ private:
   std::vector<std::string> order_; ///< Registration order for deterministic snapshot output
 
   [[nodiscard]] static StagePressure build_snapshot(
-      const std::string& name, const StageMetrics& m) noexcept
+      const std::string& name, const StageMetrics& m)
   {
     StagePressure s;
     s.name           = name;

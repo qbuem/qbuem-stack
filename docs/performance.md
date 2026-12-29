@@ -191,6 +191,35 @@ What stands around a function, in nanoseconds, `bench/bench_stages`, one thread,
 If something has to wait, a coroutine is made, usually in memory that one before it had, and waking up costs what the
 first table says.
 
+### Messages between modules
+
+`bench/bench_msg`, macOS, the middle of three runs. A question of 16 bytes to an `Inbox`, and its answer of 4. The other
+side sleeps before each one, and most of the time goes into waking it:
+
+| `Address::ask()` | p50 | p99 |
+| :-- | --: | --: |
+| the same thread | 0.25 µs | 0.33 µs |
+| another thread | 3.3 µs | 14 µs |
+| another process, `shm:` | 9.5 µs | 28 µs |
+| `SHMClient::call()`, for comparison | 8.3 µs | 24 µs |
+| another process, `unix:` | 6.4 µs | 20 µs |
+| another process, `tcp:`, no network between | 25 µs | 52 µs |
+| `TcpStream`, there and back, for comparison | 23 µs | 47 µs |
+
+For one small message after the other a Unix socket is faster here than shared memory. Large data is faster through shared
+memory, and 11 to 13 million events per second went through it, against 4.5 to 5.2 million through `tcp:`.
+
+| A `Blob`, until its answer is back, p50 | 100 kB | 8 MB |
+| :-- | --: | --: |
+| `shm:` | 13 µs | 0.14 ms, of which 0.13 to write the contents |
+| `unix:` | 19 µs | 0.82 ms |
+| `tcp:` | 53 µs | 1.3 ms |
+
+While blobs of 64 MB go without a pause, a small question over the same link takes 0.12 ms over `tcp:` (p99 0.22) and 0.05 ms
+over `unix:` (p99 0.10).
+
+Not measured: a real network, and Linux on a real machine.
+
 ## Files
 
 | 4 KB, p50 | Linux | macOS |
@@ -415,6 +444,33 @@ messages, if you prefer). quill can do more: many sinks for one logger, filters,
 
 Asio calls the handler of a timer that was cancelled, which is part of its number; ours does not. It also runs on Windows
 and has serial ports and more kinds of completion.
+
+### The format of messages
+
+[The bytes between modules](message-format.md), Cap'n Proto 1.1.0 and FlatBuffers 23.5.26: from the struct of a program to
+bytes, and back into the struct with everything checked. Debian 13 for arm64 in a virtual machine on an M1 Pro, GCC 14.2, `-O2`, the
+middle of 15. Nanoseconds:
+
+| | this library | Cap'n Proto | FlatBuffers |
+| :-- | --: | --: | --: |
+| 12 numbers: write | **1.9** | 105 | 94 |
+| read | **4.9** | 54 | 25 |
+| bytes | **88** | 104 | 120 |
+| order with 6 texts and 3 lists: write | **44** | 243 | 239 |
+| read | **121** | 460 | 154 |
+| bytes | **188** | 272 | 256 |
+| a text and 1000 `float`: write | **88** | 702 | 115 |
+| read | 111 | 495 | **103** |
+| look at one number in it, without reading the rest | cannot | 53 | **6** |
+
+The two others are made for the last line, and to be used without a struct of your own: a program that builds its messages with
+them from the beginning saves the step that is measured here. They also have other languages, and a description of the messages
+that does not depend on a program. Messages are not packed.
+
+With other versions of the struct, on macOS: the 12 numbers are read in 5.8 ns if both sides are the same, 6.8 if the
+reader has one more, 20 if they are in another order, and 37 if no two of them are still neighbours.
+
+The same order as JSON with qbuem-json has 337 bytes and took 635 ns to write and 334 to read (macOS).
 
 ## Tried and not adopted
 

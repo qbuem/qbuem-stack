@@ -17,7 +17,7 @@
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/windowed_action.hpp>
 
@@ -252,8 +252,8 @@ static void demo_window_utils() {
                 sess.tick_interval().count());
 
     // Create a Watermark
-    Watermark wm{Clock::now()};
-    println("  Watermark created\n");
+    const Watermark wm{Clock::now()};
+    println("  Watermark {} ms ago\n", std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - wm.ts).count());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

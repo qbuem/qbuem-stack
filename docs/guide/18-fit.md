@@ -10,8 +10,8 @@ This page is meant to save you from a wrong decision, in either direction. It sa
 | Cameras and neural networks | **fits**, on Macs best | Core ML and Metal on a Mac. On Linux ONNX and others only with [a loader of yours](09-accelerators.md). No sound |
 | A web service with a database and logins | **fits, with** a proxy for TLS and [three more libraries](15-together.md) | JSON, databases and logins are not in this one |
 | Several processes on one machine | **fits** | [An example](13-web-to-worker.md) that goes on after a process was killed |
-| A monolith of modules | **fits** | [Modules](17-modules.md) and [borders that can move](16-architecture.md#borders-that-can-move) |
-| Services on several machines | **possible, with much of your own** | no gRPC client, no message broker, no discovery. Take a broker and an orchestrator that exist |
+| A monolith of modules | **fits** | [Modules](17-modules.md), and [the same program in three shapes](21-shapes.md) |
+| Services on several machines | **possible, in a network of your own** | [Links](22-links.md) connect your programs, without encryption. No message broker, no discovery, no gRPC client: take a broker and an orchestrator that exist |
 | Jobs and events that must never get lost | **only with a database or broker** | all channels here are in memory |
 | Anything on Windows | **no** | |
 | Payment, medicine, control of machines that can hurt somebody | **not on its own word** | nobody outside of the project has audited it |
@@ -26,7 +26,7 @@ This page is meant to save you from a wrong decision, in either direction. It sa
 
 - **Months in production.** The library is young, and few use it.
 - **Linux on a real machine.** The numbers for Linux come from a virtual machine. Measure yours.
-- **A real network.** Servers were measured on one machine, with the client beside them.
+- **A real network.** Servers and links were measured on one machine, with the client beside them.
 - **Cameras on Linux**: tested without a real device.
 - **Runs over weeks**, with all that happens slowly: memory that grows bit by bit, clocks that are set, disks that fill up.
 

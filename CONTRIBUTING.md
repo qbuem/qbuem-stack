@@ -119,8 +119,14 @@ python3 tool/coverage.py run build-cov macos.json            # and linux.json th
 python3 tool/coverage.py report --lines macos.json linux.json
 ```
 
-A line that no test can run gets its reason: `// not covered: only with a processor that ...`. `tests/faults.hpp` makes system calls and
+A line that no test can run gets its reason: `// not covered: only with a processor that ...`. `tests/support/faults.hpp` makes system calls and
 allocations fail. A line that was run is not proven to be right, and templates that no test uses do not show up at all.
+
+### Rare Orders of Threads
+
+Some mistakes need a thread to lose its processor between two certain instructions, which happens once in months. `tool/stop_anywhere.sh BUILD [PATTERN]` runs
+the test programs while their threads are stopped at random places, thousands of times. Run it after a change to anything that threads share. Its
+first lines tell which tests cannot pass there, because they measure time or count wakeups.
 
 ### Test Requirements
 

@@ -245,12 +245,17 @@ std::optional<FetchStream> FetchPool::take(const ParsedUrl &to) {
   while (!found && !list.empty()) {
     Idle last = std::move(list.back()); // the one most likely to be alive
     list.pop_back();
-    if (now - last.since < idle_timeout && last.stream.is_quiet()) found = std::move(last.stream);
+    if (now - last.since < detail::in_nanoseconds(idle_timeout) && last.stream.is_quiet()) found = std::move(last.stream);
   }
   return found; // drop_old() removes the list if it stays empty
 }
 
-void FetchPool::put(const ParsedUrl &to, FetchStream s) {
+void FetchPool::put(const ParsedUrl &to, FetchStream s) noexcept {
+  try {
+    keep(to, std::move(s));
+  } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): the answer is here, and the next request opens another one
+}
+void FetchPool::keep(const ParsedUrl &to, FetchStream s) {
   const auto now = Clock::now();
   if (now >= next_cleaning_) drop_old(now);
   if (max_per_host == 0) return;
@@ -264,7 +269,7 @@ void FetchPool::put(const ParsedUrl &to, FetchStream s) {
 void FetchPool::drop_old(Clock::time_point now) {
   next_cleaning_ = now + std::chrono::seconds(1);
   std::erase_if(idle_, [&](auto &host) {
-    std::erase_if(host.second, [&](const Idle &i) { return now - i.since >= idle_timeout; });
+    std::erase_if(host.second, [&](const Idle &i) { return now - i.since >= detail::in_nanoseconds(idle_timeout); });
     return host.second.empty();
   });
 }
@@ -276,7 +281,14 @@ FetchPool::Record FetchPool::record() {
   return r;
 }
 
-void FetchPool::give_back(Record r) {
+void FetchPool::give_back(Record r) noexcept {
+  if (records_.capacity() < 4) {
+    try {
+      records_.reserve(4);
+    } catch (const std::bad_alloc &) {
+      return;
+    }
+  }
   if (records_.size() < 4) records_.push_back(std::move(r));
 }
 
@@ -458,6 +470,8 @@ Task<Result<FetchResponse>> run(std::shared_ptr<const FetchData> data, std::shar
     if (!redirect || location.empty() || redirects >= data->options.max_redirects) co_return std::move(x.response);
     auto next = url.resolve(location);
     if (!next) co_return std::unexpected(wrong());
+    // What was asked for over TLS is not sent in the clear because somebody says so.
+    if (url.scheme == "https" && next->scheme != "https") co_return std::move(x.response);
     if (!next->same_origin(url)) step.same_origin = false; // and stays so
     moved = std::move(*next); // `url` may have been this one
     step.url = &moved;

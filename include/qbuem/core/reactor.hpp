@@ -38,8 +38,11 @@
 
 #include <limits>
 #include <qbuem/common.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/unique_function.hpp>
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -62,6 +65,57 @@ enum class EventType { Read, Write, Error };
 namespace detail {
 /// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
 inline thread_local int t_immediate_io = 0;
+
+/// How long this thread has gone on without a look at anything else.
+struct Turn {
+  static constexpr uint64_t kLongest = 100'000; ///< ns
+  uint64_t began = 0;
+  uint64_t looked = 0;
+  bool is_endless = false; ///< At the end of a loop: there will be no other turn.
+  int io_look_at = 0;      ///< After so many calls the clock is read.
+  int io_step = 1;
+};
+inline thread_local Turn t_turn;
+
+inline constexpr int kMaxImmediateIo = 128;
+/// Reads the clock, and decides after how many calls to do so again.
+[[gnu::noinline]] bool look_at_io_time() noexcept;
+/// To be asked before each call that does not wait: files, sockets, shared memory. True after 100 us or 128 calls.
+inline bool io_turn_is_over() noexcept { return t_immediate_io >= t_turn.io_look_at && look_at_io_time(); }
+
+/// The same for a loop within one callback, which nothing else can interrupt: has it gone on for 100 us?
+class Stopwatch {
+public:
+  [[nodiscard]] bool is_over() const noexcept { return Ticks::rough_ns(Ticks::now() - began_) >= Turn::kLongest; }
+  void restart() noexcept { began_ = Ticks::now(); }
+
+private:
+  uint64_t began_ = Ticks::now();
+};
+/// The most that one call hands to the kernel, which may take long to copy it.
+inline constexpr size_t kMaxAtOnce = size_t{1} << 20U;
+
+/**
+ * For one end of a queue. A queue that is never empty would otherwise keep its reader going for ever, and no timer and no
+ * socket of the thread would have its turn.
+ *
+ * Goes by the position of that end, which has to be read anyway, and is next to it: with a counter of its own, or a
+ * thread_local one, each item would cost 1 to 3 ns more. Several threads may be at the same end; then it is not exact, and
+ * need not be.
+ */
+class Pace {
+public:
+  /// To be asked before each item, with its number. True after about 100 us, until the loop has had its turn.
+  bool turn_is_over(uint64_t position) noexcept {
+    return static_cast<int64_t>(position - look_at_.load(std::memory_order_relaxed)) >= 0 && look(position);
+  }
+
+private:
+  /// Reads the clock, and decides after how many items to do so again.
+  [[gnu::noinline]] bool look(uint64_t position) noexcept;
+  std::atomic<uint64_t> look_at_{0};
+  std::atomic<uint64_t> step_{1};
+};
 } // namespace detail
 
 /** @brief Callback of an event, a timer or a signal. Up to 32 bytes of captures need no allocation. */
@@ -119,7 +173,7 @@ public:
    * @param fd       File descriptor to watch.
    * @param type     Event type to watch (`EventType::Read`, `Write`, or `Error`).
    * @param callback Callback invoked when the event fires. Receives the fd as argument.
-   * @returns `Result<void>{}` on success, or an error code on failure.
+   * @returns `Result<void>{}` on success, or an error code on failure, also without memory: the reactors here do not throw.
    *
    * @note This function must only be called from the thread running this Reactor.
    * @warning The fd must have the `O_NONBLOCK` flag set. Registering a blocking fd
@@ -240,6 +294,7 @@ public:
    * @param timeout_ms Maximum time to wait for events (milliseconds).
    *                   -1 waits indefinitely until an event occurs.
    * @returns `Result<int>` containing the number of events processed, or an error code.
+   * @throws What a callback throws. Nothing is lost by that: the next call goes on with the others.
    */
   virtual Result<int> poll(int timeout_ms) = 0;
 
@@ -268,7 +323,9 @@ public:
    * - kqueue:   EVFILT_USER NOTE_TRIGGER
    * - io_uring: eventfd POLL_ADD (OpKind::Wake)
    *
-   * @param fn Callback to execute. Called safely inside the `poll()` loop.
+   * @param fn Callback to execute. Called safely inside the `poll()` loop. What it throws comes out of `poll()`; a
+   *           `Dispatcher` reports it, see `set_unhandled_exception_handler()`, and goes on.
+   * @throws std::bad_alloc if there is no memory for it. It will not run then.
    * @note Thread-safe. Can be called from any thread.
    */
   virtual void post(PostCallback fn) = 0;
@@ -373,6 +430,13 @@ public:
       reactor_->post(std::move(fn));
       return true;
     }
+    /** @brief `run_soon_from_any()`, which needs no memory. @returns false if the reactor is gone; `s` will not run then. */
+    bool run_soon(Soon *s) {
+      const std::scoped_lock lock(mutex_);
+      if (reactor_ == nullptr) return false;
+      reactor_->run_soon_from_any(s);
+      return true;
+    }
 
   private:
     friend class Reactor;
@@ -461,6 +525,36 @@ private:
   std::vector<const void *> cancelled_;
   std::shared_ptr<Link> link_;
 };
+
+namespace detail {
+/**
+ * For what a coroutine and another thread have in common while the coroutine waits: the way back to its reactor, for which
+ * no memory is needed, so that it cannot fail. `State` derives from this and has `come_back()`, which is called there.
+ */
+template <typename State>
+class ComesBack : private Reactor::Soon {
+public:
+  /// Once. @returns false if the reactor is gone.
+  static bool to(Reactor::Link &link, std::shared_ptr<State> state) {
+    ComesBack &me = *state;
+    me.keep_ = std::move(state);
+    me.run_ = [](Reactor::Soon *s) {
+      const std::shared_ptr<State> keep = std::move(static_cast<ComesBack *>(s)->keep_);
+      keep->come_back();
+    };
+    if (link.run_soon(&me)) return true;
+    me.keep_.reset(); // last
+    return false;
+  }
+
+protected:
+  ComesBack() = default;
+  ~ComesBack() = default;
+
+private:
+  std::shared_ptr<State> keep_; ///< From to() until it is back.
+};
+} // namespace detail
 
 } // namespace qbuem
 

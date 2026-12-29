@@ -39,7 +39,7 @@ struct CorsConfig {
   std::string allow_origin = "*";
 
   /// Several origins, each exactly as browsers send it: `https://app.example.com`.
-  std::vector<std::string> allow_origins;
+  std::vector<std::string> allow_origins{};
 
   /// What a preflight allows.
   std::string allow_methods = "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD";
@@ -47,7 +47,7 @@ struct CorsConfig {
   std::string allow_headers = "Content-Type, Authorization";
 
   /// Response headers that pages may read besides the common ones, for example "ETag, X-Request-ID".
-  std::string expose_headers;
+  std::string expose_headers{};
 
   /// Let pages send cookies. Needs origins by name, not "*".
   bool allow_credentials = false;

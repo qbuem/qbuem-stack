@@ -1,10 +1,13 @@
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/reactor_base.hpp>
+#include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <limits>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -30,8 +33,57 @@ std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std
 
 } // namespace
 
-ReactorBase::ReactorBase(bool keeps_interest) noexcept
-    : keeps_interest_(keeps_interest), id_(g_next_id.fetch_add(1, std::memory_order_relaxed)) {}
+bool detail::Pace::look(uint64_t position) noexcept {
+  const auto again_after = [&](uint64_t items) {
+    step_.store(items, std::memory_order_relaxed);
+    look_at_.store(position + items, std::memory_order_relaxed);
+  };
+  Turn &t = t_turn;
+  const uint64_t step = step_.load(std::memory_order_relaxed);
+  if (t.is_endless || Reactor::current() == nullptr) {
+    look_at_.store(position + 1024, std::memory_order_relaxed);
+    return false;
+  }
+  const uint64_t now = Ticks::now();
+  if (t.began == 0) { // the first look in this turn
+    t.began = t.looked = now;
+    again_after(std::min<uint64_t>(step * 2, 64));
+    return false;
+  }
+  const uint64_t all = Ticks::rough_ns(now - t.began);
+  const uint64_t last = std::max<uint64_t>(Ticks::rough_ns(now - t.looked), 1);
+  if (all >= Turn::kLongest) {
+    step_.store(std::clamp<uint64_t>(step * Turn::kLongest / last / 2, 1, step), std::memory_order_relaxed); // asked again, it says the same
+    return true;
+  }
+  // As many as there is time for if they take as long as the last ones, but not many more than those.
+  t.looked = now;
+  again_after(std::clamp<uint64_t>(step * (Turn::kLongest - all) / last, 1, std::min<uint64_t>(step * 4, 1024)));
+  return false;
+}
+
+bool detail::look_at_io_time() noexcept {
+  Turn &t = t_turn;
+  if (t_immediate_io >= kMaxImmediateIo) return true;
+  if (Reactor::current() == nullptr) return false;
+  const uint64_t now = Ticks::now();
+  if (t.began == 0) {
+    t.began = now;
+  } else if (const uint64_t all = Ticks::rough_ns(now - t.began); all >= Turn::kLongest) {
+    t.io_step = std::max(t.io_step / 2, 1);
+    t.io_look_at = 0; // the next turn begins with a look
+    return true;
+  } else {
+    t.io_step = all < Turn::kLongest / 4 ? std::min(t.io_step * 2, 16) : 1;
+  }
+  t.io_look_at = t_immediate_io + t.io_step;
+  return false;
+}
+
+ReactorBase::ReactorBase(bool keeps_interest)
+    : keeps_interest_(keeps_interest), id_(g_next_id.fetch_add(1, std::memory_order_relaxed)) {
+  injected_.reserve(kMaxEvents); // from then on there is hardly ever a need for more
+}
 
 ReactorBase::~ReactorBase() {
   while (!signals_.empty()) (void)unregister_signal(signals_.back()->sig);
@@ -40,10 +92,19 @@ ReactorBase::~ReactorBase() {
 size_t ReactorBase::run_leftovers() noexcept {
   Reactor *const previous = Reactor::current();
   Reactor::set_current(this);
+  detail::t_turn.is_endless = true;
   size_t n = 0;
   begin_turn();
-  while ((soon_ != nullptr || inbox_.load(std::memory_order_relaxed) != nullptr) && n < 4096) n += static_cast<size_t>(run_soon_list());
-  n += static_cast<size_t>(run_posted());
+  // Of those that throw each is reported, and the others still have their turn.
+  for (int failed = 0; failed < 4096; ++failed) {
+    if (detail::guarded([&] {
+          while ((soon_ != nullptr || inbox_.load(std::memory_order_relaxed) != nullptr) && n < 4096) n += static_cast<size_t>(run_soon_list());
+          n += static_cast<size_t>(run_posted());
+        }))
+      break;
+    ++n;
+  }
+  detail::t_turn.is_endless = false;
   Reactor::set_current(previous);
   return n;
 }
@@ -70,10 +131,15 @@ ReactorBase::Watch *ReactorBase::find(int fd) noexcept {
   return &(*watches_[chunk])[static_cast<size_t>(fd) % kChunk];
 }
 
-ReactorBase::Watch *ReactorBase::find_or_create(int fd) {
+/// Null if there is no memory.
+ReactorBase::Watch *ReactorBase::find_or_create(int fd) noexcept {
   const auto chunk = static_cast<size_t>(fd) / kChunk;
-  if (chunk >= watches_.size()) watches_.resize(chunk + 1);
-  if (!watches_[chunk]) watches_[chunk] = std::make_unique<Chunk>();
+  try {
+    if (chunk >= watches_.size()) watches_.resize(chunk + 1);
+    if (!watches_[chunk]) watches_[chunk] = std::make_unique<Chunk>();
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
   return &(*watches_[chunk])[static_cast<size_t>(fd) % kChunk];
 }
 
@@ -105,6 +171,8 @@ std::error_code ReactorBase::start(int fd, Watch &w, size_t i, bool repeated) {
     // epoll does not take regular files: they are always ready.
     w.generation[i] = generation;
     w.ticket[i] = 0;
+    // Later, when it is done again after each callback, there may be no memory. So there is room for one from everybody.
+    if (const size_t most = injected_.size() + callbacks_ + 1; !repeated && injected_.capacity() < most) injected_.reserve(2 * most);
     inject_event({.fd = fd, .generation = generation, .sides = side, .forced = true});
     return {};
   }
@@ -150,7 +218,9 @@ Result<void> ReactorBase::register_event(int fd, EventType type, EventCallback c
   if (type == EventType::Error) return error(std::errc::invalid_argument);
   if (!callback) return unregister_event(fd, type);
 
-  Watch &w = *find_or_create(fd);
+  Watch *const watch = find_or_create(fd);
+  if (watch == nullptr) return error(std::errc::not_enough_memory);
+  Watch &w = *watch;
   const size_t i = index_of(type);
   w.changed[i] = true;
   EventCallback old = std::exchange(w.callback[i], std::move(callback));
@@ -221,40 +291,46 @@ int ReactorBase::deliver(const Event &e, size_t i) {
   if (e.rearm || e.forced) w->armed &= static_cast<uint8_t>(~side);
 
   // The callback runs from the stack, because it may remove or replace itself. If it did
-  // neither, it goes back, also when it throws.
+  // neither, it goes back, also when it throws, and is called for the next event as well.
   struct Running {
+    ReactorBase &r;
+    const Event &e;
     Watch &w;
     size_t i;
-    size_t &count;
     EventCallback fn;
-    Running(Watch &watch, size_t index, size_t &callbacks)
-        : w(watch), i(index), count(callbacks), fn(std::move(watch.callback[index])) {
+    Running(ReactorBase &reactor, const Event &event, Watch &watch, size_t index)
+        : r(reactor), e(event), w(watch), i(index), fn(std::move(watch.callback[index])) {
       w.changed[i] = false;
-      --count;
+      --r.callbacks_;
     }
     Running(const Running &) = delete;
     Running &operator=(const Running &) = delete;
     ~Running() {
       if (w.changed[i]) return;
       w.callback[i] = std::move(fn);
-      ++count;
+      ++r.callbacks_;
+      if (e.rearm && w.callback[i]) (void)r.start(e.fd, w, i, true);
     }
   };
   {
-    Running run(*w, i, callbacks_);
+    Running run(*this, e, *w, i);
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     run.fn(e.fd);
   }
-  if (e.rearm && !w->changed[i] && w->callback[i]) (void)start(e.fd, *w, i, true);
   return 1;
 }
 
 int ReactorBase::dispatch_events() {
   int n = 0;
   while (event_next_ < event_count_) {
-    const Event e = events_[event_next_++];
-    n += deliver(e, 0);
-    n += deliver(e, 1);
+    const Event e = events_[event_next_];
+    // One side at a time: if its callback throws, the other one still has its turn, in the next round.
+    const auto side = static_cast<uint8_t>(e.sides & (~e.sides + 1U));
+    events_[event_next_].sides = static_cast<uint8_t>(e.sides & ~side);
+    if (events_[event_next_].sides == 0) ++event_next_;
+    if (side != 0) n += deliver(e, side == kRead ? 0 : 1);
   }
   return n;
 }
@@ -266,9 +342,20 @@ uint64_t ReactorBase::now_ns() const noexcept {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin_).count());
 }
 
-// 20 bits of index and 11 of generation. Never 0, never negative.
-int ReactorBase::public_timer_id(uint64_t id) noexcept {
-  return static_cast<int>(((id >> 32) & 0x7FFU) << 20 | (static_cast<uint32_t>(id) + 1));
+// Who cancels a timer that is over must not hit another one that has the same number, so each of the 2^31 comes back as late
+// as possible: the lowest bits are the index, only as many as are needed now, and the others count how often it has been used.
+// When one bit more is needed all numbers begin above those that there have been. Never 0, never negative.
+int ReactorBase::number_for(uint64_t id) noexcept {
+  constexpr uint32_t kAll = std::numeric_limits<int>::max();
+  const auto index = static_cast<uint32_t>(id);
+  if (const int bits = std::bit_width(timers_.capacity() - 1); bits != index_bits_) {
+    index_bits_ = bits;
+    first_round_ = (largest_number_ >> static_cast<uint32_t>(bits)) + 1;
+  }
+  const auto number = [&] { return ((static_cast<uint32_t>(id >> 32U) + first_round_) << static_cast<uint32_t>(index_bits_) | index) & kAll; };
+  if (number() == 0) ++first_round_;
+  largest_number_ = std::max(largest_number_, number());
+  return static_cast<int>(number());
 }
 
 Result<int> ReactorBase::register_timer(int timeout_ms, EventCallback callback) {
@@ -289,19 +376,29 @@ Result<int> ReactorBase::register_timer(std::chrono::nanoseconds delay, EventCal
   }
   const uint64_t id = timers_.schedule(units, TimerCallback{std::move(callback)}, kMaxTimers);
   if (id == decltype(timers_)::kInvalid) return error(std::errc::not_enough_memory);
-  return public_timer_id(id);
+  return timers_.callback_at(static_cast<uint32_t>(id))->number = number_for(id);
 }
 
 Result<void> ReactorBase::unregister_timer(int timer_id) {
   if (timer_id <= 0) return {};
-  const uint64_t id = timers_.id_at((static_cast<uint32_t>(timer_id) & 0xFFFFFU) - 1);
-  if (id != decltype(timers_)::kInvalid && public_timer_id(id) == timer_id) timers_.cancel(id);
+  const auto number = static_cast<uint32_t>(timer_id);
+  uint32_t before = 0xFFFFFFFFU;
+  for (int bits = index_bits_; bits > 0; --bits) { // there may have been fewer when it was made
+    const uint32_t index = number & ((1U << static_cast<uint32_t>(bits)) - 1);
+    if (index == std::exchange(before, index)) continue;
+    const TimerCallback *t = timers_.callback_at(index);
+    if (t == nullptr || t->number != timer_id) continue;
+    timers_.cancel(timers_.id_at(index));
+    break;
+  }
   return {};
 }
 
 int ReactorBase::run_timers() {
   if (timers_.count() == 0) return 0;
   detail::t_immediate_io = 0;
+  detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
   return static_cast<int>(timers_.tick((now_ns() >> kUnitShift) - timers_.now_ms()));
 }
 
@@ -362,9 +459,11 @@ void ReactorBase::take_inbox() noexcept {
 }
 void ReactorBase::cancel_soon(Soon *s) noexcept {
   take_inbox(); // it may be there
+  if (s->before_ == nullptr && s != soon_ && s != next_turn_) return; // in no list: the others stay where they are
   // At an end of a list it is one of two lists.
   (s->before_ != nullptr ? s->before_->next_ : soon_ == s ? soon_ : next_turn_) = s->next_;
   (s->next_ != nullptr ? s->next_->before_ : soon_last_ == s ? soon_last_ : next_turn_last_) = s->before_;
+  s->next_ = s->before_ = nullptr;
 }
 /// So many before other threads and the kernel are asked.
 constexpr int kSoonAtOnce = 256;
@@ -377,6 +476,8 @@ int ReactorBase::run_soon_list() {
     if (soon_ = s->next_; soon_ == nullptr) soon_last_ = nullptr;
     else soon_->before_ = nullptr;
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     s->run_(s);
   }
   return n;
@@ -395,6 +496,8 @@ int ReactorBase::run_posted() {
   while (post_next_ < running_posts_.size()) {
     PostCallback fn = std::move(running_posts_[post_next_++]);
     detail::t_immediate_io = 0;
+    detail::t_turn.began = 0;
+    detail::t_turn.io_look_at = 0;
     if (fn) fn();
     ++n;
   }
@@ -468,19 +571,26 @@ Result<void> ReactorBase::unregister_signal(int sig) {
 
 int ReactorBase::run_signals() {
   if (pending_signals_.load(std::memory_order_relaxed) == 0) return 0;
-  const uint64_t pending = pending_signals_.exchange(0);
   int n = 0;
-  for (int sig = 1; sig < kMaxSignal; ++sig) {
-    if ((pending >> sig & 1U) == 0) continue;
+  for (int sig = 1; sig < kMaxSignal; ++sig) { // one after the other: if a callback throws, the rest is still pending
+    const uint64_t bit = uint64_t{1} << sig;
+    if ((pending_signals_.load() & bit) == 0 || (pending_signals_.fetch_and(~bit) & bit) == 0) continue;
     const auto it = std::ranges::find_if(signals_, [sig](const auto &s) { return s->sig == sig; });
     if (it == signals_.end()) continue;
-    SignalSlot *slot = it->get();
-    EventCallback fn = std::move(slot->callback);
-    fn(sig);
+    struct Running { // it goes back also when it throws
+      ReactorBase &r;
+      SignalSlot *slot;
+      EventCallback fn;
+      Running(ReactorBase &reactor, SignalSlot *s) : r(reactor), slot(s), fn(std::move(s->callback)) {}
+      Running(const Running &) = delete;
+      Running &operator=(const Running &) = delete;
+      ~Running() { // still registered, and not with another callback?
+        const auto again = std::ranges::find_if(r.signals_, [this](const auto &s) { return s.get() == slot; });
+        if (again != r.signals_.end() && !slot->callback) slot->callback = std::move(fn);
+      }
+    } run(*this, it->get());
+    run.fn(sig);
     ++n;
-    // Still registered, and not with another callback?
-    const auto again = std::ranges::find_if(signals_, [slot](const auto &s) { return s.get() == slot; });
-    if (again != signals_.end() && !slot->callback) slot->callback = std::move(fn);
   }
   return n;
 }
@@ -581,7 +691,13 @@ int ReactorBase::wait_for_work(int timeout_ms) {
   if (pollers_ != nullptr) {
     while (Poller *const p = pollers_) {
       remove_poller(p);
-      p->before_sleep();
+      try {
+        p->before_sleep();
+      } catch (...) { // no memory for it: ask it again after a moment, and do not sleep for longer
+        add_poller(p);
+        ns = std::min<uint64_t>(static_cast<uint64_t>(ns), 1'000'000);
+        break;
+      }
     }
     ns = std::min<uint64_t>(static_cast<uint64_t>(ns), static_cast<uint64_t>(time_left())); // -1 is the longest
   }
@@ -624,11 +740,13 @@ Result<int> ReactorBase::poll(int timeout_ms) {
     n += dispatch_events();
     if (has_finished_) n += run_finished();
     // What these post in turn comes next, without asking the kernel in between, but not for ever.
+    // Whoever has had its 100 us and goes on in the next turn would otherwise have 16 of them now.
+    const detail::Stopwatch rounds;
     for (int round = 0; round < 16; ++round) {
       const int soon = run_soon_list();
       const int ran = soon + run_posted();
       n += ran;
-      if (ran == 0 || soon == kSoonAtOnce) break;
+      if (ran == 0 || soon == kSoonAtOnce || rounds.is_over()) break;
     }
     n += run_timers();
     const bool interrupted = interrupted_.exchange(false, std::memory_order_acq_rel);

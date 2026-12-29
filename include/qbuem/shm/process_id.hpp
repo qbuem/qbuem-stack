@@ -28,9 +28,13 @@ namespace qbuem::shm::detail {
 /// A process, in a way that another can check. Numbers of processes are used again, so the time
 /// of its start belongs to it. All zero: nobody.
 struct ProcessId {
-  uint64_t who = 0;   ///< Its number, and above that when it started.
+  uint64_t who = 0;   ///< Its number (22 bits), ten bits of `where`, and above that when it started.
   uint64_t where = 0; ///< The namespace of the number. Processes in other containers cannot be checked.
 };
+/// Numbers of processes are below this: 4 million on Linux, 100 thousand on macOS.
+inline constexpr uint64_t kPidBits = 22;
+/// The ten bits that belong to a namespace.
+constexpr uint64_t mark_of(uint64_t where) noexcept { return ((where * 0x9E37'79B9'7F4A'7C15U) >> 54U) << kPidBits; }
 
 /// When a process started, in some unit that is never 0. 0 if it has ended, 1 if that cannot be told.
 inline uint32_t start_of(pid_t pid) noexcept {
@@ -85,13 +89,18 @@ inline uint64_t namespace_of_processes() noexcept {
 
 inline ProcessId this_process() noexcept {
   const pid_t pid = ::getpid();
-  return {.who = static_cast<uint64_t>(start_of(pid)) << 32U | static_cast<uint32_t>(pid), .where = namespace_of_processes()};
+  const uint64_t where = namespace_of_processes();
+  return {.who = static_cast<uint64_t>(start_of(pid)) << 32U | mark_of(where) | static_cast<uint32_t>(pid), .where = where};
 }
 
 /// True only if that is certain.
 inline bool has_ended(ProcessId id) noexcept {
-  if (id.who == 0 || id.where != namespace_of_processes()) return false;
-  const uint32_t start = start_of(static_cast<pid_t>(id.who & 0xffffffffU));
+  if (id.who == 0) return false;
+  const uint64_t here = namespace_of_processes();
+  // `where` is written after `who`, and cleared before it. Whoever was killed in between has left none, and nobody could ever
+  // take the place again. The mark in `who` says enough then.
+  if (id.where != here && (id.where != 0 || (id.who & (uint64_t{0x3ff} << kPidBits)) != mark_of(here))) return false;
+  const uint32_t start = start_of(static_cast<pid_t>(id.who & ((uint64_t{1} << kPidBits) - 1)));
   if (start == 0) return true;
   const auto then = static_cast<uint32_t>(id.who >> 32U);
   return start != 1 && then != 1 && start != then;
@@ -120,5 +129,19 @@ inline void leave_user(User &u) noexcept {
   u.where.store(0, std::memory_order_relaxed);
   u.who.store(0, std::memory_order_release);
 }
+/// Leaves again unless keep() is called: for the time until there is an object that does so.
+class UserGuard {
+public:
+  explicit UserGuard(User &u) noexcept : user_(&u) {}
+  UserGuard(const UserGuard &) = delete;
+  UserGuard &operator=(const UserGuard &) = delete;
+  ~UserGuard() {
+    if (user_ != nullptr) leave_user(*user_);
+  }
+  void keep() noexcept { user_ = nullptr; }
+
+private:
+  User *user_;
+};
 
 } // namespace qbuem::shm::detail

@@ -403,6 +403,6 @@ memory, 1920 x 1080 written in place, one every 2 ms: p50 48 µs and p99 1.1 ms 
 and p99 43 µs with `set_busy_poll()`. We have not compared this with other libraries. All of it is computed by the CPU; for
 large pictures at high rates a hardware encoder will do better.
 
-Complete programs: [media_server](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/media_server/media_server_example.cpp),
-live for many, [watch_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/watch_station/watch_station_example.cpp),
-camera, network, decision, drawing, live pictures and recordings in one, and [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/11-advanced-apps/video_station/video_station_example.cpp).
+Complete programs: [media_server](https://github.com/qbuem/qbuem-stack/blob/main/examples/10-apps/media_server/media_server_example.cpp),
+live for many, [watch_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/10-apps/watch_station/watch_station_example.cpp),
+camera, network, decision, drawing, live pictures and recordings in one, and [video_station](https://github.com/qbuem/qbuem-stack/blob/main/examples/10-apps/video_station/video_station_example.cpp).

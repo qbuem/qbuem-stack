@@ -24,6 +24,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
 
 #include <atomic>
@@ -350,7 +351,7 @@ private:
     // Of several threads only one finds that the time is over.
     const int64_t now = since_start();
     int64_t last = last_checkpoint_.load(std::memory_order_relaxed);
-    const bool by_time = now - last >= std::chrono::nanoseconds(checkpoint_interval_t_).count() &&
+    const bool by_time = now - last >= detail::in_nanoseconds(checkpoint_interval_t_).count() &&
                          last_checkpoint_.compare_exchange_strong(last, now, std::memory_order_relaxed);
     return by_time || (checkpoint_interval_n_ > 0 && count % checkpoint_interval_n_ == 0);
   }

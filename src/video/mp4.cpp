@@ -500,9 +500,29 @@ struct Mp4File::State {
   /// `next`: when the picture after those that wait was taken.
   Result<void> flush(std::optional<std::chrono::microseconds> next) {
     if (waiting.empty()) return {};
-    Boxes b;
     const std::size_t first = samples.size();
     const uint64_t begin = ticks;
+    const int64_t rest_before = rest;
+    const uint32_t last_before = last_ticks;
+    try {
+      return flush_all(next, first, begin);
+    } catch (...) { // no memory, and nothing has been written: what waits still does
+      samples.resize(first);
+      ticks = begin;
+      rest = rest_before;
+      last_ticks = last_before;
+      throw;
+    }
+  }
+  /// Room for so many more, so that push_back() cannot fail.
+  template <typename T>
+  static void make_room(std::vector<T> &v, std::size_t more) {
+    if (v.capacity() - v.size() < more) v.reserve(std::max(v.size() + more, 2 * v.capacity()));
+  }
+  Result<void> flush_all(std::optional<std::chrono::microseconds> next, std::size_t first, uint64_t begin) {
+    make_room(samples, waiting.size());
+    make_room(chunks, 1);
+    Boxes b;
     std::size_t offset_at = 0;
     b.box("moof", [&] {
       b.full("mfhd", 0, 0, [&] { b.u32(++fragments); });
@@ -612,16 +632,34 @@ Result<void> Mp4File::write(View picture, std::chrono::microseconds taken, bool 
   if (s.last_taken) taken = std::max(taken, *s.last_taken + std::chrono::microseconds(12));
   if (!s.waiting.empty() && (taken - s.waiting.front().taken >= std::chrono::seconds(1) || s.waiting_bytes > (64U << 20U)))
     if (const auto r = s.flush(taken); !r) return r;
-  const uint32_t size = s.add(picture);
+  s.make_room(s.waiting, 1);
+  const std::size_t pieces = s.pieces.size();
+  const std::size_t lengths = s.lengths.size();
+  uint32_t size = 0;
+  try {
+    size = s.add(picture);
+  } catch (...) { // not half of it
+    s.pieces.erase(s.pieces.begin() + static_cast<std::ptrdiff_t>(pieces), s.pieces.end());
+    s.lengths.erase(s.lengths.begin() + static_cast<std::ptrdiff_t>(lengths), s.lengths.end());
+    throw;
+  }
   if (size == 0) return failed(std::errc::invalid_argument); // nothing but a start code, for example
   s.last_taken = taken;
   s.waiting.push_back({.taken = taken, .size = size, .key = key, .keeper = std::move(keeper)});
   return {};
 }
 
-Result<void> Mp4File::finish() {
+Result<void> Mp4File::finish() noexcept {
+  if (state_->fd < 0) return {};
+  Result<void> r = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+  try {
+    r = write_rest();
+  } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): what has been written so far can be played
+  if (::close(std::exchange(state_->fd, -1)) != 0 && r) r = failed_call(errno);
+  return r;
+}
+Result<void> Mp4File::write_rest() {
   State &s = *state_;
-  if (s.fd < 0) return {};
   Result<void> r = s.broken ? Result<void>{} : s.flush(std::nullopt); // has been said before
   if (!s.chunks.empty()) {
     const uint64_t end = s.size;
@@ -635,7 +673,6 @@ Result<void> Mp4File::finish() {
     }
     if (r && !index) r = index; // it can be played all the same
   }
-  if (::close(std::exchange(s.fd, -1)) != 0 && r) r = failed_call(errno);
   return r;
 }
 

@@ -103,7 +103,7 @@ protected:
   static constexpr size_t kMaxEvents = 256;
 
   /// @param keeps_interest See `disarm()`.
-  explicit ReactorBase(bool keeps_interest) noexcept;
+  explicit ReactorBase(bool keeps_interest);
 
   /**
    * Report a side of an fd from now on, starting at once if it is ready already.
@@ -162,7 +162,8 @@ private:
   };
   struct TimerCallback {
     EventCallback fn;
-    void operator()(uint64_t id) { fn(public_timer_id(id)); }
+    int number = 0; ///< What register_timer() has returned.
+    void operator()() { fn(number); }
     explicit operator bool() const noexcept { return static_cast<bool>(fn); }
   };
   struct SignalSlot {
@@ -173,11 +174,11 @@ private:
   static constexpr size_t kChunk = 64;
   using Chunk = std::array<Watch, kChunk>;
 
-  static int public_timer_id(uint64_t id) noexcept;
+  int number_for(uint64_t id) noexcept;
   static void on_signal(int sig) noexcept;
 
   [[nodiscard]] Watch *find(int fd) noexcept;
-  Watch *find_or_create(int fd);
+  Watch *find_or_create(int fd) noexcept;
   uint32_t next_generation() noexcept;
   std::error_code start(int fd, Watch &w, size_t i, bool repeated = false);
   void stop_watching(int fd, Watch &w, size_t i);
@@ -243,6 +244,10 @@ private:
   /// The wheel counts in 1.024 µs, which a shift makes of nanoseconds.
   static constexpr unsigned kUnitShift = 10;
   BasicTimerWheel<TimerCallback> timers_;
+  // For number_for().
+  int index_bits_ = 0;
+  uint32_t first_round_ = 0;
+  uint32_t largest_number_ = 0;
   std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
 };
 

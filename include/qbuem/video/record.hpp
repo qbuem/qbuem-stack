@@ -61,7 +61,7 @@ public:
    */
   Result<void> write(std::span<const uint8_t> picture, std::chrono::microseconds taken, bool key, std::shared_ptr<const void> keeper);
   /// Write the rest and close it.
-  Result<void> finish();
+  Result<void> finish() noexcept;
 
   /// Pictures that have been written.
   [[nodiscard]] uint64_t pictures() const noexcept;
@@ -71,6 +71,7 @@ public:
   [[nodiscard]] std::chrono::microseconds length() const noexcept;
 
 private:
+  Result<void> write_rest();
   struct State;
   explicit Mp4File(std::unique_ptr<State> state) noexcept;
   std::unique_ptr<State> state_;

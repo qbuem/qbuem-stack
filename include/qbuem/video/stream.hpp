@@ -21,7 +21,7 @@
 
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/video/control.hpp>
 #include <qbuem/video/frame.hpp>
 

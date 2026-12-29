@@ -6,6 +6,7 @@
  * @ingroup qbuem_core
  */
 
+#include <qbuem/core/task.hpp>
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/thread.hpp>
 
@@ -113,12 +114,12 @@ public:
     bool any = false;
     while (full(head_)) {
       Slot &slot = slots_.get()[head_ & mask_];
-      each(std::as_const(slot.value));
+      (void)guarded([&] { each(std::as_const(slot.value)); }); // the next one may have more luck
       slot.state.store(2 * (head_ / (mask_ + 1)) + 2, std::memory_order_release);
       ++head_;
       any = true;
     }
-    if (any) after();
+    if (any) (void)guarded(after);
     return any;
   }
 

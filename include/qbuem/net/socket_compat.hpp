@@ -17,6 +17,8 @@
  * passing).
  */
 
+#include <qbuem/core/socket_calls.hpp>
+
 #include <cerrno>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -57,7 +59,7 @@ inline void no_sigpipe([[maybe_unused]] int fd) noexcept {
 /// Close a socket that listens. io_uring keeps it for a while after close(), and even after the
 /// end of the process: without shutdown() clients could still connect, and nobody would answer.
 inline void close_listener(int fd) noexcept {
-  (void)::shutdown(fd, SHUT_RDWR);
+  qbuem::detail::shut(fd);
   ::close(fd);
 }
 

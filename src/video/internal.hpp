@@ -5,7 +5,9 @@
 
 #include <qbuem/video/v4l2.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -14,6 +16,27 @@ namespace qbuem::video::detail {
 
 inline std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
 inline std::unexpected<std::error_code> failed_call(int e) { return std::unexpected(std::error_code(e, std::system_category())); }
+
+/// How long to wait for a picture: `Options::stall`, in quarters. One that ended much too late does not count: then not the camera
+/// was quiet, but this computer slept, or this process was stopped, and the camera needs time to begin again too.
+class Patience {
+public:
+  explicit Patience(std::chrono::milliseconds stall) noexcept : quarter_(stall.count() > 0 ? qbuem::detail::in_nanoseconds(stall) / 4 : std::chrono::nanoseconds::max()) {}
+  [[nodiscard]] std::chrono::nanoseconds quarter() const noexcept { return quarter_; }
+  /// After a quarter without a picture. False: that was the last one.
+  [[nodiscard]] bool goes_on() noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    const bool slept = now - begin_ > quarter_ + std::max<std::chrono::nanoseconds>(quarter_ / 2, std::chrono::milliseconds(50));
+    begin_ = now;
+    quarters_ = slept ? 0 : quarters_ + 1;
+    return quarters_ < 4;
+  }
+
+private:
+  std::chrono::nanoseconds quarter_;
+  std::chrono::steady_clock::time_point begin_ = std::chrono::steady_clock::now();
+  int quarters_ = 0;
+};
 
 /// What all sources need: the first error, and the numbers.
 class Base : public Source {

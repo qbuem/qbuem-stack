@@ -371,14 +371,23 @@ private:
       @autoreleasepool {
         pending_.put(std::move(done));
         CoreMlWork *const me = this; // is there until `done` is called
+        try {
         [model_.model_ predictionFromFeatures:in_
                                       options:options_
                             completionHandler:^(id<MLFeatureProvider> result, NSError *) { // in a thread of Core ML
                               const Done finished = me->pending_.take();
-                              bool ok = result != nil;
-                              for (std::size_t i = 0; ok && i < me->names_.size(); ++i) ok = me->fetch(result, i);
-                              finished(ok ? std::error_code{} : std::make_error_code(std::errc::io_error));
+                              std::error_code error = result != nil ? std::error_code{} : std::make_error_code(std::errc::io_error);
+                              try {
+                                for (std::size_t i = 0; !error && i < me->names_.size(); ++i)
+                                  if (!me->fetch(result, i)) error = std::make_error_code(std::errc::io_error);
+                              } catch (...) {
+                                error = std::make_error_code(std::errc::not_enough_memory);
+                              }
+                              finished(error);
                             }];
+        } catch (...) { // it has not begun, so nobody else would say anything
+          pending_.take()(std::make_error_code(std::errc::not_enough_memory));
+        }
       }
     }
 

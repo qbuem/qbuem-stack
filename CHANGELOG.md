@@ -10,6 +10,154 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [4.2.0] — Modules, several CPUs, and errors
+
+It contains what was to be 4.1.0, which was never released: see "Modules that talk to each other" at the end of this section.
+
+What behaves differently from 4.0.0 is marked with **Changed** and **Security** below. Most likely to be noticed: `App::listen()` refuses a port that is in use, see `set_port_sharing()`,
+and shared memory of 4.0.0 is not understood. About several CPUs see [the guide](docs/guide/23-several-cpus.md).
+
+- `<qbuem/core/cpus.hpp>`: **which CPUs there are**. `cpu_groups()` tells fast from slow ones, and which share a cache, a chip or a memory. `prefer_cpus()` keeps a
+  thread to one kind (Linux), or asks for it (macOS).
+- `Team`: **one computation on several CPUs**: `for_each()`, `for_ranges()`, `reduce()` with the same result for any number of threads, `invoke()`, and `run()` for coroutines.
+- `ActionConfig::keep_order`: **several workers, and the results in the order of the items**. For `Action` and static pipelines.
+- `Spread`: **the same module on several chips or machines behind one address**. Questions go to whoever will probably be ready first, `at(key)` always to the same one, and if one is gone
+  another one is asked. A question that was under way is repeated only if its type says that it may be.
+- `RemoteClock`, `ClockModule`: the time of another machine in that of this one, with a limit for the error.
+- The example `several_chips`, and `bench_parallel`.
+- Channels are in `<qbuem/channel/...>`: they are used by much more than pipelines. The names in `<qbuem/pipeline/...>` stay as long as the version is 4.
+- `tool/check_co_await.py` instead of `check_coro_loops.py`: it finds all conditions such as `co_return a && co_await b`, **where GCC 13 and 14 run `b` even if `a` is false**. See [the guide](docs/guide/02-core-and-async.md#what-gcc-does-wrong).
+- In the repository: tests and examples are ordered by module, `tool/soak.py` lets a server and clients work for hours while some of them are killed.
+
+### When things go wrong
+
+Every allocation of every part was made to fail once, and what hung, crashed or got lost in silence was mended. See [the guide](docs/guide/24-failures.md).
+
+- `App::listen()` and `listen_unix()` leave no socket, port or file behind if there is no memory to begin.
+- **`BlobPool` and files**: a pool has a second limit, the number of its pieces (half of `ulimit -n`, at most 1024, if you say nothing). Without it a pool of small
+  blobs could take all files of the process, also when nobody used them any more. `trim()` gives back what nobody uses, `set_limits()` changes both limits, and
+  `BlobPool::for_copies()` is the pool for blobs that are in none.
+- What a pool gives back to the system the other processes let go of within a second. Before, one that received nothing more kept it as long as it was connected.
+- Who receives a blob needs no file for it any more, and receives it also if the process has as many files open as it may. Before, the connection ended.
+- A `tcp:` or `unix:` link gives back the memory for a large message soon after it. Before, it was kept until the end of the connection.
+- `unregister_timer()` with the number of a timer that is over does nothing, as it says. After 131072 other timers there could be one with the same number.
+- Fixed: **`rate_limit()` and `quota()` could let one request too many through**, if the first requests of a client came at the same moment in several threads: what one
+  had counted was set to 0 by the other. And a client that had come just now could lose its place to another one although there was a free place. A new client takes about 3 ns
+  more now (M1 Pro, 20 before and 22 ns now), a known one the same as before.
+- Fixed: **a full disk made `RotatingFile` mix up lines**, and what it could not write counted as if it were in the file. Now only what is in the file counts, half a line is ended
+  before the next one, and stderr says once that lines are lost.
+- **When somebody sets the clock of the machine**: `Recorder` measures the time between pictures so that a jump is not in the film. Before, a clock set back by an hour made an hour of
+  film as short as nothing. With `most_bytes` it deletes by what it has recorded first and not by the time in the name: a board that begins in 1970 deleted its newest films.
+  `WindowedAction` ends its windows when the clock goes back, and begins anew. Before, each session ended again and again until the clock was as late as before.
+- **A `unix:` or `shm:` door whose files are deleted while it is open** puts them there again within two seconds. macOS deletes old files from `/tmp` after three days, and systemd those in
+  `/dev/shm` of a user who logs out. Before, nobody new could come in, or a second server could take the place of the one that worked. A door that ends removes its `.lock` file now.
+- **One wrong bit cannot stop a `tcp:` or `unix:` link any more.** What goes through a socket has a check of its header. Before, a wrong length made a connection wait for bytes that nobody sent,
+  while its own signs of life made it look well (in a test it had not recovered after 20 s); and a wrong number of a question could have given the answer to another one. Now the link connects again.
+- A camera ended with `timed_out` when the computer had slept, or the process had been stopped, for longer than `Options::stall` (3 s): the time limit was over before the camera
+  could begin again. Such a time does not count any more, also with V4L2 and with pictures from another process.
+- `TickConfig::forget_after`: after a long sleep of the machine a `TickLoop` leaves out the ticks that are too late, if you want that. By default it still runs each of them.
+- A `BlobPool` finds the memory of a killed process again also if it has a free piece that is much larger. Before, each kill could cost some file descriptors for ever.
+- `retry()`: ask a module or a service again when that is safe, with pauses that grow, one time limit for all tries, and a `CircuitBreaker`.
+- `OffloadPool::set_most_waiting()`: refuses what is too much instead of letting it wait longer and longer.
+- **Changed**: an exception of a coroutine that nobody awaits (`spawn()`, `detach()`) without a handler is a line on stderr, and the program goes on. It used to end it. For that behaviour set a handler that calls
+  `std::abort()`. What the handler itself throws is ignored.
+- **Changed**: `with_timeout()` without memory for its timer is the error `not_enough_memory`. It used to wait without a limit.
+- `Jobs::start()` without memory is `no_buffer_space`, and nothing of the job is left. `close()` and `give_up()` need no memory.
+- What an event handler of an `Inbox` or a stage of a stream throws is reported, and the next message is taken.
+- `SagaOrchestrator`: what could not be undone because memory was short is in `compensation_failures()`.
+- `WindowedActionConfig::on_error`, `IdempotencyFilter` forgets a key whose item has failed, `TaskGroup::wait()` waits for all without throwing.
+- Fixed: `TaskGroup::spawn()` destroyed a task that had already begun if there was no memory to wait for it, and tasks of that one could then use what was gone. A link could crash that way. Now it
+  takes all memory before the task begins. That costs about 15 ns for each task (M1 Pro, 32 before and 47 ns now).
+- Fixed, of the kind "waited for ever": accept loops, waiters of shared memory, of accelerators and of reliable datagrams, connections of the web server whose 408 could not be written, responses of `FetchClient` that did not fit
+  into memory, viewers of live pictures, coroutines that another thread was to wake.
+- `TaskGroup::join()` and `join_all()` need no memory to wait. They used to throw without waiting, while the tasks still used what the caller had. They return an awaiter now, and no `Step`.
+- Fixed: `Link::ready()` said yes for a moment after the connection had ended, and what was sent then was `not_connected`.
+- Fixed: without memory the names of shared memory were not removed, and it stayed until the machine started again. `unlink()` of all of them needs none now.
+- Fixed: **an HTTP/2 connection could be closed at once when the server had much to do**: if nothing had been sent by the first look at it, after a second at most,
+  it counted as a client that does not read.
+- Fixed: **the program ended when memory ran out** in `CachingTokenVerifier::verify()`, in `SHMPublisher::publish()` when it woke a subscriber for the first time, in
+  `Rs256JwtVerifier::verify()`, `HistogramMetrics::bucket_counts()`, `BackpressureMonitor`, `DynamicRouter()`, `Thread()` and `TiledBitset`, whose functions that make a tile
+  can throw `std::bad_alloc` now. `tool/check_noexcept.py` finds such places in the code that clang makes, and the CI runs it.
+- Fixed: a WebSocket connection kept the memory of the largest burst that it had ever sent, to its end.
+- Fixed: a process that damaged the memory of an `SHMChannel` or an `SHMPublisher` could make the others look for a message for ever. They stop now. And a receiver that damaged the memory of a
+  `video::SharedOutput` could make the sender write outside of it. New fuzzers write into all of that memory.
+- Fixed: **a name of shared memory could be lost for ever** if a process was killed at the wrong moment: between the two steps in which it takes its place as sender or receiver, while it made
+  the memory, or while it removed an `SHMChannel`. The next one takes over now, after 0.2 s at most if the memory was only half made. The first word of all of this memory has changed: programs of
+  this version and of older ones do not see each other's, and memory that an older one has left must be removed with `unlink()`.
+- Fixed: **WebSocket messages that came together with the request could wait** until the client sent something else, if the first of them took longer than 100 us.
+- Fixed: whoever sent two files at once over the socket of a link with shared memory could use up the files of the other side.
+- Changed: a `;` in the name or the value of `Response::set_cookie()` becomes a space. Text of a client could add attributes such as `Domain` before.
+- Changed: a request with HTTP/1.1 and without a `Host`, or with one that cannot be a host, is answered with 400, as RFC 9112 demands. The same with HTTP/2 ends the stream.
+- Fixed: an HTTP/2 request with two `host` fields was taken if the last one was the same as `:authority`, and `Request::header("Host")` gave the first one.
+- Fixed: `AcceptLoop::run()` did not return after `stop()` as long as a client did not take what was sent to it. It has `Config::stop_timeout_ms` now.
+- Fixed (Linux): a `TcpStream::connect()` to a port of the same machine where nobody listens could be connected to itself, and the server could not have its port then. That is `connection_refused`.
+- Fixed (macOS): a client whose upload had stopped, and who did not take the answer either, kept its connection beyond the time limits.
+- Fixed: `with_timeout()` and `with_stop()` of a task that gives a `std::string` did not compile with GCC 14, which ended with an internal error.
+- Security: an HTTP/2 connection could stay open for ever without a request, with a Ping now and then, or with a header that never ended. `HttpTimeouts::idle` and `read` count for these too now.
+- Security: `serve_static()` gave files such as `.env` and `.git/config` to everybody. Names that begin with a dot are not found any more, except in `/.well-known/`. If you want to serve one, use `serve_file()`.
+- Security: with 20 WebSocket clients that send tiny messages without a pause, everything else in the thread waited 35 ms each time (now 2 ms, M1 Pro). Work that gives way to others was continued
+  up to 16 times before the loop looked at sockets and timers again. This went for all that is done in turns of 100 us, not only for WebSockets.
+- Security: `client_address()`, and with it `rate_limit()` and `quota()` with `trusted_proxies`, believed the first `X-Forwarded-For` line, which the client can write, behind proxies that add a line of their own
+  (HAProxy) instead of adding to the last one. Now all lines count as one list, from its end. `Request::header_from_last()` is new.
+- Security: `client_address()`, and with it `rate_limit()` and `quota()`, took `1.2.3.4:5678` and `[2001:db8::1]:5678`, as some proxies write them, for another client with each port, so there was no limit. The
+  port is left out now, and `::ffff:1.2.3.4` counts as 1.2.3.4.
+- Changed: `connect_tcp()`, and with it `fetch()`, waited up to 2 s for an address that does not answer before it tried the next one. Now that is 250 ms, the first one goes on meanwhile, and IPv6 and IPv4
+  come in turn (RFC 8305).
+- Changed: `App::listen()` returns `address_in_use` if another server is at the port. Before, both ran without an error, and the old one could get all the requests. Who wants that, to replace a server
+  without a gap for example, calls `set_port_sharing(true)` in both.
+- Fixed: two processes could open a `Door` at the same `tcp:` address, and each got some of the connections. Large blobs then often broke a link off, because its second connection came to
+  the other process. The second door gets `address_in_use` now, as with `unix:` and `shm:`. New: `TcpListener::bind(address, false)`.
+- Fixed: a `Link` to `tcp:NAME:PORT` tried only the first address of the name. If the door was at another one, such as `[::1]` for `localhost`, it never connected.
+- Fixed: the second connection of such a link, for large blobs, asked for the name again, and could come to another server if the name stands for several.
+- Security: `rate_limit()` and `quota()` count an IPv6 network of 64 bits as one client. Everybody has one, and with another address of it for each request there was no limit.
+- Security: `Link` and `Door` with `unix:` and `shm:` look at which user is at the other end, and only talk to the same one or to root. The names are in a folder for all (`/dev/shm`, `/tmp`), and another user
+  could wait there for a client in place of a door that had not been opened yet. The socket is closed for others before the first one can connect, whatever the `umask` is.
+- Security: shared memory that belongs to another user is not opened: `permission_denied`. The same name, made before by somebody else, was taken for ours.
+- Security (macOS): `ParsedUrl` and `FetchClient` took anything after a `%` in an IPv6 address, also line ends: `http://[::1%\r\nX-Admin: 1]/` put a field into the request. Such an address is no URL now, as it always was on Linux.
+- Security: `RudpListener` has a limit for its connections, `RudpConfig::max_connections` (10,000). One client could open tens of thousands a second. And segments larger than
+  the own `max_payload` have a limit in bytes: 256 of 64 KB could wait in each connection.
+- Security: `FetchClient` does not follow a redirect from https to http, and returns it. With 307 and 308 the body would have been sent again, in the clear.
+- Fixed: warnings with `-Wall -Wextra` in programs that use the library: for configurations such as `{.workers = 4}`, for a log message without arguments (both GCC), and for `Align` (Clang).
+- Fixed (macOS): `AsyncFile::read_at()` could keep a reactor waiting for some milliseconds while the same file was written to and synced. Another thread reads then.
+- Fixed: a `SHMServer` ended with the first call that there was no memory for. Now only that call fails.
+- Fixed: `App::stop()` without memory did not close the WebSockets and waited for them until its time was over.
+- Fixed, of the kind "ended the program": logger, access log, DNS cache, tracing, video encoders, `ServiceRegistry`, connection pool, large data in a message through shared memory, destructors of recorder and streamer.
+
+### Modules that talk to each other, wherever they are
+
+- `<qbuem/msg.hpp>`: **modules with an inbox each**. `Protocol` says what a module understands, `Inbox` keeps its messages and calls `on()` for one
+  after the other, `Address` is all that others know of it: `tell()`, `send()`, `ask()` with a time limit, `ask_blocking()` for threads without a
+  reactor. `Group` does that with many at once, `Reply` answers later. `surely_not_done(error)` says whether something may be sent again. See
+  [the guide](docs/guide/17-modules.md).
+- `Door` and `Link`: **the same modules in other processes and on other machines**, through shared memory, Unix sockets or TCP. The code of the modules stays the same,
+  only `main()` knows where they are. Lost connections come back, a slow module cannot be flooded, and programs with different versions of a struct
+  understand each other or say when connecting why not. No encryption: only for networks of your own. See [the guide](docs/guide/22-links.md).
+- `Blob` and `BlobPool`: large data in a message. Other processes see the same memory, and small messages do not wait for it.
+- `Jobs`: work that takes long, with states, progress, keys against doing it twice, attempts, time limits and cancelling. It was the code of an example.
+  See [the guide](docs/guide/19-long-work.md).
+- `expose()`: a message as a route with JSON, with the JSON library of your choice.
+- A [binary format](docs/message-format.md) for structs, without macros, schema files or generated code.
+- `PriorityChannel::try_send_from()`: like `try_send()`, but if there is no room you still have the value.
+- The examples `shop`, `modules` and `jobs` use all that. The three hundred lines with which they did it before are gone.
+- Fixed: **a coroutine that reads a channel which is never empty kept its thread for ever**: no timer, no socket and no other coroutine there had its turn.
+  The same for one that sends into a channel which is never full. That was so for all channels, streams and pipelines. Now it lets the others go first after
+  about 100 µs. That costs about half a nanosecond for each item sent or received with `co_await` (M1 Pro), and nothing with `try_send()` and `try_recv()`.
+- Fixed: **the same for sockets, files, shared memory and the web server**, where only the number of calls was limited, or nothing. A client that sent many
+  requests or WebSocket messages at once, or read a stream as fast as it was made, kept a thread of the server for itself. `sleep(0)` lets others go first
+  as well.
+- Fixed: **a callback that throws ended the program**: those of a WebSocket, of `Acceptor`, access logs, `on_error` of pipelines, observers, `CircuitBreaker`,
+  `CanaryRouter`, `MessageBus::subscribe_accumulate()` and the output of a `Logger`. Now it is reported, and only what it belongs to ends, see
+  [the guide](docs/guide/02-core-and-async.md#when-your-code-throws).
+- Fixed: `DeadLetterQueue::reprocess()` lost the letters it had not come to yet if the function threw or the task was given up.
+- Fixed: a time limit of "for ever", such as `milliseconds::max()`, was over at once in `CircuitBreaker`, `CanaryRouter`, `SmartCache`, `ConnectionPool`,
+  `InMemoryIdempotencyStore`, `CheckpointedPipeline`, `BatchAction`, `DebounceAction`, `TickLoop`, `TimerWheel` and `Dispatcher::drain()`. In `Logger` and
+  `OtlpHttpExporter` it kept a CPU busy.
+- Fixed: a publisher that waited for room in `MessageBus::subscribe_stream()` waited for ever if the receiver had gone.
+- Fixed: `ServiceRegistry::get_or_create()` crashed if the factory gave nothing.
+- `MessageBus::forget_topic()`, for names that come and go.
+
+---
+
 ## [4.0.0] — No other library, networks and video
 
 - A website, made by `tool/site.py` from the guide, with a search, diagrams, and the reference of all classes behind their names. New chapters: how it is
@@ -51,7 +199,7 @@ pre-release internal iteration and is not tracked here.
 - Fixed: on macOS one thread of an `App` got all connections. They are handed out in turn now.
 - Fixed: an HTTP/2 connection for which memory ran out while something was sent did not send anything any more, and stayed. It ends now. And without memory at the end of a
   stream the whole program ended.
-- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. `tool/check_coro_loops.py` finds that as well.
+- Fixed: with GCC the choice between two `co_await` by `?:` could run the wrong one. A check in `tool/` finds that as well.
 - Every public class, function and value has a description. `doxygen` makes pages of them, and CI finds what has none.
 - Fixed: a signal that came right after `App` had said that it listens ended the program at once, without letting requests finish.
 - `tool/coverage.py` says which lines the tests run, on several systems together, and names those that they do not. CI does it as well. The new

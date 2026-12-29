@@ -49,8 +49,8 @@
 
 namespace qbuem::shm {
 
-/// First bytes of the memory, "QBUEMYB1". Another layout has another number.
-inline constexpr uint64_t kSHMBytesMagic = 0x3142594D45554251; // "QBUEMYB1": changes with the layout
+/// First bytes of the memory, "QBUEMYB2". Another layout has another number.
+inline constexpr uint64_t kSHMBytesMagic = 0x3242594D45554251; // "QBUEMYB2": changes with the layout
 
 /** @brief Start of the memory. The bytes follow it. */
 struct SHMBytesHeader {
@@ -105,10 +105,11 @@ public:
   static Result<ByteRing> make(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > SIZE_MAX / 4) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     capacity = std::bit_ceil(std::max<size_t>(capacity, 64));
-    for (int i = 0;; ++i) {
+    for (HalfMade half(name);;) {
       auto r = open(name);
       if (r) return r;
       if (r.error() == std::errc::no_such_file_or_directory) {
+        const MakerLock lock(name);
         if (auto seg = SHMSegment::create(name, kRing + capacity)) {
           ByteRing ring = at(std::move(*seg), capacity);
           ring.header->capacity = capacity;
@@ -120,8 +121,7 @@ public:
       } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
         return r;
       }
-      if (i == 200) return r; // half made, by a process that was killed, or something else
-      ::usleep(500);          // another process is making it
+      if (!half.look_again()) return r;
     }
   }
 
@@ -173,15 +173,17 @@ public:
     auto ring = detail::ByteRing::make(name, capacity);
     if (!ring) return std::unexpected(ring.error());
     if (!detail::become_user(ring->header->sender)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+    detail::UserGuard me(ring->header->sender);
     Ptr s(new SHMSender(std::move(*ring)));
+    me.keep(); // the sender leaves now
     if (auto r = s->to_receiver_.open(detail::fifo_path(name, "r"), true); !r) return std::unexpected(r.error());
     if (auto r = s->room_.open(detail::fifo_path(name, "s"), true); !r) return std::unexpected(r.error());
     return s;
   }
   /** @brief Remove the name. Those who have it open can go on. */
-  static Result<void> unlink(std::string_view name) {
-    ::unlink(detail::fifo_path(name, "r").c_str());
-    ::unlink(detail::fifo_path(name, "s").c_str());
+  static Result<void> unlink(std::string_view name) noexcept {
+    detail::remove_fifo(name, "r");
+    detail::remove_fifo(name, "s");
     return SHMSegment::unlink(name);
   }
 
@@ -361,7 +363,9 @@ public:
     auto ring = detail::ByteRing::open(name);
     if (!ring) return std::unexpected(ring.error());
     if (!detail::become_user(ring->header->receiver)) return std::unexpected(std::make_error_code(std::errc::address_in_use));
+    detail::UserGuard me(ring->header->receiver);
     Ptr r(new SHMReceiver(std::move(*ring)));
+    me.keep(); // the receiver leaves now
     if (auto e = r->messages_.open(detail::fifo_path(name, "r"), true); !e) return std::unexpected(e.error());
     if (auto e = r->to_sender_.open(detail::fifo_path(name, "s"), true); !e) return std::unexpected(e.error());
     return r;

@@ -168,6 +168,7 @@ flowchart LR
 | `compress(encoder)` | you bring the encoder, for example with zlib |
 | `http::make_trace_middleware()` | [tracing](08-db-tracing-config.md#tracing) |
 
+With IPv6, all addresses of a network of 64 bits count as one client. A port that a proxy writes behind the address does not count.
 `trusted_proxies` says how many proxies of your own stand in front. Left at 0 behind a proxy, all clients
 share one limit; too high, a client can invent its address.
 
@@ -225,6 +226,10 @@ app.get("/prices", [&app](const Request &, Response &res) -> Task<void> {
 
 `app.stop()`, SIGINT and SIGTERM let requests finish, for up to 5 seconds. A handler that waits for longer than that should
 ask `app.stopping()`, as here: otherwise it holds up the end, and is then abandoned without its destructors.
+
+A client that sends thousands of requests, messages or bytes at once does not hold up the others of its thread: after about
+100 µs they have their turn, and then it goes on. Only a single handler that computes for long does that. See
+[work that blocks](02-core-and-async.md#work-that-blocks).
 
 ## HTTP/2 and gRPC
 
@@ -297,6 +302,9 @@ stateDiagram-v2
   Draining --> Ended: 5 s are over
   Ended --> [*]: listen() returns
 ```
+
+If another server is at the port already, `listen()` returns `address_in_use`. To begin a new version before the old one ends, call
+`app.set_port_sharing(true)` in both: Linux then spreads the connections over them. macOS gives them all to one of the two.
 
 SIGINT or SIGTERM stop accepting, let requests finish for up to 5 seconds, and then `listen()` returns.
 

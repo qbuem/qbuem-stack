@@ -1,3 +1,5 @@
+#include "syntax.hpp"
+
 #include <qbuem/http/http2.hpp>
 
 #include <algorithm>
@@ -87,6 +89,13 @@ Http2Session::Http2Session(Http2Events &events, const Http2Limits &limits) : eve
 
 // ─── Receiving ───────────────────────────────────────────────────────────────
 
+bool Http2Session::is_in_the_middle() const noexcept {
+  if (in_block_) return true;
+  if (in_.empty()) return false;
+  if (!preface_done_) return true;
+  return in_.size() < 4 ? streams_.empty() : static_cast<uint8_t>(in_[3]) != kData; // a body may come as slowly as its handler allows
+}
+
 bool Http2Session::receive(std::span<const uint8_t> bytes) {
   if (failed_) return false;
   if (!released_.empty()) recycle();
@@ -119,6 +128,7 @@ bool Http2Session::receive(std::span<const uint8_t> bytes) {
       if (in_.size() < n) continue;
     }
     if (!take(have())) return false;
+    if (!in_block_) ++complete_count_;
     in_.clear();
   }
   while (!bytes.empty()) {
@@ -129,6 +139,7 @@ bool Http2Session::receive(std::span<const uint8_t> bytes) {
       break;
     }
     if (!take(bytes.first(n))) return false;
+    if (!in_block_) ++complete_count_;
     bytes = bytes.subspan(n);
   }
   if (nuisance_ > kNuisanceLimit) return fail(Http2Error::EnhanceYourCalm);
@@ -428,7 +439,7 @@ bool Http2Session::read_request(Http2Stream &s, bool &malformed) {
       }
       s.content_length = n;
     }
-    if (name == "host") host = static_cast<uint32_t>(s.fields.size());
+    if (name == "host" && std::exchange(host, static_cast<uint32_t>(s.fields.size())) != UINT32_MAX) malformed = true; // which one counts?
     s.fields.push_back(keep(name, value));
   }
   if (malformed || s.too_large) return true;
@@ -438,12 +449,14 @@ bool Http2Session::read_request(Http2Stream &s, bool &malformed) {
   if (method == "CONNECT") malformed = scheme || s.path.name != 0 || s.authority.value == 0;
   else malformed = method.empty() || !scheme || s.path.value == 0 ||
                    (s.value(s.path).front() != '/' && !(method == "OPTIONS" && s.value(s.path) == "*"));
+  if (host != UINT32_MAX && !syntax::may_be_host(s.value(s.fields[host]))) malformed = true;
   if (malformed || s.authority.name == 0) return true;
   // Handlers look for "host", whatever the version of HTTP is.
   if (host != UINT32_MAX) {
     malformed = s.value(s.fields[host]) != s.value(s.authority);
   } else {
     const std::string authority(s.value(s.authority));
+    malformed = !syntax::may_be_host(authority);
     s.fields.push_back(keep("host", authority));
   }
   return true;

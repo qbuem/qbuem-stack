@@ -129,7 +129,20 @@ public:
         !std::ranges::all_of(edges_, [&](const Edge &e) { return known(e.from) && known(e.to); }) || has_cycle())
       return false;
     started_ = true;
+    size_t missing = 0; // workers that are counted and do not run
+    try {
+      launch(dispatcher, missing);
+    } catch (...) { // no memory: those that run end, and nobody waits for the others
+      stop();
+      for (; missing > 0; --missing) shared_->workers.leave();
+      throw;
+    }
+    return true;
+  }
 
+private:
+  void launch(Dispatcher &dispatcher, size_t &missing) {
+    auto &nodes = shared_->nodes;
     // The input of a node is closed when all who send to it have ended; push() is one of them.
     for (const Edge &e : edges_) {
       const auto &to = nodes.at(e.to);
@@ -148,11 +161,13 @@ public:
       if (n->senders.load(std::memory_order_relaxed) == 0) n->in->close(); // can never get anything
       n->running.store(n->workers, std::memory_order_relaxed);
       shared_->workers.enter(n->workers);
+      missing += n->workers;
     }
     for (auto &[name, n] : nodes)
-      for (size_t i = 0; i < n->workers; ++i) dispatcher.spawn(worker(shared_, n, i));
-    return true;
+      for (size_t i = 0; i < n->workers; ++i, --missing) dispatcher.spawn(worker(shared_, n, i));
   }
+
+public:
 
   /// Waits while a source's input is full. An error before start() and after drain() or stop().
   StageStep<void> push(T item, Context ctx = {}) {
@@ -295,11 +310,28 @@ private:
           continue;
         }
         T &value = **result;
+        const auto wants = [&](const typename Node::Next &next) {
+          try {
+            return !next.when || next.when(value);
+          } catch (...) { // it does not go that way
+            detail::tell(sh->on_error, detail::error_of(std::current_exception()), env.ctx);
+            return false;
+          }
+        };
+        const auto copy = [&]() -> std::optional<ContextualItem<T>> {
+          try {
+            return ContextualItem<T>{value, env.ctx};
+          } catch (...) {
+            detail::tell(sh->on_error, detail::error_of(std::current_exception()), env.ctx);
+            return std::nullopt;
+          }
+        };
         // The last one that takes it gets the value itself, the others a copy.
         Channel *last = n->is_sink ? sh->output.get() : nullptr;
         for (const auto &next : n->next) {
-          if (next.when && !next.when(value)) continue;
-          if (last != nullptr) (void)co_await last->send(ContextualItem<T>{value, env.ctx});
+          if (!wants(next)) continue;
+          if (last != nullptr)
+            if (auto c = copy()) (void)co_await last->send(std::move(*c));
           last = next.node->in.get();
         }
         if (last != nullptr) (void)co_await last->send(ContextualItem<T>{std::move(value), std::move(env.ctx)});

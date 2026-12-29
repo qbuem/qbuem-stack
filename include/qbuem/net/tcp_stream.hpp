@@ -24,6 +24,7 @@
 
 #include <cerrno>
 #include <coroutine>
+#include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <span>
@@ -33,6 +34,8 @@
 #include <fcntl.h>
 
 namespace qbuem {
+
+struct TcpStreamTest; // tests/net/datagram_test.cpp
 
 /**
  * @brief Asynchronous TCP connection stream.
@@ -116,10 +119,10 @@ public:
       sockaddr_storage other; // NOLINT(cppcoreguidelines-pro-type-member-init)
       socklen_t n = sizeof(other);
       if (::getpeername(fd, reinterpret_cast<sockaddr *>(&other), &n) != 0) return wait_for(std::move(stream));
-      return Result<TcpStream>(std::move(stream));
+      return unless_to_itself(std::move(stream));
     }
     if (error != 0) return std::unexpected(std::error_code(error, std::system_category()));
-    return Result<TcpStream>(std::move(stream));
+    return unless_to_itself(std::move(stream));
   }
 
   // ─── Asynchronous I/O ────────────────────────────────────────────────────
@@ -260,8 +263,24 @@ private:
   static Task<Result<TcpStream>> wait_for(TcpStream stream) {
     if (const int e = (co_await async_connected(stream.fd())).error; e != 0)
       co_return std::unexpected(std::error_code(e, std::system_category()));
-    co_return std::move(stream);
+    co_return unless_to_itself(std::move(stream));
   }
+  /// Nobody listens at a port of this machine, and the system gives just that port to the socket that wants to connect: then
+  /// it is connected to itself. A server could not have its port until that ends.
+  static Result<TcpStream> unless_to_itself(TcpStream stream) noexcept {
+    sockaddr_storage ours{};
+    sockaddr_storage theirs{};
+    socklen_t n = sizeof(ours);
+    socklen_t m = sizeof(theirs);
+    if (::getsockname(stream.fd_, reinterpret_cast<sockaddr *>(&ours), &n) == 0 && ::getpeername(stream.fd_, reinterpret_cast<sockaddr *>(&theirs), &m) == 0 &&
+        n == m && std::memcmp(&ours, &theirs, n) == 0) {
+      const linger now{.l_onoff = 1, .l_linger = 0}; // the port is free at once
+      (void)::setsockopt(stream.fd_, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+      return std::unexpected(std::make_error_code(std::errc::connection_refused));
+    }
+    return stream;
+  }
+  friend struct TcpStreamTest;
   static std::error_code no_progress(const Result<size_t> &n) noexcept {
     if (!n) return n.error();
     return *n == 0 ? std::make_error_code(std::errc::connection_reset) : std::error_code{};

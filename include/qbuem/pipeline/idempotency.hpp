@@ -29,6 +29,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/pipeline/action_env.hpp>
 #include <qbuem/pipeline/concepts.hpp>
 #include <qbuem/pipeline/context.hpp>
@@ -79,6 +80,17 @@ public:
      * @returns `true` = key exists and is valid, `false` = absent or expired.
      */
     virtual Step<bool> get(std::string_view key) = 0;
+
+    /**
+     * @brief Forget a key, so that the next with it is the first again.
+     *
+     * For work that has failed: otherwise a second try would count as a duplicate and nobody would ever do it.
+     * @returns false if this store cannot do that (the default), or did not know the key.
+     */
+    virtual Step<bool> forget(std::string_view key) {
+        (void)key;
+        return false;
+    }
 };
 
 /**
@@ -105,8 +117,13 @@ public:
         }
         if (map_.size() >= max_entries_) forget_oldest();
         const auto it = map_.try_emplace(std::string(key)).first;
-        it->second.until = now + ttl;
-        it->second.place = order_.insert(order_.end(), &*it);
+        it->second.until = detail::later(now, ttl);
+        try {
+            it->second.place = order_.insert(order_.end(), &*it);
+        } catch (...) {
+            map_.erase(it);
+            throw;
+        }
         return true;
     }
 
@@ -114,6 +131,15 @@ public:
         const std::lock_guard lock(mutex_);
         const auto it = map_.find(key);
         return it != map_.end() && it->second.until > Clock::now();
+    }
+
+    Step<bool> forget(std::string_view key) override {
+        const std::lock_guard lock(mutex_);
+        const auto it = map_.find(key);
+        if (it == map_.end()) return false;
+        order_.erase(it->second.place);
+        map_.erase(it);
+        return true;
     }
 
     /// Keys that it remembers, also those whose time is over and that have not been cleared up.
@@ -155,6 +181,9 @@ private:
  * - Duplicate key: returns `std::nullopt` to skip further processing.
  * - No key present: passes the item through without performing an idempotency check.
  *
+ * The key is stored before the work is done, so each item is worked on once at most. If the work fails and shall be tried
+ * again, call `forget(env)`.
+ *
  * @tparam T Type of item to process.
  */
 template <typename T>
@@ -195,6 +224,13 @@ public:
         Step<bool> is_new = store_->set_if_absent(key_slot->value, ttl_);
         if (!is_new.await_ready()) return wait(store_, std::move(is_new), std::move(item));
         return Result<std::optional<T>>(is_new.await_resume() ? std::optional<T>(std::move(item)) : std::nullopt);
+    }
+
+    /// The work for this item has failed: the next with its key is not a duplicate. See IIdempotencyStore::forget().
+    Step<bool> forget(const ActionEnv &env) {
+        const auto *key = env.ctx.get_ptr<IdempotencyKey>();
+        if (key == nullptr || key->value.empty()) return false;
+        return store_->forget(key->value);
     }
 
 private:

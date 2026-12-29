@@ -381,7 +381,7 @@ private:
       }
       ready_ = true;
     }
-    const auto limit = options_.stall.count() > 0 ? std::chrono::nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
+    detail::Patience patience(options_.stall);
     // The call tells whether the driver has something, and leaves it there.
     const auto look = [this](int) -> ssize_t {
       picture_ = take();
@@ -389,7 +389,9 @@ private:
       errno = EAGAIN;
       return -1;
     };
-    const auto r = co_await with_stop(with_timeout(async_try<EventType::Read>(camera_->fd(), look), limit), stopping_.get_token());
+    auto r = co_await with_stop(with_timeout(async_try<EventType::Read>(camera_->fd(), look), patience.quarter()), stopping_.get_token());
+    while (!r && r.error() == std::errc::timed_out && !stopping_.stop_requested() && patience.goes_on())
+      r = co_await with_stop(with_timeout(async_try<EventType::Read>(camera_->fd(), look), patience.quarter()), stopping_.get_token());
     if (stopping_.stop_requested()) co_return std::nullopt;
     if (!r) {
       broken_ = true;

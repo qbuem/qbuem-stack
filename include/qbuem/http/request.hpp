@@ -170,8 +170,8 @@ public:
    * Return the client IP address as seen by the server's accept() call.
    *
    * This is the immediate peer address (may be a load-balancer or proxy IP).
-   * For the originating client IP use req.header("X-Forwarded-For") or
-   * req.header("X-Real-IP") when behind a trusted reverse proxy.
+   * Behind proxies of your own use `middleware::client_address()`. Do not read `X-Forwarded-For`
+   * with `header()`: its first line may come from the client, who can write anything.
    */
   std::string_view remote_addr()   const { return remote_addr_; }
 
@@ -180,6 +180,19 @@ public:
     if ((header_names_ & detail::name_bit(key)) == 0) return {};
     for (uint8_t i = 0; i < header_count_; ++i)
       if (ascii_iequals(headers_flat_[i].first, key))
+        return headers_flat_[i].second;
+    return {};
+  }
+
+  /**
+   * @brief The value of a field that is there several times: 0 is the last line of that name, 1 the one before it.
+   *
+   * For what proxies add at the end. `header()` gives the first line, which the client may have written.
+   */
+  std::string_view header_from_last(std::string_view key, size_t n = 0) const noexcept {
+    if ((header_names_ & detail::name_bit(key)) == 0) return {};
+    for (size_t i = header_count_; i-- > 0;)
+      if (ascii_iequals(headers_flat_[i].first, key) && n-- == 0)
         return headers_flat_[i].second;
     return {};
   }

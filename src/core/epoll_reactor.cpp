@@ -6,6 +6,7 @@
 #include <ctime>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 
@@ -79,7 +80,9 @@ void EpollReactor::disarm(int fd, Side /*side*/, uint8_t others, uint32_t genera
   struct epoll_event ev{};
   ev.events = mask(others, kRead, kWrite);
   ev.data.u64 = tag(fd, generation);
-  epoll_ctl(epoll_, others != 0 ? EPOLL_CTL_MOD : EPOLL_CTL_DEL, fd, &ev);
+  // The fd may be closed already, and its number belong to a socket of another thread: it is not in the list of this one, so
+  // nothing happens. ThreadSanitizer would call that a race if it saw it.
+  ::syscall(SYS_epoll_ctl, epoll_, others != 0 ? EPOLL_CTL_MOD : EPOLL_CTL_DEL, fd, &ev);
 }
 
 int EpollReactor::wait(int64_t timeout_ns) {

@@ -67,6 +67,18 @@ void App::stream(Method method, std::string_view path, AsyncHandler handler) {
 void App::ws(std::string_view path, WsHandlers<> handlers) { // NOLINT(performance-unnecessary-value-param)
   ws_routes_[std::string(path)] = std::move(handlers);
 }
+namespace {
+/// Is a part of it a name like .env or .git? They are seldom meant for others. Only /.well-known/ is (RFC 8615).
+bool is_hidden(std::string_view path) noexcept {
+  for (bool first = true; !path.empty(); first = false) {
+    const std::string_view part = path.substr(0, path.find('/'));
+    if (part.starts_with('.') && part != "." && !(first && part == ".well-known")) return true;
+    path.remove_prefix(std::min(part.size() + 1, path.size()));
+  }
+  return false;
+}
+} // namespace
+
 void App::serve_static(std::string_view url_prefix, std::string_view root_dir) {
   router_.add_prefix_route(
       Method::Get, url_prefix,
@@ -89,6 +101,10 @@ void App::serve_static(std::string_view url_prefix, std::string_view root_dir) {
           const int low = high >= 0 ? detail::hex_digit(rel[i + 2]) : -1;
           if (low >= 0) i += 2;
           path += low >= 0 ? static_cast<char>(high * 16 + low) : rel[i];
+        }
+        if (is_hidden(std::string_view(path).substr(root.size() + 1))) {
+          res.status(404).body("Not Found");
+          return;
         }
         middleware::serve_file(path, res);
       }));
@@ -225,20 +241,29 @@ Result<void> StackController::run() {
   if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = [this] { stop(); };
 
   Result<void> result;
-  {
+  try {
+    const auto run_one = [&](Entry &e) { // before the threads, which use it until they are joined
+      const auto r = e.app->listen(e.port, e.ipv6);
+      {
+        const std::scoped_lock lock(mutex_);
+        e.ended = true;
+        if (result) result = r;
+      }
+      if (!r) stop();
+    };
     std::vector<Thread> threads;
     threads.reserve(entries_.size());
-    for (Entry &e : entries_)
-      threads.emplace_back([&] {
-        const auto r = e.app->listen(e.port, e.ipv6);
-        {
-          const std::scoped_lock lock(mutex_);
-          e.ended = true;
-          if (result) result = r;
-        }
-        if (!r) stop();
-      });
-  } // joins them
+    try {
+      for (Entry &e : entries_) threads.emplace_back([&run_one, &e] { run_one(e); });
+    } catch (...) { // no more threads: the ones that run must not wait for ever
+      stop();
+      throw;
+    }
+  } catch (const std::system_error &e) { // all of them have been joined
+    result = std::unexpected(e.code());
+  } catch (const std::bad_alloc &) {
+    result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+  }
   if (takes_signals != entries_.end()) takes_signals->app->on_signal_ = nullptr;
   for (const Entry *e : silenced) e->app->handle_signals_ = true;
   const std::scoped_lock lock(mutex_);

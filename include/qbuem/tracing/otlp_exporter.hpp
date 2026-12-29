@@ -20,6 +20,7 @@
 
 #include <qbuem/core/text.hpp>
 #include <qbuem/core/thread.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/tracing/exporter.hpp>
 
 #include <algorithm>
@@ -146,7 +147,13 @@ public:
   OtlpHttpExporter &operator=(const OtlpHttpExporter &) = delete;
 
   /// The same as take_span(), with a copy.
-  void export_span(const SpanData &span) override { take_span(SpanData(span)); }
+  void export_span(const SpanData &span) override {
+    try {
+      take_span(SpanData(span));
+    } catch (const std::bad_alloc &) { // for the copy
+      dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
 
   void take_span(SpanData &&span) override {
     bool enough = false;
@@ -156,7 +163,12 @@ public:
         dropped_.fetch_add(1, std::memory_order_relaxed);
         return;
       }
-      queue_.push_back(std::move(span));
+      try {
+        queue_.push_back(std::move(span));
+      } catch (const std::bad_alloc &) { // whoever is traced is not to blame
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
       enough = queue_.size() == cfg_.max_batch;
     }
     if (enough) wake_.notify_one();
@@ -187,8 +199,12 @@ public:
     const size_t back = stop_ ? 0 : std::min(room, spans.size() - sent);
     dropped_.fetch_add(spans.size() - sent - back, std::memory_order_relaxed);
     const auto from = spans.begin() + static_cast<std::ptrdiff_t>(sent);
-    queue_.insert(queue_.begin(), std::make_move_iterator(from),
-                  std::make_move_iterator(from + static_cast<std::ptrdiff_t>(back)));
+    try {
+      queue_.insert(queue_.begin(), std::make_move_iterator(from),
+                    std::make_move_iterator(from + static_cast<std::ptrdiff_t>(back)));
+    } catch (const std::bad_alloc &) {
+      dropped_.fetch_add(back, std::memory_order_relaxed);
+    }
     spans.clear();
   }
 
@@ -215,7 +231,7 @@ private:
     bool failed = false; // then the full time, however much waits
     std::unique_lock lock(mutex_);
     for (;;) {
-      wake_.wait_for(lock, cfg_.flush_interval, [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
+      wake_.wait_for(lock, detail::at_most_an_hour(cfg_.flush_interval), [&] { return stop_ || (!failed && queue_.size() >= cfg_.max_batch); });
       if (stop_) return;
       const uint64_t before = failures_.load(std::memory_order_relaxed);
       lock.unlock();

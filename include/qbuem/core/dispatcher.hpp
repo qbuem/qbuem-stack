@@ -89,7 +89,10 @@ public:
    * @brief Start all worker threads and block until they complete.
    *
    * Each worker thread runs the event loop on its own Reactor.
-   * Blocks until `stop()` is called or all worker threads terminate.
+   * Blocks until `stop()` is called or all worker threads terminate. What a callback throws goes to the handler of
+   * `set_unhandled_exception_handler()`, or to stderr, and the thread goes on with the others.
+   *
+   * @throws std::system_error if the system has no more threads. None runs then.
    *
    * @note This function is typically called at the end of `main()` or the
    *       server entry point.
@@ -199,7 +202,8 @@ public:
    *
    * The coroutine begins on a worker thread, through `post()`, and destroys itself when it ends. Beyond
    * its own frame nothing is allocated. What it throws goes to the handler of
-   * `set_unhandled_exception_handler()`; without one the program ends.
+   * `set_unhandled_exception_handler()`; without one the program ends. If there is no memory to begin with it
+   * std::bad_alloc is thrown here, and the coroutine destroyed.
    *
    * @warning To wake another Reactor thread from within a coroutine, do NOT
    *          call `handle.resume()` directly. Always delegate via the target

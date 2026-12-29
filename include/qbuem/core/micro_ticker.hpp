@@ -23,6 +23,7 @@
  */
 
 #include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/exact_sleep.hpp>
 
 #include <atomic>
@@ -98,11 +99,11 @@ public:
   template <std::invocable<uint64_t> F>
   void run(F &&callback) {
     const detail::LoopSwitch::Run running(switch_);
-    auto deadline = Clock::now() + interval_;
+    auto deadline = detail::later(Clock::now(), interval_);
     for (uint64_t tick = 0; running.wait(deadline, spin_); ++tick) {
       callback(tick);
-      deadline += interval_;
-      if (const auto now = Clock::now(); now > deadline) deadline = now + interval_;
+      deadline = detail::later(deadline, interval_);
+      if (const auto now = Clock::now(); now > deadline) deadline = detail::later(now, interval_);
     }
   }
 

@@ -19,8 +19,8 @@
 
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/pipeline/priority_channel.hpp>
-#include <qbuem/pipeline/spsc_channel.hpp>
+#include <qbuem/channel/priority_channel.hpp>
+#include <qbuem/channel/spsc_channel.hpp>
 
 #include <atomic>
 #include <cassert>

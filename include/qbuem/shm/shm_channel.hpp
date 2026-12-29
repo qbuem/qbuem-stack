@@ -64,8 +64,8 @@ namespace qbuem::shm {
 
 // ─── Layout ───────────────────────────────────────────────────────────────────
 
-/// First bytes of the memory, "QBUEMCH4". Another layout has another number.
-inline constexpr uint64_t kSHMMagic = 0x3448434D45554251; // "QBUEMCH4": changes with the layout
+/// First bytes of the memory, "QBUEMCH5". Another layout has another number.
+inline constexpr uint64_t kSHMMagic = 0x3548434D45554251; // "QBUEMCH5": changes with the layout
 
 /** @brief Who uses a channel: each object that has it open. */
 using SHMUser = detail::User;
@@ -229,7 +229,7 @@ public:
    * A closed channel is opened again, with the messages that are left in it.
    */
   static Result<Ptr> open_or_create(std::string_view name, size_t capacity) {
-    for (int i = 0;; ++i) {
+    for (detail::HalfMade half(name);;) {
       auto r = open(name);
       if (r) {
         (*r)->header_->closed.store(0);
@@ -241,16 +241,14 @@ public:
       } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
         return r;
       }
-      if (i == 200) return r; // half made, by a process that was killed, or of another type
-      ::usleep(500);          // another process is making it
+      if (!half.look_again()) return r;
     }
   }
 
   /** @brief Remove the name. Processes that have the channel can go on using it. */
-  static Result<void> unlink(std::string_view name) {
-    ::unlink(detail::fifo_path(name, "r").c_str());
-    ::unlink(detail::fifo_path(name, "s").c_str());
-    return SHMSegment::unlink(name);
+  static Result<void> unlink(std::string_view name) noexcept {
+    const detail::MakerLock lock(name); // nobody makes it anew before the FIFOs are gone, too
+    return remove(name);
   }
 
   /** @brief Bytes of shared memory for so many messages. */
@@ -306,6 +304,7 @@ public:
         const uint64_t now = header_->head.load(std::memory_order_relaxed);
         // Still the same: the message was lost with its sender, and the slot is free for later.
         if (now != head) head = now;
+        else if (ahead > static_cast<int64_t>(mask_ + 1)) return std::nullopt; // impossible, unless somebody has damaged the memory
         else (void)take(header_->head, head, detail::kReady);
       }
     }
@@ -472,14 +471,29 @@ private:
 
   static std::unexpected<std::error_code> invalid() { return std::unexpected(std::make_error_code(std::errc::invalid_argument)); }
 
+  // The memory first. Whoever is killed after that leaves FIFOs, which the next one uses. Memory without them would look
+  // complete, and nobody could open it or make another.
+  static Result<void> remove(std::string_view name) noexcept {
+    auto r = SHMSegment::unlink(name);
+    detail::remove_fifo(name, "r");
+    detail::remove_fifo(name, "s");
+    return r;
+  }
   static Result<Ptr> make(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > (SIZE_MAX / 4) / sizeof(Slot)) return invalid();
     capacity = std::bit_ceil(capacity);
+    const detail::MakerLock lock(name);
     auto seg = SHMSegment::create(name, segment_size(capacity));
     if (!seg) return std::unexpected(seg.error());
-    auto r = finish(name, std::move(*seg), capacity, true);
+    Result<Ptr> r = std::unexpected(std::error_code());
+    try {
+      r = finish(name, std::move(*seg), capacity, true);
+    } catch (...) { // otherwise the name would stay for something that is only half made
+      (void)remove(name);
+      throw;
+    }
     if (!r) {
-      (void)unlink(name);
+      (void)remove(name);
       return r;
     }
     SHMHeader &h = *(*r)->header_; // all zero so far, but for this user

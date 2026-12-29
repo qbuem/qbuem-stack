@@ -26,7 +26,9 @@
  */
 
 #include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/ticks.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/task.hpp>
 #include <qbuem/core/recycler.hpp>
 #include <qbuem/core/ring_queue.hpp>
 #include <qbuem/core/thread.hpp>
@@ -76,6 +78,17 @@ public:
    */
   void set_busy_poll(std::chrono::nanoseconds t) noexcept { busy_ns_.store(t.count(), std::memory_order_relaxed); }
 
+  /**
+   * @brief How many functions may wait for a thread. Without this call: any number.
+   *
+   * More are refused at once, instead of waiting longer and longer: `submit()` gives false, and `run()` throws a
+   * `std::system_error` with `no_buffer_space`. Set it if requests from outside end up here.
+   */
+  void set_most_waiting(std::size_t n) {
+    const std::scoped_lock lock(mutex_);
+    most_ = n;
+  }
+
   /** @brief How many threads there can be. */
   [[nodiscard]] std::size_t thread_count() const noexcept { return limit_; }
 
@@ -86,38 +99,17 @@ public:
   }
 
   /**
-   * @brief Run `job` some time. It must not throw.
-   * @returns false after `shutdown()`: it will not run.
-   * @throws std::system_error if the first thread cannot be created.
+   * @brief Run `job` some time. If it throws that is reported, see `set_unhandled_exception_handler()`.
+   * @returns false after `shutdown()`, or if too many wait, see `set_most_waiting()`: it will not run.
+   * @throws std::system_error if the first thread cannot be created, or std::bad_alloc. It will not run then.
    */
-  bool submit(Job job) {
-    {
-      const std::scoped_lock lock(mutex_);
-      if (stopping_) return false;
-      queue_.push_back(std::move(job));
-      waiting_.store(queue_.size(), std::memory_order_release);
-      if (queue_.size() > idle_ && workers_.size() < limit_) {
-        try {
-          workers_.emplace_back([this] { work(); });
-        } catch (const std::system_error &) { // no more threads: go on with those there are
-          if (workers_.empty()) {
-            queue_.pop_back();
-            waiting_.store(queue_.size(), std::memory_order_release);
-            throw;
-          }
-        }
-      }
-      if (looking_ >= queue_.size()) return true; // enough are awake and will find it
-    }
-    wake_.notify_one();
-    return true;
-  }
+  bool submit(Job job) { return !put(std::move(job)); }
 
   /**
    * @brief `co_await` the result of `fn()`, called in a thread of the pool.
    *
    * What it throws is thrown here. After `shutdown()` it throws `std::system_error` with
-   * `operation_canceled`. The coroutine goes on in the reactor where it was, or in the thread of
+   * `operation_canceled`, and with `no_buffer_space` if too many wait, see `set_most_waiting()`. The coroutine goes on in the reactor where it was, or in the thread of
    * the pool if there was none.
    */
   template <typename F>
@@ -137,6 +129,32 @@ public:
   }
 
 private:
+  /// The reason if it is not taken.
+  std::error_code put(Job job) {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (stopping_) return std::make_error_code(std::errc::operation_canceled);
+      // For as many as there are threads one is free, though it may not have taken it yet.
+      if (const std::size_t n = queue_.size() + running_; n >= limit_ && n - limit_ >= most_) return std::make_error_code(std::errc::no_buffer_space);
+      queue_.push_back(std::move(job));
+      waiting_.store(queue_.size(), std::memory_order_release);
+      if (queue_.size() > idle_ && workers_.size() < limit_) {
+        try {
+          workers_.emplace_back([this] { work(); });
+        } catch (...) { // no more threads, or no memory for one: go on with those there are
+          if (workers_.empty()) {
+            queue_.pop_back();
+            waiting_.store(queue_.size(), std::memory_order_release);
+            throw;
+          }
+        }
+      }
+      if (looking_ >= queue_.size()) return {}; // enough are awake and will find it
+    }
+    wake_.notify_one();
+    return {};
+  }
+
   template <typename F>
   class [[nodiscard]] Awaiter {
     using R = std::invoke_result_t<F &>;
@@ -144,7 +162,7 @@ private:
     using Value = std::conditional_t<std::is_void_v<R>, Nothing, R>;
 
     /// Shared with the thread that runs it, which cannot be stopped if the awaiter goes away.
-    struct State {
+    struct State : detail::ComesBack<State> {
       explicit State(F f) : fn(std::move(f)) {}
       std::optional<F> fn;
       std::optional<Value> value;
@@ -164,6 +182,9 @@ private:
         }
         fn.reset(); // here, where it ran
       }
+      void come_back() const {
+        if (waiter) waiter.resume();
+      }
     };
 
     using Memory = std::conditional_t<alignof(State) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__, detail::RecyclingAllocator<std::byte>, std::allocator<std::byte>>;
@@ -182,15 +203,13 @@ private:
     bool await_suspend(std::coroutine_handle<> h) {
       const auto state = state_; // without a reactor this may be gone before submit() returns
       state->waiter = h;
-      const bool taken = pool_->submit([state = state_, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
+      const std::error_code refused = pool_->put([state = state_, reactor = Reactor::current() != nullptr ? Reactor::current()->link() : nullptr]() mutable {
         state->call();
         if (reactor == nullptr) return state->waiter.resume();
-        (void)reactor->post([s = std::move(state)] {
-          if (s->waiter) s->waiter.resume();
-        });
+        (void)State::to(*reactor, std::move(state));
       });
-      if (!taken) state->error = std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::operation_canceled)));
-      return taken;
+      if (refused) state->error = std::make_exception_ptr(std::system_error(refused));
+      return !refused;
     }
     R await_resume() {
       const auto state = std::move(state_);
@@ -205,7 +224,7 @@ private:
   };
 
   void look_around(std::chrono::nanoseconds time) const noexcept {
-    const auto until = std::chrono::steady_clock::now() + time;
+    const auto until = detail::later(std::chrono::steady_clock::now(), time);
     do {
       std::this_thread::yield(); // to those that have something to do
       for (int i = 0; i < 32; ++i) {
@@ -216,10 +235,11 @@ private:
   }
 
   void work() {
-    while (true) {
+    for (bool has_worked = false;; has_worked = true) {
       Job job;
       {
         std::unique_lock lock(mutex_);
+        if (has_worked) --running_;
         ++idle_;
         const auto is_over = [this] { return stopping_ || !queue_.empty(); };
         if (const auto busy = busy_ns_.load(std::memory_order_relaxed); busy > 0 && !is_over()) {
@@ -234,9 +254,10 @@ private:
         if (queue_.empty()) return;
         job = std::move(queue_.front());
         queue_.pop_front();
+        ++running_;
         waiting_.store(queue_.size() + (stopping_ ? 1 : 0), std::memory_order_release);
       }
-      job();
+      (void)detail::guarded(job);
     }
   }
 
@@ -245,6 +266,8 @@ private:
   detail::RingQueue<Job> queue_;
   bool stopping_ = false;
   std::size_t limit_;
+  std::size_t most_ = SIZE_MAX; ///< See set_most_waiting().
+  std::size_t running_ = 0; ///< Functions.
   std::size_t idle_ = 0;    ///< Without work, asleep or not.
   std::size_t looking_ = 0; ///< Of these, those in look_around().
   std::atomic<std::size_t> waiting_{0}; ///< Size of the queue, for them. Not 0 after shutdown().

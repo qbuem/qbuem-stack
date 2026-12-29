@@ -10,6 +10,7 @@
 
 #include "fields.hpp"
 
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
@@ -187,13 +188,20 @@ void fail_response(Response &res, const char *where) {
 }
 
 /// Go on in the loop of `reactor`: a handler may have been resumed elsewhere.
-struct ContinueOn {
-  Reactor *reactor;
-  [[nodiscard]] bool await_ready() const noexcept { return Reactor::current() == reactor; }
-  void await_suspend(std::coroutine_handle<> h) const {
-    reactor->post([h] { h.resume(); });
+class ContinueOn : private Reactor::Soon { // without memory: from the other thread there is no way to end well
+public:
+  explicit ContinueOn(Reactor *r) noexcept : reactor_(r) {}
+  [[nodiscard]] bool await_ready() const noexcept { return Reactor::current() == reactor_; }
+  void await_suspend(std::coroutine_handle<> h) {
+    handle_ = h;
+    this->run_ = [](Reactor::Soon *s) { static_cast<ContinueOn *>(s)->handle_.resume(); };
+    reactor_->run_soon_from_any(this);
   }
   void await_resume() const noexcept {}
+
+private:
+  Reactor *reactor_;
+  std::coroutine_handle<> handle_;
 };
 
 /// One writer, readers anywhere.
@@ -246,7 +254,14 @@ struct App::Worker {
   App &app;
   Reactor *reactor;
   int listen_fd = -1;
-  bool accepts_later = false; // out of descriptors: a timer looks again
+  bool accepts_later = false; // out of descriptors, or others have waited for long: a timer or `again` looks again
+  struct Again : Reactor::Soon {
+    explicit Again(Worker *w) noexcept : worker(w) {
+      this->run_ = [](Reactor::Soon *s) { static_cast<Again *>(s)->worker->accept_later(); };
+    }
+    Worker *worker;
+  } again{this};
+  void accept_later();
   bool draining = false;
   bool share = false; // hand accepted sockets to all threads in turn
   size_t next_thread = 0;
@@ -451,10 +466,19 @@ private:
     timer_at = coarse_ms() + from_now;
     const auto t = w.reactor->register_timer(static_cast<int>(from_now), [this](int) { on_timer(); });
     timer = t ? *t : -1;
+    if (!t) detail::shut(fd); // no memory: better no connection than one without a limit
   }
 
   void on_timer() {
     timer = -1;
+    try {
+      check_deadline();
+    } catch (...) { // no memory, not even to say so. It must not stay without a timer
+      detail::report_exception();
+      detail::shut(fd);
+    }
+  }
+  void check_deadline() {
     if (h2 != nullptr) {
       h2_tick();
       return;
@@ -486,7 +510,7 @@ private:
       set_deadline(1000);
       return;
     }
-    ::shutdown(fd, SHUT_RDWR); // the coroutine is waiting for the socket, and sees that
+    detail::shut(fd); // the coroutine is waiting for the socket, and sees that
   }
 
   // ── Sending ────────────────────────────────────────────────────────────────
@@ -497,15 +521,16 @@ private:
     std::string_view body;
     int flags;
     ssize_t operator()(int socket) noexcept {
+      const detail::Stopwatch turn;
       while (!head.empty() || !body.empty()) {
         ssize_t n = 0;
         const int how = MSG_DONTWAIT | detail::kNoSignal | flags;
         if (head.empty() || body.empty()) { // a call that is a little cheaper
           const std::string_view one = head.empty() ? body : head;
-          n = detail::send_now(socket, one.data(), one.size(), how);
+          n = detail::send_now(socket, one.data(), std::min(one.size(), detail::kMaxAtOnce), how);
         } else {
           std::array<iovec, 2> parts{iovec{const_cast<char *>(head.data()), head.size()}, // NOLINT
-                                     iovec{const_cast<char *>(body.data()), body.size()}}; // NOLINT
+                                     iovec{const_cast<char *>(body.data()), std::min(body.size(), detail::kMaxAtOnce)}}; // NOLINT
           msghdr m{};
           m.msg_iov = parts.data();
           m.msg_iovlen = parts.size();
@@ -516,6 +541,7 @@ private:
         head.remove_prefix(of_head);
         body.remove_prefix(static_cast<size_t>(n) - of_head);
         c->sent += static_cast<uint64_t>(n);
+        if ((!head.empty() || !body.empty()) && turn.is_over()) return detail::kOthersFirst;
       }
       return 0;
     }
@@ -525,8 +551,9 @@ private:
     Connection *c;
     FileBody *file;
     ssize_t operator()(int socket) noexcept {
+      const detail::Stopwatch turn;
       while (file->left > 0) {
-        const size_t want = std::min<size_t>(file->left, 1U << 30U);
+        const size_t want = std::min(file->left, detail::kMaxAtOnce);
 #ifdef __linux__
         const ssize_t n = ::sendfile(socket, file->fd.get(), &file->at, want);
         const size_t done = n > 0 ? static_cast<size_t>(n) : 0;
@@ -544,6 +571,7 @@ private:
           errno = EIO;
           return -1;
         }
+        if (file->left > 0 && turn.is_over()) return detail::kOthersFirst;
       }
       return 0;
     }
@@ -554,8 +582,8 @@ private:
     SendOp op{this, x->out, body, flags};
     ssize_t r = 0;
     do r = op(fd);
-    while (r < 0 && errno == EINTR);
-    if (r < 0 && detail::would_block(errno)) {
+    while (r == -1 && errno == EINTR);
+    if (r == detail::kOthersFirst || (r < 0 && detail::would_block(errno))) {
       left_head_ = op.head;
       left_body_ = op.body;
       return false;
@@ -580,8 +608,10 @@ private:
     SendOp op{this, part.bytes, {}, 0};
     ssize_t r = 0;
     do r = op(fd);
-    while (r < 0 && errno == EINTR);
-    if (r < 0 && detail::would_block(errno)) return send_later(op.head);
+    while (r == -1 && errno == EINTR);
+    if (r == detail::kOthersFirst || (r < 0 && detail::would_block(errno))) return send_later(op.head);
+    if (r == 0 && detail::io_turn_is_over()) return send_later({}); // a handler that sends without end, to a fast client
+    ++detail::t_immediate_io;
     return r == 0;
   }
   Task<bool> send_later(std::string_view bytes) {
@@ -596,7 +626,8 @@ private:
 
   /// Request::read(), called by a handler that has not waited for the body.
   Step<std::string_view> read() override {
-    if (Reactor::current() == w.reactor && !upload->failed) {
+    if (Reactor::current() == w.reactor && !upload->failed && (upload->reader.is_complete() || !detail::io_turn_is_over())) {
+      ++detail::t_immediate_io;
       std::string_view part;
       if (upload->reader.next(upload->rest, part) != 0) upload->failed = true;
       else if (!part.empty() || upload->reader.is_complete()) return part;
@@ -605,6 +636,7 @@ private:
   }
   Task<std::string_view> read_later() {
     if (Reactor::current() != w.reactor) co_await ContinueOn{w.reactor};
+    else if (detail::io_turn_is_over()) co_await detail::NextTurn{}; // many small parts may have come at once
     Upload &u = *upload;
     while (!u.failed) {
       std::string_view part;
@@ -776,9 +808,9 @@ void App::Worker::log(const Message &x, std::chrono::steady_clock::time_point st
     if (r.request_id.empty()) r.request_id = req.header("X-Request-Id");
     r.trace_id = req.header("X-B3-TraceId");
     if (r.trace_id.empty()) r.trace_id = req.header("traceparent");
-    app.structured_logger_(r);
+    (void)detail::guarded([&] { app.structured_logger_(r); });
   } else {
-    app.logger_(method_to_string(req.method()), req.path(), status, us.count());
+    (void)detail::guarded([&] { app.logger_(method_to_string(req.method()), req.path(), status, us.count()); });
   }
 }
 
@@ -914,7 +946,7 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
     fresh = false;
 
     // ── Answer all requests that are complete ────────────────────────────────
-    while (keep_alive && !x->in.empty()) {
+    for (detail::Stopwatch turn; keep_alive && !x->in.empty();) {
       const auto size = x->parser.parse(x->in.data(), x->req);
       // Once, when the header has just been read: later its bytes may have moved.
       if (!header_seen && (x->parser.headers_complete() || (!size && x->parser.error_status() == 413))) {
@@ -990,10 +1022,16 @@ Task<void> App::Worker::Connection::loop(const Peer &peer) {
       else if (!end_upload()) x->in.consume(x->in.data().size());
       x->parser.reset();
       res.clear();
-      if (x->out.size() >= kFlushAt) {
+      const bool others_first = keep_alive && !x->in.empty() && turn.is_over(); // many requests may have come at once
+      if (x->out.size() >= kFlushAt || (others_first && !x->out.empty())) {
         bool ok = true;
         if (!flush(ok)) ok = co_await send_rest(0);
         if (!ok) co_return;
+      }
+      if (others_first) {
+        phase = Phase::Handling;
+        co_await detail::NextTurn{};
+        turn.restart();
       }
     }
 
@@ -1083,7 +1121,7 @@ struct App::Worker::Call final : Message, ResponseStream, RequestStream {
 
 // Requests of a connection run side by side, each with a Call. The coroutine of the connection
 // only reads; whoever has something to send calls pump(), which never waits.
-struct App::Worker::Http2 final : Http2Events {
+struct App::Worker::Http2 final : Http2Events, private Reactor::Soon {
   static constexpr size_t kBacklog = 256 * 1024; // that much unsent output, and no more is read
   static constexpr size_t kFilePart = 64 * 1024;
 
@@ -1091,13 +1129,14 @@ struct App::Worker::Http2 final : Http2Events {
       : c(connection), w(connection.w), peer_ip(peer), session(*this),
         period(std::clamp<int64_t>(std::min({w.app.timeouts_.idle, w.app.timeouts_.read, w.app.timeouts_.write}) / 4,
                                    5, 1000)) {
-    idle_since = last_second = heard_at = coarse_ms();
+    idle_since = last_second = heard_at = stuck_since = coarse_ms();
     c.start_timer(period);
   }
   Http2(const Http2 &) = delete;
   Http2 &operator=(const Http2 &) = delete;
   ~Http2() override {
-    if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
+    if (others_first) w.reactor->cancel_soon(this);
+    else if (waiting_for_room) (void)w.reactor->unregister_event(c.fd, EventType::Write);
   }
 
   Connection &c;
@@ -1113,15 +1152,18 @@ struct App::Worker::Http2 final : Http2Events {
   bool dead = false;             // the socket is of no use any more
   bool ending = false;
   bool waiting_for_room = false; // in the socket
+  bool others_first = false;     // not even that: 100 us were over
   bool active = true;
   bool heard = true;
   bool asleep = false;           // the timer waits for the idle timeout only
-  int64_t idle_since = 0;
+  int64_t idle_since = 0;        // the last stream has ended then. Other frames do not count: a Ping is no request
+  int64_t in_the_middle_since = 0; // of a header, see Http2Session::is_in_the_middle(). 0: it is not
+  uint64_t in_the_middle_of = 0;
   int64_t closing_since = 0;
   int64_t heard_at = 0;          // the last time the client sent anything
   int64_t asked_at = 0;          // with a ping, if that was not answered
   int64_t last_second = 0;
-  int64_t stuck_since = 0;
+  int64_t stuck_since = 0;       // the last time a tick saw that the socket had taken something
   uint64_t sent_at_tick = 0;
   std::coroutine_handle<> waiter; // the coroutine of the connection, in WaitUntil
   std::vector<Call *> to_start;   // their handlers read the body; nullptr if the stream was closed first
@@ -1148,8 +1190,16 @@ struct App::Worker::Http2 final : Http2Events {
   }
   void wake() {
     // Not from here: the coroutine may destroy this object.
-    if (waiter) w.reactor->post([h = std::exchange(waiter, nullptr)] { h.resume(); });
+    if (!waiter) return;
+    waker.handle = std::exchange(waiter, nullptr);
+    w.reactor->run_soon(&waker);
   }
+  struct Waker : Reactor::Soon {
+    Waker() noexcept {
+      this->run_ = [](Reactor::Soon *s) { static_cast<Waker *>(s)->handle.resume(); }; // last
+    }
+    std::coroutine_handle<> handle;
+  } waker;
 
   /// Memory may run out in the middle of a frame. Then nobody can make sense of what would follow: the connection ends,
   /// and the others go on. False if so.
@@ -1190,7 +1240,12 @@ struct App::Worker::Http2 final : Http2Events {
     if (ok) to_start.clear();
     busy = outer;
     in.consume(input.size());
-    if (session.stream_count() == 0) idle_since = coarse_ms();
+    if (!session.is_in_the_middle()) {
+      in_the_middle_since = 0;
+    } else if (in_the_middle_since == 0 || in_the_middle_of != session.complete_count()) {
+      in_the_middle_since = coarse_ms();
+      in_the_middle_of = session.complete_count();
+    }
     return ok;
   }
 
@@ -1219,9 +1274,20 @@ struct App::Worker::Http2 final : Http2Events {
 
   void send_all() {
     std::string &out = session.output();
+    const detail::Stopwatch turn;
     while (!waiting_for_room) {
       session.fill(kBacklog);
       if (out_at == out.size()) break;
+      if (turn.is_over()) {
+        this->run_ = [](Reactor::Soon *s) {
+          auto *const me = static_cast<Http2 *>(s);
+          me->others_first = me->waiting_for_room = false;
+          me->pump();
+        };
+        w.reactor->run_next_turn(this);
+        others_first = waiting_for_room = true;
+        break;
+      }
       const ssize_t n = detail::send_now(c.fd, out.data() + out_at, out.size() - out_at, detail::kNoSignal);
       if (n >= 0) {
         out_at += static_cast<size_t>(n);
@@ -1255,7 +1321,7 @@ struct App::Worker::Http2 final : Http2Events {
     if (std::exchange(dead, true)) return;
     session.output().clear();
     out_at = 0;
-    ::shutdown(c.fd, SHUT_RDWR);
+    detail::shut(c.fd);
     wake();
   }
 
@@ -1264,7 +1330,7 @@ struct App::Worker::Http2 final : Http2Events {
     pump();
     if (dead) return;
 
-    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0) {
+    if (session.stream_count() == 0 && backlog() == 0 && closing_since == 0 && in_the_middle_since == 0) {
       if (session.output().capacity() > kKeepBuffer) std::string().swap(session.output());
       if (!std::exchange(active, false)) { // so an idle connection wakes up once, not every second
         asleep = true;
@@ -1283,6 +1349,7 @@ struct App::Worker::Http2 final : Http2Events {
       session.new_second();
     }
     if (closing_since != 0 && now - closing_since >= 1000) return give_up();
+    if (in_the_middle_since != 0 && now - in_the_middle_since >= limit.read) return give_up();
     // A stream may be silent for hours. Whether the client is still there has to be asked.
     if (std::exchange(heard, false)) {
       heard_at = now;
@@ -1389,6 +1456,7 @@ struct App::Worker::Http2 final : Http2Events {
   }
 
   void on_closed(Http2Stream &s) override {
+    idle_since = coarse_ms();
     Call &call = *static_cast<Call *>(s.user);
     if (!call.running) return release(call);
     call.gone.store(true, std::memory_order_release); // the handler, in any thread, sees it with is_stream_open()
@@ -1417,8 +1485,10 @@ struct App::Worker::Http2 final : Http2Events {
       call.running = false;
       return respond(call);
     }
-    ++running;
+    call.running = false; // in case that there is no memory for the coroutine
     auto task = finish_async(call);
+    call.running = true;
+    ++running;
     const auto handle = task.handle;
     task.detach();
     handle.resume();
@@ -1556,6 +1626,7 @@ Task<bool> App::Worker::Call::send_elsewhere(Part p) {
 }
 
 Task<bool> App::Worker::Call::wait_sent(bool last) {
+  if (detail::io_turn_is_over()) co_await detail::NextTurn{}; // a handler that sends without end, to a fast client
   co_await WaitToWrite{this};
   co_return last ? stream->is_ended() : !stream->closed;
 }
@@ -1570,7 +1641,8 @@ Step<bool> App::Worker::Call::send(Part p) {
       }))
     return false;
   link->pump();
-  if (!WaitToWrite{this}.await_ready()) return wait_sent(p.last);
+  if (!WaitToWrite{this}.await_ready() || (!p.last && detail::io_turn_is_over())) return wait_sent(p.last);
+  ++detail::t_immediate_io;
   return p.last ? stream->is_ended() : !stream->closed;
 }
 
@@ -1821,7 +1893,14 @@ void App::Worker::refuse(int fd) const {
 }
 
 void App::Worker::accept_all() {
+  const detail::Stopwatch turn;
   while (!draining) {
+    // The connections that are there want to be served as well.
+    if (turn.is_over() && !accepts_later) {
+      accepts_later = true;
+      reactor->run_next_turn(&again);
+      return;
+    }
     Peer peer;
     peer.size = sizeof(peer.addr);
 #ifdef __linux__
@@ -1841,11 +1920,7 @@ void App::Worker::accept_all() {
       // about them again: look for ourselves.
       if (std::exchange(accepts_later, true)) return;
       std::fprintf(stderr, "[ERROR] accept: %s\n", std::strerror(errno));
-      if (!reactor->register_timer(100, [this](int) {
-            accepts_later = false;
-            if (listen_fd >= 0) accept_all();
-          }))
-        accepts_later = false;
+      if (!reactor->register_timer(100, [this](int) { accept_later(); })) reactor->run_next_turn(&again);
       return;
     }
     const uint64_t limit = app.max_connections_.load(std::memory_order_relaxed);
@@ -1855,8 +1930,8 @@ void App::Worker::accept_all() {
     }
     if (share && (next_thread = (next_thread + 1) % app.workers_.size()) != 0) {
       Worker *other = app.workers_[next_thread].get();
-      // Closed also if the thread ends before it gets there.
-      other->reactor->post([other, peer, owned = OwnedFd(fd)]() mutable { other->adopt(owned.release(), peer); });
+      // Closed also if the thread ends before it gets there, or if there is no memory for it: the next ones still have their turn.
+      (void)detail::guarded([&] { other->reactor->post([other, peer, owned = OwnedFd(fd)]() mutable { other->adopt(owned.release(), peer); }); });
       continue;
     }
     adopt(fd, peer);
@@ -1868,10 +1943,18 @@ void App::Worker::adopt(int fd, const Peer &peer) {
     ::close(fd);
     return;
   }
-  auto task = Connection::serve(*this, fd, peer);
-  const auto handle = task.handle;
-  task.detach();
-  handle.resume();
+  OwnedFd owned(fd);
+  (void)detail::guarded([&] { // without memory for it this connection ends, and only this one
+    auto task = Connection::serve(*this, fd, peer);
+    (void)owned.release();
+    const auto handle = task.handle;
+    task.detach();
+    handle.resume();
+  });
+}
+void App::Worker::accept_later() {
+  accepts_later = false;
+  if (listen_fd >= 0) accept_all();
 }
 
 // ─── Shutdown ────────────────────────────────────────────────────────────────
@@ -1904,7 +1987,7 @@ void App::Worker::wait_for_websockets(uint64_t run) {
 void App::Worker::close_connections() {
   for (Connection *c = connections; c != nullptr; c = c->next) {
     if (c->h2 != nullptr) c->h2->drain();
-    else if (c->phase == Connection::Phase::Idle) ::shutdown(c->fd, SHUT_RDWR);
+    else if (c->phase == Connection::Phase::Idle) detail::shut(c->fd);
   }
 }
 
@@ -1928,6 +2011,9 @@ void App::stop(int drain_timeout_ms) {
   }();
   stopping.request_stop(); // without the lock: this may call something that asks for it
   if (run == 0) return;    // it ends already
+  if (!detail::guarded([&] { ask_to_drain(run, drain_timeout_ms); })) dispatcher_.stop(); // no memory: then at once
+}
+void App::ask_to_drain(uint64_t run, int drain_timeout_ms) {
   for (size_t i = 1; i < workers_.size() && drain_timeout_ms > 0; ++i)
     dispatcher_.post_to(i, [this, run, i] {
       if (run == run_.load(std::memory_order_acquire)) workers_[i]->drain(run);
@@ -1954,7 +2040,8 @@ void App::stop(int drain_timeout_ms) {
 
 namespace {
 
-Result<int> listen_tcp(uint16_t port, bool ipv6) {
+// `share`: others may be at this port already, and may come later.
+Result<int> listen_tcp(uint16_t port, bool ipv6, bool share) {
 #ifdef __linux__
   OwnedFd fd(::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
 #else
@@ -1969,7 +2056,7 @@ Result<int> listen_tcp(uint16_t port, bool ipv6) {
     return ::setsockopt(fd.get(), level, name, &value, sizeof(value));
   };
   set(SOL_SOCKET, SO_REUSEADDR, 1);
-  if (set(SOL_SOCKET, SO_REUSEPORT, 1) != 0) return std::unexpected(last_error());
+  if (share && set(SOL_SOCKET, SO_REUSEPORT, 1) != 0) return std::unexpected(last_error());
   // Accepted sockets inherit it, which saves a call for each.
   set(IPPROTO_TCP, TCP_NODELAY, 1);
 #ifdef __linux__
@@ -2047,7 +2134,10 @@ void App::forget_stop_in_advance() {
 Result<void> App::listen(int port, bool ipv6) {
   if (port < 0 || port > 65535) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   begin_run();
-  std::vector<int> fds;
+  std::vector<int> fds; // all memory before the first socket: if there is none, nothing is left open
+  fds.reserve(dispatcher_.thread_count());
+  std::string where;
+  where.reserve(64);
 #ifdef __linux__
   const size_t sockets = dispatcher_.thread_count();
 #else
@@ -2055,28 +2145,41 @@ Result<void> App::listen(int port, bool ipv6) {
   const size_t sockets = 1;
 #endif
   for (size_t i = 0; i < sockets; ++i) {
-    const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6);
+    // The first one finds out whether the port is free, and lets only the others of this App in: each of them says so
+    // before it is bound. Another App begins with one that does not, and there is no moment in which both could succeed.
+    const auto fd = listen_tcp(static_cast<uint16_t>(port), ipv6, shares_port_ || i > 0);
     if (!fd) {
       for (const int f : fds) ::close(f);
       return std::unexpected(fd.error());
     }
     fds.push_back(*fd);
+    const int on = 1;
+    if (i == 0 && sockets > 1 && ::setsockopt(*fd, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) != 0) {
+      const auto e = last_error();
+      ::close(*fd);
+      return std::unexpected(e);
+    }
     port = port_of(*fd); // the kernel's choice for 0 goes for all threads
   }
   port_.store(static_cast<uint16_t>(port), std::memory_order_release);
-  return serve(fds, std::string("http://") + (ipv6 ? "[::]:" : "0.0.0.0:") + std::to_string(port) + " (" + std::to_string(workers_.size()) + " threads)");
+  where.append("http://").append(ipv6 ? "[::]:" : "0.0.0.0:").append(std::to_string(port)); // both numbers are short enough to need none
+  where.append(" (").append(std::to_string(workers_.size())).append(" threads)");
+  return serve(fds, where);
 }
 
 Result<void> App::listen_unix(std::string_view path) {
   begin_run();
+  const std::string name(path); // all memory before there is a file
+  const std::string where = "unix:" + name;
+  std::vector<int> fds{-1};
   auto socket = UnixSocket::bind(path);
   if (!socket) return std::unexpected(socket.error());
-  const std::string name(path);
   struct stat ours{};
   const bool is_file = ::lstat(name.c_str(), &ours) == 0;
 
   // A socket file cannot be bound twice like a port: one thread accepts for all.
-  auto r = serve({socket->release()}, "unix:" + name);
+  fds[0] = socket->release();
+  auto r = serve(fds, where);
   struct stat now{}; // another server may have put its own there meanwhile
   if (is_file && ::lstat(name.c_str(), &now) == 0 && now.st_ino == ours.st_ino && now.st_dev == ours.st_dev)
     ::unlink(name.c_str());
@@ -2084,45 +2187,16 @@ Result<void> App::listen_unix(std::string_view path) {
 }
 
 Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
-  start_time_ = std::chrono::steady_clock::now();
-  // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
-  std::signal(SIGPIPE, SIG_IGN);
-
-  // Handlers that still waited when the last listen() returned go on in this one.
-  size_t alive = workers_.size();
-  for (const auto &w : workers_)
-    for (const auto *c = w->connections; c != nullptr; c = c->next) ++alive;
-  alive_.store(alive, std::memory_order_relaxed);
-  for (size_t i = 0; i < workers_.size(); ++i) {
-    Worker &w = *workers_[i];
-    w.draining = false;
-    w.share = fds.size() < workers_.size();
-    w.listen_fd = i < fds.size() ? fds[i] : -1;
-    (void)w.date(); // the first conversion of a time reads a file
-    for (const auto &[path, handlers] : ws_routes_) w.ws.emplace(path, std::make_unique<WsServer<>>(handlers));
-  }
-  Reactor *first = workers_.front()->reactor;
+  Reactor *const first = workers_.front()->reactor;
   std::vector<int> signals;
-  if (handle_signals_) {
-    // The first signal lets requests finish. The second does not.
-    for (const int s : {SIGTERM, SIGINT})
-      if (first->register_signal(s, [this](int) {
-            if (draining_.load(std::memory_order_acquire)) dispatcher_.stop();
-            else if (on_signal_) on_signal_();
-            else stop();
-          }))
-        signals.push_back(s);
-  }
-
   Result<void> result;
-  for (auto &w : workers_) {
-    if (w->listen_fd < 0) continue;
-    result = w->reactor->register_event(w->listen_fd, EventType::Read, [p = w.get()](int) { p->accept_all(); });
-    if (!result) break;
-  }
-  if (result) {
-    announce(where); // now a signal ends it in an orderly way
-    dispatcher_.run();
+  for (size_t i = 0; i < workers_.size(); ++i) workers_[i]->listen_fd = i < fds.size() ? fds[i] : -1; // from now on they are closed at the end
+  try {
+    result = serve_until_stopped(fds.size(), where, signals);
+  } catch (const std::system_error &e) { // no more threads
+    result = std::unexpected(e.code());
+  } catch (const std::bad_alloc &) {
+    result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
   }
   end_run();
 
@@ -2141,13 +2215,56 @@ Result<void> App::serve(const std::vector<int> &fds, const std::string &where) {
     }
     w->ws.clear();
     for (int round = 0; round < 100 && !w->only_handlers_left(); ++round) {
-      for (auto *c = w->connections; c != nullptr; c = c->next) ::shutdown(c->fd, SHUT_RDWR);
-      (void)w->reactor->poll(0);
+      for (auto *c = w->connections; c != nullptr; c = c->next) detail::shut(c->fd);
+      (void)detail::guarded([&] { (void)w->reactor->poll(0); });
     }
   }
   Reactor::set_current(outer);
   const std::scoped_lock lock(stopping_mutex_);
   ending_ = false;
+  return result;
+}
+
+Result<void> App::serve_until_stopped(size_t sockets, const std::string &where, std::vector<int> &signals) {
+  start_time_ = std::chrono::steady_clock::now();
+  // Not every way to write to a socket whose peer is gone has a flag for it: sendfile() has none.
+  std::signal(SIGPIPE, SIG_IGN);
+
+  // Handlers that still waited when the last listen() returned go on in this one.
+  size_t alive = workers_.size();
+  for (const auto &w : workers_)
+    for (const auto *c = w->connections; c != nullptr; c = c->next) ++alive;
+  alive_.store(alive, std::memory_order_relaxed);
+  for (size_t i = 0; i < workers_.size(); ++i) {
+    Worker &w = *workers_[i];
+    w.draining = false;
+    w.share = sockets < workers_.size();
+    (void)w.date(); // the first conversion of a time reads a file
+    for (const auto &[path, handlers] : ws_routes_) w.ws.emplace(path, std::make_unique<WsServer<>>(handlers));
+  }
+  if (handle_signals_) {
+    Reactor *const first = workers_.front()->reactor;
+    signals.reserve(2);
+    // The first signal lets requests finish. The second does not.
+    for (const int s : {SIGTERM, SIGINT})
+      if (first->register_signal(s, [this](int) {
+            if (draining_.load(std::memory_order_acquire)) dispatcher_.stop();
+            else if (on_signal_) (void)detail::guarded([&] { on_signal_(); });
+            else stop();
+          }))
+        signals.push_back(s);
+  }
+
+  Result<void> result;
+  for (auto &w : workers_) {
+    if (w->listen_fd < 0) continue;
+    result = w->reactor->register_event(w->listen_fd, EventType::Read, [p = w.get()](int) { p->accept_all(); });
+    if (!result) break;
+  }
+  if (result) {
+    announce(where); // now a signal ends it in an orderly way
+    dispatcher_.run();
+  }
   return result;
 }
 

@@ -30,7 +30,7 @@ struct BatchActionConfig {
   size_t workers = 1; ///< Batches that are worked on at the same time. More than one gives up the order of the items.
   size_t channel_cap = 1024;           ///< Input, and output if start() gets none.
   ServiceRegistry *registry = nullptr; ///< Null: global_registry().
-  ItemErrorFn on_error;                ///< The function failed; the whole batch is lost.
+  ItemErrorFn on_error{};              ///< The function failed; the whole batch is lost.
   std::shared_ptr<TimeSource> time{};  ///< For tests, see ManualClock. Null: the real time.
 };
 
@@ -71,8 +71,7 @@ public:
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     const auto &st = this->state_;
     st->out = out ? std::move(out) : std::make_shared<AsyncChannel<ContextualItem<Out>>>(st->cfg.channel_cap);
-    for (size_t i = 0; i < st->cfg.workers; ++i) st->enter();
-    for (size_t i = 0; i < st->cfg.workers; ++i) dispatcher.spawn(worker(st, i));
+    st->start_workers(dispatcher, st->cfg.workers, [&st](size_t i) { return worker(st, i); });
   }
 
 private:
@@ -81,24 +80,26 @@ private:
     const detail::OwnStop stop(st->stop.get_token());
     while (auto item = co_await st->in->recv()) {
       if (st->stop.stop_requested()) break;
-      const auto until = (cfg.time ? cfg.time->now() : std::chrono::steady_clock::now()) + std::chrono::milliseconds(cfg.max_wait_ms);
+      const auto until = detail::later(cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(), std::chrono::duration<uint64_t, std::milli>(cfg.max_wait_ms));
       Context ctx = std::move(item->ctx);
-      std::vector<In> batch;
-      batch.reserve(cfg.max_batch_size);
-      batch.push_back(std::move(item->value));
-      while (batch.size() < cfg.max_batch_size) {
-        item = st->in->try_recv();
-        if (!item) {
-          if (cfg.time) item = co_await detail::recv_until(*st->in, *cfg.time, until);
-          else item = co_await st->in->recv_until(until);
-        }
-        if (!item) break;
-        batch.push_back(std::move(item->value));
-      }
-      item.reset();
-
       std::optional<Result<std::vector<Out>>> result;
       try {
+        std::vector<In> batch;
+        batch.reserve(cfg.max_batch_size);
+        batch.push_back(std::move(item->value));
+        while (batch.size() < cfg.max_batch_size) {
+          item = st->in->try_recv();
+          if (!item) {
+            try {
+              if (cfg.time) item = co_await detail::recv_until(*st->in, *cfg.time, until);
+              else item = co_await st->in->recv_until(until);
+            } catch (const std::bad_alloc &) { // for the timer: go on with what there is
+              item.reset();
+            }
+          }
+          if (!item) break;
+          batch.push_back(std::move(item->value));
+        }
         result.emplace(co_await st->fn(
             std::move(batch), ActionEnv{.ctx = ctx,
                                         .stop = stop.token(),
@@ -107,6 +108,7 @@ private:
       } catch (...) {
         result.emplace(unexpected(detail::error_of(std::current_exception())));
       }
+      item.reset();
       if (!*result) {
         detail::tell(cfg.on_error, result->error(), ctx);
         continue;

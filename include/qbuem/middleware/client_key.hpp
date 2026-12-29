@@ -8,6 +8,7 @@
  */
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -15,7 +16,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
+#include <mutex>
+#include <netinet/in.h>
 #include <string_view>
 
 #include <qbuem/crypto/random.hpp>
@@ -25,24 +29,49 @@
 
 namespace qbuem::middleware {
 
+namespace detail {
+/// Some proxies write the port behind an address: `1.2.3.4:5`, `[2001:db8::1]:5`. With it each connection would be another client.
+[[nodiscard]] inline std::string_view without_port(std::string_view address) noexcept {
+  if (address.starts_with('[')) {
+    const size_t end = address.find(']');
+    return end == std::string_view::npos ? address : address.substr(1, end - 1);
+  }
+  const size_t colon = address.find(':');
+  return colon != std::string_view::npos && address.find(':', colon + 1) == std::string_view::npos ? address.substr(0, colon) : address;
+}
+} // namespace detail
+
 /**
- * @brief The address of the client.
+ * @brief The address of the client, without a port.
  *
  * @param trusted_proxies How many proxies of your own a request comes through. Each of them adds
  *        the address that it sees to the end of `X-Forwarded-For`, so with one proxy the last
  *        address is right, with two the last but one. What stands before that was sent by the
- *        client, who can write anything. With 0, the header is not looked at.
+ *        client, who can write anything. With 0, the header is not looked at. Proxies that add a
+ *        line of their own instead, as HAProxy does, are understood as well.
  */
 [[nodiscard]] inline std::string_view client_address(const Request &req,
                                                      unsigned trusted_proxies = 0) noexcept {
   if (trusted_proxies != 0) {
-    std::string_view list = req.header("X-Forwarded-For");
-    for (unsigned i = 1; !list.empty(); ++i) {
-      const size_t comma = list.rfind(',');
-      if (i == trusted_proxies || comma == std::string_view::npos)
-        return trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
-      list = list.substr(0, comma);
+    // All lines of that name are one list (RFC 9110 §5.3), and only its end can be believed.
+    std::string_view found;
+    unsigned seen = 0;
+    for (size_t line = 0;; ++line) {
+      std::string_view list = req.header_from_last("X-Forwarded-For", line);
+      if (list.empty())
+        break;
+      while (true) {
+        const size_t comma = list.rfind(',');
+        found = trim_ows(comma == std::string_view::npos ? list : list.substr(comma + 1));
+        if (++seen == trusted_proxies)
+          return detail::without_port(found);
+        if (comma == std::string_view::npos)
+          break;
+        list = list.substr(0, comma);
+      }
     }
+    if (!found.empty())
+      return detail::without_port(found);
   }
   return req.remote_addr();
 }
@@ -50,8 +79,30 @@ namespace qbuem::middleware {
 namespace detail {
 
 /**
- * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock,
- * and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
+ * What limits count an address as. With IPv6 a customer has at least a network of 64 bits, so whoever
+ * takes another address of it for each request is still the same one. An IPv4 address counts the same however
+ * it is written: `::ffff:1.2.3.4` is 1.2.3.4. @p to keeps the result.
+ */
+[[nodiscard]] inline std::string_view limited_as(std::string_view address, std::array<char, 16> &to) noexcept {
+  std::array<char, INET6_ADDRSTRLEN> text{};
+  address = address.substr(0, address.find('%'));
+  if (address.find(':') == std::string_view::npos || address.size() >= text.size())
+    return address;
+  std::memcpy(text.data(), address.data(), address.size());
+  in6_addr a{};
+  if (::inet_pton(AF_INET6, text.data(), &a) != 1)
+    return address;
+  if (IN6_IS_ADDR_V4MAPPED(&a)) {
+    const char *s = ::inet_ntop(AF_INET, reinterpret_cast<const char *>(&a) + 12, to.data(), static_cast<socklen_t>(to.size()));
+    return s != nullptr ? std::string_view(s) : address;
+  }
+  std::memcpy(to.data(), &a, 8);
+  return {to.data(), 8};
+}
+
+/**
+ * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock
+ * for keys that are known, and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
  * key, so nobody can choose a key that falls on the one of somebody else.
  */
 class CounterTable {
@@ -90,36 +141,38 @@ private:
     std::array<std::atomic<uint64_t>, kWays> numbers{};
   };
 
+  /// A place for a new key. With a lock: two threads must not give one key two places, and the number has to be 0 before anybody
+  /// can find it, or what others have counted meanwhile would be lost.
   template <typename Worth>
-  [[nodiscard]] static std::atomic<uint64_t> &claim(Set &set, uint64_t tag, Worth worth) noexcept {
-    for (int attempt = 0;; ++attempt) {
-      size_t way = 0;
-      uint64_t least = UINT64_MAX;
-      uint64_t old = 0;
-      for (size_t w = 0; w < kWays; ++w) {
-        const uint64_t t = set.tags[w].load(std::memory_order_acquire);
-        if (t == tag)
-          return set.numbers[w]; // another thread was faster
-        const uint64_t value =
-            t == 0 ? 0 : worth(set.numbers[w].load(std::memory_order_relaxed));
-        if (value < least) {
-          least = value;
-          way = w;
-          old = t;
-        }
+  [[nodiscard]] std::atomic<uint64_t> &claim(Set &set, uint64_t tag, Worth worth) noexcept {
+    const std::lock_guard lock(locks_[static_cast<size_t>(&set - sets_.get()) % locks_.size()]);
+    size_t way = 0;
+    uint64_t least = UINT64_MAX;
+    bool is_free = false;
+    for (size_t w = 0; w < kWays; ++w) {
+      const uint64_t t = set.tags[w].load(std::memory_order_relaxed);
+      if (t == tag)
+        return set.numbers[w]; // another thread was faster
+      if (is_free)
+        continue;
+      // A number that is worth nothing may be of somebody who has come just now. So a free place is better than that.
+      is_free = t == 0;
+      const uint64_t value = is_free ? 0 : worth(set.numbers[w].load(std::memory_order_relaxed));
+      if (is_free || value < least) {
+        least = value;
+        way = w;
       }
-      if (set.tags[way].compare_exchange_strong(old, tag, std::memory_order_acq_rel)) {
-        set.numbers[way].store(0, std::memory_order_relaxed);
-        return set.numbers[way];
-      }
-      if (attempt == 8) // others keep taking the places: count for one of theirs
-        return set.numbers[way];
     }
+    set.tags[way].store(0, std::memory_order_relaxed);
+    set.numbers[way].store(0, std::memory_order_relaxed);
+    set.tags[way].store(tag, std::memory_order_release);
+    return set.numbers[way];
   }
 
   crypto::SipKey seed_{};
   size_t mask_;
   std::unique_ptr<Set[]> sets_; // NOLINT(modernize-avoid-c-arrays)
+  std::array<std::mutex, 64> locks_; ///< Only for new keys.
 };
 
 /** Nanoseconds since the first call, from 1 on. */

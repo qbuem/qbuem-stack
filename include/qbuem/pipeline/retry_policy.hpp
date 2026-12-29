@@ -82,7 +82,7 @@ public:
     /**
      * @brief Call the function until it succeeds, or may not be called again.
      *
-     * An exception counts as an error. No coroutine if the first try succeeds without waiting.
+     * An exception counts as an error, and `no_result()` does not. No coroutine if the first try succeeds without waiting.
      *
      * @param env Has to stay until the step is over.
      * @returns The result, the last error, or `errc::operation_canceled` when `env.stop` is requested.
@@ -93,7 +93,7 @@ public:
         auto step = detail::try_stage(fn_, In(item), env); // a copy: it may be needed again
         if (!step.start()) return rest(std::move(item), env, std::move(step));
         auto result = detail::result_of(step);
-        if (result) return result;
+        if (result || is_no_result(result.error())) return result;
         return rest(std::move(item), env, std::move(result));
     }
 
@@ -107,7 +107,7 @@ private:
     Task<Result<Out>> rest(In item, const ActionEnv &env, StageStep<Out> step) {
         for (size_t tries = 1;; ++tries) {
             auto result = co_await detail::settled(std::move(step));
-            if (result || tries >= cfg_.max_attempts || !cfg_.is_retriable(result.error())) co_return result;
+            if (result || is_no_result(result.error()) || tries >= cfg_.max_attempts || !cfg_.is_retriable(result.error())) co_return result;
             co_await wait(delay_after(tries), env.stop);
             if (env.stop.stop_requested()) co_return canceled();
             step = detail::try_stage(fn_, In(item), env);

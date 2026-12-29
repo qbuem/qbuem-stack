@@ -41,9 +41,9 @@ namespace qbuem {
  */
 struct ActionEnv {
   Context          ctx;        ///< Item context (immutable)
-  std::stop_token  stop;       ///< Cancellation signal (requested on stop())
-  size_t           worker_idx; ///< Current worker index (0-based)
-  ServiceRegistry *registry;   ///< Pipeline-scoped registry (non-null)
+  std::stop_token  stop{};     ///< Cancellation signal (requested on stop())
+  size_t           worker_idx{}; ///< Current worker index (0-based)
+  ServiceRegistry *registry{};   ///< Pipeline-scoped registry (non-null)
 };
 
 /**

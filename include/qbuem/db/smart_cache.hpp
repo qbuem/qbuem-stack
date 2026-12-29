@@ -85,7 +85,10 @@ public:
     if (key.size() > KeyLen) return false;
     const uint64_t tag = tag_of(key);
     Record r{};
-    r.expires = ttl_ns == 0 ? 0 : now_ns() + ttl_ns;
+    if (ttl_ns != 0) {
+      const uint64_t now = now_ns();
+      r.expires = ttl_ns < UINT64_MAX - now ? now + ttl_ns : UINT64_MAX;
+    }
     r.key_size = key.size();
     std::ranges::copy(key, r.key.begin());
     std::memcpy(&r.value, &value, sizeof(V));

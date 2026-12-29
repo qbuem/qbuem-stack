@@ -21,7 +21,7 @@
  * @{
  */
 
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/pipeline/context.hpp>
 #include <qbuem/pipeline/stage.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
@@ -108,7 +108,7 @@ public:
       dispatcher_ = &dispatcher;
       waiting.swap(waiting_);
     }
-    for (auto &t : waiting) dispatcher.spawn(std::move(t));
+    for (auto &t : waiting) dispatcher.spawn(std::move(t)); // one that cannot be started closes its channel, like one that has ended
   }
 
   /**
@@ -130,11 +130,13 @@ public:
     auto s = std::make_shared<Subscriber>();
     s->stream = std::make_unique<StreamOf<T>>(channel);
     (void)add(std::move(topic), std::move(s)).release();
-    return channel;
+    // Closed when the last one lets go of it: a publisher may be waiting for room at that moment.
+    return std::shared_ptr<AsyncChannel<T>>(channel.get(), [channel](auto *) { channel->close(); });
   }
 
   /// Run `fn` once, with a channel that gets the messages of type `In`. The channel is closed
-  /// when the subscription ends. `fn` starts with start(), or at once if that has been called.
+  /// when the subscription ends, and also when `fn` has ended and nobody has the channel any more: publishers do not
+  /// wait for it then. `fn` starts with start(), or at once if that has been called.
   template <typename In, typename Out>
   Subscription subscribe_accumulate(std::string topic,
                                     std::function<Task<Result<Out>>(std::shared_ptr<AsyncChannel<In>>)> fn,
@@ -143,7 +145,13 @@ public:
     auto s = std::make_shared<Subscriber>();
     s->stream = std::make_unique<StreamOf<In>>(channel);
     s->keep = std::shared_ptr<void>(channel.get(), [channel](void *) { channel->close(); });
-    auto run = [](auto f, auto ch) -> Task<void> { (void)co_await f(ch); }(std::move(fn), channel);
+    auto run = [](auto f, std::shared_ptr<AsyncChannel<In>> ch) -> Task<void> {
+      try {
+        (void)co_await f(std::move(ch));
+      } catch (...) {
+        detail::report_exception();
+      }
+    }(std::move(fn), std::shared_ptr<AsyncChannel<In>>(channel.get(), [channel](auto *) { channel->close(); }));
     {
       const std::lock_guard lock(mu_);
       if (dispatcher_ != nullptr) dispatcher_->spawn(std::move(run));
@@ -169,8 +177,14 @@ public:
     Result<void> result;
     for (size_t i = 0; i < subscribers->size(); ++i) {
       const auto &s = (*subscribers)[i];
+      if (s->cancelled.load(std::memory_order_acquire)) continue;
       if (s->stream) {
-        const auto r = s->stream->try_send(typeid(T), &msg);
+        auto r = AnyStream::Sent::Yes;
+        try {
+          r = s->stream->try_send(typeid(T), &msg);
+        } catch (...) { // it could not be copied
+          if (result) result = unexpected(detail::error_of(std::current_exception()));
+        }
         if (r == AnyStream::Sent::Gone) t->remove(s->id);
         if (r != AnyStream::Sent::Full) continue;
         return publish_rest(std::move(t), std::move(subscribers), i, std::nullopt, result, std::move(msg), std::move(ctx));
@@ -205,8 +219,13 @@ public:
     bool all = true;
     const auto subscribers = t->list(); // keeps it while others change the topic
     for (const auto &s : *subscribers) {
-      if (s->stream) all &= t->try_send(*s, typeid(T), &msg);
-      else all &= call_later(s, msg, ctx);
+      if (s->cancelled.load(std::memory_order_acquire)) continue;
+      try {
+        if (s->stream) all &= t->try_send(*s, typeid(T), &msg);
+        else all &= call_later(s, msg, ctx);
+      } catch (...) { // no memory for this one
+        all = false;
+      }
     }
     return all;
   }
@@ -222,7 +241,7 @@ public:
     return t ? static_cast<size_t>(std::ranges::count_if(*t->list(), [](const auto &s) { return s->alive(); })) : 0;
   }
 
-  /// Every topic that has ever been subscribed to.
+  /// Every topic that has ever been subscribed to, but for forget_topic().
   [[nodiscard]] std::vector<std::string> topics() const {
     const std::shared_lock lock(mu_);
     std::vector<std::string> names;
@@ -231,9 +250,24 @@ public:
     return names;
   }
 
+  /// close_topic(), and nothing is left of it. For names that come and go, such as one for each client: otherwise every
+  /// topic that there has ever been takes some memory. Subscribed to again it is a new one.
+  void forget_topic(std::string_view topic) {
+    std::shared_ptr<Topic> t;
+    {
+      const std::lock_guard lock(mu_);
+      const auto it = topics_.find(topic);
+      if (it == topics_.end()) return;
+      t = std::move(it->second);
+      topics_.erase(it);
+    }
+    t->close();
+  }
+
   /// close_topic() for all.
   Task<void> drain() {
-    for (const auto &name : topics()) close_topic(name);
+    const std::shared_lock lock(mu_); // no list of the names, which would need memory
+    for (const auto &[name, t] : topics_) t->close();
     co_return;
   }
 
@@ -287,7 +321,7 @@ private:
     std::atomic<bool> cancelled{false};
     std::unique_ptr<AnyStream> stream;
     std::shared_ptr<void> keep;
-    [[nodiscard]] bool alive() const { return !stream || stream->alive(); }
+    [[nodiscard]] bool alive() const { return !cancelled.load(std::memory_order_acquire) && (!stream || stream->alive()); }
   };
 
   struct Topic {
@@ -306,14 +340,13 @@ private:
       std::forward<F>(f)(*next);
       old = std::exchange(subscribers, std::move(next));
     }
-    void remove(size_t id) {
-      change([&](List &l) {
-        std::erase_if(l, [&](const auto &s) {
-          if (s->id != id) return false;
-          s->cancelled.store(true, std::memory_order_release); // calls that try_publish() has asked for
-          return true;
-        });
-      });
+    void remove(size_t id) noexcept {
+      const auto now = list();
+      for (const auto &s : *now)
+        if (s->id == id) s->cancelled.store(true, std::memory_order_release); // also for calls that try_publish() has asked for
+      try {
+        change([&](List &l) { std::erase_if(l, [&](const auto &s) { return s->id == id; }); });
+      } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): it gets nothing more, and the next change removes it
     }
     bool try_send(const Subscriber &s, const std::type_info &type, const void *msg) {
       const auto r = s.stream->try_send(type, msg);
@@ -369,13 +402,14 @@ private:
                                          size_t i, std::optional<StageStep<void>> called, Result<void> result, T msg, Context ctx) {
     for (; i < subscribers->size(); ++i) {
       const auto &s = (*subscribers)[i];
-      if (s->stream) {
-        const auto r = s->stream->try_send(typeid(T), &msg);
-        if (r == AnyStream::Sent::Full) co_await s->stream->send(&msg);
-        else if (r == AnyStream::Sent::Gone) t->remove(s->id);
-        continue;
-      }
+      if (!called && s->cancelled.load(std::memory_order_acquire)) continue;
       try {
+        if (s->stream) {
+          const auto r = s->stream->try_send(typeid(T), &msg);
+          if (r == AnyStream::Sent::Full) co_await s->stream->send(&msg);
+          else if (r == AnyStream::Sent::Gone) t->remove(s->id);
+          continue;
+        }
         if (!called) called.emplace(s->handler(Msg(msg), ctx));
         if (auto r = co_await *called; !r && result) result = std::move(r);
       } catch (...) {
@@ -398,13 +432,19 @@ private:
       s->running.fetch_sub(1, std::memory_order_relaxed);
       return false;
     }
-    d->spawn([](std::shared_ptr<Subscriber> sub, Msg m, Context c) -> Task<void> {
-      try {
-        if (!sub->cancelled.load(std::memory_order_acquire)) (void)co_await sub->handler(std::move(m), std::move(c));
-      } catch (...) { // there is nobody to tell
-      }
-      sub->running.fetch_sub(1, std::memory_order_relaxed);
-    }(s, Msg(msg), ctx));
+    try {
+      d->spawn([](std::shared_ptr<Subscriber> sub, Msg m, Context c) -> Task<void> {
+        try {
+          if (!sub->cancelled.load(std::memory_order_acquire)) (void)co_await sub->handler(std::move(m), std::move(c));
+        } catch (...) {
+          detail::report_exception();
+        }
+        sub->running.fetch_sub(1, std::memory_order_relaxed);
+      }(s, Msg(msg), ctx));
+    } catch (...) {
+      s->running.fetch_sub(1, std::memory_order_relaxed);
+      throw;
+    }
     return true;
   }
 
@@ -467,7 +507,7 @@ public:
   }
   /// The next message. Valid until the next call.
   Step<std::optional<const T *>> next() {
-    if (item_ = stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
+    if (item_ = stream_->receiver_goes_on_too_long() ? std::nullopt : stream_->try_recv(); item_) return std::optional<const T *>(&*item_);
     return wait();
   }
   /// No more messages.

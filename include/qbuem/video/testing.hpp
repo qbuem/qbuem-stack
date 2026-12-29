@@ -23,7 +23,7 @@
  */
 
 #include <qbuem/core/awaiters.hpp>
-#include <qbuem/pipeline/async_channel.hpp>
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/video/source.hpp>
 
 #include <atomic>

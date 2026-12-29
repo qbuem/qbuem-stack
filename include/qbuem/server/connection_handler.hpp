@@ -10,6 +10,7 @@
  * @{
  */
 
+#include <qbuem/core/socket_calls.hpp>
 #include <qbuem/codec/frame_codec.hpp>
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
@@ -87,6 +88,7 @@ public:
     size_t max_frame_size = 1024 * 1024;             ///< Bytes kept of a frame that is not complete. Codecs that collect frames themselves have a limit of their own.
     int idle_timeout_ms = 60'000;                    ///< Close when nothing arrives for this long. 0: never.
     size_t max_connections = 65'536;                 ///< More are closed at once.
+    int stop_timeout_ms = 5000;                      ///< After `stop()`: so long may a connection work on its frame. Then nothing can be sent or read there any more.
   };
 
   /// Does nothing before run().
@@ -95,16 +97,22 @@ public:
   /**
    * @brief Serve until `stop()`.
    *
-   * Afterwards each connection finishes the frame it is working on and is closed. This returns
-   * when all are, so the handlers may use what outlives this call.
+   * Afterwards each connection finishes the frame it is working on and is closed. A client that does
+   * not take what is sent to it has `stop_timeout_ms` for that. This returns when all have ended, so the
+   * handlers may use what outlives this call.
    */
   Task<Result<void>> run() {
     Result<void> r = co_await acceptor_.run(cfg_.addr, [this](int fd, SocketAddr remote) { start(fd, remote); });
-    {
-      std::lock_guard lock(mu_);
-      for (const int fd : fds_) ::shutdown(fd, SHUT_RD);
+    shut_all(SHUT_RD);
+    const int64_t until = now_ms() + std::max(cfg_.stop_timeout_ms, 0);
+    bool is_cut = false;
+    while (open_.load(std::memory_order_acquire) > 0) {
+      if (!is_cut && now_ms() >= until) {
+        shut_all(SHUT_WR);
+        is_cut = true;
+      }
+      co_await sleep(1);
     }
-    while (open_.load(std::memory_order_acquire) > 0) co_await sleep(1);
     co_return r;
   }
 
@@ -117,6 +125,10 @@ public:
   [[nodiscard]] size_t connection_count() const noexcept { return open_.load(std::memory_order_acquire); }
 
 private:
+  void shut_all(int how) {
+    std::lock_guard lock(mu_);
+    for (const int fd : fds_) ::shutdown(fd, how);
+  }
   static int64_t now_ms() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -136,10 +148,14 @@ private:
         timer = -1;
         const int64_t left = reading ? since + limit_ms - now_ms() : limit_ms;
         if (left > 0) return watch(static_cast<int>(left));
-        expired = true;
-        ::shutdown(fd, SHUT_RDWR);
+        end();
       });
       if (r) timer = *r;
+      else end(); // without a limit it might stay for ever
+    }
+    void end() {
+      expired = true;
+      detail::shut(fd);
     }
     ~Idle() {
       if (timer != -1) Reactor::current()->unregister_timer(timer);
@@ -151,19 +167,33 @@ private:
       ::close(fd);
       return;
     }
+    std::coroutine_handle<> here;
     open_.fetch_add(1, std::memory_order_relaxed);
+    try {
+      Task<void> task = serve(fd, remote);
+      {
+        std::lock_guard lock(mu_);
+        fds_.insert(fd);
+      }
+      if (cfg_.dispatcher != nullptr) {
+        cfg_.dispatcher->spawn(std::move(task));
+      } else {
+        here = task.handle;
+        task.detach();
+      }
+    } catch (...) { // no memory for this one
+      over(fd);
+      throw;
+    }
+    if (here) here.resume();
+  }
+  void over(int fd) noexcept {
     {
       std::lock_guard lock(mu_);
-      fds_.insert(fd);
+      fds_.erase(fd);
     }
-    Task<void> task = serve(fd, remote);
-    if (cfg_.dispatcher != nullptr) {
-      cfg_.dispatcher->spawn(std::move(task));
-      return;
-    }
-    const auto handle = task.handle;
-    task.detach();
-    handle.resume();
+    ::close(fd);
+    open_.fetch_sub(1, std::memory_order_acq_rel); // last: `this` may be gone after it
   }
 
   Task<void> serve(int fd, SocketAddr remote) {
@@ -177,18 +207,13 @@ private:
         ec = co_await read_frames(fd, *handler);
       } catch (...) {
         ec = std::make_error_code(std::errc::state_not_recoverable);
-        if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+        detail::report_exception();
       }
       co_await handler->on_disconnect(ec);
     } catch (...) {
-      if (g_unhandled_exception_handler) g_unhandled_exception_handler(std::current_exception());
+      detail::report_exception();
     }
-    {
-      std::lock_guard lock(mu_);
-      fds_.erase(fd);
-    }
-    ::close(fd);
-    open_.fetch_sub(1, std::memory_order_acq_rel); // last: `this` may be gone after it
+    over(fd);
   }
 
   Task<std::error_code> read_frames(int fd, IConnectionHandler<Frame> &handler) {
