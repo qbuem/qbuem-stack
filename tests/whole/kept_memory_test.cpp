@@ -8,17 +8,56 @@
 #include <qbuem/pipeline/task_group.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
-#elif defined(__GLIBC__)
+#elif defined(__linux__)
 #include <malloc.h>
 #endif
 
 using namespace link_test;
+
+// What the program has taken with `new` and not given back, counted here: heap() also has what the system keeps for itself,
+// on macOS 15 the last large block of each processor.
+#ifndef QBUEM_NO_RECYCLER // the sanitizers have their own operator new
+#if defined(__APPLE__)
+#define QBUEM_SIZE_OF(p) ::malloc_size(p)
+#else
+#define QBUEM_SIZE_OF(p) ::malloc_usable_size(p)
+#endif
+namespace {
+std::atomic<size_t> g_taken{0};
+void *counted(void *p) {
+  if (p == nullptr) throw std::bad_alloc();
+  g_taken.fetch_add(QBUEM_SIZE_OF(p), std::memory_order_relaxed);
+  return p;
+}
+void give_back(void *p) noexcept {
+  if (p != nullptr) g_taken.fetch_sub(QBUEM_SIZE_OF(p), std::memory_order_relaxed);
+  std::free(p);
+}
+size_t taken() { return g_taken.load(); }
+} // namespace
+void *operator new(size_t n) { return counted(std::malloc(n == 0 ? 1 : n)); }
+void *operator new(size_t n, std::align_val_t a) {
+  void *p = nullptr;
+  return counted(::posix_memalign(&p, std::max(sizeof(void *), static_cast<size_t>(a)), n == 0 ? 1 : n) == 0 ? p : nullptr);
+}
+void operator delete(void *p) noexcept { give_back(p); }
+void operator delete(void *p, size_t /*n*/) noexcept { give_back(p); }
+void operator delete(void *p, std::align_val_t /*a*/) noexcept { give_back(p); }
+void operator delete(void *p, size_t /*n*/, std::align_val_t /*a*/) noexcept { give_back(p); }
+#else
+namespace {
+size_t taken() { return 0; }
+} // namespace
+#endif
 
 namespace kept {
 struct Turn {
@@ -49,17 +88,6 @@ size_t heap() {
 #endif
 }
 
-/// macOS 15 counts the last large block that each processor has given back as in use, also in a program that calls nothing but
-/// malloc() and free(). This puts smaller ones in their place, so that a large one that is still there is ours.
-constexpr size_t kSmaller = 200'000;
-void push_out_large_blocks() {
-  std::vector<std::jthread> all;
-  for (unsigned i = 0; i < 2 * std::max(1U, std::thread::hardware_concurrency()); ++i)
-    all.emplace_back([] {
-      for (int k = 0; k < 20; ++k) std::vector<char>(kSmaller, 'x').swap(*std::make_unique<std::vector<char>>());
-    });
-}
-
 class KeptMemory : public testing::TestWithParam<std::string> {};
 } // namespace
 INSTANTIATE_TEST_SUITE_P(Kinds, KeptMemory, testing::Values("tcp", "unix", "shm"));
@@ -71,8 +99,8 @@ TEST_P(KeptMemory, OfALink) {
   ClientOf<kept::Api> client(server.address, options);
   ASSERT_TRUE(client.ready());
   ASSERT_TRUE(client.to.ask_blocking(kept::Turn{"small"}, 20s));
-  push_out_large_blocks();
-  const size_t before = heap();
+  const size_t before = taken();
+  const size_t system_before = heap();
   int well = 0;
   client.loop.run([&]() -> Task<void> {
     TaskGroup all;
@@ -85,10 +113,8 @@ TEST_P(KeptMemory, OfALink) {
     (void)co_await all.join();
   });
   EXPECT_GT(well, 0); // the others found no room
-  EXPECT_TRUE(eventually([&] {
-    push_out_large_blocks();
-    return heap() < before + 9 * kSize / 10; // not one of them
-  })) << heap() << " bytes, and " << before << " before";
+  EXPECT_TRUE(eventually([&] { return taken() < before + 200'000; })) << taken() << " bytes, and " << before << " before";
+  std::printf("             %zu bytes before and %zu after; the system says %zu and %zu\n", before, taken(), system_before, heap());
   EXPECT_TRUE(client.to.ask_blocking(kept::Turn{std::string(kSize, 'y')}, 20s)); // and it still takes them
 }
 
