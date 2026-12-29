@@ -200,14 +200,28 @@ struct Hello {
   uint64_t ring = 0;        ///< Bytes of each.
   uint64_t max_message = 0; ///< That this side takes.
   uint64_t max_blobs = 0;
-};
-static_assert(sizeof(Hello) == 48 && std::is_trivially_copyable_v<Hello>);
+  uint64_t check = 0; ///< Of all before it. A wrong limit would be there as long as the connection.
 
-inline Task<Result<Hello>> exchange(TcpStream &stream, const Hello &mine) {
+  [[nodiscard]] uint64_t right_check() const noexcept {
+    uint64_t h = 0xCBF29CE484222325; // FNV-1a
+    for (const std::byte b : std::as_bytes(std::span(this, 1)).first(sizeof(Hello) - sizeof(check))) h = (h ^ static_cast<uint64_t>(b)) * 0x100000001B3;
+    return h;
+  }
+  [[nodiscard]] Hello sealed() const noexcept {
+    Hello h = *this;
+    h.check = right_check();
+    return h;
+  }
+  [[nodiscard]] bool is_right() const noexcept { return magic == kMagic && version == 1 && check == right_check(); }
+};
+static_assert(sizeof(Hello) == 56 && std::is_trivially_copyable_v<Hello>);
+
+inline Task<Result<Hello>> exchange(TcpStream &stream, Hello mine) {
+  mine = mine.sealed();
   if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
   Hello other;
   if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&other, 1))); !r) co_return std::unexpected(r.error());
-  if (other.magic != Hello::kMagic || other.version != mine.version) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+  if (!other.is_right()) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
   co_return other;
 }
 inline ConnectionLimits limits_for(size_t max_message, size_t max_blobs, std::chrono::milliseconds dead_after, const Hello &other) {
@@ -1034,8 +1048,8 @@ private:
     const auto bad = std::unexpected(std::make_error_code(std::errc::protocol_error));
     Hello h;
     if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&h, 1))); !r) co_return std::unexpected(r.error());
-    if (h.magic != Hello::kMagic || h.version != 1 || (h.kind == Hello::Shm) != core->is_shm || h.kind > Hello::Lane) co_return bad;
-    const Hello mine{.kind = h.kind, .id = h.id, .ring = h.ring, .max_message = options.max_message, .max_blobs = options.max_blobs};
+    if (!h.is_right() || (h.kind == Hello::Shm) != core->is_shm || h.kind > Hello::Lane) co_return bad;
+    const Hello mine = Hello{.kind = h.kind, .id = h.id, .ring = h.ring, .max_message = options.max_message, .max_blobs = options.max_blobs}.sealed();
     const auto limits = msg::detail::limits_for(options.max_message, options.max_blobs, options.dead_after, h);
     if (h.kind == Hello::Lane) {
       auto it = core->by_id.find(h.id);

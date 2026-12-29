@@ -61,7 +61,8 @@ Shared memory and sockets have the same frames. The head has 16 bytes:
 
 - **Time that is left, not a time of day:** the clocks of two machines differ.
 - **Errors have numbers of our own:** `timed_out` is 60 on macOS and 110 on Linux. An error of a category of your own arrives as `io_error`.
-- A connection begins with 48 bytes from each side: a fixed number, the version of the protocol, and the limits.
+- **Through a socket** byte 6 has both the kind and the priority, and byte 7 is a CRC-8 of the other 15. TCP lets a wrong bit through now and then. One in the length would make the connection wait for bytes that nobody sends, and one in the number of the question would give the answer to somebody else. If the check is wrong the connection ends, and the link makes a new one. It finds every single wrong bit, and costs 14 ns for writing and reading together (M1 Pro).
+- A connection begins with 56 bytes from each side: a fixed number, the version of the protocol, the limits, and a check of all that.
 
 ## Not more than fits
 
@@ -93,13 +94,15 @@ A question is sent by the thread that asks, under a short lock. No other thread 
 ### Blobs
 
 - **Shared memory:** the block itself is handed to the other process, as an open file over the Unix socket, once for each block. After that a message only says which block it is and how large. How long it is in use is counted through a pipe: if the other process is killed the system closes the pipe, and everything comes back.
-- **Sockets:** there is a second connection for them, and each goes there in pieces of 128 KB. A message waits until its blobs are there. Those without blobs do not wait.
+- **Sockets:** there is a second connection for them, and each goes there in pieces of 128 KB, after 8 bytes with its size and a check of that. A message waits until its blobs are there. Those without blobs do not wait.
 
 ## What is checked
 
 Nothing that arrives is trusted. Sizes, positions and counts are checked before they are used, also those of the description of the structs. All lists together must not take more bytes than the message has: otherwise a small message in which many lists point to the same bytes could fill the memory.
 
 Damaged messages, descriptions and frames are part of the tests, which run with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer. `fuzz/fuzz_msg_wire.cpp` looks for others.
+
+**What a message says is not checked**: a wrong bit that TCP lets through in a text is a wrong text. If that must not be, for example over radio, put a checksum into the message, or go through a tunnel such as WireGuard, which throws away everything that has been changed.
 
 This protects against errors and damaged data. It does **not** replace encryption or a login, and there is neither.
 

@@ -14,6 +14,10 @@
  * Blobs are not in the frames. With shared memory the frame says in which block they are, see BlobSender. Otherwise they
  * go through a second socket, the lane, one after the other: size, bytes. A frame waits for its blobs, and those without
  * blobs do not wait for it.
+ *
+ * TCP lets a wrong bit through now and then. In a text that is a wrong text. In a length the connection would wait for what
+ * nobody sends, and in the number of a question somebody else would get the answer: so what goes through a socket has a check
+ * of its header, see sealed(). A connection with a wrong one ends, and the link makes a new one.
  */
 
 #include <qbuem/core/socket_calls.hpp>
@@ -32,6 +36,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -73,6 +78,53 @@ struct Frame {
 inline constexpr uint8_t kWithBlobs = 0x80;
 inline constexpr size_t kMaxBlobs = 1024;
 static_assert(sizeof(Frame) == 16 && std::is_trivially_copyable_v<Frame>);
+
+/// CRC-8 (0x07) of 15 bytes, all but the one that the check itself has: one table for each place, so that no step waits for
+/// the one before. Finds every single wrong bit, and all pairs but one.
+inline constexpr auto kCheckTables = [] {
+  std::array<std::array<uint8_t, 256>, 16> all{};
+  for (unsigned b = 0; b < 256; ++b) {
+    unsigned crc = b;
+    for (size_t place = 16; place-- > 0;) {
+      if (place == 7) continue; // stays 0
+      for (int i = 0; i < 8; ++i) crc = (crc << 1U ^ ((crc & 0x80U) != 0 ? 0x07U : 0U)) & 0xFFU;
+      all[place][b] = static_cast<uint8_t>(crc);
+    }
+  }
+  return all;
+}();
+inline uint8_t check_of(uint64_t first, uint64_t second) noexcept {
+  unsigned crc = 0xFF; // so that zeros alone are wrong
+  for (size_t i = 0; i < 8; ++i) crc ^= kCheckTables[i][first >> 8 * i & 0xFFU] ^ static_cast<unsigned>(kCheckTables[i + 8][second >> 8 * i & 0xFFU]);
+  return static_cast<uint8_t>(crc);
+}
+inline uint8_t check_of(const Frame &f) noexcept {
+  const auto words = std::bit_cast<std::array<uint64_t, 2>>(f);
+  return check_of(words[0], words[1]);
+}
+/// As it goes through a socket: kind and priority share a byte, and the other one is the check of all.
+inline Frame sealed(Frame f) noexcept {
+  f.kind = static_cast<FrameKind>((static_cast<unsigned>(f.kind) & 0x0FU) | (f.priority & 0x07U) << 4U | (f.priority & kWithBlobs));
+  f.priority = 0;
+  f.priority = check_of(f);
+  return f;
+}
+/// And back. False: a bit is wrong.
+inline bool unseal(Frame &f) noexcept {
+  const uint8_t check = std::exchange(f.priority, uint8_t{0});
+  if (check != check_of(f)) return false;
+  const auto both = static_cast<unsigned>(f.kind);
+  f.kind = static_cast<FrameKind>(both & 0x0FU);
+  f.priority = static_cast<uint8_t>((both >> 4U & 0x07U) | (both & kWithBlobs));
+  return true;
+}
+/// The size of a blob, before it in the lane. Its last byte is the check.
+inline uint64_t sealed_size(uint64_t size) noexcept { return size | static_cast<uint64_t>(check_of(size, 0)) << 56U; }
+/// 0, which no blob has: a bit is wrong.
+inline uint64_t unsealed_size(uint64_t s) noexcept {
+  const uint64_t size = s & ~uint64_t{0} >> 8U;
+  return sealed_size(size) == s ? size : 0;
+}
 
 struct ConnectionLimits {
   size_t max_message;     ///< That we take.
@@ -265,8 +317,9 @@ public:
 private:
   static std::unexpected<std::error_code> error(std::errc e) { return std::unexpected(std::make_error_code(e)); }
   template <typename Write>
-  static void put(const Frame &f, Write &write, std::byte *to) {
-    std::memcpy(to, &f, sizeof(Frame));
+  void put(const Frame &f, Write &write, std::byte *to) const {
+    const Frame header = is_shm_ ? f : sealed(f);
+    std::memcpy(to, &header, sizeof(Frame));
     write(to + sizeof(Frame));
   }
   template <typename Write>
@@ -367,7 +420,7 @@ private:
       while (have - at >= sizeof(Frame)) {
         Frame f; // NOLINT(cppcoreguidelines-pro-type-member-init)
         std::memcpy(&f, buffer.data() + at, sizeof(Frame));
-        if (f.size > limits_.max_message) co_return;
+        if (!unseal(f) || f.size > limits_.max_message) co_return;
         needed = sizeof(Frame) + f.size;
         if (have - at < needed) break;
         if (!take(f, std::span<const std::byte>(buffer).subspan(at + sizeof(Frame), f.size), on_frame)) co_return;
@@ -460,7 +513,8 @@ private:
           lane_out_.pop_front();
         }
         const uint64_t size = b.size();
-        auto r = co_await lane_.write_all(std::as_bytes(std::span(&size, 1)));
+        const uint64_t header = sealed_size(size);
+        auto r = co_await lane_.write_all(std::as_bytes(std::span(&header, 1)));
         for (auto left = b.bytes(); r && !left.empty();) {
           const auto piece = left.first(std::min(left.size(), kPiece));
           left = left.subspan(piece.size());
@@ -489,6 +543,7 @@ private:
     for (;;) {
       uint64_t size = 0;
       if (!co_await lane_.read_exact(std::as_writable_bytes(std::span(&size, 1)))) co_return;
+      size = unsealed_size(size);
       if (size == 0 || size > limits_.max_blobs) co_return;
       while (in_use_->bytes.load(std::memory_order_acquire) + size > limits_.max_blobs && in_use_->bytes.load(std::memory_order_acquire) > 0) {
         (void)co_await in_use_->changed.recv_until(qbuem::detail::later(std::chrono::steady_clock::now(), limits_.dead_after / 4));

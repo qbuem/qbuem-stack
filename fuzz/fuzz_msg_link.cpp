@@ -73,7 +73,7 @@ void add(Bytes &to, const T &v) {
 }
 void add(Bytes &to, Frame f, const Bytes &body) {
   f.size = static_cast<uint32_t>(body.size());
-  add(to, f);
+  add(to, sealed(f));
   to.insert(to.end(), body.begin(), body.end());
 }
 
@@ -106,7 +106,8 @@ struct Given {
       Bytes body = bytes(byte());
       if ((f.priority & kWithBlobs) != 0 && what % 2 == 0) add(body, uint32_t{1} + (what >> 7U));
       add(out, f, body);
-      if (what == 0x7F) add(out, Frame{.size = word() << 8U, .type = 0, .kind = FrameKind::Tell, .priority = 0, .call = 0, .value = 0});
+      if (what == 0x7F) add(out, sealed({.size = word() << 8U, .type = 0, .kind = FrameKind::Tell, .priority = 0, .call = 0, .value = 0}));
+      if (what == 0x7E && !out.empty()) out[word() % out.size()] ^= std::byte{1};
     }
     return out;
   }
@@ -182,7 +183,7 @@ void to_door(World &w, Given in, uint8_t how) {
   require(::connect(fd, reinterpret_cast<const sockaddr *>(&a), sizeof(a)) == 0);
   Bytes out;
   static uint64_t id = 0;
-  if ((how & 4U) != 0) add(out, Hello{.id = ++id, .max_message = 4096, .max_blobs = 8192});
+  if ((how & 4U) != 0) add(out, Hello{.id = ++id, .max_message = 4096, .max_blobs = 8192}.sealed());
   if ((how & 8U) != 0) {
     static const Bytes open = [] {
       OpenRequest o{.module = "m", .messages = {}};
@@ -198,10 +199,10 @@ void to_door(World &w, Given in, uint8_t how) {
     lane = raw_socket(a, kPath);
     require(::connect(lane, reinterpret_cast<const sockaddr *>(&a), sizeof(a)) == 0);
     Bytes l;
-    add(l, Hello{.kind = Hello::Lane, .id = id});
+    add(l, Hello{.kind = Hello::Lane, .id = id}.sealed());
     for (int i = 0; i < 4; ++i) {
       const Bytes blob = in.bytes(in.byte());
-      add(l, static_cast<uint64_t>(blob.size() + (blob.size() == 77 ? in.word() : 0)));
+      add(l, sealed_size(static_cast<uint64_t>(blob.size() + (blob.size() == 77 ? in.word() : 0))));
       l.insert(l.end(), blob.begin(), blob.end());
     }
     send_now(lane, l);
@@ -245,7 +246,7 @@ void to_link(World &w, Given in, uint8_t how) {
   w.until([&] { return (fd = ::accept(listener, nullptr, nullptr)) >= 0; });
   require(::fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
   Bytes out;
-  if ((how & 4U) != 0) add(out, Hello{.max_message = 4096, .max_blobs = 8192});
+  if ((how & 4U) != 0) add(out, Hello{.max_message = 4096, .max_blobs = 8192}.sealed());
   if ((how & 8U) != 0) {
     static const Bytes opened = [] {
       OpenAnswer o{.problem = "", .window = 8, .messages = {}};

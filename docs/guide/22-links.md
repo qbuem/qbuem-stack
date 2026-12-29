@@ -193,6 +193,7 @@ How it looks in bytes: [The bytes between modules](../message-format.md).
 
 ## Who may connect
 
+- A wrong bit that TCP has let through can change a text or a number in a message, as with HTTP: [what is checked](../message-format.md#what-is-checked).
 - **`tcp:` has no encryption and no login.** Whoever reaches the port can send, and whoever sees the network can read. Use it only in a network of your own, or inside of a tunnel such as WireGuard, never on the internet. `tcp::7000` listens on this machine only; for others you have to say `tcp:0.0.0.0:7000`.
 - What arrives is checked: sizes, positions, counts, versions. Damaged bytes end the connection. Nobody can make this process read or write where it should not, and `max_message`, `window` and `max_blobs` limit what one connection can make it keep.
 - The sender chooses the priority of a message, and `High` goes before everything else, whatever waits. A client that never stops sending with `High` leaves the others without an answer. With the same priority all have their turn.

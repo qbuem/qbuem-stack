@@ -177,6 +177,7 @@ TEST_P(MsgLink, ASlowModuleIsNoticed) {
   Client<> c(s.address);
   ASSERT_TRUE(c.ready());
   c.loop.run([&]() -> Task<void> {
+    const auto begin = std::chrono::steady_clock::now();
     auto slow = [](Address<calc::Api> to) -> Task<void> { EXPECT_TRUE(co_await to.ask(calc::Slow{100}, 20s)); };
     c.loop.d.spawn_on(0, slow(c.to));
     co_await sleep(20ms); // the module is at it, and takes nothing
@@ -186,8 +187,9 @@ TEST_P(MsgLink, ASlowModuleIsNoticed) {
       else EXPECT_TRUE(is(c.to.tell(calc::Note{-1}), std::errc::no_buffer_space));
       if (i % 20 == 0) co_await sleep(1ms);
     }
+    const bool was_busy = std::chrono::steady_clock::now() - begin < 100ms; // on a machine with much to do it may be ready before
     EXPECT_GE(sent, 16);
-    EXPECT_LE(sent, 8 + 16);
+    if (was_busy) EXPECT_LE(sent, 8 + 16);
     EXPECT_TRUE(co_await c.to.send(calc::Note{1000}, 20s));
     EXPECT_TRUE(co_await c.to.ask(calc::Slow{0}, 20s));
     EXPECT_EQ(s.module.noted.load(), sent + 1);
@@ -337,7 +339,7 @@ TEST(MsgLinkUsers, NobodyElseCanConnect) {
       a.sun_family = AF_UNIX;
       path.copy(a.sun_path, sizeof(a.sun_path) - 1);
       if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) ::_exit(3);
-      msg::detail::Hello hello{.id = 7, .ring = 65536, .max_message = 65536, .max_blobs = 65536};
+      const auto hello = msg::detail::Hello{.id = 7, .ring = 65536, .max_message = 65536, .max_blobs = 65536}.sealed();
       (void)!::send(fd, &hello, sizeof(hello), MSG_NOSIGNAL);
       char c = 0;
       ::_exit(::recv(fd, &c, 1, 0) > 0 ? 1 : 0); // an answer
@@ -650,26 +652,26 @@ TEST(MsgDoor, WhateverComes) { // from somebody who is no client of this library
         const auto p = std::as_bytes(std::span(&v, 1));
         b.insert(b.end(), p.begin(), p.end());
       };
-      if (i % 10 != 0) add(msg::detail::Hello{});
+      if (i % 10 != 0) add(msg::detail::Hello{}.sealed());
       if (i % 3 != 0) { // a module that is open, and then nonsense for it
         msg::detail::OpenRequest o{.module = "calc", .messages = {}};
         msg::detail::MessagesOf<calc::Api>::each([&]<size_t I, typename M>() {
           o.messages.push_back({.name = std::string(msg::name_of<M>()), .is_question = Question<M>, .schema = msg::detail::schema_bytes<M>(), .is_known = true});
         });
         const auto body = msg::to_bytes(o);
-        add(msg::detail::Frame{.size = static_cast<uint32_t>(body.size()), .type = 0, .kind = msg::detail::FrameKind::Open, .priority = 0, .call = 0, .value = 0});
+        add(msg::detail::sealed({.size = static_cast<uint32_t>(body.size()), .type = 0, .kind = msg::detail::FrameKind::Open, .priority = 0, .call = 0, .value = 0}));
         b.insert(b.end(), body.begin(), body.end());
       }
       for (int k = 0; k < 20; ++k) {
         const uint32_t size = random() % 40;
         auto type = static_cast<uint16_t>(random() % 10 == 0 ? random() : random() % 8);
         if (type == 1) type = 2; // calc::Slow with a random time would be right, and keep the module busy for weeks
-        add(msg::detail::Frame{.size = random() % 50 == 0 ? static_cast<uint32_t>(random()) : size,
+        add(msg::detail::sealed({.size = random() % 50 == 0 ? static_cast<uint32_t>(random()) : size,
                                .type = type,
                                .kind = static_cast<msg::detail::FrameKind>(random() % 11),
                                .priority = static_cast<uint8_t>(random() % 4 + (random() % 4 == 0 ? msg::detail::kWithBlobs : 0)),
                                .call = static_cast<uint32_t>(random()),
-                               .value = static_cast<uint32_t>(random())});
+                               .value = static_cast<uint32_t>(random())}));
         for (uint32_t j = 0; j < size; ++j) b.push_back(static_cast<std::byte>(random() % 4 == 0 ? random() : 0));
       }
       (void)co_await t->write_all(b);

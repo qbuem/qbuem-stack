@@ -258,6 +258,7 @@ TEST(MsgStrain, ARingThatNobodyHasTaken) { // the client was killed just after i
   const auto where = msg::detail::Where::parse(s.address);
   ASSERT_TRUE(where);
   msg::detail::Hello h{.kind = msg::detail::Hello::Shm, .id = 0xABC0000000ULL + static_cast<uint64_t>(::getpid()), .ring = 65536, .max_message = 1000};
+  h = h.sealed();
   const auto out = shm::SHMSender::create(msg::detail::ring_name(h.id, 'a'), h.ring);
   ASSERT_TRUE(out);
   sockaddr_storage to{};
