@@ -381,7 +381,7 @@ private:
       }
       ready_ = true;
     }
-    Patience patience(options_.stall);
+    detail::Patience patience(options_.stall);
     // The call tells whether the driver has something, and leaves it there.
     const auto look = [this](int) -> ssize_t {
       picture_ = take();
