@@ -302,9 +302,10 @@ private:
   }
 
   Task<std::optional<Frame>> wait() {
-    const auto limit = stall_.count() > 0 ? std::chrono::nanoseconds(stall_) : std::chrono::nanoseconds::max();
+    detail::Patience patience(stall_);
     while (!stopped_.load(std::memory_order_relaxed)) {
-      auto r = co_await with_timeout(receive(*notes_), limit);
+      auto r = co_await with_timeout(receive(*notes_), patience.quarter());
+      if (!r && r.error() == std::errc::timed_out && patience.goes_on()) continue;
       if (!r) co_return stopped_.load() ? std::nullopt : fail(r.error());
       if (!*r) break; // the sender has ended
       auto f = understand(**r);

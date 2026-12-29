@@ -17,6 +17,12 @@ using namespace std::chrono_literals;
 
 namespace {
 
+/// With a time limit a signal ends it on Linux, in spite of SA_RESTART.
+ssize_t receive(int fd, char *to, std::size_t n) {
+  while (true)
+    if (const ssize_t r = ::recv(fd, to, n, 0); r >= 0 || errno != EINTR) return r;
+}
+
 /// Sends a request and reads until the other side closes, or `enough` says so.
 template <typename F>
 std::string exchange(int port, const std::string &request, F enough) {
@@ -31,7 +37,7 @@ std::string exchange(int port, const std::string &request, F enough) {
   if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0 &&
       ::send(fd, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size())) {
     std::array<char, 65536> part{};
-    for (ssize_t n = 0; !enough(all) && (n = ::recv(fd, part.data(), part.size(), 0)) > 0;) all.append(part.data(), static_cast<size_t>(n));
+    for (ssize_t n = 0; !enough(all) && (n = receive(fd, part.data(), part.size())) > 0;) all.append(part.data(), static_cast<size_t>(n));
   }
   ::close(fd);
   return all;
@@ -145,7 +151,7 @@ private:
     std::string s(n, 0);
     std::size_t have = 0;
     while (have < n) {
-      const auto r = ::recv(fd_, s.data() + have, n - have, 0);
+      const auto r = receive(fd_, s.data() + have, n - have);
       if (r <= 0) return {};
       have += static_cast<std::size_t>(r);
     }

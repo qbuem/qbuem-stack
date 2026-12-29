@@ -7,7 +7,11 @@
 
 #include <qbuem/pipeline/task_group.hpp>
 
+#include <algorithm>
 #include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
 #if defined(__APPLE__)
 #include <malloc/malloc.h>
 #elif defined(__GLIBC__)
@@ -45,6 +49,20 @@ size_t heap() {
 #endif
 }
 
+/// The system may count the last large block that each processor has given back as in use: some versions of macOS do. After this it
+/// does so before the test already, and what is there in addition afterwards is ours.
+void fill_caches(size_t block) {
+  const size_t before = heap();
+  {
+    std::vector<std::jthread> all;
+    for (unsigned i = 0; i < 2 * std::max(1U, std::thread::hardware_concurrency()); ++i)
+      all.emplace_back([block] {
+        for (int k = 0; k < 50; ++k) std::vector<char>(block, 'x').swap(*std::make_unique<std::vector<char>>());
+      });
+  }
+  if (const size_t now = heap(); now > before + block / 2) std::printf("  the system keeps %zu bytes that have been given back\n", now - before);
+}
+
 class KeptMemory : public testing::TestWithParam<std::string> {};
 } // namespace
 INSTANTIATE_TEST_SUITE_P(Kinds, KeptMemory, testing::Values("tcp", "unix", "shm"));
@@ -56,6 +74,7 @@ TEST_P(KeptMemory, OfALink) {
   ClientOf<kept::Api> client(server.address, options);
   ASSERT_TRUE(client.ready());
   ASSERT_TRUE(client.to.ask_blocking(kept::Turn{"small"}, 20s));
+  fill_caches(kSize);
   const size_t before = heap();
   int well = 0;
   client.loop.run([&]() -> Task<void> {

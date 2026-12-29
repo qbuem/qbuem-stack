@@ -370,6 +370,25 @@ TEST(VideoCamera, PicturesWithoutCopying) {
   }
 }
 
+// Somebody closes a notebook and opens it again. The time limit is over at once then, and the camera has had no time to begin again.
+TEST(VideoCamera, TheComputerSleeps) {
+  const Mac mac;
+  const auto s = *video::open("camera:", {.stall = 400ms});
+  in_reactor([&]() -> Task<void> {
+    auto waits = [](video::SourcePtr c) -> Task<std::optional<video::Frame>> { co_return co_await c->next(); }(s);
+    waits.start();
+    co_await sleep(20);
+    std::this_thread::sleep_for(900ms); // nothing in this thread has a turn
+    co_await sleep(150);
+    Mac::produce(7);
+    const auto f = co_await waits;
+    EXPECT_TRUE(f) << s->error().message();
+    if (f) EXPECT_EQ(f->plane().row(5)[5], 7);
+    EXPECT_FALSE(co_await s->next()) << "but a camera that is quiet is still found out";
+    EXPECT_EQ(s->error(), std::errc::timed_out);
+  });
+}
+
 TEST(VideoCamera, NothingComes) {
   const Mac mac;
   const auto s = *video::open("camera:", {.stall = 20ms});

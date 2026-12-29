@@ -48,6 +48,8 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
   `WindowedAction` ends its windows when the clock goes back, and begins anew. Before, each session ended again and again until the clock was as late as before.
 - **A `unix:` or `shm:` door whose files are deleted while it is open** puts them there again within two seconds. macOS deletes old files from `/tmp` after three days, and systemd those in
   `/dev/shm` of a user who logs out. Before, nobody new could come in, or a second server could take the place of the one that worked. A door that ends removes its `.lock` file now.
+- A camera ended with `timed_out` when the computer had slept, or the process had been stopped, for longer than `Options::stall` (3 s): the time limit was over before the camera
+  could begin again. Such a time does not count any more, also with V4L2 and with pictures from another process.
 - `TickConfig::forget_after`: after a long sleep of the machine a `TickLoop` leaves out the ticks that are too late, if you want that. By default it still runs each of them.
 - A `BlobPool` finds the memory of a killed process again also if it has a free piece that is much larger. Before, each kill could cost some file descriptors for ever.
 - `retry()`: ask a module or a service again when that is safe, with pauses that grow, one time limit for all tries, and a `CircuitBreaker`.

@@ -259,8 +259,9 @@ private:
       }
       ready_ = true;
     }
-    const auto limit = options_.stall.count() > 0 ? qbuem::detail::in_nanoseconds(options_.stall) : std::chrono::nanoseconds::max();
-    auto f = co_await with_timeout(waiting_.recv(), limit);
+    Patience patience(options_.stall);
+    auto f = co_await with_timeout(waiting_.recv(), patience.quarter());
+    while (!f && f.error() == std::errc::timed_out && !stopped_.load() && patience.goes_on()) f = co_await with_timeout(waiting_.recv(), patience.quarter());
     if (stopped_.load()) co_return std::nullopt;
     if (!f) {
       waiting_.close();
