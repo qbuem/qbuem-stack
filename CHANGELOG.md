@@ -10,9 +10,12 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
-## [4.2.0] — Several CPUs, several chips
+## [4.2.0] — Modules, several CPUs, and errors
 
-Programs for 4.1.0 need no change, unless two servers shall be at one port, see `set_port_sharing()` below. See [the guide](docs/guide/23-several-cpus.md).
+It contains what was to be 4.1.0, which was never released: see "Modules that talk to each other" at the end of this section.
+
+What behaves differently from 4.0.0 is marked with **Changed** and **Security** below. Most likely to be noticed: `App::listen()` refuses a port that is in use, see `set_port_sharing()`,
+and shared memory of 4.0.0 is not understood. About several CPUs see [the guide](docs/guide/23-several-cpus.md).
 
 - `<qbuem/core/cpus.hpp>`: **which CPUs there are**. `cpu_groups()` tells fast from slow ones, and which share a cache, a chip or a memory. `prefer_cpus()` keeps a
   thread to one kind (Linux), or asks for it (macOS).
@@ -120,9 +123,7 @@ Every allocation of every part was made to fail once, and what hung, crashed or 
 - Fixed: `App::stop()` without memory did not close the WebSockets and waited for them until its time was over.
 - Fixed, of the kind "ended the program": logger, access log, DNS cache, tracing, video encoders, `ServiceRegistry`, connection pool, large data in a message through shared memory, destructors of recorder and streamer.
 
-## [4.1.0] — Modules that talk to each other, wherever they are
-
-Programs for 4.0.0 need no change.
+### Modules that talk to each other, wherever they are
 
 - `<qbuem/msg.hpp>`: **modules with an inbox each**. `Protocol` says what a module understands, `Inbox` keeps its messages and calls `on()` for one
   after the other, `Address` is all that others know of it: `tell()`, `send()`, `ask()` with a time limit, `ask_blocking()` for threads without a
