@@ -98,7 +98,10 @@ void with_few_files(const char *what, Loop &loop, const std::function<Task<bool>
     ASSERT_TRUE(eventually([&] { return round(); })) << what << ": not as before after there were only " << more << " files";
   }
   int after = 0;
-  EXPECT_TRUE(eventually([&] { return (after = open_files()) <= before; })) << what << ": " << before << " files were open, and now " << after;
+  EXPECT_TRUE(eventually([&] {
+    BlobPool::for_copies().trim(); // the other thread may have given a block back after the last one
+    return (after = open_files()) <= before;
+  })) << what << ": " << before << " files were open, and now " << after;
   std::printf("             %s: did not go well with %d numbers of files, %d open before and %d after\n", what, failed, before, after);
 }
 

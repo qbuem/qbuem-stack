@@ -104,11 +104,12 @@ TEST_P(BadNetworkTest, Links) {
   client.loop.run([&]() -> Task<void> { co_await all_at_once(t, 0, kEach, ask); });
   std::printf("  %d good, %d failed, %d wrong, %d connections broken, %d bits flipped\n", t.good, t.failed, t.wrong, network.broken.load(), network.flipped.load());
   EXPECT_EQ(t.good + t.failed + t.wrong, kAtOnce * kEach);
-  EXPECT_GT(t.good, kAtOnce * kEach / 4);
-  EXPECT_GT(network.broken, 2);
+  EXPECT_GT(t.good, 0);
+  EXPECT_GT(network.broken + network.flipped, 2);
   if (GetParam() == 0) { // a wrong bit in a text is a wrong text: TCP finds almost all of them out, not we
     EXPECT_EQ(t.wrong, 0);
     EXPECT_EQ(g_counts.twice(), 0);
+    EXPECT_GT(t.good, kAtOnce * kEach / 4); // a wrong length costs the connection much more time than one that breaks off
   }
   network.mend();
   ASSERT_TRUE(eventually([&] { return client.to.ask_blocking(far::Work{-1, "x"}, 1s).has_value(); }));
