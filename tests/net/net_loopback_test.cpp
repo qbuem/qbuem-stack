@@ -20,6 +20,7 @@
 
 #include "test.hpp"
 
+#include <sys/socket.h>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/net/socket_addr.hpp>
@@ -84,7 +85,13 @@ struct RoundTrip {
 
 // ─── TCP loopback ─────────────────────────────────────────────────────────────
 
-constexpr uint16_t kTcpPort = 53917; // fixed high port for loopback
+/// Where it listens: the system has chosen the port.
+SocketAddr address_of(const TcpListener &listener) {
+  sockaddr_storage a{};
+  socklen_t n = sizeof(a);
+  EXPECT_EQ(::getsockname(listener.fd(), reinterpret_cast<sockaddr *>(&a), &n), 0);
+  return SocketAddr::from_sockaddr(a);
+}
 
 // Server: accept one connection, read one chunk, copy it into `rt`.
 Task<void> tcp_server(TcpListener &listener, RoundTrip &rt) {
@@ -127,11 +134,12 @@ Task<void> tcp_client(SocketAddr addr, std::string_view payload,
 }
 
 TEST(NetLoopback, TcpSendAndReadBack) {
-  auto addr = SocketAddr::from_ipv4("127.0.0.1", kTcpPort);
+  auto addr = SocketAddr::from_ipv4("127.0.0.1", 0);
   ASSERT_TRUE(addr.has_value());
 
   auto listener = TcpListener::bind(*addr);
   ASSERT_TRUE(listener.has_value()) << "TcpListener::bind failed";
+  addr = address_of(*listener);
 
   constexpr std::string_view kMsg = "tcp-loopback-payload-0123456789";
 
@@ -162,7 +170,6 @@ TEST(NetLoopback, TcpSendAndReadBack) {
 
 // ─── TcpStream::write_all / read_exact (high-level helpers) ───────────────────
 
-constexpr uint16_t kTcpPort2 = 53919;
 constexpr size_t   kBigLen   = 64 * 1024; // large enough to span multiple reads
 
 // Server: accept, read EXACTLY kBigLen bytes via read_exact, record success +
@@ -195,10 +202,11 @@ Task<void> tcp_client_all(SocketAddr addr, std::atomic<bool> &failed) {
 }
 
 TEST(NetLoopback, TcpWriteAllReadExact) {
-  auto addr = SocketAddr::from_ipv4("127.0.0.1", kTcpPort2);
+  auto addr = SocketAddr::from_ipv4("127.0.0.1", 0);
   ASSERT_TRUE(addr.has_value());
   auto listener = TcpListener::bind(*addr);
   ASSERT_TRUE(listener.has_value()) << "bind failed";
+  addr = address_of(*listener);
 
   Dispatcher disp(1);
   RoundTrip rt;
