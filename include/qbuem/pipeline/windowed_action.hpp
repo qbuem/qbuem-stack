@@ -126,6 +126,8 @@ struct WindowedActionConfig {
    * Items without an event time belong to its time then, counted from its own beginning and not from 1970.
    */
   std::shared_ptr<TimeSource> time{};
+  /// The time of items without an event time, instead of `system_clock::now()` or that of `time`.
+  std::function<system_clock::time_point()> wall_clock{};
 };
 
 /// What a WindowedAction shares with its worker.
@@ -253,6 +255,7 @@ private:
     const Config &cfg = st->cfg;
     const auto clock = [&cfg] { return cfg.time ? cfg.time->now() : std::chrono::steady_clock::now(); };
     const auto today = [&cfg] {
+      if (cfg.wall_clock) return cfg.wall_clock();
       return cfg.time ? Time(std::chrono::duration_cast<Time::duration>(cfg.time->now().time_since_epoch())) : system_clock::now();
     };
     const milliseconds interval = cfg.type == WindowType::Tumbling  ? cfg.size
@@ -260,6 +263,7 @@ private:
                                                                     : SessionWindow{cfg.gap}.tick_interval();
     Windows windows(cfg);
     Time watermark = Time::min();
+    Time last_today = Time::min();
     bool by_clock = false; // the last item had no event time
     bool no_timer = false;
     auto next_look = clock() + interval;
@@ -297,7 +301,15 @@ private:
       }
       if (clock() < next_look) continue;
       next_look = clock() + interval;
-      if (by_clock) watermark = std::max(watermark, today());
+      bool is_back = false;
+      if (by_clock) {
+        // If somebody has set the clock back, windows must not end before their time until it is as late again, and those of
+        // before not wait for it. All that is there ends now, and it begins anew.
+        const Time now = today();
+        is_back = now < last_today && last_today - now > interval;
+        watermark = is_back ? Time::max() : std::max(watermark, now);
+        last_today = now;
+      }
       watermark = std::max(watermark, Time(Time::duration(st->watermark.load(std::memory_order_relaxed))));
       for (size_t n = windows.ended(watermark); n > 0; --n) {
         Window w = windows.take();
@@ -305,6 +317,7 @@ private:
         for (auto &[key, acc] : w.values)
           if (auto r = result_of(cfg, w, key, acc)) (void)co_await st->out->send(std::move(*r));
       }
+      if (is_back) watermark = last_today;
     }
     for (size_t n = st->stop.stop_requested() || !st->out ? 0 : windows.ended(Time::max()); n > 0; --n) {
       Window w = windows.take();

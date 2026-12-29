@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <string_view>
 
@@ -100,8 +101,8 @@ namespace detail {
 }
 
 /**
- * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock,
- * and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
+ * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock
+ * for keys that are known, and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
  * key, so nobody can choose a key that falls on the one of somebody else.
  */
 class CounterTable {
@@ -140,36 +141,38 @@ private:
     std::array<std::atomic<uint64_t>, kWays> numbers{};
   };
 
+  /// A place for a new key. With a lock: two threads must not give one key two places, and the number has to be 0 before anybody
+  /// can find it, or what others have counted meanwhile would be lost.
   template <typename Worth>
-  [[nodiscard]] static std::atomic<uint64_t> &claim(Set &set, uint64_t tag, Worth worth) noexcept {
-    for (int attempt = 0;; ++attempt) {
-      size_t way = 0;
-      uint64_t least = UINT64_MAX;
-      uint64_t old = 0;
-      for (size_t w = 0; w < kWays; ++w) {
-        const uint64_t t = set.tags[w].load(std::memory_order_acquire);
-        if (t == tag)
-          return set.numbers[w]; // another thread was faster
-        const uint64_t value =
-            t == 0 ? 0 : worth(set.numbers[w].load(std::memory_order_relaxed));
-        if (value < least) {
-          least = value;
-          way = w;
-          old = t;
-        }
+  [[nodiscard]] std::atomic<uint64_t> &claim(Set &set, uint64_t tag, Worth worth) noexcept {
+    const std::lock_guard lock(locks_[static_cast<size_t>(&set - sets_.get()) % locks_.size()]);
+    size_t way = 0;
+    uint64_t least = UINT64_MAX;
+    bool is_free = false;
+    for (size_t w = 0; w < kWays; ++w) {
+      const uint64_t t = set.tags[w].load(std::memory_order_relaxed);
+      if (t == tag)
+        return set.numbers[w]; // another thread was faster
+      if (is_free)
+        continue;
+      // A number that is worth nothing may be of somebody who has come just now. So a free place is better than that.
+      is_free = t == 0;
+      const uint64_t value = is_free ? 0 : worth(set.numbers[w].load(std::memory_order_relaxed));
+      if (is_free || value < least) {
+        least = value;
+        way = w;
       }
-      if (set.tags[way].compare_exchange_strong(old, tag, std::memory_order_acq_rel)) {
-        set.numbers[way].store(0, std::memory_order_relaxed);
-        return set.numbers[way];
-      }
-      if (attempt == 8) // others keep taking the places: count for one of theirs
-        return set.numbers[way];
     }
+    set.tags[way].store(0, std::memory_order_relaxed);
+    set.numbers[way].store(0, std::memory_order_relaxed);
+    set.tags[way].store(tag, std::memory_order_release);
+    return set.numbers[way];
   }
 
   crypto::SipKey seed_{};
   size_t mask_;
   std::unique_ptr<Set[]> sets_; // NOLINT(modernize-avoid-c-arrays)
+  std::array<std::mutex, 64> locks_; ///< Only for new keys.
 };
 
 /** Nanoseconds since the first call, from 1 on. */

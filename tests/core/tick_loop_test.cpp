@@ -428,3 +428,27 @@ TEST(TickRng, StaysInItsRange) {
   for (const int n : seen) EXPECT_NEAR(n, 1000, 150);
   EXPECT_NEAR(sum / 7000, 0.5, 0.02);
 }
+
+// A notebook that was closed for eight hours, or a process that was stopped.
+TEST(TickLoop, ForgetsWhatIsTooLate) {
+  using namespace std::chrono_literals;
+  const auto begin = TickLoop::Clock::now();
+  for (const bool forgets : {false, true}) {
+    TickLoop loop({.interval = 1ms, .max_catchup = 8, .forget_after = forgets ? std::chrono::nanoseconds(1s) : 0ns});
+    uint64_t last = 0;
+    const auto fn = [&](TickInfo t) { last = t.index; };
+    loop.advance(begin, fn);
+    EXPECT_EQ(loop.advance(begin + 1ms, fn), 1U);
+    EXPECT_EQ(loop.advance(begin + 901ms, fn), 9U) << "not later than that: all of them, some at a time";
+    while (loop.behind(begin + 901ms) > 0) loop.advance(begin + 901ms, fn);
+    EXPECT_EQ(last, 900U);
+    const auto later = begin + 8h;
+    EXPECT_EQ(loop.advance(later, fn), forgets ? 1U : 9U);
+    EXPECT_EQ(loop.behind(later), forgets ? 0U : 8U * 3600 * 1000 - 901 - 9);
+    EXPECT_EQ(loop.stats().forgotten, forgets ? 8U * 3600 * 1000 - 901 - 1 : 0U);
+    if (forgets) {
+      EXPECT_EQ(last, 901U);
+      EXPECT_EQ(loop.next_sleep(later), 1ms);
+    }
+  }
+}

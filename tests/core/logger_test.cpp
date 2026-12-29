@@ -3,6 +3,7 @@
 #include "test.hpp"
 
 #include <qbuem/core/async_logger.hpp>
+#include <qbuem/core/logger.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/tracing/trace_logger.hpp>
 
@@ -15,6 +16,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace qbuem;
 using namespace std::chrono_literals;
@@ -349,3 +358,51 @@ TEST(LogText, PlainText) {
 }
 
 } // namespace
+
+// Hours with a full disk, then there is room again. The old files have what led to it, so they have to stay.
+TEST(RotatingFile, ADiskThatIsFull) {
+  const std::string dir = std::filesystem::temp_directory_path() / ("qbuem-log-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const std::string path = dir + "/app.log";
+  const auto load = [](const std::string &p) {
+    std::ifstream f(p);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  std::ofstream(path + ".1") << "what led to it\n";
+  std::ofstream(path + ".2") << "and before that\n";
+  const std::string line = std::string(98, 'x') + "\n";
+  const pid_t child = ::fork();
+  if (child == 0) {
+    ::signal(SIGXFSZ, SIG_IGN);
+    if (std::freopen("/dev/null", "w", stderr) == nullptr) ::_exit(2);
+    rlimit most{.rlim_cur = 50'020, .rlim_max = 1'000'000};
+    ::setrlimit(RLIMIT_FSIZE, &most);
+    RotatingFile file(path, 100'000, 2);
+    for (int i = 0; i < 20'000; ++i) file(line);
+    most.rlim_cur = most.rlim_max;
+    ::setrlimit(RLIMIT_FSIZE, &most);
+    file("there is room again\n");
+    file("and again\n");
+    ::_exit(0);
+  }
+  int status = -1;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  EXPECT_EQ(status, 0);
+  EXPECT_EQ(load(path + ".1"), "what led to it\n");
+  EXPECT_EQ(load(path + ".2"), "and before that\n");
+  const std::string now = load(path);
+  EXPECT_TRUE(now.starts_with(line));
+  EXPECT_TRUE(now.ends_with("\nthere is room again\nand again\n")) << now.substr(now.size() - std::min<size_t>(now.size(), 200));
+
+  // Begun again after the machine went down in the middle of a line.
+  std::ofstream(path) << "half a li";
+  RotatingFile(path, 100'000, 2)("whole\n");
+  EXPECT_EQ(load(path), "half a li\nwhole\n");
+  // And the usual way.
+  RotatingFile usual(path, 20, 2);
+  usual("0123456789\n");
+  EXPECT_EQ(load(path), "0123456789\n");
+  EXPECT_EQ(load(path + ".1"), "half a li\nwhole\n");
+  EXPECT_EQ(load(path + ".2"), "what led to it\n");
+  std::filesystem::remove_all(dir);
+}

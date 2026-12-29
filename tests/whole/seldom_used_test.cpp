@@ -643,24 +643,31 @@ TEST(SharedMemory, WaitersThatAreDestroyedWhenTheyAreAboutToGoOn) {
 
 // ─── At the same time ────────────────────────────────────────────────────────
 
+// There are four places. Four keys have to be counted exactly, however they begin; with more it only has to end well.
 TEST(AtTheSameTime, KeysThatTakeEachOthersPlace) {
-  middleware::detail::CounterTable table(1);
-  int n = 0;
-  int depth = 0;
-  std::function<uint64_t(uint64_t)> worth;
-  const auto count = [](uint64_t old) { return old + 1; };
-  // Whenever the first one has looked at the places, others take them.
-  worth = [&](uint64_t v) -> uint64_t {
-    if (depth == 0) {
-      ++depth;
-      for (int i = 0; i < 8; ++i) table.update("other" + std::to_string(++n), count, [](uint64_t) -> uint64_t { return 0; });
-      --depth;
+  const auto worth = [](uint64_t v) { return v; };
+  for (const int keys : {4, 64}) {
+    for (int round = 0; round < (keys == 4 ? 300 : 3); ++round) {
+      const int each = keys == 4 ? 25 : 5000;
+      middleware::detail::CounterTable table(1);
+      std::atomic<int> ready{0};
+      {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 4; ++t)
+          threads.emplace_back([&, t] {
+            for (++ready; ready < 4;) std::this_thread::yield();
+            for (int i = 0; i < each; ++i)
+              for (int k = 0; k < keys; ++k) table.update("key" + std::to_string((k + t) % keys), [](uint64_t old) { return old + 1; }, worth);
+          });
+      }
+      if (keys != 4) continue;
+      for (int k = 0; k < keys; ++k) {
+        uint64_t n = 0;
+        table.update("key" + std::to_string(k), [&](uint64_t old) { return n = old; }, worth);
+        ASSERT_EQ(n, 4U * static_cast<uint64_t>(each)) << "key" << k << " in round " << round;
+      }
     }
-    return v;
-  };
-  for (int i = 0; i < 4; ++i) table.update("first" + std::to_string(i), count, [](uint64_t v) { return v; });
-  table.update("key", count, worth); // it ends, and somebody is counted
-  EXPECT_GE(n, 8 * 9);
+  }
 }
 
 TEST(AtTheSameTime, ManyTakeSeveralFromAChannel) {

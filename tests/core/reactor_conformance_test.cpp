@@ -285,6 +285,30 @@ TEST_P(ReactorTest, IdOfAFiredTimerDoesNotCancelALaterOne) {
   EXPECT_TRUE(pump([&] { return fired == 300; }));
 }
 
+// Weeks later the number of a timer that is over must not be that of another one. It came back after 131072 timers.
+TEST_P(ReactorTest, NumbersOfTimersDoNotComeBack) {
+  std::vector<int> all;
+  std::vector<int> now;
+  for (const size_t most : {1, 70, 3000, 100}) { // the wheel grows meanwhile
+    for (int i = 0; i < 100'000; ++i) {
+      const auto id = r->register_timer(100'000, [](int) {});
+      ASSERT_TRUE(id);
+      ASSERT_GT(*id, 0);
+      all.push_back(*id);
+      now.push_back(*id);
+      if (now.size() < most) continue;
+      for (const int n : now) ASSERT_TRUE(r->unregister_timer(n));
+      now.clear();
+    }
+  }
+  bool fired = false;
+  ASSERT_TRUE(r->register_timer(1, [&](int) { fired = true; }));
+  for (const int n : now) ASSERT_TRUE(r->unregister_timer(n));
+  for (const int n : all) ASSERT_TRUE(r->unregister_timer(n)); // all over
+  std::ranges::sort(all);
+  EXPECT_TRUE(std::ranges::adjacent_find(all) == all.end());
+  while (!fired) ASSERT_TRUE(r->poll(1000));
+}
 TEST_P(ReactorTest, TimerCallbackReceivesItsId) {
   int got = 0;
   const int id = *r->register_timer(1, [&](int i) { got = i; });

@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <concepts>
@@ -64,6 +65,10 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 
 namespace qbuem {
@@ -666,25 +671,55 @@ public:
   /// @param keep How many old ones stay.
   RotatingFile(std::string path, size_t max_bytes, int keep) : path_(std::move(path)), max_(max_bytes), keep_(std::max(keep, 0)) { open(); }
 
-  /// Write whole lines. Called by the logger.
+  /// Write whole lines. Called by the logger. What the disk has no room for is lost, and said on stderr once; the old files stay.
   void operator()(std::string_view lines) {
     if (size_ != 0 && size_ + lines.size() > max_) rotate();
     if (!file_) open(); // there was no room, or no such directory: perhaps there is one now
     if (!file_) return;
-    size_ += std::fwrite(lines.data(), 1, lines.size(), file_.get());
-    std::fflush(file_.get());
+    // Half a line may be there from the time when the disk was full.
+    if (is_cut_ && !put("\n")) return;
+    is_cut_ = false;
+    if (put(lines)) is_told_ = false;
   }
   /// Could the file be opened?
   [[nodiscard]] bool is_open() const noexcept { return file_ != nullptr; }
 
 private:
+  struct File {
+    File() = default;
+    File(const File &) = delete;
+    File &operator=(const File &) = delete;
+    ~File() {
+      if (fd >= 0) ::close(fd);
+    }
+    int fd = -1;
+  };
+
+  /// Not with a buffer: only what is in the file counts, or a full disk would look like a full file, and one old file after the
+  /// other would be deleted for nothing.
+  bool put(std::string_view s) {
+    while (!s.empty()) {
+      const ssize_t n = ::write(file_->fd, s.data(), s.size());
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        if (!std::exchange(is_told_, true)) std::fprintf(stderr, "qbuem: lines of %s are lost: %s\n", path_.c_str(), n < 0 ? std::strerror(errno) : "no room");
+        return false;
+      }
+      is_cut_ = s[static_cast<size_t>(n) - 1] != '\n';
+      size_ += static_cast<size_t>(n);
+      s.remove_prefix(static_cast<size_t>(n));
+    }
+    return true;
+  }
   void open() {
-    std::FILE *f = std::fopen(path_.c_str(), "ae");
-    if (f == nullptr) return;
-    file_ = std::shared_ptr<std::FILE>(f, [](std::FILE *p) { (void)std::fclose(p); });
-    (void)std::fseek(f, 0, SEEK_END);
-    const long at = std::ftell(f);
-    size_ = at > 0 ? static_cast<size_t>(at) : 0;
+    auto file = std::make_shared<File>(); // first the memory, so that no fd can be left over
+    const int fd = file->fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644); // NOLINT(cppcoreguidelines-pro-type-vararg)
+    if (fd < 0) return;
+    file_ = std::move(file);
+    struct stat about{};
+    size_ = ::fstat(fd, &about) == 0 ? static_cast<size_t>(about.st_size) : 0;
+    char last = '\n';
+    is_cut_ = size_ != 0 && ::pread(fd, &last, 1, static_cast<off_t>(size_ - 1)) == 1 && last != '\n';
   }
   void rotate() {
     file_.reset();
@@ -698,7 +733,9 @@ private:
   size_t max_;
   int keep_;
   size_t size_ = 0;
-  std::shared_ptr<std::FILE> file_; // shared, because a std::function has to be copied
+  bool is_cut_ = false;  ///< The last line in the file has no end.
+  bool is_told_ = false; ///< That lines are lost.
+  std::shared_ptr<File> file_; // shared, because a std::function has to be copied
 };
 
 } // namespace qbuem

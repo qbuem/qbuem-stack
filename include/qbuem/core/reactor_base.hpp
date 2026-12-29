@@ -162,7 +162,8 @@ private:
   };
   struct TimerCallback {
     EventCallback fn;
-    void operator()(uint64_t id) { fn(public_timer_id(id)); }
+    int number = 0; ///< What register_timer() has returned.
+    void operator()() { fn(number); }
     explicit operator bool() const noexcept { return static_cast<bool>(fn); }
   };
   struct SignalSlot {
@@ -173,7 +174,7 @@ private:
   static constexpr size_t kChunk = 64;
   using Chunk = std::array<Watch, kChunk>;
 
-  static int public_timer_id(uint64_t id) noexcept;
+  int number_for(uint64_t id) noexcept;
   static void on_signal(int sig) noexcept;
 
   [[nodiscard]] Watch *find(int fd) noexcept;
@@ -243,6 +244,10 @@ private:
   /// The wheel counts in 1.024 µs, which a shift makes of nanoseconds.
   static constexpr unsigned kUnitShift = 10;
   BasicTimerWheel<TimerCallback> timers_;
+  // For number_for().
+  int index_bits_ = 0;
+  uint32_t first_round_ = 0;
+  uint32_t largest_number_ = 0;
   std::chrono::steady_clock::time_point origin_ = std::chrono::steady_clock::now();
 };
 

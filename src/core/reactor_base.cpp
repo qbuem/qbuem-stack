@@ -342,9 +342,20 @@ uint64_t ReactorBase::now_ns() const noexcept {
       std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin_).count());
 }
 
-// 20 bits of index and 11 of generation. Never 0, never negative.
-int ReactorBase::public_timer_id(uint64_t id) noexcept {
-  return static_cast<int>(((id >> 32) & 0x7FFU) << 20 | (static_cast<uint32_t>(id) + 1));
+// Who cancels a timer that is over must not hit another one that has the same number, so each of the 2^31 comes back as late
+// as possible: the lowest bits are the index, only as many as are needed now, and the others count how often it has been used.
+// When one bit more is needed all numbers begin above those that there have been. Never 0, never negative.
+int ReactorBase::number_for(uint64_t id) noexcept {
+  constexpr uint32_t kAll = std::numeric_limits<int>::max();
+  const auto index = static_cast<uint32_t>(id);
+  if (const int bits = std::bit_width(timers_.capacity() - 1); bits != index_bits_) {
+    index_bits_ = bits;
+    first_round_ = (largest_number_ >> static_cast<uint32_t>(bits)) + 1;
+  }
+  const auto number = [&] { return ((static_cast<uint32_t>(id >> 32U) + first_round_) << static_cast<uint32_t>(index_bits_) | index) & kAll; };
+  if (number() == 0) ++first_round_;
+  largest_number_ = std::max(largest_number_, number());
+  return static_cast<int>(number());
 }
 
 Result<int> ReactorBase::register_timer(int timeout_ms, EventCallback callback) {
@@ -365,13 +376,21 @@ Result<int> ReactorBase::register_timer(std::chrono::nanoseconds delay, EventCal
   }
   const uint64_t id = timers_.schedule(units, TimerCallback{std::move(callback)}, kMaxTimers);
   if (id == decltype(timers_)::kInvalid) return error(std::errc::not_enough_memory);
-  return public_timer_id(id);
+  return timers_.callback_at(static_cast<uint32_t>(id))->number = number_for(id);
 }
 
 Result<void> ReactorBase::unregister_timer(int timer_id) {
   if (timer_id <= 0) return {};
-  const uint64_t id = timers_.id_at((static_cast<uint32_t>(timer_id) & 0xFFFFFU) - 1);
-  if (id != decltype(timers_)::kInvalid && public_timer_id(id) == timer_id) timers_.cancel(id);
+  const auto number = static_cast<uint32_t>(timer_id);
+  uint32_t before = 0xFFFFFFFFU;
+  for (int bits = index_bits_; bits > 0; --bits) { // there may have been fewer when it was made
+    const uint32_t index = number & ((1U << static_cast<uint32_t>(bits)) - 1);
+    if (index == std::exchange(before, index)) continue;
+    const TimerCallback *t = timers_.callback_at(index);
+    if (t == nullptr || t->number != timer_id) continue;
+    timers_.cancel(timers_.id_at(index));
+    break;
+  }
   return {};
 }
 

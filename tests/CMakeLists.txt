@@ -172,6 +172,8 @@ qbuem_test(main
     core/coroutine_context_test.cpp)
 qbuem_test(failing_system whole/failing_system_test.cpp LIBS ${CMAKE_DL_LIBS})
 qbuem_test(no_memory whole/no_memory_test.cpp)
+qbuem_test(out_of_files whole/out_of_files_test.cpp)
+qbuem_test(kept_memory whole/kept_memory_test.cpp)
 qbuem_test(seldom_used whole/seldom_used_test.cpp)
 qbuem_test(run_ahead whole/run_ahead_test.cpp)
 qbuem_test(concurrent whole/concurrent_test.cpp buf/concurrent_hash_map_test.cpp)

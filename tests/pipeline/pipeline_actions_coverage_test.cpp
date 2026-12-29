@@ -36,6 +36,7 @@
 #include <qbuem/pipeline/windowed_action.hpp>
 
 #include <atomic>
+#include <numeric>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -812,6 +813,40 @@ TEST(WindowPolicyTest, WatermarkHoldsTimestamp) {
 // =============================================================================
 // WindowedAction — end-to-end tumbling aggregation via explicit EventTime
 // =============================================================================
+
+// Somebody sets the clock of the machine back by an hour. For that hour each session would end again and again.
+TEST(WindowedActionCoverageTest, TheClockIsSetBack) {
+    RunGuard guard;
+    using WA = WindowedAction<int, int, int, int>;
+    const auto begin = std::chrono::steady_clock::now();
+    std::atomic<int64_t> hours{10};
+    WA::Config cfg;
+    cfg.type = WindowType::Session;
+    cfg.gap = milliseconds{400};
+    cfg.key_fn = [](const int&) { return 0; };
+    cfg.acc_fn = [](int& acc, const int& v) { acc += v; };
+    cfg.emit_fn = [](int, int acc, system_clock::time_point) { return acc; };
+    cfg.wall_clock = [&] {
+        return system_clock::time_point(std::chrono::hours(hours.load())) +
+               std::chrono::duration_cast<system_clock::duration>(std::chrono::steady_clock::now() - begin);
+    };
+    auto action = std::make_shared<WA>(std::move(cfg));
+    auto out = std::make_shared<AsyncChannel<ContextualItem<int>>>(256);
+    action->start(guard.dispatcher, out);
+    std::vector<int> all;
+    guard.run_and_wait([&]() -> Task<void> {
+        for (int i = 0; i < 80; ++i) {
+            if (i == 20) hours = 9;
+            co_await action->push(1);
+            co_await sleep(20);
+        }
+        co_await action->drain();
+        while (auto item = co_await out->recv()) all.push_back(item->value);
+    }, 20s);
+    EXPECT_EQ(std::accumulate(all.begin(), all.end(), 0), 80); // nothing is lost
+    EXPECT_LE(all.size(), 4U); // one before and one after, or a little more on a busy machine
+    EXPECT_GE(all.size(), 2U);
+}
 
 TEST(WindowedActionCoverageTest, TumblingAggregationEmitsOnDrain) {
     RunGuard guard;

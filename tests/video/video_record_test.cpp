@@ -516,6 +516,75 @@ TEST(VideoRecorder, DeletesOnlyItsOwn) {
   EXPECT_EQ(files.size(), others.size() + 2);
 }
 
+/// A picture that says it was taken at another time than now.
+void take_at(Live &live, int n, std::chrono::system_clock::time_point taken) {
+  const auto p = std::make_shared<video::Packet>();
+  p->key = n % 10 == 0;
+  p->taken = video::Frame::Clock::now();
+  const Bytes picture = h264(p->key, static_cast<uint8_t>(n % 100 + 10), 1000);
+  p->bytes.assign(video::LiveMessage::kHeader, 0);
+  p->bytes[0] = 'Q', p->bytes[1] = 'V';
+  p->bytes[2] = static_cast<uint8_t>(Codec::H264);
+  p->bytes[3] = p->key ? 1 : 0;
+  const auto us = std::chrono::duration_cast<microseconds>(taken.time_since_epoch()).count();
+  for (std::size_t i = 0; i < 8; ++i) p->bytes[16 + i] = static_cast<uint8_t>(static_cast<uint64_t>(us) >> (8 * i));
+  p->bytes[25] = 1280 >> 8, p->bytes[26] = 720 & 255, p->bytes[27] = 720 >> 8;
+  p->bytes.insert(p->bytes.end(), picture.begin(), picture.end());
+  live.pass_on(0, p);
+}
+
+// Somebody sets the clock back by an hour and later two hours ahead. The film goes on as if nothing had been.
+TEST(VideoRecorder, TheClockIsSet) {
+  const Directory d;
+  Live live(kOne);
+  OffloadPool threads(1);
+  std::vector<video::Recording> told;
+  video::Recorder r(live, threads, {.directory = d.path, .always = true, .piece = 30min, .on_file = [&](const video::Recording &x) { told.push_back(x); }});
+  int n = 0;
+  std::chrono::steady_clock::duration took{};
+  with(r, [&]() -> Task<void> {
+    co_await sleep(150ms);
+    const auto begin = std::chrono::steady_clock::now();
+    for (const auto moved : {0h, -1h, 1h})
+      for (int i = 0; i < 60; ++i, ++n) {
+        take_at(live, n, std::chrono::system_clock::now() + moved);
+        co_await sleep(5);
+      }
+    took = std::chrono::steady_clock::now() - begin;
+    co_await sleep(20);
+  });
+  ASSERT_EQ(told.size(), 1U);
+  EXPECT_EQ(told[0].pictures, 180U);
+  EXPECT_GE(told[0].length, took - 200ms);
+  EXPECT_LE(told[0].length, took + 200ms);
+  expect_gapless(samples_of(load(told[0].path)));
+}
+
+// A board without a battery begins in the past, or the clock goes back: by their names the new files are the oldest then.
+TEST(VideoRecorder, DeletesByWhatIsOldNotByTheClock) {
+  const Directory d;
+  Live live(kOne);
+  OffloadPool threads(1);
+  std::vector<std::string> told;
+  video::Recorder r(live, threads, {.directory = d.path, .always = true, .piece = 1s, .most_bytes = 450'000, .on_file = [&](const video::Recording &x) { told.push_back(x.path.substr(d.path.size() + 1)); }});
+  int n = 0;
+  with(r, [&]() -> Task<void> {
+    co_await sleep(150ms);
+    const auto begin = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - begin < 4500ms) {
+      const auto moved = std::chrono::steady_clock::now() - begin > 1500ms ? -24h * 365 : 0h;
+      take_at(live, n++, std::chrono::system_clock::now() + moved);
+      co_await sleep(5);
+    }
+  });
+  ASSERT_GE(told.size(), 4U);
+  const auto files = d.files();
+  ASSERT_GE(files.size(), 2U);
+  ASSERT_LT(files.size(), told.size());
+  EXPECT_FALSE(std::ranges::contains(files, told[0])) << "the first";
+  for (std::size_t i = told.size() - files.size(); i < told.size(); ++i) EXPECT_TRUE(std::ranges::contains(files, told[i])) << i;
+}
+
 TEST(VideoRecorder, ASlowDiskCostsPicturesNotMemory) {
   const Directory d;
   Live live(kOne);

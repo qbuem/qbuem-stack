@@ -150,6 +150,11 @@ public:
     return nodes_.used(index) ? make_id(index) : kInvalid;
   }
 
+  /** @returns What will be called for the waiting timer at an index, or nullptr. */
+  [[nodiscard]] Callback *callback_at(uint32_t index) noexcept { return nodes_.used(index) ? &nodes_[index].fn : nullptr; }
+  /** @brief All indexes are below this. Never becomes smaller. */
+  [[nodiscard]] size_t capacity() const noexcept { return nodes_.capacity(); }
+
   /** @brief The wheel's clock: the sum of all ticks. */
   [[nodiscard]] uint64_t now_ms() const noexcept { return current_ms_; }
   /** @brief Number of waiting timers. */

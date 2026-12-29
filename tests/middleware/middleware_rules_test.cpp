@@ -16,6 +16,7 @@
 #include <qbuem/middleware/static_files.hpp>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <fstream>
 #include <memory>
@@ -191,6 +192,25 @@ TEST(Quota, CountsForWhoTheTokenSays) {
   EXPECT_TRUE(as("", "p")); // by address then
   EXPECT_TRUE(as("", "q"));
   EXPECT_FALSE(as("", "r"));
+}
+
+// The first requests of somebody new, all at once: none of them may be forgotten.
+TEST(Quota, ExactFromTheVeryFirstRequest) {
+  constexpr int kRounds = 3000;
+  const auto m = quota({.limit = 3, .max_keys = 100'000, .key_fn = [](const Request &r) { return std::string(r.header("X-Who")); }});
+  std::barrier together(4);
+  std::vector<std::atomic<int>> passed(kRounds);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t)
+    threads.emplace_back([&] {
+      for (int i = 0; i < kRounds; ++i) {
+        const auto b = ask("X-Who: " + std::to_string(i) + "\r\n"), c = ask("X-Who: " + std::to_string(i) + "\r\n");
+        together.arrive_and_wait();
+        passed[static_cast<size_t>(i)] += (pass(m, b) ? 1 : 0) + (pass(m, c) ? 1 : 0);
+      }
+    });
+  for (auto &t : threads) t.join();
+  EXPECT_EQ(std::ranges::count_if(passed, [](const auto &n) { return n != 3; }), 0);
 }
 
 TEST(Quota, ExactWithManyThreadsAndLargeLimits) {

@@ -543,6 +543,34 @@ TEST(MsgDoor, OnlyOneAtATime) {
     EXPECT_TRUE(Door::listen(where));
   }
 }
+// Days after the start a program that cleans up deletes the file of the lock, which looks old, or all of them.
+TEST(MsgDoor, ItsFilesAreDeleted) {
+  for (const std::string &kind : link_kinds()) {
+    if (kind.starts_with("tcp")) continue;
+    const std::string where = place(kind, a_name());
+    const std::string path = msg::detail::Where::parse(where)->name;
+    Server<> s(where);
+    {
+      Client<> c(s.address);
+      EXPECT_TRUE(c.ready());
+      ASSERT_EQ(::unlink((path + ".lock").c_str()), 0) << where << " " << std::strerror(errno);
+      EXPECT_TRUE(is(Door::listen(where), std::errc::address_in_use)) << "it would take the place of one that works";
+      ::unlink((path + ".lock").c_str());
+      ASSERT_EQ(::unlink(path.c_str()), 0);
+      EXPECT_TRUE(eventually([&] { return ::access(path.c_str(), F_OK) == 0 && ::access((path + ".lock").c_str(), F_OK) == 0; }));
+      EXPECT_TRUE(is(Door::listen(where), std::errc::address_in_use));
+      Client<> later(s.address);
+      EXPECT_TRUE(later.ready());
+    }
+    // Somebody else has the place by now: it stays theirs, also when the first one ends.
+    ::unlink((path + ".lock").c_str());
+    ::unlink(path.c_str());
+    auto other = Door::listen(where);
+    ASSERT_TRUE(other);
+    std::this_thread::sleep_for(2500ms);
+    EXPECT_TRUE(is(Door::listen(where), std::errc::address_in_use));
+  }
+}
 TEST(MsgDoor, Addresses) {
   for (const char *bad : {"", "tcp", "tcp:", "tcp:7000", "tcp:h:", "tcp:h:70000", "tcp:h:x", "tcp:1.2.3.4:5x", "shm:", "shm:a/b", "http:x:1", ":1"}) {
     EXPECT_FALSE(Link::to(bad)) << bad;

@@ -31,6 +31,24 @@ Programs for 4.1.0 need no change, unless two servers shall be at one port, see 
 Every allocation of every part was made to fail once, and what hung, crashed or got lost in silence was mended. See [the guide](docs/guide/24-failures.md).
 
 - `App::listen()` and `listen_unix()` leave no socket, port or file behind if there is no memory to begin.
+- **`BlobPool` and files**: a pool has a second limit, the number of its pieces (half of `ulimit -n`, at most 1024, if you say nothing). Without it a pool of small
+  blobs could take all files of the process, also when nobody used them any more. `trim()` gives back what nobody uses, `set_limits()` changes both limits, and
+  `BlobPool::for_copies()` is the pool for blobs that are in none.
+- What a pool gives back to the system the other processes let go of within a second. Before, one that received nothing more kept it as long as it was connected.
+- Who receives a blob needs no file for it any more, and receives it also if the process has as many files open as it may. Before, the connection ended.
+- A `tcp:` or `unix:` link gives back the memory for a large message soon after it. Before, it was kept until the end of the connection.
+- `unregister_timer()` with the number of a timer that is over does nothing, as it says. After 131072 other timers there could be one with the same number.
+- Fixed: **`rate_limit()` and `quota()` could let one request too many through**, if the first requests of a client came at the same moment in several threads: what one
+  had counted was set to 0 by the other. And a client that had come just now could lose its place to another one although there was a free place. A new client takes about 3 ns
+  more now (M1 Pro, 20 before and 22 ns now), a known one the same as before.
+- Fixed: **a full disk made `RotatingFile` mix up lines**, and what it could not write counted as if it were in the file. Now only what is in the file counts, half a line is ended
+  before the next one, and stderr says once that lines are lost.
+- **When somebody sets the clock of the machine**: `Recorder` measures the time between pictures so that a jump is not in the film. Before, a clock set back by an hour made an hour of
+  film as short as nothing. With `most_bytes` it deletes by what it has recorded first and not by the time in the name: a board that begins in 1970 deleted its newest films.
+  `WindowedAction` ends its windows when the clock goes back, and begins anew. Before, each session ended again and again until the clock was as late as before.
+- **A `unix:` or `shm:` door whose files are deleted while it is open** puts them there again within two seconds. macOS deletes old files from `/tmp` after three days, and systemd those in
+  `/dev/shm` of a user who logs out. Before, nobody new could come in, or a second server could take the place of the one that worked. A door that ends removes its `.lock` file now.
+- `TickConfig::forget_after`: after a long sleep of the machine a `TickLoop` leaves out the ticks that are too late, if you want that. By default it still runs each of them.
 - A `BlobPool` finds the memory of a killed process again also if it has a free piece that is much larger. Before, each kill could cost some file descriptors for ever.
 - `retry()`: ask a module or a service again when that is safe, with pauses that grow, one time limit for all tries, and a `CircuitBreaker`.
 - `OffloadPool::set_most_waiting()`: refuses what is too much instead of letting it wait longer and longer.

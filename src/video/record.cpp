@@ -17,6 +17,8 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace qbuem::video {
@@ -52,9 +54,45 @@ bool is_ours(std::string_view name, std::string_view prefix) {
   return name.empty() || (name.size() > 1 && name[0] == '-' && std::ranges::all_of(name.substr(1), digit));
 }
 
+/// Times whose differences are right also when somebody sets the clock of the machine: the times of the pictures, moved by what
+/// the clock has jumped.
+class OneClock {
+  using Steady = std::chrono::steady_clock;
+
+public:
+  microseconds of(microseconds taken) {
+    const auto came = steady();
+    auto t = taken + moved_;
+    if (last_ && t < *last_ - 100ms) { // pictures come one after the other
+      moved_ += *last_ + kUsual - t;
+      t = *last_ + kUsual;
+    } else if (ahead_ && t - came > *ahead_ + 1s) { // nobody gets a picture before it is taken
+      moved_ -= t - came - *ahead_;
+      t = came + *ahead_;
+    }
+    ahead_ = std::max(ahead_.value_or(t - came), t - came);
+    last_ = t;
+    return t;
+  }
+  [[nodiscard]] microseconds now() const { return ahead_ ? steady() + *ahead_ : now_us(); }
+
+private:
+  static constexpr microseconds kUsual = 33ms;
+  [[nodiscard]] static microseconds steady() { return std::chrono::duration_cast<microseconds>(Steady::now().time_since_epoch()); }
+  microseconds moved_{0};
+  std::optional<microseconds> last_;
+  std::optional<microseconds> ahead_; ///< Of the steady clock, with the shortest way so far.
+};
+
+/// A picture and its time by OneClock.
+struct Timed {
+  LiveMessage message;
+  microseconds at;
+};
+
 struct Order {
   enum class Kind : uint8_t { Begin, Picture, Why, End } kind;
-  std::optional<LiveMessage> message{};
+  std::optional<Timed> message{};
   std::string why{};
 };
 
@@ -71,7 +109,7 @@ struct Recorder::State {
 
   std::mutex asking;
   std::vector<std::string> whys; ///< New triggers, by that mutex.
-  std::optional<microseconds> asked;
+  std::optional<std::chrono::steady_clock::time_point> asked;
 
   std::atomic<bool> recording{false};
   std::atomic<uint64_t> files{0};
@@ -92,6 +130,8 @@ struct Recorder::State {
   Recording about;
   bool want_file = false;
   bool wait_for_key = false;
+  std::unordered_map<std::string, uint64_t> made; ///< The files of this run that may still be there, numbered from 1.
+  uint64_t last_made = 0;
 
   // ─── In a thread of the pool ────────────────────────────────────────────────
 
@@ -118,7 +158,7 @@ struct Recorder::State {
             wait_for_key = true;
           }
         }
-        if (o.message) queued_bytes -= o.message->bytes().size();
+        if (o.message) queued_bytes -= o.message->message.bytes().size();
         o.message.reset();
       }
     }
@@ -140,11 +180,11 @@ struct Recorder::State {
       if (!o.why.empty() && about.why.size() < 1000) about.why += (about.why.empty() ? "" : ", ") + o.why;
       break;
     case Order::Kind::End: end(); break;
-    case Order::Kind::Picture: write(*o.message); break;
+    case Order::Kind::Picture: write(o.message->message, o.message->at); break;
     }
   }
 
-  void write(const LiveMessage &m) {
+  void write(const LiveMessage &m, microseconds at) {
     if (!want_file) return;
     if (wait_for_key && !m.key()) {
       if (file || about.pictures > 0) ++lost;
@@ -152,7 +192,7 @@ struct Recorder::State {
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
       if (!file && !begin(m)) return;
-      const auto r = file->write(m.picture(), m.taken(), m.key(), keep(m));
+      const auto r = file->write(m.picture(), at, m.key(), keep(m));
       if (r) {
         wait_for_key = false;
         return;
@@ -184,6 +224,7 @@ struct Recorder::State {
     }
     file = std::move(*f);
     about.path = path;
+    if (options.most_bytes != 0) made[std::filesystem::path(path).filename().string()] = ++last_made;
     about.begin = system_clock::time_point(std::chrono::duration_cast<system_clock::duration>(m.taken()));
     return true;
   }
@@ -221,9 +262,16 @@ struct Recorder::State {
   }
 
   /// Delete the oldest until the rest is small enough. Never the one that was written last.
-  void make_room() const {
+  void make_room() {
     if (options.most_bytes == 0) return;
-    std::vector<std::pair<std::string, uint64_t>> all;
+    // Those of this run are later than all others, whatever the clock has said: a machine may begin in 1970 and hear the time
+    // from others afterwards, and by its name the newest would be the oldest.
+    struct Old {
+      uint64_t made;
+      std::string name;
+      uint64_t size;
+    };
+    std::vector<Old> all;
     uint64_t sum = 0;
     std::error_code e;
     for (std::filesystem::directory_iterator i(options.directory, e), none; !e && i != none; i.increment(e)) {
@@ -233,10 +281,12 @@ struct Recorder::State {
       const uint64_t size = i->file_size(bad);
       if (bad) continue;
       sum += size;
-      all.emplace_back(std::move(name), size);
+      const auto i_made = made.find(name);
+      all.push_back({.made = i_made == made.end() ? 0 : i_made->second, .name = std::move(name), .size = size});
     }
-    std::ranges::sort(all); // by time
-    for (const auto &[name, size] : all) {
+    std::ranges::sort(all, {}, [](const Old &o) { return std::tie(o.made, o.name); });
+    if (!e) std::erase_if(made, [&](const auto &m) { return std::ranges::none_of(all, [&](const Old &o) { return o.made == m.second; }); });
+    for (const auto &[_, name, size] : all) {
       if (sum <= options.most_bytes) break;
       const std::string path = options.directory + "/" + name;
       if (path == about.path) continue;
@@ -247,7 +297,8 @@ struct Recorder::State {
 
   // ─── In run() ───────────────────────────────────────────────────────────────
 
-  std::deque<LiveMessage> ring; ///< The last seconds. Begins with a key.
+  OneClock clock;
+  std::deque<Timed> ring; ///< The last seconds. Begins with a key.
   std::vector<Order> mine;      ///< Not given to the thread yet.
   bool open = false;
   microseconds begun{0};        ///< The first picture of the file.
@@ -256,11 +307,11 @@ struct Recorder::State {
 
   void order(Order o) {
     mine.push_back(std::move(o));
-    if (const auto &m = mine.back().message) queued_bytes += m->bytes().size();
+    if (const auto &m = mine.back().message) queued_bytes += m->message.bytes().size();
   }
-  void picture(const LiveMessage &m) {
+  void picture(const Timed &m) {
     if (queued_bytes > options.most_waiting) skipping = true;
-    else if (m.key()) skipping = false;
+    else if (m.message.key()) skipping = false;
     if (skipping) ++lost;
     else order({.kind = Order::Kind::Picture, .message = m});
   }
@@ -281,21 +332,21 @@ struct Recorder::State {
     if (!taken) self->work(); // the pool has ended, or there is no memory: here, then
   }
 
-  void keep_in_ring(const LiveMessage &m) {
+  void keep_in_ring(const Timed &m) {
     if (before <= 0) {
       ring.clear();
       ring_bytes = 0;
       return;
     }
-    if (ring.empty() && !m.key()) return;
+    if (ring.empty() && !m.message.key()) return;
     ring.push_back(m);
-    ring_bytes += m.bytes().size();
+    ring_bytes += m.message.bytes().size();
     // A group of pictures can go when the one after it begins early enough.
-    const auto from = m.taken() - std::chrono::duration_cast<microseconds>(std::chrono::duration<double>(before.load()));
+    const auto from = m.at - std::chrono::duration_cast<microseconds>(std::chrono::duration<double>(before.load()));
     while (true) {
-      const auto next = std::find_if(ring.begin() + 1, ring.end(), [](const LiveMessage &r) { return r.key(); });
-      if (next == ring.end() || next->taken() > from) break;
-      for (auto i = ring.begin(); i != next; ++i) ring_bytes -= i->bytes().size();
+      const auto next = std::find_if(ring.begin() + 1, ring.end(), [](const Timed &r) { return r.message.key(); });
+      if (next == ring.end() || next->at > from) break;
+      for (auto i = ring.begin(); i != next; ++i) ring_bytes -= i->message.bytes().size();
       ring.erase(ring.begin(), next);
     }
   }
@@ -304,9 +355,9 @@ struct Recorder::State {
     order({.kind = Order::Kind::Begin, .why = std::move(why)});
     open = recording = true;
     skipping = false;
-    begun = ring.empty() || !with_past ? now_us() : ring.front().taken();
+    begun = ring.empty() || !with_past ? clock.now() : ring.front().at;
     if (with_past)
-      for (const LiveMessage &m : ring) picture(m);
+      for (const Timed &m : ring) picture(m);
   }
   void end_file() {
     if (!open) return;
@@ -349,7 +400,7 @@ void Recorder::stop() noexcept { state_->stopping = true; }
 void Recorder::trigger(const std::string &why) {
   const std::scoped_lock lock(state_->asking);
   if (state_->whys.size() < 100) state_->whys.push_back(why);
-  state_->asked = now_us();
+  state_->asked = std::chrono::steady_clock::now();
 }
 
 Task<Result<void>> Recorder::run() {
@@ -368,8 +419,8 @@ Task<Result<void>> Recorder::run() {
 
   std::optional<Live::Viewer> viewer;
   while (!s.stopping) {
-    std::optional<LiveMessage> m;
-    std::optional<microseconds> asked;
+    std::optional<Timed> m;
+    std::optional<std::chrono::steady_clock::time_point> asked;
     bool no_memory = false;
     bool was_open = false;
     try {
@@ -388,7 +439,11 @@ Task<Result<void>> Recorder::run() {
       else if (v.error() == std::errc::operation_canceled) break; // Live has ended
     }
     if (viewer) {
-      m = co_await viewer->next_for(100ms);
+      auto next = co_await viewer->next_for(100ms);
+      if (next) {
+        const auto at = s.clock.of(next->taken());
+        m.emplace(Timed{.message = std::move(*next), .at = at});
+      }
       if (!m && viewer->is_over()) viewer.reset(); // switched off, or the end
     }
     if (!viewer) co_await sleep(20ms);
@@ -406,7 +461,8 @@ Task<Result<void>> Recorder::run() {
       std::string why;
       for (const auto &w : whys)
         if (!w.empty()) why += (why.empty() ? "" : ", ") + w;
-      const auto until = *asked + std::chrono::duration_cast<microseconds>(std::chrono::duration<double>(s.after.load()));
+      const auto ago = std::chrono::duration_cast<microseconds>(std::chrono::steady_clock::now() - *asked);
+      const auto until = s.clock.now() - ago + std::chrono::duration_cast<microseconds>(std::chrono::duration<double>(s.after.load()));
       if (s.open) s.order({.kind = Order::Kind::Why, .why = std::move(why)});
       else s.begin_file(std::move(why), true);
       s.until = std::max(s.until.value_or(until), until);
@@ -414,15 +470,15 @@ Task<Result<void>> Recorder::run() {
     } else if (always && !s.open) {
       s.begin_file({}, true);
     }
-    const auto now = m ? m->taken() : now_us() - 1s; // pictures may be on their way
+    const auto now = m ? m->at : s.clock.now() - 1s; // pictures may be on their way
     if (s.open && !always && now >= s.until.value_or(now)) {
       s.end_file();
     } else if (s.open && m) {
-      if (m->key() && m->taken() - s.begun >= std::min<std::chrono::seconds>(s.options.piece, std::chrono::years(10))) {
+      if (m->message.key() && m->at - s.begun >= std::min<std::chrono::seconds>(s.options.piece, std::chrono::years(10))) {
         const auto until = s.until;
         s.end_file();
         s.begin_file({}, false);
-        s.begun = m->taken();
+        s.begun = m->at;
         s.until = until;
         s.picture(*m);
       } else if (was_open || s.ring.empty()) { // otherwise it has come with the past

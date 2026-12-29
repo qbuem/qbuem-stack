@@ -34,6 +34,10 @@
 - [ ] WebSockets check `Origin` if they rely on cookies.
 - [ ] `FetchClient` gets no address that a user has typed in, or the network keeps it away from what is inside. It connects to
       whatever it is told, also to `localhost` and to the address with the secrets of a cloud machine (169.254.169.254).
+- [ ] If blobs go to other processes: the limits of the pools, `BlobPool::for_copies().set_limits()` included, fit the memory and `ulimit -n`.
+- [ ] On Linux with systemd: servers that use shared memory run as a system user, or `RemoveIPC=no` is set in `logind.conf`, or lingering is on
+      (`loginctl enable-linger`). Otherwise systemd deletes the names in `/dev/shm` when the user logs out. Who is connected notices nothing, but programs that start later find
+      no `SHMChannel` any more. Doors (`shm:NAME`) put their name there again by themselves.
 - [ ] `tcp:` links are only in a network of your own: there is no login and no encryption.
 - [ ] `RudpConfig::max_connections` fits the memory: about 10 KB for each, and one client can take all of them.
 - [ ] A folder given to `serve_static()` has no symbolic links to somewhere else: they are followed.
@@ -52,5 +56,6 @@
   `Reactor::name()` does.
 - What has been tested: every change runs the tests with GCC 13 and 14, Clang 18 and Apple clang, on x86-64 and
   arm64, with ASan, UBSan, leak detection and TSan, h2spec, `curl` and `h2load`, and a short round of fuzzing. By hand,
-  not with every change: every allocation of the tests was made to fail once, and servers worked for two hours while
-  clients and helpers were killed. What has **not**: days or months without a pause, use in production, a security audit from outside, machines with more than one socket, BSD.
+  not with every change: every allocation of the tests was made to fail once; all test programs but the one for want of memory ran while their threads were stopped at any
+  place, some 400 000 times in all (`tool/stop_anywhere.sh`); files, shared memory and disks were made to run out, and the clock was set back and ahead. An earlier state of 4.2.0 worked for 9 hours while
+  clients and helpers were killed, and for 9 more without that, on one Mac. What has **not**: days or months without a pause, use in production, a security audit from outside, machines with more than one socket, BSD.

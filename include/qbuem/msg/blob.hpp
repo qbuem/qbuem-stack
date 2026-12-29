@@ -26,6 +26,11 @@
  *
  * The memory of a pool is used again when nobody has it any more. A process that is killed gives back what it had, and
  * leaves nothing behind: the memory has no name.
+ *
+ * **What a pool costs.** It keeps what it once needed, up to its two limits: bytes, and pieces, each of which is an open
+ * file. What it gives back to the system the other processes let go of within a second, also if they hear nothing more.
+ * `trim()` gives back all that nobody uses, after a rush for example. Blobs that are in no pool are copied into
+ * `BlobPool::for_copies()` on their way to another process, and that one has the same limits and functions.
  * @{
  */
 
@@ -51,6 +56,7 @@
 #include <span>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <system_error>
@@ -104,10 +110,11 @@ private:
 class SharedBlock {
 public:
   /// So many others can have it at the same time.
-  static constexpr size_t kLeases = 64;
+  static constexpr size_t kLeases = 63;
   /// At its beginning. 1: somebody else has it, who writes 0 when it is not needed any more.
   struct Head {
     std::array<std::atomic<uint32_t>, kLeases> lent;
+    std::atomic<uint32_t> is_gone; ///< 1: the pool does not have it any more, so it will be in no message.
   };
   static constexpr size_t kHead = 256;
   static_assert(sizeof(Head) == kHead);
@@ -122,28 +129,38 @@ public:
     ::shm_unlink(name.c_str()); // from here on it has no name
     (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
     if (!shm::SHMSegment::resize(fd.get(), kHead + capacity)) return failure();
-    return map(std::move(fd), kHead + capacity);
+    auto b = map(std::move(fd), kHead + capacity);
+    if (b) (*b)->is_ours_ = true;
+    return b;
   }
   /// One that another process has made.
   static Result<std::unique_ptr<SharedBlock>> open(Fd fd) {
     struct stat st{};
     if (::fstat(fd.get(), &st) != 0) return failure();
     if (st.st_size < static_cast<off_t>(kHead)) return std::unexpected(std::make_error_code(std::errc::bad_message));
-    return map(std::move(fd), static_cast<size_t>(st.st_size));
+    auto b = map(std::move(fd), static_cast<size_t>(st.st_size));
+    if (b) (*b)->fd_ = Fd(); // the memory stays without it, and a process may not have many
+    return b;
   }
   SharedBlock(const SharedBlock &) = delete;
   SharedBlock &operator=(const SharedBlock &) = delete;
-  ~SharedBlock() { ::munmap(base_, size_); }
+  ~SharedBlock() {
+    if (is_ours_) head().is_gone.store(1, std::memory_order_release);
+    ::munmap(base_, size_);
+  }
 
   [[nodiscard]] std::byte *bytes() const noexcept { return static_cast<std::byte *>(base_) + kHead; }
   [[nodiscard]] size_t capacity() const noexcept { return size_ - kHead; }
-  [[nodiscard]] std::atomic<uint32_t> &lent(size_t i) const noexcept { return static_cast<Head *>(base_)->lent[i]; }
+  [[nodiscard]] std::atomic<uint32_t> &lent(size_t i) const noexcept { return head().lent[i]; }
+  [[nodiscard]] bool is_gone() const noexcept { return head().is_gone.load(std::memory_order_acquire) != 0; }
+  /// To give it to others. Only where it was made.
   [[nodiscard]] int fd() const noexcept { return fd_.get(); }
   /// The same in all processes, and never used twice.
   uint64_t id = 0;
 
 private:
   SharedBlock(Fd fd, void *base, size_t size) noexcept : fd_(std::move(fd)), base_(base), size_(size) {}
+  [[nodiscard]] Head &head() const noexcept { return *static_cast<Head *>(base_); }
   static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
   static Result<std::unique_ptr<SharedBlock>> map(Fd fd, size_t size) {
     void *base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
@@ -158,6 +175,7 @@ private:
   Fd fd_;
   void *base_;
   size_t size_;
+  bool is_ours_ = false;
 };
 
 /// Whether the other side of a connection still has blobs: its end of a pipe is open as long as it does.
@@ -176,17 +194,18 @@ private:
 /// The blocks of a pool. Outlives it as long as somebody has a blob of it.
 class Blocks {
 public:
-  explicit Blocks(size_t limit) : limit_(limit) {}
+  Blocks(size_t limit, size_t most) : limit_(limit), most_(most) {}
 
   /// A block that nobody has. `no_buffer_space` if that would be too much.
   Result<SharedBlock *> take(size_t size) {
-    if (size > std::min(limit_, size_t{1} << 62U)) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
+    if (size > size_t{1} << 62U) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
     // Whole pages with the head, and not all sizes there are, so that a block fits the next one as well.
     const size_t whole = std::max<size_t>(size + SharedBlock::kHead, 8192);
     const size_t step = std::max<size_t>(std::bit_floor(whole) / 8, 4096);
     const size_t capacity = (whole + step - 1) / step * step - SharedBlock::kHead;
     const std::lock_guard lock(mu_);
     collect(false);
+    if (!has_room(0)) drop_free([this] { return has_room(0); }); // the limits were higher when they were made
     // One that is much too large may be needed for something else.
     const auto fits = [capacity](const Entry *e) { return e != nullptr && e->block->capacity() / 4 <= capacity; };
     Entry *found = smallest_free(size);
@@ -195,16 +214,18 @@ public:
       found = smallest_free(size);
     }
     if (!fits(found)) {
-      if (used_ + capacity > limit_) drop_free(used_ + capacity - limit_);
-      if (used_ + capacity <= limit_) {
+      drop_free([&] { return has_room(capacity); });
+      if (has_room(capacity)) {
         auto b = SharedBlock::create(capacity);
-        if (!b) { // the machine has less than our limit: 64 MB in a container, if nobody has said more
-          drop_free(used_);
+        if (!b) { // the machine has less than our limits: 64 MB in a container, if nobody has said more, or no more files
+          drop_free([] { return false; });
           b = SharedBlock::create(capacity);
         }
         if (!b) {
-          const bool is_full = b.error() == std::errc::no_space_on_device || b.error() == std::errc::not_enough_memory;
-          return std::unexpected(is_full ? std::make_error_code(std::errc::no_buffer_space) : b.error());
+          const auto e = b.error();
+          const bool is_full = e == std::errc::no_space_on_device || e == std::errc::not_enough_memory || e == std::errc::too_many_files_open ||
+                               e == std::errc::too_many_files_open_in_system;
+          return std::unexpected(is_full ? std::make_error_code(std::errc::no_buffer_space) : e);
         }
         if (auto r = crypto::random_fill({reinterpret_cast<uint8_t *>(&(*b)->id), 8}); !r) return std::unexpected(r.error());
         found = &all_.emplace_back(std::move(*b));
@@ -247,6 +268,22 @@ public:
   static void take_back(const SharedBlock *b, int i) noexcept {
     b->lent(static_cast<size_t>(i)).store(0, std::memory_order_release);
   }
+  void set_limits(size_t limit, size_t most) {
+    const std::lock_guard lock(mu_);
+    limit_ = limit;
+    most_ = most;
+    collect(true);
+    drop_free([this] { return has_room(0); });
+  }
+  void trim() {
+    const std::lock_guard lock(mu_);
+    collect(true);
+    drop_free([] { return false; });
+  }
+  [[nodiscard]] size_t count() const {
+    const std::lock_guard lock(mu_);
+    return all_.size();
+  }
   [[nodiscard]] size_t used() const {
     const std::lock_guard lock(mu_);
     return used_;
@@ -282,15 +319,18 @@ private:
   void collect(bool also_killed) noexcept {
     for (Entry &e : all_) look_at(e, also_killed);
   }
-  void drop_free(size_t enough) noexcept {
-    for (auto it = all_.begin(); it != all_.end() && enough > 0;) {
+  /// For one more of that size, or for none if that is 0.
+  [[nodiscard]] bool has_room(size_t capacity) const noexcept {
+    return used_ <= limit_ && capacity <= limit_ - used_ && all_.size() + (capacity > 0 ? 1 : 0) <= most_;
+  }
+  template <typename Enough>
+  void drop_free(Enough is_enough) noexcept {
+    for (auto it = all_.begin(); it != all_.end() && !is_enough();) {
       if (!it->is_free()) {
         ++it;
         continue;
       }
-      const size_t n = it->block->capacity();
-      used_ -= n;
-      enough -= std::min(enough, n);
+      used_ -= it->block->capacity();
       it = all_.erase(it);
     }
   }
@@ -298,7 +338,8 @@ private:
   mutable std::mutex mu_;
   std::list<Entry> all_;
   size_t used_ = 0;
-  const size_t limit_;
+  size_t limit_;
+  size_t most_;
 };
 
 struct BlobAccess;
@@ -360,17 +401,37 @@ private:
 /**
  * @brief Memory that processes on this machine can share. For any thread.
  *
- * Each piece of it needs a file descriptor as long as the pool has it, so this is not for thousands of small things.
+ * Each piece of it needs a file descriptor as long as the pool has it, so this is not for thousands of small things. Who
+ * gets a blob from another process needs none.
  */
 class BlobPool {
 public:
   /// @param limit Bytes, of all blobs that somebody has, here or elsewhere. Sizes are rounded up, by an eighth at most, and to 8 kB.
-  explicit BlobPool(size_t limit = size_t{256} << 20U) : blocks_(std::make_shared<msg::detail::Blocks>(limit)) {}
+  /// @param most_pieces At most so many of them, so that files are left for the rest of the program.
+  explicit BlobPool(size_t limit = size_t{256} << 20U, size_t most_pieces = usual_pieces())
+      : blocks_(std::make_shared<msg::detail::Blocks>(limit, most_pieces)) {}
+
+  /// The one for blobs that are in no pool and go to another process.
+  static BlobPool &for_copies() {
+    static BlobPool &p = *new BlobPool; // NOLINT(cppcoreguidelines-owning-memory): blobs may outlast the end of main()
+    return p;
+  }
+  /// Half of the files that this process may have open (`ulimit -n`), and not more than 1024.
+  static size_t usual_pieces() noexcept {
+    rlimit r{};
+    if (::getrlimit(RLIMIT_NOFILE, &r) != 0) return 128;
+    return static_cast<size_t>(std::clamp<rlim_t>(r.rlim_cur / 2, 16, 1024));
+  }
+  /// From now on. What nobody uses goes back to the system if it is too much; what is in use stays.
+  void set_limits(size_t limit, size_t most_pieces = usual_pieces()) { blocks_->set_limits(limit, most_pieces); }
+  /// Give back to the system all that nobody uses. The next blobs take longer, for their memory has to be made again.
+  void trim() { blocks_->trim(); }
 
   /**
    * @brief A blob of `size` bytes, which `fill(std::span<std::byte>)` writes. What was in them before is anything.
    *
-   * `no_buffer_space` if too many are still in use, or if the machine has no more shared memory: leave this one out, or wait.
+   * `no_buffer_space` if too many are still in use, or if the machine has no more shared memory or files: leave this one
+   * out, or wait.
    */
   template <typename Fill>
   Result<Blob> make(size_t size, Fill &&fill) {
@@ -391,6 +452,8 @@ public:
   }
   /// Bytes that it has from the system. They are kept to be used again.
   [[nodiscard]] size_t reserved() const { return blocks_->used(); }
+  /// In so many pieces.
+  [[nodiscard]] size_t pieces() const { return blocks_->count(); }
 
 private:
   std::shared_ptr<msg::detail::Blocks> blocks_;
@@ -402,26 +465,19 @@ namespace msg::detail {
 struct BlobPass {
   uint64_t block;
   uint64_t size;
-  uint64_t forget; ///< Another block, that will not be in a message any more. 0: none.
   uint64_t lease;
 };
-static_assert(sizeof(BlobPass) == 32);
+static_assert(sizeof(BlobPass) == 24);
 
 struct BlobAccess {
   static const SharedBlock *block(const Blob &b) noexcept { return b.origin_ ? b.origin_->block : nullptr; }
   static const std::shared_ptr<Blocks> &blocks(const Blob &b) noexcept { return b.origin_->blocks; }
 };
 
-/// For blobs that are in no pool, and have to go to another process.
-inline BlobPool &pool_for_copies() {
-  static BlobPool &p = *new BlobPool; // NOLINT(cppcoreguidelines-owning-memory): blobs may outlast the end of main()
-  return p;
-}
-
 /// A blob that another process can have as it is, perhaps after a copy.
 inline Result<Blob> in_shared_memory(const Blob &b) {
   if (BlobAccess::block(b) != nullptr) return b;
-  return pool_for_copies().make(b.size(), [&b](std::span<std::byte> to) { std::memcpy(to.data(), b.bytes().data(), to.size()); });
+  return BlobPool::for_copies().make(b.size(), [&b](std::span<std::byte> to) { std::memcpy(to.data(), b.bytes().data(), to.size()); });
 }
 
 /// Passes blocks over a Unix socket. One for each connection with shared memory, whose lock is needed for it.
@@ -437,12 +493,9 @@ public:
       throw;
     }
   }
-  /// The message was not sent. Needs no memory: what goes back to `to_forget_` has been there before.
-  void undo(const std::vector<Blob> &blobs, const std::vector<BlobPass> &passes) noexcept {
-    for (size_t i = 0; i < passes.size(); ++i) {
-      BlobAccess::blocks(blobs[i])->take_back(BlobAccess::block(blobs[i]), static_cast<int>(passes[i].lease));
-      if (passes[i].forget != 0) to_forget_.push_back(passes[i].forget);
-    }
+  /// The message was not sent.
+  static void undo(const std::vector<Blob> &blobs, const std::vector<BlobPass> &passes) noexcept {
+    for (size_t i = 0; i < passes.size(); ++i) Blocks::take_back(BlobAccess::block(blobs[i]), static_cast<int>(passes[i].lease));
   }
 
 private:
@@ -454,12 +507,7 @@ private:
     if (!lease_)
       if (auto r = begin(socket); !r) return fail(r.error());
     passes.reserve(blobs.size());
-    if (to_forget_.capacity() < to_forget_.size() + sent_.size()) to_forget_.reserve(2 * (to_forget_.size() + sent_.size()));
-    std::erase_if(sent_, [this](const Known &k) { // the pool has given it back to the system: the other side should as well
-      if (!k.block.expired()) return false;
-      to_forget_.push_back(k.id);
-      return true;
-    });
+    std::erase_if(sent_, [](const Known &k) { return k.block.expired(); }); // the other side sees for itself that they are gone
     for (const Blob &b : blobs) {
       const SharedBlock *block = BlobAccess::block(b);
       if (std::ranges::find(sent_, block->id, &Known::id) == sent_.end()) {
@@ -469,12 +517,7 @@ private:
       }
       const int i = BlobAccess::blocks(b)->lend(block, lease_);
       if (i < 0) return fail(std::make_error_code(std::errc::no_buffer_space));
-      BlobPass &p = passes.emplace_back(BlobPass{.block = block->id, .size = b.size(), .forget = 0, .lease = static_cast<uint64_t>(i)});
-      // In a message, and not at once: those before this one may still need it.
-      if (!to_forget_.empty()) {
-        p.forget = to_forget_.back();
-        to_forget_.pop_back();
-      }
+      passes.push_back({.block = block->id, .size = b.size(), .lease = static_cast<uint64_t>(i)});
     }
     return std::move(passes);
   }
@@ -520,7 +563,6 @@ private:
     std::weak_ptr<const SharedBlock> block;
   };
   std::vector<Known> sent_;
-  std::vector<uint64_t> to_forget_;
 };
 
 /// The other end of a BlobSender. For one thread.
@@ -532,7 +574,6 @@ public:
     // They were sent before the message was, so they are there.
     while (!b && receive_fd(socket)) b = known(p.block);
     if (!b || p.lease >= SharedBlock::kLeases || p.size > b->capacity() || !alive_) return false;
-    if (p.forget != 0) std::erase_if(blocks_, [&p](const auto &k) { return k->id == p.forget; });
     struct Borrowed {
       std::shared_ptr<const SharedBlock> block;
       std::shared_ptr<const Fd> alive; ///< Closed after the last one: then the other side has all back, whatever happened.
@@ -548,6 +589,27 @@ public:
   }
   /// Also when the socket can be read, for that is how its end is noticed. False if nothing was there, `is_over()` says why.
   bool receive_fd(int socket) {
+    // If this process has as many files as it may, there is still room for this one. It is closed again a moment later.
+    spare_ = Fd();
+    const bool more = receive_one(socket);
+    spare_ = Fd(::fcntl(socket, F_DUPFD_CLOEXEC, 0));
+    return more;
+  }
+  [[nodiscard]] bool is_over() const noexcept { return is_over_; }
+  /// Those that the other side does not have any more. Of blobs that are still somewhere the memory stays until they are gone.
+  void let_go() noexcept {
+    std::erase_if(blocks_, [](const auto &b) { return b->is_gone(); });
+  }
+  [[nodiscard]] bool has_blocks() const noexcept { return !blocks_.empty(); }
+  /// Bytes.
+  [[nodiscard]] size_t held() const noexcept {
+    size_t n = 0;
+    for (const auto &b : blocks_) n += b->capacity();
+    return n;
+  }
+
+private:
+  bool receive_one(int socket) {
     uint64_t id = 0;
     iovec data{.iov_base = &id, .iov_len = sizeof(id)};
     // Room for all that can be sent at once. One comes, but macOS opens the others as well and does not tell if they do not fit.
@@ -592,12 +654,10 @@ public:
       return false;
     }
     (*b)->id = id;
+    let_go();
     blocks_.push_back(std::move(*b));
     return true;
   }
-  [[nodiscard]] bool is_over() const noexcept { return is_over_; }
-
-private:
   static constexpr size_t kMostFds = 512; ///< Linux: 253, macOS: 512.
   [[nodiscard]] std::shared_ptr<const SharedBlock> known(uint64_t id) const {
     const auto it = std::ranges::find_if(blocks_, [id](const auto &b) { return b->id == id; });
@@ -605,6 +665,7 @@ private:
   }
   std::vector<std::shared_ptr<const SharedBlock>> blocks_;
   std::shared_ptr<const Fd> alive_;
+  Fd spare_;
   bool is_over_ = false;
 };
 

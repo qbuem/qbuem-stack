@@ -816,7 +816,8 @@ public:
    *
    * `tcp::7000` is 127.0.0.1, so only this machine; for all, say `tcp:0.0.0.0:7000`. Port 0 takes any that is free, see
    * `port()`. HOST is an address here, and no name. `unix:` and `shm:` are only for processes of the same user, and fail with
-   * `address_in_use` if somebody has that door open already. What a killed process has left there is no hindrance.
+   * `address_in_use` if somebody has that door open already. What a killed process has left there is no hindrance. If the files
+   * of the door are deleted while it is open, by a program that cleans up for example, it puts them there again within two seconds.
    */
   static Result<Door> listen(std::string_view where, Options options = {}) {
     using msg::detail::Where;
@@ -836,9 +837,13 @@ public:
       address = SocketAddr::from_unix(w->name.c_str());
     }
     if (!address) return std::unexpected(address.error());
-    auto l = w->kind == Where::Kind::Tcp ? TcpListener::bind(*address, false) : msg::detail::listen_for_this_user(*address, w->name);
-    if (!l) return std::unexpected(l.error());
-    c->listener = std::move(*l);
+    if (w->kind == Where::Kind::Tcp) {
+      auto l = TcpListener::bind(*address, false);
+      if (!l) return std::unexpected(l.error());
+      c->listener = std::move(*l);
+    } else if (const auto r = c->listen_at_path(); !r) {
+      return std::unexpected(r.error());
+    }
     return Door(std::move(c));
   }
 
@@ -863,6 +868,7 @@ public:
   void close() { core_->close(); }
   /** @brief With `tcp:`: the port. */
   [[nodiscard]] uint16_t port() const {
+    if (!core_->path.empty()) return 0;
     const auto a = core_->listener.local_address();
     return a ? a->port() : 0;
   }
@@ -885,6 +891,8 @@ private:
     TcpListener listener{-1};
     std::stop_source stop;
     std::string path; ///< Of the socket, if it has one.
+    std::string lock_path; ///< Made at the beginning, so that the end needs no memory.
+    struct stat socket{}; ///< Which one there is ours.
     int lock_file = -1;
     std::mutex mu;
     std::map<std::string, std::shared_ptr<msg::detail::Module>, std::less<>> modules;
@@ -896,22 +904,78 @@ private:
     Core &operator=(const Core &) = delete;
     ~Core() {
       if (lock_file < 0) return;
-      ::unlink(path.c_str());
-      ::close(lock_file); // the file of the lock stays: another process may have it open already
+      if (is_there()) ::unlink(path.c_str());
+      if (is_lock_there()) ::unlink(lock_path.c_str()); // while it is held: who has it open already looks again
+::close(lock_file);
     }
     /// A socket that nobody listens at stays in the file system. The lock says whether somebody does, also after a kill -9.
     Result<void> take_path(const std::string &p) {
-      const int fd = ::open((p + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-      if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
-      if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        const int e = errno;
-        ::close(fd);
-        return std::unexpected(std::make_error_code(e == EWOULDBLOCK ? std::errc::address_in_use : static_cast<std::errc>(e)));
+      std::string all = p;
+      std::string name = p + ".lock";
+      const auto fd = lock(name);
+      if (!fd) return std::unexpected(fd.error());
+      if (somebody_listens(p)) { // the file of the lock may have been deleted, and this is a new one
+        ::close(*fd);
+        return std::unexpected(std::make_error_code(std::errc::address_in_use));
       }
-      path = p;
-      lock_file = fd;
+      path = std::move(all);
+      lock_path = std::move(name);
+      lock_file = *fd;
       ::unlink(p.c_str());
       return {};
+    }
+    static Result<int> lock(const std::string &name) {
+      for (int i = 0; i < 100; ++i) {
+        const int fd = ::open(name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+        const int e = ::flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : errno;
+        if (e == 0 && is_file(fd, name)) return fd;
+        ::close(fd);
+        if (e != 0) return std::unexpected(std::make_error_code(e == EWOULDBLOCK ? std::errc::address_in_use : static_cast<std::errc>(e)));
+      } // the one before has just removed it
+      return std::unexpected(std::make_error_code(std::errc::address_in_use));
+    }
+    /// Whether that is the file of this name, and not one that has been deleted.
+    static bool is_file(int fd, const std::string &name) noexcept {
+      struct stat ours{};
+      struct stat there{};
+      return ::fstat(fd, &ours) == 0 && ::lstat(name.c_str(), &there) == 0 && ours.st_ino == there.st_ino && ours.st_dev == there.st_dev;
+    }
+    [[nodiscard]] bool is_lock_there() const noexcept { return is_file(lock_file, lock_path); }
+    static bool somebody_listens(const std::string &p) {
+      const auto address = SocketAddr::from_unix(p.c_str());
+      sockaddr_storage a{};
+      socklen_t size = 0;
+      if (!address || !address->to_sockaddr(a, size)) return false;
+      const int fd = net::make_socket(AF_UNIX, SOCK_STREAM, 0);
+      if (fd < 0) return false;
+      const bool is = ::connect(fd, reinterpret_cast<const sockaddr *>(&a), size) == 0 || errno == EAGAIN || errno == EINPROGRESS;
+      ::close(fd);
+      return is;
+    }
+    Result<void> listen_at_path() {
+      const auto address = SocketAddr::from_unix(path.c_str());
+      if (!address) return std::unexpected(address.error());
+      auto l = msg::detail::listen_for_this_user(*address, path);
+      if (!l) return std::unexpected(l.error());
+      if (::lstat(path.c_str(), &socket) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+      listener = std::move(*l);
+      return {};
+    }
+    [[nodiscard]] bool is_there() const noexcept {
+      struct stat now{};
+      return ::lstat(path.c_str(), &now) == 0 && now.st_ino == socket.st_ino && now.st_dev == socket.st_dev;
+    }
+    /// Days after the start somebody may delete files that look old, or all of a user who has logged out. Then nobody new could
+    /// come in any more, and a second door could be opened in the same place.
+    void look_after_files() {
+      if (!is_lock_there()) {
+        const auto fd = lock(lock_path);
+        if (!fd) return; // another one has the place now, or it is not possible at the moment
+        ::close(std::exchange(lock_file, *fd));
+      }
+      struct stat now{};
+      if (!is_there() && ::lstat(path.c_str(), &now) != 0 && errno == ENOENT) (void)listen_at_path(); // or the next time
     }
     void close() {
       stop.request_stop();
@@ -937,11 +1001,19 @@ private:
 
   static Task<void> accept(std::shared_ptr<Core> core) {
     TaskGroup all;
+    auto looked = std::chrono::steady_clock::now();
     while (!core->stop.stop_requested()) {
       bool well = false;
       try {
-        auto s = co_await with_stop(core->listener.accept(), core->stop.get_token());
+        if (!core->path.empty() && std::chrono::steady_clock::now() - looked >= std::chrono::seconds(1)) {
+          core->look_after_files();
+          looked = std::chrono::steady_clock::now();
+        }
+        Result<TcpStream> s = std::unexpected(std::make_error_code(std::errc::timed_out));
+        if (core->path.empty()) s = co_await with_stop(core->listener.accept(), core->stop.get_token());
+        else s = co_await with_timeout(with_stop(core->listener.accept(), core->stop.get_token()), std::chrono::seconds(1));
         if (core->stop.stop_requested()) break;
+        if (!s && s.error() == std::errc::timed_out) continue;
         if (s && (core->path.empty() || msg::detail::is_same_user(s->fd()))) all.spawn(one(core, std::move(*s)));
         well = s.has_value();
       } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): this client is gone and will come again

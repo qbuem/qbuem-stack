@@ -210,6 +210,7 @@ public:
       if (ring_in_) {
         others.spawn(part(watch_socket()));
         others.spawn(part(watch_end()));
+        others.spawn(part(let_go_of_blocks()));
       } else {
         others.spawn(part(watch_time()));
         others.spawn(part(send_blobs()));
@@ -328,6 +329,7 @@ private:
     in_use_->changed.close();
     held_.close();
     over_.close();
+    has_blocks_.close();
   }
 
   /// No memory, for example: without one of its parts a connection is none.
@@ -347,7 +349,8 @@ private:
   }
   template <typename F>
   Task<void> receive_from_socket(F &on_frame) {
-    std::vector<std::byte> buffer(size_t{64} * 1024);
+    std::vector<std::byte> buffer(kKeepBuffer);
+    int64_t was_large = 0; // when that was needed last
     size_t have = 0;
     for (;;) {
       while (waiting_bytes_ > limits_.max_unsent && !over_.is_closed()) (void)co_await held_.recv();
@@ -372,7 +375,12 @@ private:
       }
       if (at > 0) std::memmove(buffer.data(), buffer.data() + at, have - at);
       have -= at;
-      if (needed > buffer.size()) buffer.resize(needed);
+      if (needed > kKeepBuffer) was_large = now();
+      if (needed > buffer.size()) {
+        buffer.resize(needed);
+      } else if (have == 0 && buffer.size() > kKeepBuffer && now() - was_large >= limits_.dead_after.count() / 4) {
+        buffer = std::vector<std::byte>(kKeepBuffer); // the other side says something at least that often
+      }
     }
   }
   template <typename F>
@@ -414,6 +422,7 @@ private:
       std::memcpy(&p, passes.data() + i * sizeof(p), sizeof(p));
       if (!blobs_in_.take(stream_.fd(), p, blobs[i])) return false;
     }
+    (void)has_blocks_.try_send(0);
     f.size = static_cast<uint32_t>(bytes.size());
     return on_frame(f, bytes, blobs);
   }
@@ -433,6 +442,8 @@ private:
     return true;
   }
 
+  /// One large message must not cost its size as long as the connection is there.
+  static constexpr size_t kKeepBuffer = size_t{64} * 1024;
   // Large blobs go in pieces, and after each the others on this thread have their turn.
   static constexpr size_t kPiece = size_t{128} * 1024;
 
@@ -511,6 +522,7 @@ private:
           if (is_over_) co_return Result<void>{};
           if (unsent_.empty()) {
             flushing_ = false;
+            if (ring_out_ && unsent_.capacity() > kKeepBuffer) unsent_ = std::vector<std::byte>(); // else see watch_time()
             finish_if_all_sent();
             break;
           }
@@ -546,6 +558,7 @@ private:
     (void)co_await async_try<EventType::Read>(stream_.fd(), [this](int fd) -> ssize_t {
       try {
         while (blobs_in_.receive_fd(fd)) {}
+        (void)has_blocks_.try_send(0);
       } catch (const std::bad_alloc &) { // a block is missing now
         return 0;
       }
@@ -554,6 +567,17 @@ private:
       return -1;
     });
     end();
+    co_return Result<void>{};
+  }
+  /// The other side may send nothing more for days, and its pool give back much in that time.
+  Task<Result<void>> let_go_of_blocks() {
+    while (co_await has_blocks_.recv()) {
+      while (blobs_in_.has_blocks()) {
+        (void)co_await over_.recv_until(std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        if (over_.is_closed()) co_return Result<void>{};
+        blobs_in_.let_go();
+      }
+    }
     co_return Result<void>{};
   }
   /// Who stands still, in a debugger for example, does not keep this side from ending.
@@ -577,6 +601,10 @@ private:
       if (over_.is_closed()) co_return Result<void>{};
       // If this thread itself was busy for so long, what the other side has sent may still wait to be read.
       if (now() - before > 2 * each.count()) last_heard_.store(now(), std::memory_order_relaxed);
+      {
+        const std::lock_guard lock(mu_);
+        if (unsent_.empty() && unsent_.capacity() > kKeepBuffer) unsent_ = std::vector<std::byte>();
+      }
       if (now() - last_heard_.load(std::memory_order_relaxed) > limits_.dead_after.count()) {
         end();
         co_return Result<void>{};
@@ -606,6 +634,7 @@ private:
   AsyncChannel<char> to_flush_{2};
   AsyncChannel<char> over_{2};
   AsyncChannel<char> to_end_{2};
+  AsyncChannel<char> has_blocks_{2};
   AsyncChannel<char> lane_begins_{2};
   AsyncChannel<char> lane_to_send_{2};
   AsyncChannel<char> held_{2}; ///< Something has left `waiting_`.

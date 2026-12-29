@@ -155,7 +155,10 @@ struct Viewer {
 - A message is handed over when all of its blobs are there. So over `tcp:` and `unix:` a message with a large blob can arrive after small ones that were sent later. All others keep their order.
 - 8 MB through shared memory took 0.14 ms, of which 0.13 ms are for writing them. Through a Unix socket it was 0.8 ms, through TCP on one machine 1.3 ms.
 - **A container has 64 MB of shared memory** if you say nothing more (`docker run --shm-size`, `shm_size:` in a compose file), and containers share it only with `--ipc`. If there is none left, `make()` gives `no_buffer_space`.
-- Each piece of a pool needs a file descriptor as long as the pool has it. For thousands of small things take a `std::vector<uint8_t>` in the message.
+- Each piece of a pool needs a file descriptor as long as the pool has it. So there is a limit for them, too: half of `ulimit -n`, at most 1024, or what you say: `BlobPool(bytes, pieces)`.
+  For thousands of small things take a `std::vector<uint8_t>` in the message. Who receives a blob needs no file for it.
+- **A pool keeps what it once needed**, up to its limits, because making memory takes longer than using it again. After a rush `pool.trim()` gives back to the system what nobody uses, and
+  the other processes let go of it within a second. Blobs that are in no pool are copied into `BlobPool::for_copies()`, which has the same functions.
 - Over sockets, `max_blobs` limits what may be on its way or in use, 256 MB if you say nothing.
 
 ### Memory that you have already

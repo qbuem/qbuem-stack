@@ -11,7 +11,13 @@
 #include <atomic>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 using namespace link_test;
 
@@ -114,6 +120,32 @@ using Client = ClientOf<view::Api>;
 size_t open_files() {
   size_t n = 0;
   for (int fd = 0; fd < 1024; ++fd) n += ::fcntl(fd, F_GETFD) >= 0 ? 1 : 0;
+  return n;
+}
+
+/// Pieces of shared memory in this process that hold `size` bytes, rounded up to pages.
+size_t mappings_of(size_t size) {
+  const auto page = static_cast<size_t>(::getpagesize());
+  size = (size + msg::detail::SharedBlock::kHead + page - 1) / page * page;
+  size_t n = 0;
+#ifdef __APPLE__
+  mach_vm_address_t at = 0;
+  for (mach_vm_size_t have = 0;; at += have) {
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t name = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &at, &have, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &name) != KERN_SUCCESS) break;
+    n += have == size ? 1 : 0;
+  }
+#else
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);) {
+    if (line.find("/qb") == std::string::npos) continue;
+    size_t end = 0;
+    const size_t begin = std::stoull(line, &end, 16);
+    n += std::stoull(line.substr(end + 1), nullptr, 16) - begin == size ? 1 : 0;
+  }
+#endif
   return n;
 }
 
@@ -227,7 +259,7 @@ TEST(MsgBlobAlone, TwoFilesAtOnceAreRefused) {
 }
 // Those that a killed process had are found again also if there is a free one that is much too large.
 TEST(MsgBlobAlone, SmallOnesOfTheKilledAreUsedAgain) {
-  msg::detail::Blocks pool(size_t{64} << 20U);
+  msg::detail::Blocks pool(size_t{64} << 20U, 1000);
   const auto large = pool.take(300'000);
   ASSERT_TRUE(large);
   pool.give_back(*large);
@@ -246,6 +278,109 @@ TEST(MsgBlobAlone, SmallOnesOfTheKilledAreUsedAgain) {
     if (life == 0) used = pool.used();
     EXPECT_EQ(pool.used(), used) << "after " << life + 1;
   }
+}
+// Two ends of a connection, without the rest of it.
+struct Ends {
+  Ends() {
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd.data()), 0);
+    for (const int f : fd) (void)::fcntl(f, F_SETFL, O_NONBLOCK);
+  }
+  Ends(const Ends &) = delete;
+  Ends &operator=(const Ends &) = delete;
+  ~Ends() {
+    for (const int f : fd) ::close(f);
+  }
+  Blob pass(const Blob &b) {
+    const auto passes = out.lend(fd[0], {b});
+    Blob to;
+    EXPECT_TRUE(passes && in.take(fd[1], passes->front(), to)) << (passes ? "" : passes.error().message());
+    return to;
+  }
+  std::array<int, 2> fd{};
+  msg::detail::BlobSender out;
+  msg::detail::BlobReceiver in;
+};
+constexpr auto kNothing = [](std::span<std::byte> to) { to[0] = std::byte{1}; };
+
+// Each hears something once, and then nothing more. Together they had eight times as much as the pool may.
+TEST(MsgBlobAlone, QuietOnesLetGoOfWhatThePoolHasGivenBack) {
+  constexpr size_t kLimit = size_t{8} << 20U;
+  BlobPool pool(kLimit);
+  std::array<Ends, 8> all;
+  Blob kept;
+  for (size_t k = 0; k < all.size(); ++k) {
+    const size_t size = k % 2 == 0 ? 1'900'000 : 200'000; // so that those of the last round are of no use
+    std::vector<Blob> now;
+    while (auto b = pool.make(size, kNothing)) {
+      const Blob there = all[k].pass(*b);
+      EXPECT_EQ(there.bytes()[0], std::byte{1});
+      if (k == 0) kept = there;
+      now.push_back(std::move(*b));
+    }
+    EXPECT_GT(now.size(), 2U);
+  }
+  size_t held = 0;
+  for (Ends &e : all) {
+    e.in.let_go();
+    held += e.in.held();
+  }
+  EXPECT_LE(held, 2 * kLimit); // what is still in the pool may be with two of them
+  EXPECT_EQ(kept.bytes()[0], std::byte{1});
+  kept = Blob();
+  pool.trim();
+  EXPECT_EQ(pool.reserved(), 0U);
+  EXPECT_EQ(pool.pieces(), 0U);
+  for (Ends &e : all) {
+    e.in.let_go();
+    EXPECT_EQ(e.in.held(), 0U);
+  }
+  EXPECT_EQ(all[3].pass(*pool.make(100'000, kNothing)).size(), 100'000U); // and it goes on
+}
+TEST(MsgBlobAlone, LimitsCanBeChanged) {
+  BlobPool pool(size_t{8} << 20U, 10);
+  std::vector<Blob> all;
+  while (auto b = pool.make(100, kNothing)) all.push_back(std::move(*b));
+  EXPECT_EQ(all.size(), 10U);
+  EXPECT_EQ(pool.pieces(), 10U);
+  all.resize(4);
+  pool.set_limits(size_t{8} << 20U, 2);
+  EXPECT_EQ(pool.pieces(), 4U); // in use
+  EXPECT_TRUE(is(pool.make(100, kNothing), std::errc::no_buffer_space));
+  all.clear();
+  EXPECT_TRUE(pool.make(100, kNothing));
+  EXPECT_LE(pool.pieces(), 2U);
+  pool.set_limits(10'000);
+  EXPECT_LE(pool.reserved(), 10'000U);
+  EXPECT_TRUE(is(pool.make(20'000, kNothing), std::errc::no_buffer_space));
+  EXPECT_TRUE(pool.make(100, kNothing));
+}
+// A pool must not take the files that others need, and who has none left still gets what is sent.
+TEST(MsgBlobAlone, FilesRunOut) {
+  Ends ends;
+  BlobPool there(size_t{8} << 20U, 1000);
+  EXPECT_EQ(ends.pass(*there.make(100, kNothing)).size(), 100U);
+  std::vector<Blob> arrived;
+  {
+    std::vector<Blob> ready;
+    for (int i = 0; i < 40; ++i) ready.push_back(*there.make(100, kNothing));
+    rlimit before{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &before), 0);
+    const int next = ::dup(ends.fd[0]);
+    ::close(next);
+    rlimit few = before;
+    few.rlim_cur = static_cast<rlim_t>(next);
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &few), 0);
+    EXPECT_EQ(::dup(ends.fd[0]), -1);
+    for (const Blob &b : ready) arrived.push_back(ends.pass(b));
+    EXPECT_FALSE(ends.in.is_over());
+    BlobPool none;
+    EXPECT_TRUE(is(none.make(100, kNothing), std::errc::no_buffer_space));
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &before), 0);
+  }
+  EXPECT_EQ(std::ranges::count_if(arrived, [](const Blob &b) { return b.size() == 100 && b.bytes()[0] == std::byte{1}; }), 40);
+  rlimit r{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &r), 0);
+  EXPECT_LE(BlobPool::usual_pieces(), std::max<rlim_t>(r.rlim_cur / 2, 16));
 }
 TEST(MsgBlobAlone, OutlivesItsPool) {
   Blob b;
@@ -358,7 +493,7 @@ TEST_P(MsgBlob, WhatCouldNotBeSentIsNotLent) {
   Server s(where, small, 256);
   Client c(s.address, small);
   ASSERT_TRUE(c.ready());
-  BlobPool pool(size_t{150} * 32 * 1024); // exactly enough for a round
+  BlobPool pool(size_t{150} * 32 * 1024, 150); // exactly enough for a round
   std::vector<Blob> all;
   const auto all_are_back = [&] {
     while (all.size() < 150) {
@@ -399,6 +534,26 @@ TEST_P(MsgBlob, TooLarge) {
   ASSERT_TRUE(c.ready());
   EXPECT_TRUE(is(c.to.tell(view::Take{1, a_blob(1'000'001, 1)}), std::errc::message_size));
   EXPECT_TRUE(c.to.ask_blocking(view::Hold{a_blob(1'000'000, 1)}, 20s));
+}
+// The other side says nothing more, and has the memory all the same if it does not look.
+TEST_P(MsgBlob, WhatThePoolGivesBackIsGoneOnBothSides) {
+  if (!is_shm) return;
+  Server s(where);
+  Client c(s.address);
+  ASSERT_TRUE(c.ready());
+  BlobPool pool;
+  Blob b = *pool.make(5'000'000, kNothing);
+  const size_t size = pool.reserved();
+  EXPECT_EQ(mappings_of(size), 1U);
+  ASSERT_TRUE(c.to.ask_blocking(view::Hold{b}, 20s));
+  EXPECT_EQ(mappings_of(size), 2U);
+  pool.trim();
+  EXPECT_EQ(mappings_of(size), 2U); // both have it
+  ASSERT_TRUE(c.to.ask_blocking(view::LetGo{}, 20s));
+  b = Blob();
+  pool.trim();
+  EXPECT_EQ(pool.reserved(), 0U);
+  EXPECT_TRUE(eventually([&] { return mappings_of(size) == 0; }));
 }
 TEST_P(MsgBlob, KeptLongerThanTheConnection) {
   Blob kept;
