@@ -37,6 +37,8 @@
  * @{
  */
 
+#include <qbuem/core/text.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -281,12 +283,7 @@ private:
   template <typename T>
   using Table = std::unordered_map<std::string, T, Hash, std::equal_to<>>;
 
-  static std::string_view trim(std::string_view s) noexcept {
-    constexpr std::string_view kSpace = " \t\r\n";
-    const size_t from = s.find_first_not_of(kSpace);
-    if (from == std::string_view::npos) return {};
-    return s.substr(from, s.find_last_not_of(kSpace) - from + 1);
-  }
+  static std::string_view trim(std::string_view s) noexcept { return qbuem::detail::trim(s, " \t\r\n"); }
 
   struct Progress {
     std::vector<std::string_view> including; ///< Partials around the current place.

@@ -20,6 +20,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/task.hpp>
@@ -189,7 +190,7 @@ private:
     hints.ai_socktype = SOCK_STREAM;
     addrinfo *list = nullptr;
     if (const int e = ::getaddrinfo(host.c_str(), nullptr, &hints, &list); e != 0) {
-      if (e == EAI_SYSTEM) return std::unexpected(std::error_code(errno, std::system_category()));
+      if (e == EAI_SYSTEM) return qbuem::detail::system_failure();
       return std::unexpected(std::error_code(e, dns_category()));
     }
     const std::unique_ptr<addrinfo, decltype([](addrinfo *a) { ::freeaddrinfo(a); })> mine(list);

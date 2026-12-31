@@ -146,18 +146,12 @@ struct BroadcastRing {
   uint64_t mask = 0;
 
   static Result<BroadcastRing> open(std::string_view name) {
-    auto seg = SHMSegment::open(name);
+    uint64_t capacity = 0; // read once: another process could change it
+    auto seg = open_complete<SHMBroadcastHeader>(name, kSHMBroadcastMagic, [&](const SHMBroadcastHeader &h, size_t size) {
+      capacity = h.capacity;
+      return h.slot_size == sizeof(Slot) && h.value_size == sizeof(T) && ring_fits(capacity, 2, sizeof(Slot), kRing, size);
+    });
     if (!seg) return std::unexpected(seg.error());
-    // Another process has written this: believe nothing.
-    const auto *h = static_cast<const SHMBroadcastHeader *>(seg->base());
-    const auto bad = [](std::errc e) { return std::unexpected(std::make_error_code(e)); };
-    if (seg->size() < kRing) return bad(std::errc::invalid_argument);
-    const uint64_t magic = h->magic.load(std::memory_order_acquire);
-    if (magic == 0) return bad(std::errc::resource_unavailable_try_again); // being made
-    const uint64_t capacity = h->capacity;
-    if (magic != kSHMBroadcastMagic || h->slot_size != sizeof(Slot) || h->value_size != sizeof(T) || capacity < 2 ||
-        !std::has_single_bit(capacity) || capacity > (seg->size() - kRing) / sizeof(Slot))
-      return bad(std::errc::invalid_argument);
     return at(std::move(*seg), capacity);
   }
   static Result<BroadcastRing> make(std::string_view name, uint64_t capacity) {
@@ -176,10 +170,7 @@ struct BroadcastRing {
     r.header = static_cast<SHMBroadcastHeader *>(r.seg.base());
     r.slots = reinterpret_cast<Slot *>(static_cast<char *>(r.seg.base()) + kRing);
     r.mask = capacity - 1;
-    // Map all pages now, and not when the first messages come.
-    const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-    const auto *p = static_cast<const volatile char *>(r.seg.base());
-    for (size_t i = 0; i < kRing + capacity * sizeof(Slot); i += page) (void)p[i];
+    r.seg.touch(kRing + capacity * sizeof(Slot));
     return r;
   }
   Slot &operator[](uint64_t pos) const noexcept { return slots[pos & mask]; }
@@ -217,35 +208,29 @@ public:
   static Result<Ptr> create(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > (SIZE_MAX / 4) / sizeof(typename Ring::Slot)) return error(std::errc::invalid_argument);
     capacity = std::bit_ceil(std::max<size_t>(capacity, 2));
-    for (detail::HalfMade half(name);;) {
+    const auto use = [&]() -> Result<Ptr> {
       auto ring = Ring::open(name);
-      if (ring) {
-        Ptr p(new SHMPublisher(name, std::move(*ring)));
-        if (!p->begin()) return error(std::errc::address_in_use);
-        return p;
+      if (!ring) return std::unexpected(ring.error());
+      Ptr p(new SHMPublisher(name, std::move(*ring)));
+      if (!p->begin()) return error(std::errc::address_in_use);
+      return p;
+    };
+    const auto make = [&]() -> Result<Ptr> {
+      const detail::MakerLock lock(name);
+      auto ring = Ring::make(name, capacity);
+      if (!ring) return std::unexpected(ring.error());
+      Ptr p;
+      try {
+        p.reset(new SHMPublisher(name, std::move(*ring)));
+      } catch (...) { // otherwise the name would stay for something that is only half made
+        (void)unlink(name);
+        throw;
       }
-      if (ring.error() == std::errc::no_such_file_or_directory) {
-        const detail::MakerLock lock(name);
-        ring = Ring::make(name, capacity);
-        if (ring) {
-          Ptr p;
-          try {
-            p.reset(new SHMPublisher(name, std::move(*ring)));
-          } catch (...) { // otherwise the name would stay for something that is only half made
-            (void)unlink(name);
-            throw;
-          }
-          SHMBroadcastHeader &h = *p->ring_.header;
-          (void)p->begin();
-          h.magic.store(kSHMBroadcastMagic, std::memory_order_release);
-          return p;
-        }
-        if (ring.error() != std::errc::file_exists) return std::unexpected(ring.error());
-      } else if (ring.error() != std::errc::resource_unavailable_try_again && ring.error() != std::errc::invalid_argument) {
-        return std::unexpected(ring.error());
-      }
-      if (!half.look_again()) return std::unexpected(ring.error());
-    }
+      (void)p->begin();
+      p->ring_.header->magic.store(kSHMBroadcastMagic, std::memory_order_release);
+      return p;
+    };
+    return detail::open_or_make(name, use, make);
   }
 
   /** @brief Remove the name. Those who have it open can go on. */

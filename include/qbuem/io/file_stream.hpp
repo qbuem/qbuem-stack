@@ -12,9 +12,13 @@
  *
  * Read and written 64 KiB at a time. The file has no header: only the same program, or one with the
  * same layout of `T` and the same byte order, can read it.
+ *
+ * If `T` has gaps between its members, the file gets whatever was in memory there. For a file that others may see, or that has to
+ * be the same each time, use a type without gaps: `static_assert(std::has_unique_object_representations_v<T>)`, if it has no `double`.
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/io/async_file.hpp>
 
@@ -34,7 +38,7 @@ inline constexpr size_t kFileBatch = std::max<size_t>(1, 64 * 1024 / sizeof(T));
 
 inline Result<AsyncFile> open_now(const std::string &path, int flags) {
   AsyncFile f(::open(path.c_str(), flags | O_CLOEXEC, 0644));
-  if (!f.is_open()) return std::unexpected(std::error_code(errno, std::system_category()));
+  if (!f.is_open()) return qbuem::detail::system_failure();
   return f;
 }
 } // namespace detail

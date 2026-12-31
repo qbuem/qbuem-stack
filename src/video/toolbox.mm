@@ -2,6 +2,7 @@
 
 #include "internal.hpp"
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/video/filter.hpp>
 #include <qbuem/video/stream.hpp>
 
@@ -191,7 +192,7 @@ private:
     if (size == 0) return kVTParameterErr;
     if (const OSStatus s = CMBlockBufferCopyDataBytes(block, 0, size, to.data() + begin); s != noErr) return s;
     for (std::size_t at = begin; at + 4 <= to.size();) {
-      const std::size_t n = std::size_t{to[at]} << 24U | std::size_t{to[at + 1]} << 16U | std::size_t{to[at + 2]} << 8U | to[at + 3];
+      const std::size_t n = qbuem::detail::load<uint32_t, std::endian::big>(&to[at]);
       std::ranges::copy(kStart, to.begin() + static_cast<std::ptrdiff_t>(at));
       if (n > to.size() - at - 4) return kVTParameterErr;
       at += 4 + n;

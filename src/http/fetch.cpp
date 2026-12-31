@@ -300,19 +300,8 @@ size_t FetchPool::size() const noexcept {
 
 namespace {
 
-std::string_view name_of(Method m) noexcept {
-  switch (m) {
-  case Method::Get: return "GET";
-  case Method::Post: return "POST";
-  case Method::Put: return "PUT";
-  case Method::Delete: return "DELETE";
-  case Method::Patch: return "PATCH";
-  case Method::Options: return "OPTIONS";
-  case Method::Head: return "HEAD";
-  case Method::Unknown: break;
-  }
-  return {};
-}
+/// Empty for `Method::Unknown`, which cannot be sent.
+std::string_view name_of(Method m) noexcept { return m == Method::Unknown ? std::string_view{} : method_to_string(m); }
 
 /// The request at the moment, which redirects may change.
 struct Target {

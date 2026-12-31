@@ -68,26 +68,8 @@ struct QuotaConfig {
           window = static_cast<int32_t>(std::clamp<int64_t>(cfg.window.count(), 1, INT32_MAX)),
           key_fn = std::move(cfg.key_fn), override_fn = std::move(cfg.per_key_override),
           proxies = cfg.trusted_proxies](const Request &req, Response &res) -> bool {
-    std::string own;
-    std::string_view key;
-    std::string_view address;
-    std::array<char, 16> network; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    if (key_fn) {
-      key = own = key_fn(req);
-    } else {
-      key = req.attribute("X-Auth-Sub");
-      if (key.empty())
-        address = key = client_address(req, proxies);
-    }
-    int64_t limit = usual;
-    if (override_fn) {
-      if (!key_fn)
-        own = key;
-      limit = override_fn(own).value_or(usual);
-    }
-    limit = std::clamp<int64_t>(limit, 0, kMax);
-    if (!address.empty())
-      key = detail::limited_as(address, network);
+    const detail::CountedKey who(req, key_fn, "X-Auth-Sub", proxies);
+    const int64_t limit = std::clamp<int64_t>(override_fn ? override_fn(std::string(who.given)).value_or(usual) : usual, 0, kMax);
 
     // The number of a key: the second in which its window started, and how many came since.
     const auto now = static_cast<uint32_t>(detail::ticks() / 1'000'000'000 + 1);
@@ -99,7 +81,7 @@ struct QuotaConfig {
     uint32_t start = now;
     int64_t used = 0;
     table->update(
-        key,
+        who.key,
         [&](uint64_t n) {
           const bool fresh = over(n);
           start = fresh ? now : static_cast<uint32_t>(n >> 32);

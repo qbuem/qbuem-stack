@@ -1,6 +1,8 @@
 #pragma once
 // Characters of HTTP messages, for the parsers. Not installed.
 
+#include <qbuem/core/bytes.hpp>
+
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -74,12 +76,7 @@ const char *skip(const char *p, const char *end) noexcept {
 /// Whether it can be the value of a Host field: nothing that would end a host, or could be taken for a list.
 inline bool may_be_host(std::string_view s) noexcept { return s.find_first_of("/?#@\\,\"<> \t") == std::string_view::npos; }
 
-inline int hex_digit(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
+using qbuem::detail::hex_digit;
 
 inline constexpr size_t kMaxChunkLine = 1024;
 

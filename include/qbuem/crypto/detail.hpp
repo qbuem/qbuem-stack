@@ -15,6 +15,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/bytes.hpp>
 
 #include <array>
 #include <bit>
@@ -70,19 +71,8 @@ namespace detail {
 
 // ─── Loads and stores ────────────────────────────────────────────────────────
 
-template <typename T, std::endian Order>
-[[nodiscard]] inline T load(const uint8_t *p) noexcept {
-  T v;
-  std::memcpy(&v, p, sizeof(T));
-  return std::endian::native == Order ? v : std::byteswap(v);
-}
-
-template <std::endian Order, typename T>
-inline void store(uint8_t *p, T v) noexcept {
-  if (std::endian::native != Order)
-    v = std::byteswap(v);
-  std::memcpy(p, &v, sizeof(T));
-}
+using qbuem::detail::load;
+using qbuem::detail::store;
 
 // ─── Comparison ──────────────────────────────────────────────────────────────
 

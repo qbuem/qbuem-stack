@@ -23,6 +23,7 @@
 #include <utility>
 #include <array>
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
@@ -159,7 +160,7 @@ inline Task<Result<size_t>> splice(int in_fd, int out_fd, size_t count) {
   co_return unexpected(std::make_error_code(std::errc::function_not_supported));
 #else
   detail::SplicePipe pipe;
-  if (!pipe.open()) co_return std::unexpected(std::error_code(errno, std::system_category()));
+  if (!pipe.open()) co_return qbuem::detail::system_failure();
 
   const IoResult r = co_await async_try<EventType::Read>(in_fd, [&](int fd) -> ssize_t {
     return ::splice(fd, nullptr, pipe.in(), nullptr, count, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);

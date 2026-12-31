@@ -209,17 +209,12 @@ public:
 
   /** @brief Use a channel that another has made. Fails if it holds messages of another size. */
   static Result<Ptr> open(std::string_view name) {
-    auto seg = SHMSegment::open(name);
+    uint64_t capacity = 0; // read once: another process could change it
+    auto seg = detail::open_complete<SHMHeader>(name, kSHMMagic, [&](const SHMHeader &h, size_t size) {
+      capacity = h.capacity;
+      return h.slot_size == sizeof(Slot) && h.value_size == sizeof(T) && detail::ring_fits(capacity, 1, sizeof(Slot), kRing, size);
+    });
     if (!seg) return std::unexpected(seg.error());
-    // Another process has written this: believe nothing.
-    const auto *h = static_cast<const SHMHeader *>(seg->base());
-    if (seg->size() < kRing) return invalid();
-    if (h->magic.load(std::memory_order_acquire) == 0)
-      return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again)); // being made
-    const uint64_t capacity = h->capacity;
-    if (h->magic.load() != kSHMMagic || h->slot_size != sizeof(Slot) || h->value_size != sizeof(T) ||
-        !std::has_single_bit(capacity) || capacity > (seg->size() - kRing) / sizeof(Slot))
-      return invalid();
     return finish(name, std::move(*seg), capacity, false);
   }
 
@@ -229,20 +224,12 @@ public:
    * A closed channel is opened again, with the messages that are left in it.
    */
   static Result<Ptr> open_or_create(std::string_view name, size_t capacity) {
-    for (detail::HalfMade half(name);;) {
+    const auto use = [&] {
       auto r = open(name);
-      if (r) {
-        (*r)->header_->closed.store(0);
-        return r;
-      }
-      if (r.error() == std::errc::no_such_file_or_directory) {
-        r = make(name, capacity);
-        if (r || r.error() != std::errc::file_exists) return r;
-      } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
-        return r;
-      }
-      if (!half.look_again()) return r;
-    }
+      if (r) (*r)->header_->closed.store(0);
+      return r;
+    };
+    return detail::open_or_make(name, use, [&] { return make(name, capacity); });
   }
 
   /** @brief Remove the name. Processes that have the channel can go on using it. */
@@ -510,11 +497,7 @@ private:
     if (auto r = c->receivers_.open(detail::fifo_path(name, "r"), create); !r) return std::unexpected(r.error());
     if (auto r = c->senders_.open(detail::fifo_path(name, "s"), create); !r) return std::unexpected(r.error());
     if (!c->enter()) return std::unexpected(std::make_error_code(std::errc::no_buffer_space));
-    if (!create) { // map all pages now, and not when the first messages come
-      const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-      const auto *p = static_cast<const volatile char *>(c->seg_.base());
-      for (size_t i = 0; i < segment_size(capacity); i += page) (void)p[i];
-    }
+    if (!create) c->seg_.touch(segment_size(capacity));
     return c;
   }
 

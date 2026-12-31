@@ -2,6 +2,7 @@
 // the usual index follows, and a small box in the beginning becomes one large `mdat` around all that was written, so that
 // players only see that index.
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/video/record.hpp>
 
 #include "internal.hpp"
@@ -71,7 +72,7 @@ public:
     });
   }
   void set32(std::size_t at, uint32_t v) {
-    for (std::size_t i = 0; i < 4; ++i) out[at + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+    qbuem::detail::store<std::endian::big>(&out[at], v);
   }
   Bytes out;
 };
@@ -585,8 +586,7 @@ struct Mp4File::State {
     if (codec == Codec::H264 || codec == Codec::H265) {
       each_part(picture, [&](View p) {
         if (is_setting(codec, p) || is_delimiter(codec, p)) return;
-        const auto n = static_cast<uint32_t>(p.size());
-        lengths.push_back({static_cast<uint8_t>(n >> 24U), static_cast<uint8_t>(n >> 16U), static_cast<uint8_t>(n >> 8U), static_cast<uint8_t>(n)});
+        qbuem::detail::store<std::endian::big>(lengths.emplace_back().data(), static_cast<uint32_t>(p.size()));
         pieces.push_back({nullptr, 4});
         bytes += 4;
         part(p);

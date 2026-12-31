@@ -2,6 +2,8 @@
 
 #include "strip.hpp"
 
+#include <qbuem/core/error.hpp>
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/video/stream.hpp>
 
 #include <bit>
@@ -12,7 +14,7 @@ namespace qbuem::video {
 namespace {
 
 using Bytes = std::span<const uint8_t>;
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 
 constexpr std::array<uint8_t, 64> kZigzag{0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
                                           41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
@@ -177,8 +179,7 @@ private:
   void flush() noexcept {
     const auto word = static_cast<uint32_t>(held_ >> (n_ - 32));
     if (((~word - 0x01010101U) & word & 0x80808080U) == 0) { // no byte is 0xFF
-      const uint32_t big = std::endian::native == std::endian::little ? __builtin_bswap32(word) : word;
-      std::memcpy(at_, &big, 4);
+      qbuem::detail::store<std::endian::big>(at_, word);
       at_ += 4;
       n_ -= 32;
       return;

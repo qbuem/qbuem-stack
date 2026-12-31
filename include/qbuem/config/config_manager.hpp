@@ -26,6 +26,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/text.hpp>
 #include <qbuem/core/number.hpp>
 #include <qbuem/crypto/secure_zero.hpp>
 
@@ -172,19 +173,19 @@ public:
       if (text != nullptr) return T(*text);
     } else if constexpr (std::same_as<T, bool>) {
       if (const auto *b = std::get_if<bool>(&v_)) return *b;
-      if (text != nullptr) return parse_bool(trim(*text));
+      if (text != nullptr) return parse_bool(qbuem::detail::trim(*text));
     } else if constexpr (std::integral<T>) {
       if (const auto *i = std::get_if<int64_t>(&v_)) {
         if (!std::in_range<T>(*i)) return error(std::errc::result_out_of_range);
         return static_cast<T>(*i);
       }
-      if (text != nullptr) return parse_integer<T>(trim(*text));
+      if (text != nullptr) return parse_integer<T>(qbuem::detail::trim(*text));
     } else {
       static_assert(std::floating_point<T>, "integers, floating point, bool, std::string and std::string_view");
       if (const auto *d = std::get_if<double>(&v_)) return static_cast<T>(*d);
       if (const auto *i = std::get_if<int64_t>(&v_)) return static_cast<T>(*i);
       if (text != nullptr) {
-        const Result<double> d = qbuem::detail::parse_double(trim(*text));
+        const Result<double> d = qbuem::detail::parse_double(qbuem::detail::trim(*text));
         if (!d) return std::unexpected(d.error());
         return static_cast<T>(*d);
       }
@@ -204,10 +205,6 @@ private:
     if (auto *s = std::get_if<std::string>(&v_)) detail::wipe(*s);
   }
 
-  static std::string_view trim(std::string_view s) noexcept {
-    const size_t from = s.find_first_not_of(" \t");
-    return from == std::string_view::npos ? std::string_view{} : s.substr(from, s.find_last_not_of(" \t") - from + 1);
-  }
   static Result<bool> parse_bool(std::string_view s) {
     const auto is = [&](std::string_view word) {
       if (s.size() != word.size()) return false;
@@ -261,7 +258,7 @@ public:
       std::string key;
       for (size_t i = prefix.size(); i < eq; ++i) {
         if (entry[i] != '_') {
-          key += lower(entry[i]);
+          key += qbuem::detail::ascii_lower(entry[i]);
         } else if (i + 1 < eq && entry[i + 1] == '_') {
           key += '_';
           ++i;
@@ -316,7 +313,7 @@ public:
       return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     each_line(text, [&](std::string_view key, std::string_view value) {
       std::string small(key);
-      for (char &c : small) c = lower(c);
+      for (char &c : small) c = qbuem::detail::ascii_lower(c);
       put(small, ConfigValue(value), Source::File);
     });
     return {};
@@ -381,7 +378,6 @@ private:
     size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
   };
 
-  static char lower(char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c | 0x20) : c; }
 
   void put(std::string_view key, ConfigValue value, Source source) {
     const auto it = values_.find(key);
@@ -394,23 +390,19 @@ private:
 
   template <typename Fn>
   bool each_line(std::string_view text, Fn &&fn) {
-    constexpr std::string_view kSpace = " \t\r";
-    const auto trim = [&](std::string_view s) {
-      const size_t from = s.find_first_not_of(kSpace);
-      return from == std::string_view::npos ? std::string_view{} : s.substr(from, s.find_last_not_of(kSpace) - from + 1);
-    };
+    constexpr std::string_view kSpace = " \t\r"; // lines may end like those of Windows
     for (size_t number = 1; !text.empty(); ++number) {
       const size_t end = text.find('\n');
-      const std::string_view line = trim(text.substr(0, end));
+      const std::string_view line = qbuem::detail::trim(text.substr(0, end), kSpace);
       text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
       if (line.empty() || line.starts_with('#')) continue;
       const size_t eq = line.find('=');
-      const std::string_view key = eq == std::string_view::npos ? std::string_view{} : trim(line.substr(0, eq));
+      const std::string_view key = eq == std::string_view::npos ? std::string_view{} : qbuem::detail::trim(line.substr(0, eq), kSpace);
       if (key.empty()) {
         error_line_ = number;
         return false;
       }
-      fn(key, trim(line.substr(eq + 1)));
+      fn(key, qbuem::detail::trim(line.substr(eq + 1), kSpace));
     }
     return true;
   }

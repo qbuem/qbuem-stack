@@ -1,3 +1,4 @@
+#include <qbuem/core/error.hpp>
 #include <qbuem/video/detect.hpp>
 
 #include <algorithm>
@@ -12,7 +13,7 @@ namespace {
 using accel::Tensor;
 using accel::Type;
 
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 
 /// The last two sizes, if all before them are 1.
 std::optional<std::array<std::size_t, 2>> table(const Tensor &t) {

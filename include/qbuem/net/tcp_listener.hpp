@@ -11,6 +11,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
@@ -105,7 +106,7 @@ public:
     if (const auto r = addr.to_sockaddr(ss, len); !r) return unexpected(r.error());
     const int fd = net::make_socket(domain, SOCK_STREAM, 0);
     if (fd < 0)
-      return unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
 
     if (share_port) { // several threads, a listener for each
       int opt = 1;
@@ -157,7 +158,7 @@ public:
     sockaddr_storage a{};
     socklen_t size = sizeof(a);
     if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&a), &size) != 0)
-      return std::unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
     return SocketAddr::from_sockaddr(a);
   }
 

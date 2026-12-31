@@ -1,6 +1,8 @@
 // Core ML: the only way to the neural engine of a Mac, and what reads files with models. It decides for each layer where it is computed;
 // one can only forbid a kind of device. Model::placement() says what it has planned.
 
+#include <qbuem/core/error.hpp>
+
 #include "backends.hpp"
 
 #import <CoreML/CoreML.h>
@@ -37,7 +39,7 @@
 namespace qbuem::accel::detail {
 namespace {
 
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 
 void say(const FileOptions &options, NSError *error, const char *otherwise) {
   if (options.why != nullptr) *options.why = error != nil ? error.localizedDescription.UTF8String : otherwise;

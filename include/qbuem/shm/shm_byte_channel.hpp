@@ -88,41 +88,28 @@ public:
   uint64_t capacity = 0;
 
   static Result<ByteRing> open(std::string_view name) {
-    auto seg = SHMSegment::open(name);
+    uint64_t capacity = 0; // read once: another process could change it
+    auto seg = open_complete<SHMBytesHeader>(name, kSHMBytesMagic, [&](const SHMBytesHeader &h, size_t size) {
+      capacity = h.capacity;
+      return ring_fits(capacity, 64, 1, kRing, size);
+    });
     if (!seg) return std::unexpected(seg.error());
-    // Another process has written this: believe nothing.
-    const auto *h = static_cast<const SHMBytesHeader *>(seg->base());
-    const auto bad = [](std::errc e) { return std::unexpected(std::make_error_code(e)); };
-    if (seg->size() < kRing) return bad(std::errc::invalid_argument);
-    const uint64_t magic = h->magic.load(std::memory_order_acquire);
-    if (magic == 0) return bad(std::errc::resource_unavailable_try_again); // being made
-    const uint64_t capacity = h->capacity;
-    if (magic != kSHMBytesMagic || capacity < 64 || !std::has_single_bit(capacity) || capacity > seg->size() - kRing)
-      return bad(std::errc::invalid_argument);
     return at(std::move(*seg), capacity);
   }
   /// Open it, or make it if there is none.
   static Result<ByteRing> make(std::string_view name, size_t capacity) {
     if (capacity == 0 || capacity > SIZE_MAX / 4) return std::unexpected(std::make_error_code(std::errc::invalid_argument));
     capacity = std::bit_ceil(std::max<size_t>(capacity, 64));
-    for (HalfMade half(name);;) {
-      auto r = open(name);
-      if (r) return r;
-      if (r.error() == std::errc::no_such_file_or_directory) {
-        const MakerLock lock(name);
-        if (auto seg = SHMSegment::create(name, kRing + capacity)) {
-          ByteRing ring = at(std::move(*seg), capacity);
-          ring.header->capacity = capacity;
-          ring.header->magic.store(kSHMBytesMagic, std::memory_order_release);
-          return ring;
-        } else if (seg.error() != std::errc::file_exists) {
-          return std::unexpected(seg.error());
-        }
-      } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
-        return r;
-      }
-      if (!half.look_again()) return r;
-    }
+    const auto make_new = [&]() -> Result<ByteRing> {
+      const MakerLock lock(name);
+      auto seg = SHMSegment::create(name, kRing + capacity);
+      if (!seg) return std::unexpected(seg.error());
+      ByteRing ring = at(std::move(*seg), capacity);
+      ring.header->capacity = capacity;
+      ring.header->magic.store(kSHMBytesMagic, std::memory_order_release);
+      return ring;
+    };
+    return open_or_make(name, [&] { return open(name); }, make_new);
   }
 
   [[nodiscard]] std::atomic<uint64_t> &word(uint64_t pos) const noexcept {
@@ -138,10 +125,7 @@ private:
     r.header = static_cast<SHMBytesHeader *>(r.seg.base());
     r.bytes = static_cast<std::byte *>(r.seg.base()) + kRing;
     r.capacity = capacity;
-    // Map all pages now, and not when the first messages come.
-    const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-    const auto *p = static_cast<const volatile char *>(r.seg.base());
-    for (size_t i = 0; i < kRing + capacity; i += page) (void)p[i];
+    r.seg.touch(kRing + capacity);
     return r;
   }
 };

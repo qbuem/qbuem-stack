@@ -1,5 +1,6 @@
 #include "strip.hpp"
 
+#include <qbuem/core/error.hpp>
 #include <qbuem/video/filter.hpp>
 #include <qbuem/video/stream.hpp>
 
@@ -10,7 +11,7 @@ namespace qbuem::video {
 
 namespace {
 
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 constexpr uint32_t half(uint32_t n) { return (n + 1) / 2; }
 constexpr bool is_rgb(Pixels p) { return p == Pixels::Rgb || p == Pixels::Bgra; }
 

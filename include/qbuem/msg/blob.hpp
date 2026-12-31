@@ -36,6 +36,9 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/crypto/random.hpp>
+#include <qbuem/core/error.hpp>
+#include <qbuem/core/fd.hpp>
+#include <qbuem/net/fd_passing.hpp>
 #include <qbuem/net/socket_compat.hpp>
 #include <qbuem/shm/shm_segment.hpp>
 
@@ -85,26 +88,7 @@ inline std::shared_ptr<std::byte> new_bytes(size_t n) {
   return new_bytes(n, [] {});
 }
 
-/// An fd that is closed at the end.
-class Fd {
-public:
-  Fd() = default;
-  explicit Fd(int fd) noexcept : fd_(fd) {}
-  Fd(Fd &&o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
-  Fd &operator=(Fd &&o) noexcept {
-    std::swap(fd_, o.fd_);
-    return *this;
-  }
-  Fd(const Fd &) = delete;
-  Fd &operator=(const Fd &) = delete;
-  ~Fd() {
-    if (fd_ >= 0) ::close(fd_);
-  }
-  [[nodiscard]] int get() const noexcept { return fd_; }
-
-private:
-  int fd_ = -1;
-};
+using qbuem::detail::Fd;
 
 /// Memory that another process can have as well, if it is given the fd.
 class SharedBlock {
@@ -120,37 +104,30 @@ public:
   static_assert(sizeof(Head) == kHead);
 
   static Result<std::unique_ptr<SharedBlock>> create(size_t capacity) {
-    std::string name = "/qb";
-    std::array<uint8_t, 8> r{};
-    if (auto e = crypto::random_fill(r); !e) return std::unexpected(e.error());
-    for (const uint8_t b : r) name += {"0123456789abcdef"[b >> 4U], "0123456789abcdef"[b & 15U]};
-    Fd fd(::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
-    if (fd.get() < 0) return failure();
-    ::shm_unlink(name.c_str()); // from here on it has no name
-    (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-    if (!shm::SHMSegment::resize(fd.get(), kHead + capacity)) return failure();
-    auto b = map(std::move(fd), kHead + capacity);
-    if (b) (*b)->is_ours_ = true;
+    Fd fd;
+    auto s = shm::SHMSegment::create_unnamed(kHead + capacity, fd);
+    if (!s) return std::unexpected(s.error());
+    auto b = std::unique_ptr<SharedBlock>(new SharedBlock(std::move(fd), std::move(*s)));
+    b->is_ours_ = true;
     return b;
   }
   /// One that another process has made.
   static Result<std::unique_ptr<SharedBlock>> open(Fd fd) {
     struct stat st{};
-    if (::fstat(fd.get(), &st) != 0) return failure();
-    if (st.st_size < static_cast<off_t>(kHead)) return std::unexpected(std::make_error_code(std::errc::bad_message));
-    auto b = map(std::move(fd), static_cast<size_t>(st.st_size));
-    if (b) (*b)->fd_ = Fd(); // the memory stays without it, and a process may not have many
-    return b;
+    if (::fstat(fd.get(), &st) != 0) return qbuem::detail::system_failure();
+    if (st.st_size < static_cast<off_t>(kHead)) return qbuem::detail::failed(std::errc::bad_message);
+    auto s = shm::SHMSegment::map(fd.get(), static_cast<size_t>(st.st_size));
+    if (!s) return std::unexpected(s.error());
+    return std::unique_ptr<SharedBlock>(new SharedBlock(Fd(), std::move(*s))); // without the file: a process may not have many
   }
   SharedBlock(const SharedBlock &) = delete;
   SharedBlock &operator=(const SharedBlock &) = delete;
   ~SharedBlock() {
     if (is_ours_) head().is_gone.store(1, std::memory_order_release);
-    ::munmap(base_, size_);
   }
 
-  [[nodiscard]] std::byte *bytes() const noexcept { return static_cast<std::byte *>(base_) + kHead; }
-  [[nodiscard]] size_t capacity() const noexcept { return size_ - kHead; }
+  [[nodiscard]] std::byte *bytes() const noexcept { return static_cast<std::byte *>(memory_.base()) + kHead; }
+  [[nodiscard]] size_t capacity() const noexcept { return memory_.size() - kHead; }
   [[nodiscard]] std::atomic<uint32_t> &lent(size_t i) const noexcept { return head().lent[i]; }
   [[nodiscard]] bool is_gone() const noexcept { return head().is_gone.load(std::memory_order_acquire) != 0; }
   /// To give it to others. Only where it was made.
@@ -159,22 +136,10 @@ public:
   uint64_t id = 0;
 
 private:
-  SharedBlock(Fd fd, void *base, size_t size) noexcept : fd_(std::move(fd)), base_(base), size_(size) {}
-  [[nodiscard]] Head &head() const noexcept { return *static_cast<Head *>(base_); }
-  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
-  static Result<std::unique_ptr<SharedBlock>> map(Fd fd, size_t size) {
-    void *base = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
-    if (base == MAP_FAILED) return failure();
-    try {
-      return std::unique_ptr<SharedBlock>(new SharedBlock(std::move(fd), base, size));
-    } catch (...) {
-      ::munmap(base, size);
-      throw;
-    }
-  }
+  SharedBlock(Fd fd, shm::SHMSegment memory) noexcept : fd_(std::move(fd)), memory_(std::move(memory)) {}
+  [[nodiscard]] Head &head() const noexcept { return *static_cast<Head *>(memory_.base()); }
   Fd fd_;
-  void *base_;
-  size_t size_;
+  shm::SHMSegment memory_;
   bool is_ours_ = false;
 };
 
@@ -523,7 +488,7 @@ private:
   }
   Result<void> begin(int socket) {
     std::array<int, 2> ends{-1, -1};
-    if (::pipe(ends.data()) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    if (::pipe(ends.data()) != 0) return qbuem::detail::system_failure();
     Fd here(ends[0]);
     const Fd there(ends[1]);
     (void)::fcntl(here.get(), F_SETFD, FD_CLOEXEC);
@@ -533,25 +498,8 @@ private:
     return {};
   }
   static Result<void> send_fd(int socket, uint64_t id, int fd) {
-    iovec data{.iov_base = &id, .iov_len = sizeof(id)};
-    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
-    msghdr m{};
-    m.msg_iov = &data;
-    m.msg_iovlen = 1;
-    m.msg_control = control.data();
-    m.msg_controllen = control.size();
-    cmsghdr *c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(int));
-    std::memcpy(CMSG_DATA(c), &fd, sizeof(int));
-#ifdef MSG_NOSIGNAL
-    constexpr int kFlags = MSG_DONTWAIT | MSG_NOSIGNAL;
-#else
-    constexpr int kFlags = MSG_DONTWAIT;
-#endif
     ssize_t n = 0;
-    do n = ::sendmsg(socket, &m, kFlags);
+    do n = qbuem::detail::send_files<1>(socket, {&fd, 1}, std::as_bytes(std::span(&id, 1)));
     while (n < 0 && errno == EINTR);
     if (n == static_cast<ssize_t>(sizeof(id))) return {};
     // Full, because the other side does not read: that is no end.
@@ -611,39 +559,21 @@ public:
 private:
   bool receive_one(int socket) {
     uint64_t id = 0;
-    iovec data{.iov_base = &id, .iov_len = sizeof(id)};
-    // Room for all that can be sent at once. One comes, but macOS opens the others as well and does not tell if they do not fit.
-    alignas(cmsghdr) std::array<char, CMSG_SPACE(kMostFds * sizeof(int))> control; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    msghdr m{};
-    m.msg_iov = &data;
-    m.msg_iovlen = 1;
-    m.msg_control = control.data();
-    m.msg_controllen = control.size();
-#ifdef MSG_CMSG_CLOEXEC
-    constexpr int kFlags = MSG_DONTWAIT | MSG_CMSG_CLOEXEC;
-#else
-    constexpr int kFlags = MSG_DONTWAIT;
-#endif
-    ssize_t n = 0;
-    do n = ::recvmsg(socket, &m, kFlags);
-    while (n < 0 && errno == EINTR);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
     Fd fd;
     size_t count = 0;
-    if (n > 0)
-      for (cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-        for (size_t at = CMSG_LEN(0); at + sizeof(int) <= c->cmsg_len; at += sizeof(int), ++count) {
-          int raw = -1;
-          std::memcpy(&raw, reinterpret_cast<const char *>(c) + at, sizeof(int));
-          fd = Fd(raw); // closes the one before
-        }
-      }
+    bool lost = false; // then `count` is not right either
+    const auto keep = [&](Fd one) noexcept {
+      fd = std::move(one);
+      ++count;
+    };
+    ssize_t n = 0;
+    do n = qbuem::detail::receive_files(socket, std::as_writable_bytes(std::span(&id, 1)), keep, lost);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && qbuem::detail::would_block(errno)) return false;
     if (n != static_cast<ssize_t>(sizeof(id)) || count != 1) {
       is_over_ = true;
       return false;
     }
-    (void)::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
     if (id == 0) {
       alive_ = std::make_shared<const Fd>(std::move(fd));
       return true;
@@ -658,7 +588,6 @@ private:
     blocks_.push_back(std::move(*b));
     return true;
   }
-  static constexpr size_t kMostFds = 512; ///< Linux: 253, macOS: 512.
   [[nodiscard]] std::shared_ptr<const SharedBlock> known(uint64_t id) const {
     const auto it = std::ranges::find_if(blocks_, [id](const auto &b) { return b->id == id; });
     return it == blocks_.end() ? nullptr : *it;

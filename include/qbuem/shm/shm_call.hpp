@@ -127,15 +127,12 @@ public:
   size_t max_response = 0;
 
   static Result<CallMemory> open(std::string_view name) {
-    auto seg = SHMSegment::open(name);
+    SHMCallOptions o; // read once: another process could change it
+    auto seg = open_complete<CallHeader>(name, kSHMCallMagic, [&](const CallHeader &h, size_t size) {
+      o = {.calls = h.calls, .max_request = h.max_request, .max_response = h.max_response};
+      return is_valid(o) && size_of(o) <= size;
+    });
     if (!seg) return std::unexpected(seg.error());
-    // Another process has written this: believe nothing.
-    if (seg->size() < sizeof(CallHeader)) return bad(std::errc::invalid_argument);
-    const auto *h = static_cast<const CallHeader *>(seg->base());
-    const uint64_t magic = h->magic.load(std::memory_order_acquire);
-    if (magic == 0) return bad(std::errc::resource_unavailable_try_again); // being made
-    const SHMCallOptions o{.calls = h->calls, .max_request = h->max_request, .max_response = h->max_response};
-    if (magic != kSHMCallMagic || !is_valid(o) || size_of(o) > seg->size()) return bad(std::errc::invalid_argument);
     return CallMemory(std::move(*seg), o);
   }
   static Result<CallMemory> create(std::string_view name, const SHMCallOptions &o) {
@@ -174,16 +171,13 @@ private:
     return kOwners + owners_room(o.calls) +
            o.calls * (lines(sizeof(CallRequest) + o.max_request) + lines(sizeof(CallResponse) + o.max_response));
   }
-  static std::unexpected<std::error_code> bad(std::errc e) { return std::unexpected(std::make_error_code(e)); }
 
   CallMemory(SHMSegment seg, const SHMCallOptions &o) noexcept
       : calls(o.calls), max_request(o.max_request), max_response(o.max_response), seg_(std::move(seg)),
         places_(kOwners + owners_room(o.calls)), request_room_(lines(sizeof(CallRequest) + o.max_request)),
         place_room_(request_room_ + lines(sizeof(CallResponse) + o.max_response)) {
     header = static_cast<CallHeader *>(seg_.base());
-    // Map all pages now, and not when the first calls come.
-    const auto page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-    for (size_t at = 0; at < size_of(o); at += page) (void)static_cast<const volatile char *>(seg_.base())[at];
+    seg_.touch(size_of(o));
   }
   [[nodiscard]] std::byte *base() const noexcept { return static_cast<std::byte *>(seg_.base()); }
   [[nodiscard]] std::byte *place(size_t i) const noexcept { return base() + places_ + i * place_room_; }

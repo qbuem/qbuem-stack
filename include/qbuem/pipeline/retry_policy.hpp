@@ -19,6 +19,7 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/growing_pause.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/pipeline/action_env.hpp>
@@ -122,10 +123,10 @@ private:
 
     /// Before the next try after `failed` ones, at least 1.
     [[nodiscard]] std::chrono::milliseconds delay_after(size_t failed) const {
-        const int64_t limit = std::max<int64_t>(cfg_.max_delay.count(), 0);
-        int64_t ms = std::clamp<int64_t>(cfg_.base_delay.count(), 0, limit);
-        if (cfg_.strategy != BackoffStrategy::Fixed)
-            for (size_t i = 1; i < failed && ms < limit; ++i) ms = ms > limit / 2 ? limit : ms * 2;
+        const auto longest = std::max(cfg_.max_delay, std::chrono::milliseconds{0});
+        const auto times = cfg_.strategy == BackoffStrategy::Fixed ? 0 : static_cast<int64_t>(std::min<size_t>(failed - 1, 62));
+        const int64_t limit = longest.count();
+        int64_t ms = detail::doubled(cfg_.base_delay, times, longest).count();
         if (cfg_.strategy == BackoffStrategy::Jitter) {
             ms = std::min(ms + static_cast<int64_t>(crypto::pooled_random_up_to(static_cast<uint64_t>(ms / 10))), limit);
         }

@@ -1,5 +1,6 @@
 #include "syntax.hpp"
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/http/http2.hpp>
 
 #include <algorithm>
@@ -38,12 +39,12 @@ constexpr size_t kHeaderSize = 9;
 constexpr uint32_t kNuisanceLimit = 1000;
 
 uint32_t read32(const uint8_t *p) noexcept {
-  return uint32_t{p[0]} << 24U | uint32_t{p[1]} << 16U | uint32_t{p[2]} << 8U | p[3];
+  return detail::load<uint32_t, std::endian::big>(p);
 }
 uint32_t read31(const uint8_t *p) noexcept { return read32(p) & 0x7FFFFFFFU; }
 void put32(std::string &out, uint32_t v) {
-  const std::array<char, 4> b{static_cast<char>(v >> 24U), static_cast<char>(v >> 16U), static_cast<char>(v >> 8U),
-                              static_cast<char>(v)};
+  std::array<char, 4> b; // NOLINT(cppcoreguidelines-pro-type-member-init)
+  detail::store<std::endian::big>(b.data(), v);
   out.append(b.data(), b.size());
 }
 void put_setting(std::string &out, Setting id, uint32_t value) {

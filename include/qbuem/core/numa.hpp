@@ -15,6 +15,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/dispatcher.hpp>
 
 #include <cerrno>
@@ -74,7 +75,7 @@ inline Result<void> pin_thread_to_cpu([[maybe_unused]] int cpu) noexcept {
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(static_cast<size_t>(cpu), &set);
-  if (::sched_setaffinity(0, sizeof(set), &set) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+  if (::sched_setaffinity(0, sizeof(set), &set) != 0) return qbuem::detail::system_failure();
   return {};
 #else
   return std::unexpected(std::make_error_code(std::errc::not_supported));

@@ -26,6 +26,7 @@
  */
 
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/growing_pause.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random_pool.hpp>
@@ -50,17 +51,6 @@ using namespace std::chrono_literals;
  * Attempt 0 is the delay before the first retry (i.e., after the first failure).
  */
 using BackoffFn = std::function<std::chrono::milliseconds(int attempt)>;
-
-namespace detail {
-/// base * 2^attempt, but at most `cap`, whatever the numbers are.
-[[nodiscard]] inline std::chrono::milliseconds doubled(std::chrono::milliseconds base, int attempt,
-                                                       std::chrono::milliseconds cap) noexcept {
-    const int shift = std::max(attempt, 0);
-    if (base.count() <= 0) return std::chrono::milliseconds{0};
-    if (shift >= 62 || base.count() > (cap.count() >> shift)) return cap;
-    return std::min(std::chrono::milliseconds{base.count() * (int64_t{1} << shift)}, cap);
-}
-} // namespace detail
 
 // ─── Backoff factories ────────────────────────────────────────────────────────
 
@@ -98,7 +88,7 @@ namespace detail {
     std::chrono::milliseconds cap = 30s)
 {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
-        return detail::doubled(base, attempt, cap);
+        return qbuem::detail::doubled(base, attempt, cap);
     };
 }
 
@@ -118,7 +108,7 @@ namespace detail {
     std::chrono::milliseconds cap  = 30s)
 {
     return [base, cap](int attempt) -> std::chrono::milliseconds {
-        const long long ceil = detail::doubled(base, attempt, cap).count();
+        const long long ceil = qbuem::detail::doubled(base, attempt, cap).count();
         if (ceil <= 0) return std::chrono::milliseconds{0};
         return std::chrono::milliseconds{crypto::pooled_random_up_to(static_cast<uint64_t>(ceil))};
     };

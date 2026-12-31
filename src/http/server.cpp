@@ -10,6 +10,8 @@
 
 #include "fields.hpp"
 
+#include <qbuem/core/fd.hpp>
+#include <qbuem/core/text.hpp>
 #include <qbuem/core/socket_calls.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/net/socket_compat.hpp>
@@ -116,26 +118,7 @@ private:
   size_t end_ = 0;
 };
 
-class OwnedFd {
-public:
-  OwnedFd() noexcept = default;
-  explicit OwnedFd(int fd) noexcept : fd_(fd) {}
-  OwnedFd(OwnedFd &&o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
-  OwnedFd &operator=(OwnedFd &&o) noexcept {
-    std::swap(fd_, o.fd_);
-    return *this;
-  }
-  OwnedFd(const OwnedFd &) = delete;
-  OwnedFd &operator=(const OwnedFd &) = delete;
-  ~OwnedFd() {
-    if (fd_ >= 0) ::close(fd_);
-  }
-  [[nodiscard]] int get() const noexcept { return fd_; }
-  int release() noexcept { return std::exchange(fd_, -1); }
-
-private:
-  int fd_ = -1;
-};
+using OwnedFd = detail::Fd;
 
 /// The bytes of a file that follow the header, if the body is a file.
 struct FileBody {
@@ -308,9 +291,13 @@ struct App::Worker {
 #endif
     if (now.tv_sec != date_second_) {
       date_second_ = now.tv_sec;
-      std::tm tm{};
-      gmtime_r(&now.tv_sec, &tm);
-      date_size_ = std::strftime(date_.data(), date_.size(), "Date: %a, %d %b %Y %H:%M:%S GMT\r\n", &tm);
+      constexpr std::string_view kName = "Date: ";
+      char *const to = std::ranges::copy(kName, date_.data()).out;
+      date_size_ = 0;
+      if (detail::put_http_date(to, now.tv_sec)) {
+        std::memcpy(to + detail::kHttpDateSize, "\r\n", 2);
+        date_size_ = kName.size() + detail::kHttpDateSize + 2;
+      }
     }
     return {date_.data(), date_size_};
   }

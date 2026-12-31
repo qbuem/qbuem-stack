@@ -21,6 +21,7 @@
 #include <span>
 #include <system_error>
 
+#include <qbuem/core/error.hpp>
 #include <qbuem/crypto/detail.hpp>
 
 #if defined(__linux__)
@@ -39,7 +40,7 @@ namespace qbuem::crypto {
     if (n < 0) {
       if (errno == EINTR)
         continue;
-      return std::unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
     }
     buf = buf.subspan(static_cast<size_t>(n));
   }

@@ -17,6 +17,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
 
@@ -77,7 +78,7 @@ public:
     SerialPort p;
     p.fd_ = ::open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     termios t{};
-    if (p.fd_ < 0 || ::tcgetattr(p.fd_, &t) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    if (p.fd_ < 0 || ::tcgetattr(p.fd_, &t) != 0) return qbuem::detail::system_failure();
     ::cfmakeraw(&t);
     constexpr tcflag_t kFlow = CRTSCTS;
     t.c_cflag &= ~static_cast<tcflag_t>(CSIZE | CSTOPB | PARENB | PARODD | kFlow);
@@ -91,7 +92,7 @@ public:
     t.c_cc[VTIME] = 0;
     if (::cfsetispeed(&t, *speed) != 0 || ::cfsetospeed(&t, *speed) != 0 || ::tcsetattr(p.fd_, TCSANOW, &t) != 0 ||
         ::ioctl(p.fd_, TIOCEXCL) != 0 || ::tcflush(p.fd_, TCIFLUSH) != 0)
-      return std::unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
     return p;
   }
 

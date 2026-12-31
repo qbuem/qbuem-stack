@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/core/text.hpp>
 
 namespace qbuem::detail {
@@ -57,7 +58,7 @@ public:
       const char e = *p_++;
       if (e == 'u') {
         for (int i = 0; i < 4; ++i)
-          if (p_ == end_ || hex(*p_++) < 0)
+          if (p_ == end_ || hex_digit(*p_++) < 0)
             return false;
       } else if (std::string_view("\"\\/bfnrt").find(e) == std::string_view::npos) {
         return false;
@@ -101,13 +102,6 @@ public:
     }
   }
 
-  [[nodiscard]] static int hex(char c) noexcept {
-    if (c >= '0' && c <= '9')
-      return c - '0';
-    if (c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-    return c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-  }
 
 private:
   [[nodiscard]] bool digits() noexcept {
@@ -161,7 +155,7 @@ private:
   const auto unit = [&raw](size_t at) -> uint32_t {
     uint32_t v = 0;
     for (size_t i = 0; i < 4; ++i)
-      v = v << 4 | static_cast<uint32_t>(JsonScanner::hex(raw[at + i]));
+      v = v << 4 | static_cast<uint32_t>(hex_digit(raw[at + i]));
     return v;
   };
   for (size_t i = 0; i < raw.size(); ++i) {

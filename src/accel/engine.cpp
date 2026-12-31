@@ -1,3 +1,4 @@
+#include <qbuem/core/error.hpp>
 #include <qbuem/accel/engine.hpp>
 
 #include <qbuem/core/awaiters.hpp>
@@ -19,7 +20,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 
 /// Memory for the tensors, each at a page of its own.
 struct Memory {
