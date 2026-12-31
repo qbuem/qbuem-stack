@@ -137,7 +137,9 @@ struct ConnectionLimits {
 
 class Connection {
 public:
-  Connection(TcpStream stream, const ConnectionLimits &limits) : limits_(limits), stream_(std::move(stream)) {}
+  Connection(TcpStream stream, const ConnectionLimits &limits) : limits_(limits), stream_(std::move(stream)) {
+    stream_.expect_no_files(); // they come with the greeting only
+  }
   Connection(TcpStream stream, const ConnectionLimits &limits, shm::SHMSender::Ptr out, shm::SHMReceiver::Ptr in)
       : limits_(limits), stream_(std::move(stream)), ring_out_(std::move(out)), ring_in_(std::move(in)), is_shm_(true) {
     limits_.max_message_out = std::min(limits_.max_message_out, ring_out_->max_size() - sizeof(Frame));
@@ -233,6 +235,7 @@ public:
     const std::lock_guard lock(mu_);
     if (is_over_ || lane_.fd() >= 0) return;
     lane_ = std::move(lane);
+    lane_.expect_no_files();
     // TCP finds out for itself how much is good. A Unix socket does not, and has 8 kB on macOS.
     sockaddr_storage a{};
     socklen_t n = sizeof(a);

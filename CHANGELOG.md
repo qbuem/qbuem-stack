@@ -14,6 +14,8 @@ pre-release internal iteration and is not tracked here.
 
 - **Fixed**: on macOS a peer that sent 254 files at once over a Unix socket left one of them open in the receiving process, each time: `UnixSocket::recv_fds()` reported
   `too_many_files_open`, but the system had already opened one that did not fit. There is room for all that a system can send now, as `Blob` had before.
+- **Fixed**: on Linux a read from a Unix socket could wait although there was something, if the other side had sent file descriptors in between: the system ends a read there, and that was taken for
+  the end of what there is. `TcpStream` and `UnixSocket`, since 3.0.0. The links of this library send none after their greeting, so they are as fast as before (`TcpStream::expect_no_files()`).
 - **`ask()` takes no memory from the system once it is warm**, neither in the process nor through a link: it were two allocations for each question, or four through a link. What a text or a list has inside
   still needs its own. A `Blob` goes through shared memory with 3 instead of 9, and through a socket with 5 instead of 10. Connections over sockets keep their buffer between messages.
 - Memory for coroutines and other small things that one thread takes and another gives back is used again, too. Before, the system was asked each time.
