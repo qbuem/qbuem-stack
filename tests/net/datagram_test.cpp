@@ -6,6 +6,7 @@
 #include "reactor_kinds.hpp"
 
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/net/fd_passing.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
 #include <qbuem/net/udp_socket.hpp>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <net/if.h>
 #include <string>
+#include <sys/socket.h>
 
 using namespace qbuem;
 using namespace std::chrono_literals;
@@ -486,6 +488,55 @@ TEST_P(Net, UnixQueueIsFull) {
 #endif
     }
   }(path));
+}
+
+/// The system ends a read where files come with the next bytes or came with these: that does not mean that there is nothing more.
+TEST_P(Net, ReadsThatEndAtFilesAreNotTheLast) {
+  const auto with_and_without = [](int to) { // all of it is there before the reader is woken
+    const std::array<int, 1> files{0};
+    EXPECT_EQ(::send(to, "ab", 2, 0), 2);
+    EXPECT_EQ(qbuem::detail::send_files(to, files, bytes("cde")), 3);
+    EXPECT_EQ(::send(to, "fghi", 4, 0), 4);
+  };
+  const auto all = [this, &with_and_without](auto &reader, int to) {
+    for (int i = 0; i < 3; ++i) {
+      std::string got;
+      auto t = [](auto &from, std::string &text_of) -> Task<bool> {
+        std::array<std::byte, 64> buffer{};
+        while (text_of.size() < 9) {
+          const Result<size_t> n = co_await from.read(buffer);
+          if (!n || *n == 0) co_return false;
+          text_of += text(std::span(buffer).first(*n));
+        }
+        co_return true;
+      }(reader, got);
+      t.resume();
+      EXPECT_FALSE(t.await_ready());
+      with_and_without(to);
+      const auto end = std::chrono::steady_clock::now() + 2s;
+      while (!t.await_ready() && std::chrono::steady_clock::now() < end) (void)reactor->poll(10);
+      EXPECT_TRUE(t.await_ready()) << "it waits for what is there, after " << got;
+      EXPECT_EQ(got, "abcdefghi");
+      if (!t.await_ready()) return;
+    }
+  };
+  std::array<int, 2> fds{};
+  const auto pair = [&fds] {
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()), 0);
+    ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+  };
+  pair();
+  {
+    TcpStream reader(fds[0]);
+    const qbuem::detail::Fd writer(fds[1]);
+    all(reader, writer.get());
+  }
+  pair();
+  {
+    UnixSocket reader(fds[0]);
+    const qbuem::detail::Fd writer(fds[1]);
+    all(reader, writer.get());
+  }
 }
 
 TEST_P(Net, UnixPassesFds) {

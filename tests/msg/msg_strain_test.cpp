@@ -11,7 +11,10 @@
 #include <qbuem/channel/spsc_channel.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 
+#include <array>
 #include <atomic>
+#include <fcntl.h>
+#include <span>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
@@ -270,6 +273,50 @@ TEST(MsgStrain, ARingThatNobodyHasTaken) { // the client was killed just after i
   EXPECT_EQ(::read(fd, &h, sizeof(h)), static_cast<ssize_t>(sizeof(h)));
   ::close(fd);
   EXPECT_TRUE(eventually([&] { return !shm::SHMReceiver::open(msg::detail::ring_name(h.id, 'b')); }));
+}
+/// What a door answers to a client that sends these files with its first words.
+uint32_t answer_to(const std::string &address, uint64_t id, std::span<const int> files) {
+  const auto where = msg::detail::Where::parse(address);
+  const auto h = msg::detail::Hello{.kind = msg::detail::Hello::Shm, .id = id, .ring = 65536, .max_message = 1000}.sealed();
+  const auto out = shm::SHMSender::create(msg::detail::ring_name(h.id, 'a'), h.ring);
+  sockaddr_storage to{};
+  socklen_t n = 0;
+  if (!where || !out || !SocketAddr::from_unix(where->name.c_str())->to_sockaddr(to, n)) return ~0U;
+  const qbuem::detail::Fd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+  if (::connect(fd.get(), reinterpret_cast<const sockaddr *>(&to), n) != 0) return ~0U;
+  const auto bytes = std::as_bytes(std::span(&h, 1));
+  if (files.empty()) EXPECT_EQ(::write(fd.get(), &h, sizeof(h)), static_cast<ssize_t>(sizeof(h)));
+  else { // in two parts: they come with the first
+    EXPECT_EQ(qbuem::detail::send_files(fd.get(), files, bytes.first(10)), 10);
+    EXPECT_EQ(::write(fd.get(), bytes.data() + 10, bytes.size() - 10), static_cast<ssize_t>(bytes.size() - 10));
+  }
+  msg::detail::Hello answer;
+  EXPECT_EQ(::recv(fd.get(), &answer, sizeof(answer), MSG_WAITALL), static_cast<ssize_t>(sizeof(answer)));
+  EXPECT_TRUE(answer.is_right());
+  return answer.kind;
+}
+TEST(MsgStrain, WhatWakesARing) { // version 4.2.0 has no pipes, and what comes instead of them may be anything
+  using msg::detail::Hello;
+  ServerOf<Api, Module> s("shm:" + a_name());
+  uint64_t id = 0xABD0000000ULL + (static_cast<uint64_t>(::getpid()) << 8U);
+  EXPECT_EQ(answer_to(s.address, ++id, {}), Hello::Shm);
+  shm::detail::WakePipes p;
+  ASSERT_TRUE(p.make());
+  const auto fd = [&](size_t i) { return p.ends[i].get(); };
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(0), fd(1), fd(2), fd(3)}), shm::detail::kPipesWakeFaster ? Hello::ShmPipes : Hello::Shm);
+  const qbuem::detail::Fd file(::open("/dev/null", O_RDWR | O_CLOEXEC));
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(0), fd(1), fd(2), file.get()}), Hello::Shm) << "no pipe";
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(1), fd(0), fd(2), fd(3)}), Hello::Shm) << "the wrong ends";
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(0), fd(1)}), Hello::Shm) << "too few";
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(0), fd(1), fd(2), fd(3), fd(0)}), Hello::Shm) << "too many";
+  ASSERT_EQ(::fcntl(fd(2), F_SETFL, 0), 0);
+  EXPECT_EQ(answer_to(s.address, ++id, std::array{fd(0), fd(1), fd(2), fd(3)}), Hello::Shm) << "one could stop the whole thread";
+  // Nobody keeps any of them: the reader sees the end as soon as the last writer is gone.
+  p.ends[1] = {};
+  char c = 0;
+  EXPECT_TRUE(eventually([&] { return ::read(fd(0), &c, 1) == 0; }));
+  ClientOf<Api> client(s.address);
+  EXPECT_TRUE(client.ready());
 }
 TEST(MsgStrain, SizesThatThereAreNot) {
   BlobPool pool(1 << 20);

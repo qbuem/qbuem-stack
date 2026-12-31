@@ -371,7 +371,7 @@ Result<int> ReactorBase::register_timer(std::chrono::nanoseconds delay, EventCal
   if (timers_.count() == 0) timers_.tick((now >> kUnitShift) - timers_.now_ms());
   uint64_t units = 0;
   if (delay.count() > 0) {
-    const uint64_t due = now + static_cast<uint64_t>(std::min(delay.count(), kLongest));
+    const uint64_t due = now + static_cast<uint64_t>(std::min<int64_t>(delay.count(), kLongest));
     units = ((due + kUnit - 1) >> kUnitShift) - timers_.now_ms(); // rounded up: never early
   }
   const uint64_t id = timers_.schedule(units, TimerCallback{std::move(callback)}, kMaxTimers);

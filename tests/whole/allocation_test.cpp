@@ -16,11 +16,14 @@
 #include <qbuem/http/router.hpp>
 #include <qbuem/channel/async_channel.hpp>
 #include <qbuem/channel/spsc_channel.hpp>
+#include <qbuem/msg/link.hpp>
 #include <qbuem/pipeline/static_pipeline.hpp>
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/shm/shm_call.hpp>
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <future>
 #include <new>
@@ -30,6 +33,21 @@
 
 using namespace qbuem;
 using namespace std::chrono_literals;
+
+namespace allocation_test { // messages need names that are the same everywhere
+struct Double {
+  using Answer = int;
+  int n;
+};
+struct Echo {
+  using Answer = std::string;
+  std::string text;
+};
+struct Note {
+  int n;
+};
+using Module = Protocol<Double, Echo, Note>;
+} // namespace allocation_test
 
 namespace {
 std::atomic<uint64_t> g_taken{0};
@@ -41,6 +59,14 @@ void *operator new(std::size_t n) {
   if (void *p = std::malloc(n == 0 ? 1 : n)) return p;
   throw std::bad_alloc();
 }
+void *operator new(std::size_t n, std::align_val_t alignment) { // things with a cache line of their own
+  g_taken.fetch_add(1, std::memory_order_relaxed);
+  void *p = nullptr;
+  if (::posix_memalign(&p, static_cast<std::size_t>(alignment), n == 0 ? 1 : n) == 0) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void *p, std::align_val_t /*alignment*/) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t /*n*/, std::align_val_t /*alignment*/) noexcept { std::free(p); }
 void operator delete(void *p) noexcept { std::free(p); }
 void operator delete(void *p, std::size_t /*n*/) noexcept { std::free(p); }
 
@@ -185,6 +211,95 @@ TEST(Allocations, Pipeline) {
   std::jthread loop([&] { d.run(); });
   EXPECT_EQ(result.get_future().get(), 0U);
   p.stop();
+  d.stop();
+}
+
+using namespace allocation_test;
+struct Doubler {
+  static Result<int> on(Double &d) { return 2 * d.n; }
+  static Result<std::string> on(Echo &e) { return std::move(e.text); }
+  static void on(Note & /*n*/) {}
+};
+
+/// One thread only takes, the other only gives back.
+TEST(Allocations, GivenBackByAnotherThread) {
+  struct Thing : detail::Recycled {
+    std::array<char, 300> bytes{};
+  };
+  constexpr int kAtOnce = 100;
+  std::vector<std::unique_ptr<Thing>> things(kAtOnce);
+  std::barrier turn(2);
+  std::jthread other([&] {
+    for (int i = 0; i < kWarmUp + kTimes; ++i) {
+      turn.arrive_and_wait();
+      for (auto &t : things) t.reset();
+      turn.arrive_and_wait();
+    }
+  });
+  uint64_t before = 0;
+  for (int i = 0; i < kWarmUp + kTimes; ++i) {
+    if (i == kWarmUp) before = g_taken;
+    for (auto &t : things) t = std::make_unique<Thing>();
+    turn.arrive_and_wait();
+    turn.arrive_and_wait();
+  }
+  EXPECT_LT(g_taken - before, uint64_t{kTimes}) << "of " << kAtOnce * kTimes;
+}
+
+/// Questions to a module in another thread: here, and through each kind of link.
+TEST(Allocations, Messages) {
+  Dispatcher d(2);
+  std::jthread loop([&] { d.run(); });
+  Inbox<Module> inbox(256);
+  Doubler doubler;
+  std::promise<void> served;
+  d.spawn_on(1, [](Inbox<Module> &i, Doubler &m, std::promise<void> &p) -> Task<void> {
+    (void)co_await i.serve(m);
+    p.set_value();
+  }(inbox, doubler, served));
+  const auto taken = [&](Link *link, Address<Module> to) {
+    std::promise<uint64_t> result;
+    d.spawn_on(0, [](Link *l, Address<Module> a, std::promise<uint64_t> &r) -> Task<void> {
+      if (l != nullptr) EXPECT_TRUE(co_await l->ready(5s));
+      uint64_t before = 0;
+      for (int i = 0; i < kWarmUp + kTimes; ++i) {
+        if (i == kWarmUp) before = g_taken;
+        EXPECT_EQ((co_await a.ask(Double{i}, 5s)).value_or(-1), 2 * i);
+        EXPECT_EQ((co_await a.ask(Echo{"short"}, 5s)).value_or(""), "short");
+        EXPECT_TRUE(co_await a.send(Note{i}, 5s));
+      }
+      r.set_value(g_taken - before);
+    }(link, std::move(to), result));
+    return result.get_future().get();
+  };
+  // Until the threads have enough of each size, and buffers have grown: that has a limit, however many questions there are.
+  constexpr uint64_t kSeldom = 400;
+  EXPECT_LT(taken(nullptr, inbox.address()), kSeldom);
+  const std::string id = std::to_string(::getpid());
+  for (const std::string &where : {"shm:alloc" + id, "unix:/tmp/qbuem-alloc" + id}) {
+    auto door = Door::listen(where);
+    ASSERT_TRUE(door) << where;
+    door->open("doubler", inbox.address());
+    std::promise<void> closed;
+    d.spawn_on(1, [](Door &x, std::promise<void> &p) -> Task<void> {
+      co_await x.serve();
+      p.set_value();
+    }(*door, closed));
+    auto link = Link::to(where);
+    ASSERT_TRUE(link) << where;
+    std::promise<void> ended;
+    d.spawn_on(0, [](Link &x, std::promise<void> &p) -> Task<void> {
+      co_await x.run();
+      p.set_value();
+    }(*link, ended));
+    EXPECT_LT(taken(&*link, link->address<Module>("doubler")), kSeldom) << where;
+    link->close();
+    ended.get_future().get();
+    door->close();
+    closed.get_future().get();
+  }
+  inbox.close();
+  served.get_future().get();
   d.stop();
 }
 

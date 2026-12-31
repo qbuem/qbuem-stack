@@ -225,7 +225,10 @@ QBUEM_FAILING(int, epoll_ctl, (int ep, int what, int fd, epoll_event *e) noexcep
 QBUEM_FAILING(ssize_t, getrandom, (void *to, size_t n, unsigned flags), (to, n, flags))
 /// "io_uring": the registration of buffers. "io_uring-setup": a kernel that can do less.
 extern "C" long syscall(long number, ...) noexcept {
-  static auto *const real = faults::next<long(long, ...)>("syscall");
+  // No local static: libc++abi calls this itself while it makes one.
+  static constinit std::atomic<long (*)(long, ...)> known{nullptr};
+  auto *real = known.load(std::memory_order_relaxed);
+  if (real == nullptr) known.store(real = faults::next<long(long, ...)>("syscall"), std::memory_order_relaxed);
   va_list more;
   va_start(more, number);
   long a[6]; // NOLINT(modernize-avoid-c-arrays)

@@ -141,6 +141,13 @@ public:
   }
 
   /**
+   * @brief Only for a Unix socket: the other side never sends file descriptors with its bytes.
+   *
+   * Saves a call of the system for many reads. If some come nevertheless, a read may wait although there is something.
+   */
+  void expect_no_files() noexcept { state_.kind = StreamState::Kind::NeverStopsEarly; }
+
+  /**
    * @brief Asynchronously write data from a buffer.
    *
    * Waits for a Reactor event until the socket becomes writable.

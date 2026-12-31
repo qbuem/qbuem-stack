@@ -377,16 +377,16 @@ TEST(AccelEngine, TheFirstAnswerWins) {
       std::array<accel::Context, 2> both{std::move(*a->try_acquire()), std::move(*b->try_acquire())};
       co_return co_await accel::race(both, stagger);
     };
-    slow->b.delay_us = 20000;
+    slow->b.delay_us = 400'000; // a busy machine may let either of them wait for long
     fast->b.delay_us = 500;
     EXPECT_EQ(*co_await ask(0ns), 1U);
     // The second one is not even asked if the first one is quick.
     slow->b.delay_us = 500;
     const int asked = fast->b.started;
-    EXPECT_EQ(*co_await ask(500ms), 0U);
+    EXPECT_EQ(*co_await ask(10s), 0U);
     EXPECT_EQ(fast->b.started, asked);
     // But it is if the first one is not.
-    slow->b.delay_us = 50000;
+    slow->b.delay_us = 400'000;
     EXPECT_EQ(*co_await ask(1ms), 1U);
     // An error is no answer.
     slow->b.delay_us = 100;

@@ -571,7 +571,7 @@ TEST(VideoRecorder, DeletesByWhatIsOldNotByTheClock) {
   with(r, [&]() -> Task<void> {
     co_await sleep(150ms);
     const auto begin = std::chrono::steady_clock::now();
-    while (std::chrono::steady_clock::now() - begin < 4500ms) {
+    while (std::chrono::steady_clock::now() - begin < 4500ms || n < 700) { // and more than fits, also on a busy machine
       const auto moved = std::chrono::steady_clock::now() - begin > 1500ms ? -24h * 365 : 0h;
       take_at(live, n++, std::chrono::system_clock::now() + moved);
       co_await sleep(5);

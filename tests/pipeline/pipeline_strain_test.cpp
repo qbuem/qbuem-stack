@@ -194,16 +194,18 @@ TEST(PipelineStrain, DynamicChangesLoseNothing) {
   t.dispatcher.spawn(collect<int>(p.output(), c));
 
   constexpr int kEach = 5000;
-  std::atomic<int> senders{3};
+  std::atomic<int> senders{3}, round{0};
+  std::atomic<uint64_t> count{0}, sum{0};
   for (int s = 0; s < 3; ++s)
-    t.dispatcher.spawn([](DynamicPipeline<int> &pipe, std::atomic<int> &left) -> Task<void> {
-      for (int i = 1; i <= kEach; ++i) {
+    t.dispatcher.spawn([](DynamicPipeline<int> &pipe, std::atomic<int> &left, const std::atomic<int> &changes, auto &n, auto &all) -> Task<void> {
+      for (int i = 1; i <= kEach || changes <= 3; ++i) { // the thread that changes them may come late
         const auto r = co_await pipe.push(i);
         EXPECT_TRUE(r);
+        ++n;
+        all += static_cast<uint64_t>(i);
       }
       left.fetch_sub(1);
-    }(p, senders));
-  int round = 0;
+    }(p, senders, round, count, sum));
   size_t most = 0; // coroutines: removed stages must end, however many changes there are
   while (senders > 0) {
     most = std::max(most, t.dispatcher.in_flight());
@@ -220,9 +222,9 @@ TEST(PipelineStrain, DynamicChangesLoseNothing) {
   EXPECT_LT(most, 1000U);
   ASSERT_TRUE(t.run([&]() -> Task<void> { co_await p.drain(); }));
   const auto end = Clock::now() + 10s;
-  while (c.count < 3 * kEach && Clock::now() < end) std::this_thread::sleep_for(100us);
-  EXPECT_EQ(c.count, 3u * kEach);
-  EXPECT_EQ(c.sum, 3ull * kEach * (kEach + 1) / 2);
+  while (c.count < count && Clock::now() < end) std::this_thread::sleep_for(100us);
+  EXPECT_EQ(c.count, count);
+  EXPECT_EQ(c.sum, sum);
 }
 
 TEST(PipelineStrain, BatchesContainEverythingOnce) {

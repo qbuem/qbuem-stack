@@ -300,6 +300,25 @@ struct StreamState {
   uint64_t write_ticket = 0;
   uint64_t look = 0;    ///< `Reactor::last_look()` when the socket was found empty.
   bool drained = false; ///< The last read took everything there was.
+
+  /**
+   * @brief Whether a read that got less than it asked for has emptied the socket.
+   *
+   * Not with a Unix socket: the system ends a read where file descriptors come with the next bytes, or came with these. Their other side
+   * decides whether there are any. The socket is asked once what it is.
+   */
+  [[nodiscard]] bool less_is_all(int fd) noexcept {
+    if (kind == Kind::Unknown) [[unlikely]] {
+      sockaddr_storage own; // NOLINT(cppcoreguidelines-pro-type-member-init)
+      socklen_t n = sizeof(own);
+      const bool is_known = ::getsockname(fd, reinterpret_cast<sockaddr *>(&own), &n) == 0;
+      kind = is_known && (own.ss_family == AF_INET || own.ss_family == AF_INET6) ? Kind::NeverStopsEarly : Kind::MayStopEarly;
+    }
+    return kind == Kind::NeverStopsEarly;
+  }
+  /// What a read that got less than it asked for says about the socket.
+  enum class Kind : uint8_t { Unknown, NeverStopsEarly, MayStopEarly };
+  Kind kind = Kind::Unknown; ///< See less_is_all().
 };
 
 /**
@@ -314,7 +333,7 @@ struct StreamState {
 template <EventType Type, typename Op>
 class [[nodiscard]] StreamIo {
 public:
-  /// @param wanted Bytes asked for: a read of fewer has emptied the socket.
+  /// @param wanted Bytes asked for: a read of fewer has emptied the socket, see StreamState::less_is_all().
   StreamIo(int fd, Op op, size_t wanted, StreamState &state) noexcept
       : fd_(fd), op_(op), wanted_(wanted), state_(&state) {}
 
@@ -365,7 +384,7 @@ public:
     while (result_ < 0 && errno == EINTR);
     error_ = result_ < 0 ? errno : 0;
     if constexpr (Type == EventType::Read) {
-      state_->drained = result_ > 0 ? static_cast<size_t>(result_) < wanted_ : detail::would_block(error_);
+      state_->drained = result_ > 0 ? static_cast<size_t>(result_) < wanted_ && state_->less_is_all(fd_) : detail::would_block(error_);
       if (state_->drained)
         if (const Reactor *reactor = Reactor::current()) state_->look = reactor->last_look();
     }

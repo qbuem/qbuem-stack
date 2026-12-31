@@ -43,6 +43,7 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/reactor.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/channel/async_channel.hpp>
 #include <qbuem/channel/priority_channel.hpp>
@@ -91,12 +92,40 @@ public:
   virtual void give(Result<A> answer) noexcept = 0;
 };
 
-/// To a coroutine that waits.
+/// To a coroutine that waits. A channel for one item, without memory of its own: there is one for each question.
 template <typename A>
 class AnswerChannel final : public AnswerSink<A> {
 public:
-  void give(Result<A> answer) noexcept override { channel.try_send(std::move(answer)); }
-  AsyncChannel<Result<A>> channel{1};
+  using value_type = Result<A>;
+  /// From any thread. The second time nothing happens.
+  void give(Result<A> answer) noexcept override {
+    State nothing = State::Nothing;
+    if (!state_.compare_exchange_strong(nothing, State::Coming, std::memory_order_relaxed)) return;
+    answer_.emplace(std::move(answer));
+    state_.store(State::There, std::memory_order_seq_cst); // see WaitList::wake_one()
+    waiting_.wake_one();
+  }
+  /// `co_await` gives `std::optional<Result<A>>`: nothing if it does not come in time. For one coroutine.
+  [[nodiscard]] TimedReceiveAwaiter<AnswerChannel> recv_until(std::chrono::steady_clock::time_point until) noexcept { return {*this, until}; }
+
+private:
+  friend class ReceiveAwaiter<AnswerChannel>;
+  friend class TimedReceiveAwaiter<AnswerChannel>;
+  std::optional<Result<A>> try_recv() noexcept {
+    if (state_.load(std::memory_order_acquire) != State::There) return std::nullopt;
+    state_.store(State::Taken, std::memory_order_relaxed);
+    return std::move(answer_);
+  }
+  [[nodiscard]] static bool is_drained() noexcept { return false; }
+  [[nodiscard]] bool next_is_there() const noexcept { return state_.load(std::memory_order_acquire) == State::There; }
+  [[nodiscard]] bool may_receive() const noexcept { return state_.load(std::memory_order_seq_cst) == State::There; }
+  [[nodiscard]] static bool receiver_goes_on_too_long() noexcept { return false; }
+  WaitList &receivers() noexcept { return waiting_; }
+
+  enum class State : uint8_t { Nothing, Coming, There, Taken };
+  std::atomic<State> state_{State::Nothing};
+  std::optional<Result<A>> answer_;
+  WaitList waiting_;
 };
 
 /// To a thread that waits.
@@ -280,7 +309,7 @@ public:
     check<M>();
     if (Reactor::current() != nullptr) return detail::msg_error(std::errc::resource_deadlock_would_occur);
     const auto until = detail::msg_time_after(limit);
-    const auto answer = std::make_shared<detail::AnswerToThread<typename M::Answer>>();
+    const auto answer = detail::recycled_shared<detail::AnswerToThread<typename M::Answer>>();
     if (auto r = post(port_, std::move(message), answer, until, priority); !r) return std::unexpected(r.error());
     return answer->wait(until);
   }
@@ -320,9 +349,9 @@ private:
   }
   template <typename M>
   static Task<Result<typename M::Answer>> ask_at(PortPtr port, M message, detail::MsgTime until, Priority priority) {
-    const auto answer = std::make_shared<detail::AnswerChannel<typename M::Answer>>();
+    const auto answer = detail::recycled_shared<detail::AnswerChannel<typename M::Answer>>();
     if (auto r = post(port, std::move(message), answer, until, priority); !r) co_return std::unexpected(r.error());
-    if (auto a = co_await answer->channel.recv_until(until)) co_return std::move(*a);
+    if (auto a = co_await answer->recv_until(until)) co_return std::move(*a);
     co_return detail::msg_error(std::errc::timed_out);
   }
 
@@ -585,7 +614,7 @@ private:
     std::vector<Result<std::shared_ptr<detail::AnswerChannel<A>>>> asked;
     asked.reserve(to->size());
     for (const auto &a : *to) {
-      auto answer = std::make_shared<detail::AnswerChannel<A>>();
+      auto answer = detail::recycled_shared<detail::AnswerChannel<A>>();
       if (auto r = Address<P>::post(a.port_, message, answer, until, priority); r) asked.emplace_back(std::move(answer));
       else asked.emplace_back(std::unexpected(r.error()));
     }
@@ -596,7 +625,7 @@ private:
         all.emplace_back(std::unexpected(answer.error()));
         continue;
       }
-      auto a = co_await (*answer)->channel.recv_until(until);
+      auto a = co_await (*answer)->recv_until(until);
       if (a) all.push_back(std::move(*a));
       else all.emplace_back(detail::msg_error(std::errc::timed_out));
     }
