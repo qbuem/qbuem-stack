@@ -12,6 +12,9 @@
  *
  * Read and written 64 KiB at a time. The file has no header: only the same program, or one with the
  * same layout of `T` and the same byte order, can read it.
+ *
+ * If `T` has gaps between its members, the file gets whatever was in memory there. For a file that others may see, or that has to
+ * be the same each time, use a type without gaps: `static_assert(std::has_unique_object_representations_v<T>)`, if it has no `double`.
  */
 
 #include <qbuem/common.hpp>
