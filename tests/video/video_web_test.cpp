@@ -231,8 +231,14 @@ TEST(VideoWeb, LiveForPlayers) {
     return "ack " + std::to_string(n);
   };
   {
-    const Player a(port, "/live/ws");
-    a.say("join profile=auto height=700 codecs=av1,h264");
+    const Player chooses(port, "/live/ws");
+    chooses.say("join profile=auto height=700 codecs=av1,h264");
+    EXPECT_EQ(chooses.hear(), std::pair(1, std::string("profile big avc1.640028")));
+  }
+  for (int i = 0; i < 5000 && live.viewers() > 0; ++i) std::this_thread::sleep_for(1ms);
+  {
+    const Player a(port, "/live/ws"); // not automatic: on a busy machine it would get the small one
+    a.say("join profile=big codecs=av1,h264");
     EXPECT_EQ(a.hear(), std::pair(1, std::string("profile big avc1.640028")));
     for (int i = 0; i < 200; ++i) {
       const auto [kind, m] = a.hear();
