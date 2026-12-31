@@ -10,10 +10,12 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cpu_hints.hpp>
 #include <qbuem/core/error.hpp>
+#include <qbuem/core/fd.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/shm/shm_segment.hpp>
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -45,6 +47,7 @@ public:
   WakeFifo &operator=(const WakeFifo &) = delete;
   ~WakeFifo() {
     if (fd_ >= 0) ::close(fd_);
+    if (to_pipe_ >= 0) ::close(to_pipe_);
     for (const int fd : idle_) ::close(fd);
   }
 
@@ -60,9 +63,14 @@ public:
       return std::unexpected(std::make_error_code(std::errc::permission_denied));
     return {};
   }
+  /// Both ends of a pipe instead, before anybody waits. A process that has only one sees when the other side is gone, and that is no message.
+  void use(qbuem::detail::Fd from, qbuem::detail::Fd to) noexcept {
+    ::close(std::exchange(fd_, from.release()));
+    to_pipe_ = to.release();
+  }
   void wake() const noexcept {
     const char c = 0;
-    while (::write(fd_, &c, 1) < 0 && errno == EINTR) {} // if it is full, everybody will wake up
+    while (::write(to_pipe_ >= 0 ? to_pipe_ : fd_, &c, 1) < 0 && errno == EINTR) {} // if it is full, everybody will wake up
   }
   static bool take(int fd) noexcept {
     char c = 0;
@@ -94,8 +102,45 @@ public:
 
 private:
   int fd_ = -1;
+  int to_pipe_ = -1; ///< If it is one.
   std::mutex mutex_;
   std::vector<int> idle_;
+};
+
+/// macOS takes almost twice as long to wake somebody through a file with a name as through a pipe. For Linux both are the same.
+#ifdef __APPLE__
+inline constexpr bool kPipesWakeFaster = true;
+#else
+inline constexpr bool kPipesWakeFaster = false;
+#endif
+
+/// Two pipes, for processes that can give each other open files: one for each direction.
+struct WakePipes {
+  /// To read from and to write to the first one, then the second.
+  std::array<qbuem::detail::Fd, 4> ends;
+
+  /// False if there can be none: too many files are open.
+  bool make() noexcept {
+    for (size_t i = 0; i < ends.size(); i += 2) {
+      int two[2]; // NOLINT(modernize-avoid-c-arrays)
+      if (::pipe(two) != 0) return false;
+      ends[i] = qbuem::detail::Fd(two[0]);
+      ends[i + 1] = qbuem::detail::Fd(two[1]);
+      for (const int fd : two)
+        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || ::fcntl(fd, F_SETFL, O_NONBLOCK) != 0) return false;
+    }
+    return true;
+  }
+  /// Whether they are what make() makes. Somebody else has sent them.
+  [[nodiscard]] bool are_right() const noexcept {
+    for (size_t i = 0; i < ends.size(); ++i) {
+      struct stat st{};
+      if (::fstat(ends[i].get(), &st) != 0 || !S_ISFIFO(st.st_mode)) return false;
+      const int flags = ::fcntl(ends[i].get(), F_GETFL);
+      if (flags < 0 || (flags & O_NONBLOCK) == 0 || (flags & O_ACCMODE) != (i % 2 == 0 ? O_RDONLY : O_WRONLY)) return false;
+    }
+    return true;
+  }
 };
 
 /// For the FIFO of each subscriber of a broadcast.

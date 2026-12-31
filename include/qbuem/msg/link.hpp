@@ -55,6 +55,7 @@
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/wire.hpp>
 #include <qbuem/net/dns.hpp>
+#include <qbuem/net/fd_passing.hpp>
 #include <qbuem/net/socket_addr.hpp>
 #include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/net/tcp_stream.hpp>
@@ -65,6 +66,7 @@
 #include <qbuem/shm/shm_wait.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -198,7 +200,8 @@ struct Hello {
   static constexpr uint64_t kMagic = 0x31'47'53'4D'45'55'42'51; // "QBUEMSG1"
   uint64_t magic = kMagic;
   uint32_t version = 1;
-  enum : uint32_t { Socket = 0, Shm = 1, Lane = 2 };
+  /// ShmPipes is only an answer to Shm: "I wake you through the pipes that came with it, and you me". Who knows none does not say it.
+  enum : uint32_t { Socket = 0, Shm = 1, Lane = 2, ShmPipes = 3 };
   uint32_t kind = Socket;   ///< Lane: for the blobs of the connection `id`, which there is already.
   uint64_t id = 0;          ///< Of the connection, chosen at random by the client. Its rings are called after it.
   uint64_t ring = 0;        ///< Bytes of each.
@@ -220,13 +223,43 @@ struct Hello {
 };
 static_assert(sizeof(Hello) == 56 && std::is_trivially_copyable_v<Hello>);
 
-inline Task<Result<Hello>> exchange(TcpStream &stream, Hello mine) {
+/// @param pipes To go with it, or null. The other side does not have to know what they are.
+inline Task<Result<Hello>> exchange(TcpStream &stream, Hello mine, const shm::detail::WakePipes *pipes = nullptr) {
   mine = mine.sealed();
-  if (const auto r = co_await stream.write_all(std::as_bytes(std::span(&mine, 1))); !r) co_return std::unexpected(r.error());
+  std::span<const std::byte> left = std::as_bytes(std::span(&mine, 1));
+  if (pipes != nullptr) {
+    std::array<int, 4> fds{};
+    std::ranges::transform(pipes->ends, fds.begin(), &qbuem::detail::Fd::get);
+    const ssize_t n = qbuem::detail::send_files<fds.size()>(stream.fd(), fds, left); // nothing else has been sent, so there is room
+    if (n > 0) left = left.subspan(static_cast<size_t>(n));
+  }
+  if (const auto r = co_await stream.write_all(left); !r) co_return std::unexpected(r.error());
   Hello other;
   if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&other, 1))); !r) co_return std::unexpected(r.error());
   if (!other.is_right()) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
   co_return other;
+}
+/// The first Hello of a client, and what comes with it.
+inline Task<Result<Hello>> first_hello(TcpStream &stream, bool may_have_pipes, shm::detail::WakePipes &pipes) {
+  Hello h;
+  std::span<std::byte> left = std::as_writable_bytes(std::span(&h, 1));
+  if (may_have_pipes) {
+    bool lost = false;
+    size_t n = 0;
+    const auto keep = [&](qbuem::detail::Fd fd) {
+      if (n < pipes.ends.size()) pipes.ends[n] = std::move(fd);
+      ++n;
+    };
+    const IoResult r = co_await async_try<EventType::Read>(stream.fd(), [&](int fd) { return qbuem::detail::receive_files(fd, left, keep, lost); });
+    if (r.error != 0) co_return std::unexpected(std::error_code(r.error, std::system_category()));
+    if (r.value == 0) co_return std::unexpected(std::make_error_code(std::errc::connection_reset));
+    if (lost || n != pipes.ends.size() || !pipes.are_right()) pipes = {};
+    left = left.subspan(static_cast<size_t>(r.value));
+  }
+  if (!left.empty())
+    if (const auto r = co_await stream.read_exact(left); !r) co_return std::unexpected(r.error());
+  if (!h.is_right()) co_return std::unexpected(std::make_error_code(std::errc::protocol_error));
+  co_return h;
 }
 inline ConnectionLimits limits_for(size_t max_message, size_t max_blobs, std::chrono::milliseconds dead_after, const Hello &other) {
   return {.max_message = max_message,
@@ -1050,10 +1083,13 @@ private:
     using msg::detail::Hello;
     const Options &options = core->options;
     const auto bad = std::unexpected(std::make_error_code(std::errc::protocol_error));
-    Hello h;
-    if (const auto r = co_await stream.read_exact(std::as_writable_bytes(std::span(&h, 1))); !r) co_return std::unexpected(r.error());
-    if (!h.is_right() || (h.kind == Hello::Shm) != core->is_shm || h.kind > Hello::Lane) co_return bad;
-    const Hello mine = Hello{.kind = h.kind, .id = h.id, .ring = h.ring, .max_message = options.max_message, .max_blobs = options.max_blobs}.sealed();
+    shm::detail::WakePipes pipes;
+    const auto first = co_await msg::detail::first_hello(stream, core->is_shm && shm::detail::kPipesWakeFaster, pipes);
+    if (!first) co_return std::unexpected(first.error());
+    const Hello &h = *first;
+    if ((h.kind == Hello::Shm) != core->is_shm || h.kind > Hello::Lane) co_return bad;
+    const bool has_pipes = h.kind == Hello::Shm && pipes.ends[0].get() >= 0;
+    const Hello mine = Hello{.kind = has_pipes ? Hello::ShmPipes : h.kind, .id = h.id, .ring = h.ring, .max_message = options.max_message, .max_blobs = options.max_blobs}.sealed();
     const auto limits = msg::detail::limits_for(options.max_message, options.max_blobs, options.dead_after, h);
     if (h.kind == Hello::Lane) {
       auto it = core->by_id.find(h.id);
@@ -1079,6 +1115,10 @@ private:
       if (!o) co_return std::unexpected(o.error());
       in = std::move(*i);
       out = std::move(*o);
+      if (has_pipes) {
+        in->wake_through(std::move(pipes.ends[0]), std::move(pipes.ends[1]));
+        out->wake_through(std::move(pipes.ends[2]), std::move(pipes.ends[3]));
+      }
       (void)shm::SHMSender::unlink(from); // both have it, so nothing is left if we are killed
     } else {
       stream.set_nodelay(true);
@@ -1343,10 +1383,16 @@ private:
     const Rings names(mine.id); // removes them again
     auto out = shm::SHMSender::create(names.out, mine.ring);
     if (!out) co_return std::unexpected(out.error());
-    const auto other = co_await msg::detail::exchange(*stream, mine);
+    shm::detail::WakePipes pipes;
+    const bool has_pipes = shm::detail::kPipesWakeFaster && pipes.make();
+    const auto other = co_await msg::detail::exchange(*stream, mine, has_pipes ? &pipes : nullptr);
     if (!other) co_return std::unexpected(other.error());
     auto in = shm::SHMReceiver::open(names.in);
     if (!in) co_return std::unexpected(in.error());
+    if (has_pipes && other->kind == msg::detail::Hello::ShmPipes) {
+      (*out)->wake_through(std::move(pipes.ends[0]), std::move(pipes.ends[1]));
+      (*in)->wake_through(std::move(pipes.ends[2]), std::move(pipes.ends[3]));
+    }
     co_return std::make_shared<Connection>(std::move(*stream), limits(*other), std::move(*out), std::move(*in));
   }
   struct Rings {

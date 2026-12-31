@@ -243,6 +243,9 @@ public:
   /// Has nobody closed the channel?
   [[nodiscard]] bool is_open() const noexcept { return ring_.header->closed.load() == 0; }
 
+  /// The receiver is woken through this pipe from now on. For those who can give the other side its ends, before the first message.
+  void wake_through(qbuem::detail::Fd from, qbuem::detail::Fd to) noexcept { to_receiver_.use(std::move(from), std::move(to)); }
+
 private:
   template <typename Channel, typename Op>
   friend class detail::ShmWait;
@@ -388,6 +391,9 @@ public:
 
   /// Has nobody closed the channel?
   [[nodiscard]] bool is_open() const noexcept { return ring_.header->closed.load() == 0; }
+
+  /// The receiver is woken through this pipe from now on. For those who can give the other side its ends, before the first message.
+  void wake_through(qbuem::detail::Fd from, qbuem::detail::Fd to) noexcept { messages_.use(std::move(from), std::move(to)); }
 
 private:
   template <typename Channel, typename Op>
