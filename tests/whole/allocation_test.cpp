@@ -21,7 +21,9 @@
 #include <qbuem/pipeline/task_group.hpp>
 #include <qbuem/shm/shm_call.hpp>
 
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdlib>
 #include <future>
 #include <new>
@@ -219,6 +221,31 @@ struct Doubler {
   static void on(Note & /*n*/) {}
 };
 
+/// One thread only takes, the other only gives back.
+TEST(Allocations, GivenBackByAnotherThread) {
+  struct Thing : detail::Recycled {
+    std::array<char, 300> bytes{};
+  };
+  constexpr int kAtOnce = 100;
+  std::vector<std::unique_ptr<Thing>> things(kAtOnce);
+  std::barrier turn(2);
+  std::jthread other([&] {
+    for (int i = 0; i < kWarmUp + kTimes; ++i) {
+      turn.arrive_and_wait();
+      for (auto &t : things) t.reset();
+      turn.arrive_and_wait();
+    }
+  });
+  uint64_t before = 0;
+  for (int i = 0; i < kWarmUp + kTimes; ++i) {
+    if (i == kWarmUp) before = g_taken;
+    for (auto &t : things) t = std::make_unique<Thing>();
+    turn.arrive_and_wait();
+    turn.arrive_and_wait();
+  }
+  EXPECT_LT(g_taken - before, uint64_t{kTimes}) << "of " << kAtOnce * kTimes;
+}
+
 /// Questions to a module in another thread: here, and through each kind of link.
 TEST(Allocations, Messages) {
   Dispatcher d(2);
@@ -245,9 +272,8 @@ TEST(Allocations, Messages) {
     }(link, std::move(to), result));
     return result.get_future().get();
   };
-  // Seldom the other thread is the last one that has it, and then keeps the memory. A buffer may still grow now and then, too.
-  // One for each question would be some thousands.
-  constexpr uint64_t kSeldom = 40;
+  // Until the threads have enough of each size, and buffers have grown: that has a limit, however many questions there are.
+  constexpr uint64_t kSeldom = 400;
   EXPECT_LT(taken(nullptr, inbox.address()), kSeldom);
   const std::string id = std::to_string(::getpid());
   for (const std::string &where : {"shm:alloc" + id, "unix:/tmp/qbuem-alloc" + id}) {

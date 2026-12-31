@@ -68,7 +68,8 @@ public:
     ::close(std::exchange(fd_, from.release()));
     to_pipe_ = to.release();
   }
-  void wake() const noexcept {
+  /// Not inline: it calls the system, and those who need not call it shall not pay for it.
+  [[gnu::noinline]] void wake() const noexcept {
     const char c = 0;
     while (::write(to_pipe_ >= 0 ? to_pipe_ : fd_, &c, 1) < 0 && errno == EINTR) {} // if it is full, everybody will wake up
   }
