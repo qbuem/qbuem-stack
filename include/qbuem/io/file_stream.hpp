@@ -15,6 +15,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/io/async_file.hpp>
 
@@ -34,7 +35,7 @@ inline constexpr size_t kFileBatch = std::max<size_t>(1, 64 * 1024 / sizeof(T));
 
 inline Result<AsyncFile> open_now(const std::string &path, int flags) {
   AsyncFile f(::open(path.c_str(), flags | O_CLOEXEC, 0644));
-  if (!f.is_open()) return std::unexpected(std::error_code(errno, std::system_category()));
+  if (!f.is_open()) return qbuem::detail::system_failure();
   return f;
 }
 } // namespace detail

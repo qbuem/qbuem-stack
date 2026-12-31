@@ -13,6 +13,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/io/async_file.hpp>
 #include <qbuem/pipeline/checkpoint.hpp>
@@ -85,20 +86,17 @@ private:
   static Task<Result<T>> in_thread(F call) {
     co_return co_await detail::file_threads().run(std::move(call));
   }
-  static std::unexpected<std::error_code> last_error() { return std::unexpected(std::error_code(errno, std::system_category())); }
   static std::unexpected<std::error_code> damaged() { return std::unexpected(std::make_error_code(std::errc::bad_message)); }
 
   /// Only these stay as they are, so that no name leaves the directory. Not capitals: for macOS `A` and `a` are the same file.
   [[nodiscard]] std::string path_of(std::string_view name) const {
-    constexpr std::string_view kDigits = "0123456789abcdef";
     std::string path = shared_->directory + "/";
     for (const char c : name) {
       if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
         path += c;
       } else {
         path += '%';
-        path += kDigits[static_cast<unsigned char>(c) >> 4U];
-        path += kDigits[static_cast<unsigned char>(c) & 15U];
+        detail::append_hex(path, static_cast<uint8_t>(c));
       }
     }
     return path + ".checkpoint";
@@ -126,25 +124,25 @@ private:
   /// The error of the first that failed.
   static Result<void> write_new(const std::string &path, std::string_view text, bool sync) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return last_error();
+    if (fd < 0) return detail::system_failure();
     Result<void> r;
     while (r && !text.empty()) {
       const ssize_t n = ::write(fd, text.data(), text.size());
       if (n >= 0) text.remove_prefix(static_cast<std::size_t>(n));
-      else if (errno != EINTR) r = last_error();
+      else if (errno != EINTR) r = detail::system_failure();
     }
-    if (r && sync && flush(fd) != 0) r = last_error();
-    if (::close(fd) != 0 && r) r = last_error();
+    if (r && sync && flush(fd) != 0) r = detail::system_failure();
+    if (::close(fd) != 0 && r) r = detail::system_failure();
     return r;
   }
   static Result<void> write(Shared &s, const std::string &path, uint64_t number, std::string_view text) {
     const std::scoped_lock lock(s.mutex);
     uint64_t &last = s.written[path];
     if (number < last) return {}; // a later one is there already
-    if (::mkdir(s.directory.c_str(), 0755) != 0 && errno != EEXIST) return last_error();
+    if (::mkdir(s.directory.c_str(), 0755) != 0 && errno != EEXIST) return detail::system_failure();
     const std::string fresh = path + ".new";
     Result<void> done = write_new(fresh, text, s.sync);
-    if (done && ::rename(fresh.c_str(), path.c_str()) != 0) done = last_error();
+    if (done && ::rename(fresh.c_str(), path.c_str()) != 0) done = detail::system_failure();
     if (!done) {
       ::unlink(fresh.c_str());
       return done;
@@ -153,16 +151,16 @@ private:
     if (!s.sync) return {};
     // The new name is in the directory, which has to be on the disk as well.
     const int dir = ::open(s.directory.c_str(), O_RDONLY | O_CLOEXEC);
-    if (dir < 0) return last_error();
+    if (dir < 0) return detail::system_failure();
     const bool ok = flush(dir) == 0;
-    Result<void> r = ok ? Result<void>() : last_error();
+    Result<void> r = ok ? Result<void>() : detail::system_failure();
     ::close(dir);
     return r;
   }
 
   static Result<CheckpointData> read(const std::string &path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return last_error();
+    if (fd < 0) return detail::system_failure();
     std::string text;
     std::array<char, 4096> part; // NOLINT(cppcoreguidelines-pro-type-member-init): read() fills it
     ssize_t n = 0;
@@ -170,7 +168,7 @@ private:
       n = ::read(fd, part.data(), part.size());
       if (n > 0) text.append(part.data(), static_cast<std::size_t>(n));
     } while (n > 0 || (n < 0 && errno == EINTR));
-    const Result<CheckpointData> failed = last_error();
+    const Result<CheckpointData> failed = detail::system_failure();
     ::close(fd);
     if (n < 0) return failed;
 

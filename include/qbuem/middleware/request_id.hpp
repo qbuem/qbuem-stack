@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/http/request.hpp>
 #include <qbuem/http/response.hpp>
@@ -43,8 +44,8 @@ namespace detail {
   for (size_t i = 0; i < 16; ++i) {
     if (i == 4 || i == 6 || i == 8 || i == 10)
       out[at++] = '-';
-    out[at++] = "0123456789abcdef"[b[i] >> 4];
-    out[at++] = "0123456789abcdef"[b[i] & 15];
+    qbuem::detail::put_hex(&out[at], b[i]);
+    at += 2;
   }
   return out;
 }

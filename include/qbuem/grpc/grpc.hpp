@@ -28,6 +28,7 @@
  * @{
  */
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/qbuem_stack.hpp>
 
@@ -287,9 +288,8 @@ private:
       // Usually a message is within one part, and is not copied.
       const std::string_view have = partial_.empty() ? part_ : std::string_view(partial_);
       if (have.size() >= kPrefix) {
-        const auto at = [&have](size_t i) { return size_t{static_cast<uint8_t>(have[i])}; };
-        const size_t size = at(1) << 24U | at(2) << 16U | at(3) << 8U | at(4);
-        if (at(0) != 0) return Known(std::in_place, fail(Code::Unimplemented, "compressed messages are not supported"));
+        const size_t size = qbuem::detail::load<uint32_t, std::endian::big>(have.data() + 1);
+        if (have[0] != 0) return Known(std::in_place, fail(Code::Unimplemented, "compressed messages are not supported"));
         if (size > limits_.max_message) return Known(std::in_place, fail(Code::ResourceExhausted, "message is too large"));
         if (partial_.empty() && part_.size() >= kPrefix + size) {
           const std::string_view message = part_.substr(kPrefix, size);

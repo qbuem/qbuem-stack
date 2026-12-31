@@ -7,6 +7,8 @@
  * Header-only, zero external dependencies.
  */
 
+#include <qbuem/core/bytes.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -16,13 +18,6 @@
 namespace qbuem {
 
 namespace detail {
-
-inline int hex_digit(char c) noexcept {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
 
 inline constexpr auto kUnreserved = [] {
   std::array<bool, 256> is{};

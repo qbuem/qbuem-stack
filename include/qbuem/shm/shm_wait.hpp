@@ -9,11 +9,13 @@
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cpu_hints.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/shm/shm_segment.hpp>
 
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <coroutine>
@@ -49,11 +51,11 @@ public:
   Result<void> open(const std::string &path, bool create) { return open(path.c_str(), create); }
   /// Needs no memory.
   Result<void> open(const char *path, bool create) {
-    if (create && ::mkfifo(path, 0600) != 0 && errno != EEXIST) return failure();
+    if (create && ::mkfifo(path, 0600) != 0 && errno != EEXIST) return qbuem::detail::system_failure();
     // For reading and writing, so that it never looks closed.
     fd_ = ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     struct stat st{};
-    if (fd_ < 0 || ::fstat(fd_, &st) != 0) return failure();
+    if (fd_ < 0 || ::fstat(fd_, &st) != 0) return qbuem::detail::system_failure();
     if (!S_ISFIFO(st.st_mode) || st.st_uid != ::geteuid())
       return std::unexpected(std::make_error_code(std::errc::permission_denied));
     return {};
@@ -91,7 +93,6 @@ public:
   }
 
 private:
-  static std::unexpected<std::error_code> failure() { return std::unexpected(std::error_code(errno, std::system_category())); }
   int fd_ = -1;
   std::mutex mutex_;
   std::vector<int> idle_;
@@ -183,6 +184,45 @@ private:
   std::string_view name_;
   int looks_ = 0;
 };
+
+/**
+ * @brief Memory that begins with a `Header`, if it is complete and what it says can be true.
+ *
+ * Another process has written it: `is_right(header, size)` must believe nothing. `resource_unavailable_try_again` while it is being made,
+ * `invalid_argument` if it is something else.
+ */
+template <typename Header, typename IsRight>
+Result<SHMSegment> open_complete(std::string_view name, uint64_t magic, IsRight is_right) {
+  auto seg = SHMSegment::open(name);
+  if (!seg) return seg;
+  if (seg->size() < sizeof(Header)) return qbuem::detail::failed(std::errc::invalid_argument);
+  const auto &h = *static_cast<const Header *>(seg->base());
+  const uint64_t first = h.magic.load(std::memory_order_acquire);
+  if (first == 0) return qbuem::detail::failed(std::errc::resource_unavailable_try_again);
+  if (first != magic || !is_right(h, seg->size())) return qbuem::detail::failed(std::errc::invalid_argument);
+  return seg;
+}
+/// Whether a ring of `capacity` pieces of `each` bytes fits behind the first `begin` bytes of `size`.
+[[nodiscard]] constexpr bool ring_fits(uint64_t capacity, uint64_t least, size_t each, size_t begin, size_t size) noexcept {
+  return capacity >= least && std::has_single_bit(capacity) && size >= begin && capacity <= (size - begin) / each;
+}
+
+/// `open()`, or `make()` if there is none, for peers that start in any order. Waits for one that makes it at the same moment, and
+/// takes the place of one that was killed while it did.
+template <typename Open, typename Make>
+auto open_or_make(std::string_view name, Open open, Make make) -> decltype(open()) {
+  for (HalfMade half(name);;) {
+    auto r = open();
+    if (r) return r;
+    if (r.error() == std::errc::no_such_file_or_directory) {
+      r = make();
+      if (r || r.error() != std::errc::file_exists) return r;
+    } else if (r.error() != std::errc::resource_unavailable_try_again && r.error() != std::errc::invalid_argument) {
+      return r;
+    }
+    if (!half.look_again()) return r;
+  }
+}
 
 /// Who waits through an object, and has to be told of its stop(). None of this needs memory, so it cannot fail.
 struct Sleeper : Reactor::Poller, Reactor::Soon {

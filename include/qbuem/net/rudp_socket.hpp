@@ -30,6 +30,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/ring_queue.hpp>
@@ -159,7 +160,7 @@ public:
     if (local.family() == SocketAddr::Family::Unix || (remote != nullptr && remote->family() != local.family()))
       return std::unexpected(std::make_error_code(std::errc::address_family_not_supported));
     auto e = std::make_shared<Endpoint>();
-    const auto failed = [] { return std::unexpected(std::error_code(errno, std::system_category())); };
+    const auto failed = [] { return qbuem::detail::system_failure(); };
     e->fd_ = net::make_socket(local.family() == SocketAddr::Family::IPv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
     if (e->fd_ < 0) return failed();
     for (const int option : {SO_RCVBUF, SO_SNDBUF}) { // as much as the system allows of it
@@ -386,7 +387,7 @@ public:
     sockaddr_storage a{};
     socklen_t size = sizeof(a);
     if (::getsockname(fd_, reinterpret_cast<sockaddr *>(&a), &size) != 0)
-      return std::unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
     return SocketAddr::from_sockaddr(a);
   }
 

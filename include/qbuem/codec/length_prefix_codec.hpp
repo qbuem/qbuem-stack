@@ -14,6 +14,7 @@
  * @{
  */
 
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/codec/frame_codec.hpp>
 
 #include <algorithm>
@@ -44,9 +45,7 @@ namespace detail {
 inline constexpr size_t kLengthSize = 4;
 inline constexpr size_t kDefaultMaxPayload = size_t{64} << 20;
 
-[[nodiscard]] inline uint32_t read_length(const uint8_t *p) noexcept {
-  return static_cast<uint32_t>(p[0]) << 24 | static_cast<uint32_t>(p[1]) << 16 | static_cast<uint32_t>(p[2]) << 8 | p[3];
-}
+[[nodiscard]] inline uint32_t read_length(const uint8_t *p) noexcept { return qbuem::detail::load<uint32_t, std::endian::big>(p); }
 
 /** The length and the payload as two pieces. 0 if there is no room for them or the payload is too large. */
 [[nodiscard]] inline size_t encode_frame(std::span<const std::byte> payload, iovec *vecs, size_t max_vecs,
@@ -54,7 +53,7 @@ inline constexpr size_t kDefaultMaxPayload = size_t{64} << 20;
   if (max_vecs < 2 || payload.size() > UINT32_MAX) return 0;
   auto *head = arena != nullptr ? static_cast<uint8_t *>(arena->allocate(kLengthSize, 1)) : own;
   const auto n = static_cast<uint32_t>(payload.size());
-  for (size_t i = 0; i < kLengthSize; ++i) head[i] = static_cast<uint8_t>(n >> (24 - 8 * i));
+  qbuem::detail::store<std::endian::big>(head, n);
   vecs[0] = {head, kLengthSize};
   vecs[1] = {const_cast<std::byte *>(payload.data()), payload.size()};
   return 2;

@@ -336,6 +336,48 @@ TEST_P(Net, PlainTransportEndsTheConnection) {
 
 // ── Unix domain sockets ──────────────────────────────────────────────────────
 
+// macOS takes one more than fit into the message, opens it, and says only that something was lost.
+TEST_P(Net, FilesThatDoNotFitAreNotLeftOpen) {
+  run([]() -> Task<void> {
+    const auto open_files = [] {
+      int n = 0;
+      for (int fd = 0; fd < 2048; ++fd) n += ::fcntl(fd, F_GETFD) != -1 ? 1 : 0;
+      return n;
+    };
+    std::array<int, 2> ends{};
+    CO_ASSERT(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends.data()) == 0);
+    for (const int fd : ends) ::fcntl(fd, F_SETFL, O_NONBLOCK);
+    const UnixSocket from(ends[0]);
+    UnixSocket to(ends[1]);
+    const int one = ::open("/dev/null", O_RDONLY);
+    for (const size_t count : {size_t{1}, size_t{5}, UnixSocket::kMaxFds, UnixSocket::kMaxFds + 1, UnixSocket::kMaxFds + 40}) {
+      const std::vector<int> all(count, one);
+      std::vector<char> control(CMSG_SPACE(count * sizeof(int)));
+      char byte = 'x';
+      iovec v{&byte, 1};
+      msghdr m{};
+      m.msg_iov = &v;
+      m.msg_iovlen = 1;
+      m.msg_control = control.data();
+      m.msg_controllen = static_cast<decltype(m.msg_controllen)>(control.size());
+      cmsghdr *c = CMSG_FIRSTHDR(&m);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_RIGHTS;
+      c->cmsg_len = static_cast<decltype(c->cmsg_len)>(CMSG_LEN(count * sizeof(int)));
+      std::memcpy(CMSG_DATA(c), all.data(), count * sizeof(int));
+      const int before = open_files();
+      if (::sendmsg(from.fd(), &m, 0) != 1) continue; // more than this system sends at once
+      std::array<int, 4> fds{};
+      std::array<std::byte, 8> bytes{};
+      const auto r = co_await to.recv_fds(fds, bytes);
+      if (r)
+        for (size_t i = 0; i < r->fds; ++i) ::close(fds[i]);
+      EXPECT_EQ(open_files(), before) << count << " sent";
+    }
+    ::close(one);
+  }());
+}
+
 TEST_P(Net, UnixStream) {
   run([](std::string p) -> Task<void> {
     auto listener = UnixSocket::bind(p);

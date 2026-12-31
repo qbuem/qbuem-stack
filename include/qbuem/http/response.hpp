@@ -13,6 +13,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/text.hpp>
 #include <qbuem/core/task.hpp>
 
 #include <array>
@@ -193,11 +194,9 @@ public:
    * Formats the timestamp as an HTTP-date (RFC 7231 §7.1.1.1).
    */
   Response &last_modified(std::time_t t) {
-    std::tm tm{};
-    gmtime_r(&t, &tm);
-    std::array<char, 48> buf{};
-    std::strftime(buf.data(), buf.size(), "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    return header("Last-Modified", buf.data());
+    std::array<char, detail::kHttpDateSize + 1> date; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    if (!detail::put_http_date(date.data(), t)) return *this;
+    return header("Last-Modified", std::string_view(date.data(), detail::kHttpDateSize));
   }
 
   /**

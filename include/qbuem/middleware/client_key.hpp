@@ -101,6 +101,34 @@ namespace detail {
 }
 
 /**
+ * Who a request counts for, with `rate_limit()` and `quota()`: what `key_fn` says, or else the attribute @p attribute if there is one with a
+ * value, or else the address of the client. Lives as long as the request is counted: `key` may point into it.
+ */
+struct CountedKey {
+  template <typename KeyFn>
+  [[gnu::always_inline]] CountedKey(const Request &req, const KeyFn &key_fn, std::string_view attribute, unsigned proxies) {
+    if (key_fn) {
+      given = key = own_ = key_fn(req);
+      return;
+    }
+    if (!attribute.empty()) given = key = req.attribute(attribute);
+    if (key.empty()) {
+      given = client_address(req, proxies);
+      key = limited_as(given, network_);
+    }
+  }
+  CountedKey(const CountedKey &) = delete;
+  CountedKey &operator=(const CountedKey &) = delete;
+
+  std::string_view given; ///< For `per_key_override`: a whole address, and not only its network.
+  std::string_view key;   ///< What is counted.
+
+private:
+  std::string own_;
+  std::array<char, 16> network_; // NOLINT(cppcoreguidelines-pro-type-member-init)
+};
+
+/**
  * One 64-bit number per key, for a fixed number of keys: no allocation after the start, no lock
  * for keys that are known, and no search through the table when it is full. Keys are kept as 64-bit hashes with a random
  * key, so nobody can choose a key that falls on the one of somebody else.

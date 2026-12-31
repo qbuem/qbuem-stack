@@ -1,5 +1,7 @@
 #include <qbuem/video/frame.hpp>
 
+#include <qbuem/core/error.hpp>
+
 #include <bit>
 #include <condition_variable>
 #include <mutex>
@@ -16,7 +18,7 @@ uint8_t *at(uint8_t *memory, std::size_t distance) noexcept {
   return memory == nullptr ? reinterpret_cast<uint8_t *>(distance) : memory + distance; // NOLINT(performance-no-int-to-ptr)
 }
 constexpr uint32_t half(uint32_t n) { return (n + 1) / 2; }
-std::unexpected<std::error_code> invalid() { return std::unexpected(std::make_error_code(std::errc::invalid_argument)); }
+std::unexpected<std::error_code> invalid() { return qbuem::detail::failed(std::errc::invalid_argument); }
 std::size_t page_size() noexcept {
   static const auto size = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
   return size;

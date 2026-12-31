@@ -2,6 +2,9 @@
 
 #include <qbuem/http/url.hpp>
 
+#include <qbuem/core/error.hpp>
+#include <qbuem/core/text.hpp>
+
 #include <algorithm>
 #include <arpa/inet.h>
 #include <iterator>
@@ -13,10 +16,10 @@ using namespace syntax;
 
 namespace {
 
-std::unexpected<std::error_code> invalid() { return std::unexpected(std::make_error_code(std::errc::invalid_argument)); }
+std::unexpected<std::error_code> invalid() { return detail::failed(std::errc::invalid_argument); }
 
-char lower(char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
-bool is_alnum(char c) noexcept { return (lower(c) >= 'a' && lower(c) <= 'z') || (c >= '0' && c <= '9'); }
+using detail::ascii_lower;
+bool is_alnum(char c) noexcept { return (ascii_lower(c) >= 'a' && ascii_lower(c) <= 'z') || (c >= '0' && c <= '9'); }
 
 /// RFC 3986 §5.2.4
 std::string without_dots(std::string_view path) {
@@ -44,7 +47,7 @@ Result<ParsedUrl> ParsedUrl::parse(std::string_view url) {
   url = url.substr(0, url.find('#'));
   const size_t colon = url.find("://");
   if (colon != 4 && colon != 5) return invalid();
-  for (const char c : url.substr(0, colon)) out.scheme += lower(c);
+  for (const char c : url.substr(0, colon)) out.scheme += ascii_lower(c);
   if (out.scheme != "http" && out.scheme != "https") return invalid();
   out.port = out.scheme == "http" ? 80 : 443;
   url.remove_prefix(colon + 3);
@@ -70,7 +73,7 @@ Result<ParsedUrl> ParsedUrl::parse(std::string_view url) {
         !std::ranges::all_of(host, [](char c) { return is_alnum(c) || c == '-' || c == '.' || c == '_'; }))
       return invalid();
   }
-  std::ranges::transform(host, std::back_inserter(out.host), lower);
+  std::ranges::transform(host, std::back_inserter(out.host), ascii_lower);
   if (port.size() > 1) { // "host:" is allowed
     unsigned n = 0;
     for (const char c : port.substr(1)) {

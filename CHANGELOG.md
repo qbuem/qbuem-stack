@@ -10,6 +10,13 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+- **Fixed**: on macOS a peer that sent 254 files at once over a Unix socket left one of them open in the receiving process, each time: `UnixSocket::recv_fds()` reported
+  `too_many_files_open`, but the system had already opened one that did not fit. There is room for all that a system can send now, as `Blob` had before.
+- Inside: what several parts did for themselves is there once, with its own tests: owning a file, sending files over a socket, opening and checking shared memory, "open it or make it", growing pauses, byte order,
+  hexadecimal digits, dates of HTTP, and whom a rate limit counts. Nothing changes in how they are used.
+
 ## [4.2.0] — Modules, several CPUs, and errors
 
 It contains what was to be 4.1.0, which was never released: see "Modules that talk to each other" at the end of this section.

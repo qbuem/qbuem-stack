@@ -17,6 +17,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/crypto/random_pool.hpp>
 
 #include <algorithm>
@@ -50,10 +51,7 @@ struct TraceName {
    */
   size_t to_chars(char *buf, size_t n) const noexcept {
     if (n < 2 * N + 1) return 0;
-    for (const uint8_t b : bytes) {
-      *buf++ = "0123456789abcdef"[b >> 4];
-      *buf++ = "0123456789abcdef"[b & 15];
-    }
+    for (const uint8_t b : bytes) buf = detail::put_hex(buf, b);
     *buf = '\0';
     return 2 * N;
   }
@@ -65,11 +63,8 @@ struct TraceName {
   /** @brief Read exactly `2 * N` hex digits. @returns false if they are none. */
   [[nodiscard]] bool from_hex(std::string_view s) noexcept {
     if (s.size() != 2 * N) return false;
-    const auto digit = [](char c) -> int {
-      if (c >= '0' && c <= '9') return c - '0';
-      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-      return -1;
-    };
+    // The standard forbids capital letters.
+    const auto digit = [](char c) { return c >= 'A' && c <= 'F' ? -1 : detail::hex_digit(c); };
     for (size_t i = 0; i < N; ++i) {
       const int high = digit(s[2 * i]);
       const int low = digit(s[2 * i + 1]);
@@ -135,8 +130,7 @@ struct TraceContext {
     s[35] = '-';
     parent_span_id.to_chars(&s[36], 17);
     s[52] = '-';
-    s[53] = "0123456789abcdef"[flags >> 4];
-    s[54] = "0123456789abcdef"[flags & 15];
+    detail::put_hex(&s[53], flags);
     return {s.data(), kLength};
   }
 

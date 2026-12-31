@@ -6,6 +6,8 @@
  * @ingroup qbuem_core
  */
 
+#include <qbuem/core/bytes.hpp>
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +18,23 @@
 #include <string_view>
 
 namespace qbuem::detail {
+
+/// Of ASCII letters only, whatever the locale is.
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept { return c >= 'A' && c <= 'Z' ? static_cast<char>(c | 0x20) : c; }
+
+/// Without any of `unwanted` at both ends.
+[[nodiscard]] constexpr std::string_view trim(std::string_view s, std::string_view unwanted = " \t") noexcept {
+  const size_t from = s.find_first_not_of(unwanted);
+  return from == std::string_view::npos ? std::string_view{} : s.substr(from, s.find_last_not_of(unwanted) - from + 1);
+}
+
+/// "Sun, 06 Nov 1994 08:49:37 GMT" (RFC 9110, section 5.6.7).
+inline constexpr size_t kHttpDateSize = 29;
+/// Write it, and one zero byte more. False if the year has not four digits.
+inline bool put_http_date(char *to, std::time_t t) noexcept {
+  std::tm tm{};
+  return ::gmtime_r(&t, &tm) != nullptr && std::strftime(to, kHttpDateSize + 1, "%a, %d %b %Y %H:%M:%S GMT", &tm) == kHttpDateSize;
+}
 
 /** @brief Is this well-formed UTF-8 (no overlong forms, no surrogates)? */
 [[nodiscard]] inline bool valid_utf8(const uint8_t* s, size_t len) noexcept {
@@ -120,8 +139,7 @@ inline void append_json(std::string &out, std::string_view s) {
       out += static_cast<char>(c);
     } else if (c < 0x80) {
       out += "\\u00";
-      out += "0123456789abcdef"[c >> 4];
-      out += "0123456789abcdef"[c & 15];
+      append_hex(out, c);
     } else {
       out += "\xEF\xBF\xBD";
     }
@@ -132,8 +150,7 @@ inline void append_json(std::string &out, std::string_view s) {
 inline void append_line(std::string &out, std::string_view s) {
   append_but<false>(out, s, [&out](unsigned char c) {
     out += "\\x";
-    out += "0123456789abcdef"[c >> 4];
-    out += "0123456789abcdef"[c & 15];
+    append_hex(out, c);
   });
 }
 

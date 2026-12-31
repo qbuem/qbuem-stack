@@ -14,8 +14,8 @@
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/core/growing_pause.hpp>
 #include <qbuem/core/task.hpp>
-#include <qbuem/crypto/random_pool.hpp>
 #include <qbuem/msg/inbox.hpp>
 #include <qbuem/msg/jobs.hpp>
 #include <qbuem/pipeline/circuit_breaker.hpp>
@@ -78,8 +78,7 @@ Task<R> retry(F call, RetryOptions o = {}) {
   const auto until = detail::later(Clock::now(), o.limit);
   const auto failed = [](std::errc e) { return R(std::unexpect, std::make_error_code(e)); };
   R last = failed(std::errc::timed_out);
-  auto pause = std::clamp<std::chrono::nanoseconds>(o.first_pause, std::chrono::nanoseconds(0), std::chrono::hours(1));
-  const auto longest = std::clamp<std::chrono::nanoseconds>(o.longest_pause, pause, std::chrono::hours(1));
+  detail::GrowingPause pause(o.first_pause, o.longest_pause);
   for (int attempt = 1;; ++attempt) {
     if (o.stop.stop_requested()) co_return failed(std::errc::operation_canceled);
     const std::chrono::nanoseconds left = until - Clock::now();
@@ -100,11 +99,9 @@ Task<R> retry(F call, RetryOptions o = {}) {
     }
     if (mistake) std::rethrow_exception(mistake);
     if (last || attempt >= o.attempts || !o.again(last.error())) co_return last;
-    // Not all at the same moment: between a half and the whole.
-    const auto nap = pause / 2 + std::chrono::nanoseconds(crypto::pooled_random_up_to(static_cast<uint64_t>(pause.count() / 2)));
+    const auto nap = pause.next();
     if (Clock::now() + nap >= until) co_return last; // rather now than after a pause for nothing
     (void)co_await with_stop(sleep(nap), o.stop);
-    pause = std::min(pause * 2, longest);
   }
 }
 

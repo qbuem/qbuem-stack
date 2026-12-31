@@ -43,7 +43,10 @@
 
 #include <qbuem/common.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/bytes.hpp>
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/core/error.hpp>
+#include <qbuem/core/growing_pause.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/msg/blob.hpp>
@@ -168,7 +171,7 @@ inline Result<TcpListener> listen_for_this_user(const SocketAddr &address, const
   if (const auto r = address.to_sockaddr(a, size); !r) return std::unexpected(r.error());
   TcpListener l(net::make_socket(AF_UNIX, SOCK_STREAM, 0));
   if (l.fd() < 0 || ::bind(l.fd(), reinterpret_cast<const sockaddr *>(&a), size) != 0 || ::chmod(path.c_str(), 0600) != 0 || ::listen(l.fd(), SOMAXCONN) != 0)
-    return std::unexpected(std::error_code(errno, std::system_category()));
+    return qbuem::detail::system_failure();
   return l;
 }
 /// Who is at the other end of a socket in the file system? In a folder for all, such as /tmp, another user can have put one
@@ -234,7 +237,7 @@ inline ConnectionLimits limits_for(size_t max_message, size_t max_blobs, std::ch
 }
 inline std::string ring_name(uint64_t id, char direction) {
   std::string s = "m";
-  for (int i = 60; i >= 0; i -= 4) s += "0123456789abcdef"[id >> static_cast<unsigned>(i) & 15U];
+  for (int i = 56; i >= 0; i -= 8) qbuem::detail::append_hex(s, static_cast<uint8_t>(id >> static_cast<unsigned>(i)));
   return s + direction;
 }
 inline constexpr std::chrono::seconds kHelloLimit{5};
@@ -941,7 +944,7 @@ private:
     static Result<int> lock(const std::string &name) {
       for (int i = 0; i < 100; ++i) {
         const int fd = ::open(name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+        if (fd < 0) return qbuem::detail::system_failure();
         const int e = ::flock(fd, LOCK_EX | LOCK_NB) == 0 ? 0 : errno;
         if (e == 0 && is_file(fd, name)) return fd;
         ::close(fd);
@@ -972,7 +975,7 @@ private:
       if (!address) return std::unexpected(address.error());
       auto l = msg::detail::listen_for_this_user(*address, path);
       if (!l) return std::unexpected(l.error());
-      if (::lstat(path.c_str(), &socket) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+      if (::lstat(path.c_str(), &socket) != 0) return qbuem::detail::system_failure();
       listener = std::move(*l);
       return {};
     }
@@ -1322,7 +1325,7 @@ private:
     if (core->where.kind == Where::Kind::Tcp) {
       sockaddr_storage peer{};
       socklen_t size = sizeof(peer);
-      if (::getpeername(stream->fd(), reinterpret_cast<sockaddr *>(&peer), &size) != 0) co_return std::unexpected(std::error_code(errno, std::system_category()));
+      if (::getpeername(stream->fd(), reinterpret_cast<sockaddr *>(&peer), &size) != 0) co_return qbuem::detail::system_failure();
       core->server = SocketAddr::from_sockaddr(peer);
     }
     msg::detail::Hello mine{.max_message = o.max_message, .max_blobs = o.max_blobs};
@@ -1382,9 +1385,8 @@ private:
 
   static Task<void> keep(std::shared_ptr<Core> core) {
     using std::chrono::milliseconds;
-    constexpr milliseconds kFirst{10};
     constexpr milliseconds kLongest{1000};
-    milliseconds pause = kFirst;
+    qbuem::detail::GrowingPause pause(milliseconds(10), kLongest); // not all clients at the same moment, when a server comes back
     const std::stop_token stop = core->stop.get_token();
     while (!stop.stop_requested()) {
       std::shared_ptr<Connection> c;
@@ -1399,13 +1401,10 @@ private:
         } catch (const std::bad_alloc &) {} // NOLINT(bugprone-empty-catch): and from the beginning again
         c->end();
         core->lost();
-        if (std::chrono::steady_clock::now() - begun > kLongest) pause = kFirst;
+        if (std::chrono::steady_clock::now() - begun > kLongest) pause.reset();
       }
       if (stop.stop_requested()) break;
-      // Not all clients at the same moment, when a server comes back.
-      uint8_t some = 0;
-      (void)crypto::random_fill({&some, 1});
-      const auto nap = pause / 2 + pause * some / 512;
+      const auto nap = pause.next();
       bool no_memory = false;
       try {
         (void)co_await with_stop(sleep(nap), stop);
@@ -1413,7 +1412,6 @@ private:
         no_memory = true;
       }
       if (no_memory) co_await sleep(nap); // needs none
-      pause = std::min(pause * 2, kLongest);
     }
   }
   static Task<void> one(std::shared_ptr<Core> core, std::shared_ptr<Connection> c) {

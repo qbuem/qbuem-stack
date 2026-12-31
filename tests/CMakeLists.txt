@@ -35,6 +35,7 @@ endfunction()
 
 # core
 qbuem_test(small_things core/small_things_test.cpp)
+qbuem_test(common_parts core/common_parts_test.cpp)
 qbuem_test(cancel core/cancel_test.cpp)
 qbuem_test(logger core/logger_test.cpp)
 qbuem_test(core_tools core/core_tools_test.cpp)

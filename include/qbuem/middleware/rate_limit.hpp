@@ -81,24 +81,11 @@ struct RateShape {
           usual = detail::RateShape(cfg.rate_per_sec, cfg.burst), key_fn = std::move(cfg.key_fn),
           override_fn = std::move(cfg.per_key_override),
           proxies = cfg.trusted_proxies](const Request &req, Response &res) -> bool {
-    std::string own;
-    std::string_view key;
-    std::string_view address;
-    std::array<char, 16> network; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    if (key_fn)
-      key = own = key_fn(req);
-    else
-      address = key = client_address(req, proxies);
+    const detail::CountedKey who(req, key_fn, {}, proxies);
     detail::RateShape shape = usual;
-    if (override_fn) {
-      if (!key_fn)
-        own = key;
-      if (const auto o = override_fn(own))
+    if (override_fn)
+      if (const auto o = override_fn(std::string(who.given)))
         shape = detail::RateShape(o->first, o->second);
-    }
-
-    if (!address.empty())
-      key = detail::limited_as(address, network);
 
     // The number of a client is the time at which all of its requests are paid for (GCRA). It is
     // a full bucket if that time has passed.
@@ -106,7 +93,7 @@ struct RateShape {
     bool allowed = false;
     uint64_t owed = 0;
     table->update(
-        key,
+        who.key,
         [&](uint64_t paid_at) {
           owed = paid_at > now ? paid_at - now : 0;
           allowed = owed + shape.cost <= shape.debt;

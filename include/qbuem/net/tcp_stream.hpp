@@ -16,6 +16,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
@@ -110,7 +111,7 @@ public:
     if (const auto r = addr.to_sockaddr(to, size); !r) return std::unexpected(r.error());
     TcpStream stream(net::make_socket(to.ss_family, SOCK_STREAM, 0));
     const int fd = stream.fd();
-    if (fd < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    if (fd < 0) return qbuem::detail::system_failure();
     const auto *peer = reinterpret_cast<const sockaddr *>(&to);
     const int error = ::connect(fd, peer, size) == 0 ? 0 : errno;
     if (error == EINPROGRESS || error == EINTR) {

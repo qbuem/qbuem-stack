@@ -18,6 +18,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/core/transport.hpp>
@@ -129,7 +130,7 @@ public:
     // Send FIN by shutting down writes (receive side remains open)
     ::shutdown(fd, SHUT_WR);
     if (::close(fd) != 0) {
-      return unexpected(std::error_code(errno, std::system_category()));
+      return qbuem::detail::system_failure();
     }
     return Result<void>{};
   }

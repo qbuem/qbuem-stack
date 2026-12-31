@@ -8,6 +8,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 
 #include <cerrno>
 #include <cstdint>
@@ -28,7 +29,7 @@ template <typename T>
 Result<void> set_option(int fd, int level, int name, const T &value) noexcept {
   if (::setsockopt(fd, level, name, &value, sizeof(value)) == 0) return {};
   if (errno == ENOPROTOOPT) return std::unexpected(std::make_error_code(std::errc::not_supported));
-  return std::unexpected(std::error_code(errno, std::system_category()));
+  return qbuem::detail::system_failure();
 }
 [[maybe_unused]] inline Result<void> not_supported() noexcept {
   return std::unexpected(std::make_error_code(std::errc::not_supported));

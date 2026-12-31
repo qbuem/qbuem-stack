@@ -22,6 +22,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/numa.hpp>
 
 #include <algorithm>
@@ -202,7 +203,7 @@ inline Result<void> prefer_cpus(CpuKind kind) {
       }
     }
   if (wanted == 0 || others == 0) return {};
-  if (::sched_setaffinity(0, sizeof(set), &set) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+  if (::sched_setaffinity(0, sizeof(set), &set) != 0) return qbuem::detail::system_failure();
   return {};
 #else
   (void)kind;

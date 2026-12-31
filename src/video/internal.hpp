@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qbuem/core/error.hpp>
 #include <qbuem/video/source.hpp>
 #include <qbuem/video/stream.hpp>
 
@@ -14,7 +15,7 @@
 
 namespace qbuem::video::detail {
 
-inline std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 inline std::unexpected<std::error_code> failed_call(int e) { return std::unexpected(std::error_code(e, std::system_category())); }
 
 /// How long to wait for a picture: `Options::stall`, in quarters. One that ended much too late does not count: then not the camera

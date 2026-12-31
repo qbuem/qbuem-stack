@@ -1,3 +1,4 @@
+#include <qbuem/core/error.hpp>
 #include <qbuem/video/control.hpp>
 
 #include <qbuem/core/json_object.hpp>
@@ -14,7 +15,7 @@ namespace qbuem::video {
 
 namespace {
 
-std::unexpected<std::error_code> failed(std::errc e) { return std::unexpected(std::make_error_code(e)); }
+using qbuem::detail::failed;
 
 std::optional<double> number(std::string_view text) {
   if (text.empty() || text.size() > 64) return std::nullopt;

@@ -24,6 +24,7 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/reactor.hpp>
 #include <qbuem/core/task.hpp>
+#include <qbuem/net/fd_passing.hpp>
 #include <qbuem/net/socket_compat.hpp>
 
 #include <algorithm>
@@ -60,7 +61,7 @@ struct UnixPeer {
 class UnixSocket {
 public:
   /** @brief The most fds in one call. */
-  static constexpr size_t kMaxFds = 253;
+  static constexpr size_t kMaxFds = detail::kMostFdsToSend;
 
   UnixSocket() noexcept = default;
   /// Takes over a non-blocking stream socket.
@@ -241,72 +242,20 @@ private:
     }
   };
 
-  union Control {
-    cmsghdr align;
-    std::array<char, CMSG_SPACE(kMaxFds * sizeof(int))> bytes;
-  };
-
   struct SendFds {
     std::span<const int> fds;
     std::span<const std::byte> bytes;
-    ssize_t operator()(int fd) const noexcept {
-      if (fds.empty() || fds.size() > kMaxFds || bytes.empty()) {
-        errno = EINVAL;
-        return -1;
-      }
-      iovec v{const_cast<std::byte *>(bytes.data()), bytes.size()}; // NOLINT(cppcoreguidelines-pro-type-const-cast)
-      Control control; // NOLINT(cppcoreguidelines-pro-type-member-init)
-      std::memset(&control, 0, CMSG_SPACE(fds.size_bytes()));
-      msghdr m{};
-      m.msg_iov = &v;
-      m.msg_iovlen = 1;
-      m.msg_control = &control;
-      m.msg_controllen = static_cast<decltype(m.msg_controllen)>(CMSG_SPACE(fds.size_bytes()));
-      cmsghdr *c = CMSG_FIRSTHDR(&m);
-      c->cmsg_level = SOL_SOCKET;
-      c->cmsg_type = SCM_RIGHTS;
-      c->cmsg_len = static_cast<decltype(c->cmsg_len)>(CMSG_LEN(fds.size_bytes()));
-      std::memcpy(CMSG_DATA(c), fds.data(), fds.size_bytes());
-      return ::sendmsg(fd, &m, MSG_DONTWAIT | detail::kNoSignal);
-    }
+    ssize_t operator()(int fd) const noexcept { return detail::send_files(fd, fds, bytes); }
     static size_t value(ssize_t n) noexcept { return static_cast<size_t>(n); }
   };
 
   static ssize_t receive(int fd, std::span<int> fds, std::span<std::byte> bytes, size_t &n, std::error_code &lost) noexcept {
-    if (bytes.empty()) {
-      errno = EINVAL;
-      return -1;
-    }
-    iovec v{bytes.data(), bytes.size()};
-    Control control; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    msghdr m{};
-    m.msg_iov = &v;
-    m.msg_iovlen = 1;
-    m.msg_control = &control;
-    m.msg_controllen = sizeof(control);
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_CMSG_CLOEXEC
-    flags |= MSG_CMSG_CLOEXEC;
-#endif
-    const ssize_t got = ::recvmsg(fd, &m, flags);
-    if (got < 0) return got;
-    for (cmsghdr *c = CMSG_FIRSTHDR(&m); c != nullptr; c = CMSG_NXTHDR(&m, c)) {
-      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
-      const size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-      for (size_t i = 0; i < count; ++i) {
-        int one = -1;
-        std::memcpy(&one, CMSG_DATA(c) + i * sizeof(int), sizeof(int));
-        if (n == fds.size()) {
-          ::close(one);
-          continue;
-        }
-#ifndef MSG_CMSG_CLOEXEC
-        ::fcntl(one, F_SETFD, FD_CLOEXEC);
-#endif
-        fds[n++] = one;
-      }
-    }
-    if ((m.msg_flags & MSG_CTRUNC) != 0) { // some did not get here: this process may have too many open
+    bool some_lost = false;
+    const auto keep = [&](detail::Fd one) noexcept {
+      if (n < fds.size()) fds[n++] = one.release();
+    };
+    const ssize_t got = detail::receive_files(fd, bytes, keep, some_lost);
+    if (some_lost) { // this process may have too many open
       for (; n > 0; --n) ::close(fds[n - 1]);
       lost = std::make_error_code(std::errc::too_many_files_open);
     }

@@ -25,6 +25,7 @@
  */
 
 #include <qbuem/common.hpp>
+#include <qbuem/core/error.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/core/reactor.hpp>
@@ -397,7 +398,7 @@ public:
   /// Bytes of the file at the moment.
   [[nodiscard]] Result<uint64_t> size() const noexcept {
     struct stat st{};
-    if (::fstat(fd_, &st) != 0) return std::unexpected(std::error_code(errno, std::system_category()));
+    if (::fstat(fd_, &st) != 0) return qbuem::detail::system_failure();
     return static_cast<uint64_t>(st.st_size);
   }
 
@@ -422,7 +423,7 @@ private:
       if (direct) all |= O_DIRECT;
 #endif
       AsyncFile f(::open(path.c_str(), all, mode));
-      if (f.fd_ < 0) return std::unexpected(std::error_code(errno, std::system_category()));
+      if (f.fd_ < 0) return qbuem::detail::system_failure();
 #ifdef F_NOCACHE
       if (direct) (void)::fcntl(f.fd_, F_NOCACHE, 1);
 #endif
