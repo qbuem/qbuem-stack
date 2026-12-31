@@ -249,7 +249,7 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v4.2.0)
+    GIT_TAG        v4.2.1)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```

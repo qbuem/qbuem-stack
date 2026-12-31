@@ -10,7 +10,9 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
-## [Unreleased]
+## [4.2.1] — Unix sockets, and faster questions between processes
+
+Nothing has to be changed in programs, but compile them again, also with the shared library: much of this is in the headers.
 
 - **Fixed**: on macOS a peer that sent 254 files at once over a Unix socket left one of them open in the receiving process, each time: `UnixSocket::recv_fds()` reported
   `too_many_files_open`, but the system had already opened one that did not fit. There is room for all that a system can send now, as `Blob` had before.
