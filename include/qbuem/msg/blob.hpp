@@ -38,6 +38,7 @@
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/core/error.hpp>
 #include <qbuem/core/fd.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/net/fd_passing.hpp>
 #include <qbuem/net/socket_compat.hpp>
 #include <qbuem/shm/shm_segment.hpp>
@@ -405,7 +406,7 @@ public:
     if (!block) return std::unexpected(block.error());
     Blob b;
     try {
-      b.origin_ = std::make_shared<const Blob::Origin>(blocks_, *block);
+      b.origin_ = qbuem::detail::recycled_shared<const Blob::Origin>(blocks_, *block);
     } catch (...) {
       blocks_->give_back(*block);
       throw;
@@ -532,7 +533,7 @@ public:
       ~Borrowed() { block->lent(lease).store(0, std::memory_order_release); }
     };
     const std::byte *at = b->bytes();
-    to = Blob::part_of(std::make_shared<const Borrowed>(std::move(b), alive_, static_cast<uint32_t>(p.lease)), {at, p.size});
+    to = Blob::part_of(qbuem::detail::recycled_shared<const Borrowed>(std::move(b), alive_, static_cast<uint32_t>(p.lease)), {at, p.size});
     return true;
   }
   /// Also when the socket can be read, for that is how its end is noticed. False if nothing was there, `is_over()` says why.

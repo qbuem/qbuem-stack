@@ -14,6 +14,9 @@ pre-release internal iteration and is not tracked here.
 
 - **Fixed**: on macOS a peer that sent 254 files at once over a Unix socket left one of them open in the receiving process, each time: `UnixSocket::recv_fds()` reported
   `too_many_files_open`, but the system had already opened one that did not fit. There is room for all that a system can send now, as `Blob` had before.
+- **`ask()` takes no memory from the system once it is warm**, neither in the process nor through a link: it were two allocations for each question, or four through a link. What a text or a list has inside
+  still needs its own. A `Blob` goes through shared memory with 3 instead of 9, and through a socket with 5 instead of 10. Connections over sockets keep their buffer between messages.
+- **Fixed**: it did not compile on Linux with libc++.
 - Inside: what several parts did for themselves is there once, with its own tests: owning a file, sending files over a socket, opening and checking shared memory, "open it or make it", growing pauses, byte order,
   hexadecimal digits, dates of HTTP, and whom a rate limit counts. Nothing changes in how they are used.
 

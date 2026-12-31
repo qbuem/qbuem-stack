@@ -47,6 +47,7 @@
 #include <qbuem/core/cancel.hpp>
 #include <qbuem/core/error.hpp>
 #include <qbuem/core/growing_pause.hpp>
+#include <qbuem/core/recycler.hpp>
 #include <qbuem/core/task.hpp>
 #include <qbuem/crypto/random.hpp>
 #include <qbuem/msg/blob.hpp>
@@ -441,7 +442,7 @@ public:
           if constexpr (Question<M>) {
             using A = typename M::Answer;
             const auto until = f.value == kForEver ? MsgTime::max() : qbuem::detail::later(std::chrono::steady_clock::now(), std::chrono::duration<uint64_t, std::micro>(f.value));
-            return Any(std::in_place_type<Envelope<M>>, std::move(*v), Reply<A>(std::make_shared<AnswerToLink<A>>(c, f.call)), until);
+            return Any(std::in_place_type<Envelope<M>>, std::move(*v), Reply<A>(qbuem::detail::recycled_shared<AnswerToLink<A>>(c, f.call)), until);
           } else {
             return Any(std::in_place_type<Envelope<M>>, std::move(*v));
           }
@@ -557,7 +558,7 @@ private:
 /// Questions that wait for an answer from the other side.
 class Pending {
 public:
-  class Entry {
+  class Entry : public qbuem::detail::Recycled {
   public:
     Entry() = default;
     Entry(const Entry &) = delete;

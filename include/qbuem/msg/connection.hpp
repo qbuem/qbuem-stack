@@ -577,6 +577,7 @@ private:
           if (is_over_) co_return Result<void>{};
           if (unsent_.empty()) {
             flushing_ = false;
+            if (now.capacity() > unsent_.capacity() && now.capacity() <= kKeepBuffer) std::swap(now, unsent_); // for the next ones
             if (ring_out_ && unsent_.capacity() > kKeepBuffer) unsent_ = std::vector<std::byte>(); // else see watch_time()
             finish_if_all_sent();
             break;

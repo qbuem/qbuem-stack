@@ -15,7 +15,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <new>
+#include <type_traits>
+#include <utility>
 
 #if !defined(QBUEM_NO_RECYCLER)
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -135,6 +138,18 @@ struct RecyclingAllocator {
   void deallocate(T *p, size_t n) noexcept { recycled_delete(p, n * sizeof(T)); }
   template <typename U>
   bool operator==(const RecyclingAllocator<U> & /*other*/) const noexcept { return true; }
+};
+
+/// As `std::make_shared()`, for what comes and goes with every message.
+template <typename T, typename... Args>
+[[nodiscard]] std::shared_ptr<T> recycled_shared(Args &&...args) {
+  return std::allocate_shared<T>(RecyclingAllocator<std::remove_const_t<T>>(), std::forward<Args>(args)...);
+}
+
+/// A base for classes that are made with `new`, or `std::make_unique()`, for every message.
+struct Recycled {
+  static void *operator new(size_t n) { return recycled_new(n); }
+  static void operator delete(void *p, size_t n) noexcept { recycled_delete(p, n); }
 };
 
 } // namespace qbuem::detail
