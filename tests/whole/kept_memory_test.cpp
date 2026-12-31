@@ -121,26 +121,29 @@ TEST_P(KeptMemory, OfALink) {
 // ─── The same thing many times ───────────────────────────────────────────────
 
 namespace {
-/// Whatever `once` costs, it must not cost it again each time.
+/// Whatever `once` costs, it must not cost it again each time. If the memory grows, it is done twice as often, and so on: what is
+/// lost each time grows with that, but not what is kept for later or a table that becomes larger.
 template <typename F>
 void many_times(const char *what, Loop &loop, int n, F once) {
-  const auto part = [&] {
+  const auto part = [&](int times) {
     loop.run([&]() -> Task<void> {
-      for (int i = 0; i < n; ++i) co_await once();
+      for (int i = 0; i < times; ++i) co_await once();
     });
     std::this_thread::sleep_for(20ms); // for what others still have to do
   };
-  part();
-  const size_t before = heap();
-  size_t most = 0;
+  part(n);
+  std::string sizes = std::to_string(heap());
   bool is_well = false;
-  for (int i = 0; i < 4 && !is_well; ++i) { // a table that becomes larger does it once, and what is lost is lost each time
-    const size_t now = heap();
-    part();
-    most = heap();
-    is_well = most < now + static_cast<size_t>(n) * 8;
+  for (int i = 0; i < 6 && !is_well; ++i, n *= 2) {
+    const size_t before = heap();
+    const size_t taken_before = taken();
+    part(n);
+    const size_t after = heap();
+    is_well = after < before + static_cast<size_t>(n) * 8;
+    sizes += ", after " + std::to_string(n) + " more " + std::to_string(after) + " (with new: " + std::to_string(taken_before) + " to " +
+             std::to_string(taken()) + ")";
   }
-  EXPECT_TRUE(is_well) << what << ": " << before << " bytes before and " << most << " after";
+  EXPECT_TRUE(is_well) << what << ", bytes: " << sizes;
 }
 } // namespace
 
