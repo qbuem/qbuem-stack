@@ -10,6 +10,11 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+- **New: `for_all()` and `try_all()`**, the same for many items, one after the other or so many at once: `co_await for_all(ids, load, {.at_once = 4})`. The results have the order of the items.
+  `for_all()` ends with the first error, `try_all()` gives a `Result` for each. See [the guide](docs/guide/02-core-and-async.md#the-same-for-many-items-so-many-at-once).
+
 ## [4.3.0] — Who lives how long
 
 Nothing has to be changed in programs, but compile them again, also with the shared library: much of this is in the headers.

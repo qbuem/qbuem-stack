@@ -103,6 +103,7 @@ the time. Threads on different CPUs that sleep take about 20 µs more, macOS tak
 | `FileCheckpointStore` | continuing after a crash or a power failure | on the disk: 9.6 ms; 0.17 ms without waiting for the disk (macOS) | for one process |
 | `CanaryRouter`, `DynamicRouter`, `ErrorBudgetTracker` | trying a new version on a part of the items, routing by content, service levels | 63, 30 and 5 ns | |
 | `TaskGroup` | several tasks, and wait for all | 47 ns per task, 0 alloc.; with values 69 ns, 0.4 | |
+| `for_all()`, `try_all()` | the same for many items, one after the other or so many at once | 21 ns per item, 22 ns with 8 at once (M1 Pro) | in one thread: for what waits, not for what computes |
 
 ### HTTP, WebSocket, gRPC · [Guide](docs/guide/04-http-and-server.md)
 

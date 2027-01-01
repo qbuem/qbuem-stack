@@ -9,6 +9,7 @@
  */
 #include "bench_loop.hpp"
 
+#include <qbuem/core/for_all.hpp>
 #include <qbuem/pipeline/batch_action.hpp>
 #include <qbuem/pipeline/canary.hpp>
 #include <qbuem/pipeline/checkpoint.hpp>
@@ -29,7 +30,9 @@
 #include <qbuem/io/buffered_reader.hpp>
 #include <qbuem/shm/shm_bus.hpp>
 
+#include <ranges>
 #include <string>
+#include <vector>
 
 using namespace qbuem;
 
@@ -150,6 +153,28 @@ int main(int argc, char **argv) {
         bench::do_not_optimize(r);
       }
     });
+    const auto value = [](int v) -> Task<Result<int>> { co_return v; };
+    co_await stream_of("a loop with co_await and push_back, per item", kItems, [&](int n) -> Task<void> {
+      for (int i = 0; i < n; i += 100) {
+        std::vector<int> all;
+        all.reserve(100);
+        for (int k = 0; k < 100; ++k) {
+          const auto r = co_await value(k);
+          if (r) all.push_back(*r);
+        }
+        bench::do_not_optimize(all);
+      }
+    });
+    for (const size_t at_once : {size_t{1}, size_t{8}}) {
+      const ForAllOptions o{.at_once = at_once};
+      co_await stream_of(at_once == 1 ? "for_all: 100 items, one after the other, per item" : "for_all: 100 items, 8 at once, per item", kItems,
+                         [&](int n) -> Task<void> {
+                           for (int i = 0; i < n; i += 100) {
+                             const auto r = co_await for_all(std::views::iota(0, 100), value, o);
+                             bench::do_not_optimize(r);
+                           }
+                         });
+    }
     SagaOrchestrator<int> saga;
     for (const char *step : {"a", "b", "c"})
       saga.add_step({step, [](int x) { return x + 1; }, [](int) -> Task<void> { co_return; }});
