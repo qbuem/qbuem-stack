@@ -38,6 +38,8 @@ if (!numbers.start(threads)) return;
 
 It is a safety net and not a way to end: what was on its way is lost. So keep to the order above, and `drain()` first. And it is for reactors of a `Dispatcher` or an `App`: one that you have made yourself, with `make_reactor()`, has to outlive everything that waits on it.
 
+Nor does it help if another thread still uses the dispatcher, or something on it, **while** it is being destroyed. End those threads first.
+
 ## To end well
 
 ```mermaid
