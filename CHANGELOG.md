@@ -10,6 +10,14 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
+## [Unreleased]
+
+Compile your programs again, also with the shared library: this is in the headers.
+
+- **Fixed: a `Task` that you keep yourself may be destroyed after its `Dispatcher`**, whatever it waits for. 4.3.0 said so, but it was true only for coroutines that were spawned, or awaited by one that was.
+  If you had begun it with `start()` or `resume()`, and it slept, waited for a socket, or had a time limit, its end was a use of freed memory.
+  A task that is begun so and has to wait takes 3.3 ns more (M1 Pro: 48.2 instead of 44.9 ns with the wait). For all others nothing changes: the median of 27 measured values is the same.
+
 ## [4.3.0] — Who lives how long
 
 Nothing has to be changed in programs, but compile them again, also with the shared library: much of this is in the headers.

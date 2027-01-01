@@ -114,6 +114,8 @@ bool guarded(F &&f) noexcept {
 
 /// Where the dispatcher of this thread counts coroutines that belong to nobody, or null.
 std::atomic<std::size_t> *detached_here() noexcept; // NOLINT(readability-redundant-declaration)
+/// Where the reactor of this thread counts those that wait and belong to a Task object, or null.
+std::atomic<std::size_t> *held_here() noexcept; // NOLINT(readability-redundant-declaration)
 
 /// What the promises of all tasks have in common.
 struct TaskPromise {
@@ -122,12 +124,17 @@ struct TaskPromise {
     std::atomic<std::size_t> *running; ///< If `counted`: nobody awaits it, but its end is counted here.
   };
   std::exception_ptr captured;    ///< For whoever awaits the task.
-  const void *starter = nullptr;  ///< The thread in start() or await_suspend(), if that calls resume().
+  union {
+    const void *starter = nullptr;    ///< By await_suspend(), if that calls resume(): its thread.
+    std::atomic<std::size_t> *holder; ///< By start() and resume(): where to count it if it has to wait, or null.
+  };
   enum class Meet : uint8_t { Nobody, First, Nested };
   std::atomic<Meet> meet{Meet::Nobody};
   bool started = false; ///< By resume(), start() or an await: must not happen twice.
   bool split = false;   ///< By start(): whoever awaits it may be anywhere. Not changed afterwards.
-  bool ahead = false;   ///< The same, and not awaited so far. Of no concern to the coroutine.
+  bool meets = false;   ///< Who has started it may be there when it ends: see `meet`.
+  bool ahead : 1 = false; ///< By start(), and not awaited so far. Of no concern to the coroutine, like the next.
+  bool held : 1 = false;  ///< Counted in `holder` until the Task object destroys it.
   bool detached = false;
   bool counted = false; ///< See Task::release_counted() and detach().
   bool capture = false; ///< See Task::capture_exceptions().
@@ -144,7 +151,7 @@ struct TaskPromise {
     template <typename Promise>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> h) noexcept {
       TaskPromise &p = h.promise();
-      if (p.starter == nullptr) {
+      if (!p.meets) {
         if (p.counted) {
           std::atomic<std::size_t> &n = *p.running;
           h.destroy();
@@ -156,7 +163,7 @@ struct TaskPromise {
         return std::noop_coroutine();
       }
 #if !defined(__clang__) // see await_suspend()
-      if (p.starter == this_thread() && !p.split) {
+      if (!p.split && p.starter == this_thread()) {
         // Either it has never been away from the thread, which is still in await_suspend() ...
         // (Acquire: that one may have ended, and this be a new thread with the same address.)
         if (p.meet.load(std::memory_order_acquire) == Meet::Nobody) {
@@ -238,8 +245,13 @@ struct [[nodiscard]] Task {
   /// started before. @returns False when it has finished.
   bool resume() const { // NOLINT(modernize-use-nodiscard)
     if (!handle || handle.done()) return false;
-    if (!std::exchange(handle.promise().started, true)) handle.resume();
-    return !handle.done();
+    auto &p = handle.promise();
+    if (std::exchange(p.started, true)) return true;
+    p.holder = detail::held_here();
+    handle.resume();
+    if (handle.done()) return false;
+    hold(p);
+    return true;
   }
 
   /**
@@ -253,16 +265,18 @@ struct [[nodiscard]] Task {
     auto &p = handle.promise();
     if (p.started) return await_ready();
     p.started = true;
-    p.capture = p.split = p.ahead = true;
-    p.starter = detail::this_thread();
+    p.capture = p.split = p.meets = p.ahead = true;
+    p.holder = detail::held_here();
     handle.resume();
-    return p.meet.load(std::memory_order_acquire) != Meet::Nobody;
+    if (p.meet.load(std::memory_order_acquire) != Meet::Nobody) return true;
+    hold(p);
+    return false;
   }
 
   /// Give up the ownership. The coroutine destroys itself when it ends.
   void detach() noexcept {
     if (!handle) return;
-    if (handle.done()) handle.destroy(); // nothing will run that could do it later
+    if (handle.done()) destroy(); // nothing will run that could do it later
     else let_go(handle.promise());
     handle = nullptr;
   }
@@ -309,6 +323,7 @@ struct [[nodiscard]] Task {
     if (p.ahead) return meet();
     if (std::exchange(p.started, true)) return true; // it is under way
     p.starter = detail::this_thread();
+    p.meets = true;
     handle.resume();
     if (p.meet.load(std::memory_order_relaxed) == Meet::Nested) return false;
     return p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody;
@@ -335,13 +350,31 @@ private:
     return p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody;
   }
   void reset() noexcept {
-    if (handle && !handle.promise().detached) handle.destroy();
+    if (handle && !handle.promise().detached) destroy();
+  }
+  void destroy() noexcept {
+    if (handle.promise().held) [[unlikely]] destroy_held(handle, handle.promise().holder);
+    else handle.destroy();
+  }
+  /// Not inline: then compilers go on to do without memory for a coroutine that is awaited at once.
+  [[gnu::noinline]] static void destroy_held(std::coroutine_handle<> h, std::atomic<std::size_t> *holder) noexcept {
+    h.destroy();
+    holder->fetch_sub(1, std::memory_order_acq_rel); // last: what is counted may go away with that
+  }
+  /// It waits, and nobody awaits it: what it waits with has to stay until it is destroyed.
+  static void hold(detail::TaskPromise &p) noexcept {
+    if (p.holder == nullptr) return;
+    p.holder->fetch_add(1, std::memory_order_relaxed);
+    p.held = true;
   }
   /// Counted, so that the dispatcher knows that what it may use has to stay.
   static void let_go(detail::TaskPromise &p) noexcept {
     p.detached = true;
-    if (p.counted || p.starter != nullptr || p.continuation) return;
-    if (auto *const n = detail::detached_here()) {
+    if (p.counted || p.meets || p.continuation) return;
+    if (p.held) { // it is counted already
+      p.running = p.holder;
+      p.counted = true;
+    } else if (auto *const n = detail::detached_here()) {
       n->fetch_add(1, std::memory_order_relaxed);
       p.running = n;
       p.counted = true;
