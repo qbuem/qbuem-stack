@@ -14,7 +14,7 @@ Nothing is downloaded.
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v4.2.0)
+    GIT_TAG        v4.2.1)
 FetchContent_MakeAvailable(qbuem-stack)
 
 add_executable(app main.cpp)

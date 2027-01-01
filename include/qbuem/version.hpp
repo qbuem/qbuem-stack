@@ -13,8 +13,8 @@
 
 #define QBUEM_VERSION_MAJOR 4
 #define QBUEM_VERSION_MINOR 2
-#define QBUEM_VERSION_PATCH 0
-#define QBUEM_VERSION_STRING "4.2.0"
+#define QBUEM_VERSION_PATCH 1
+#define QBUEM_VERSION_STRING "4.2.1"
 
 namespace qbuem {
 
