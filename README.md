@@ -166,6 +166,7 @@ With `qbuem-stack::video`. Tested with files, between processes, with the camera
 | | Use it for | Measured (1920 x 1080, one thread) | Mind |
 | :-- | :-- | :-- | :-- |
 | `video::open()`, `from()` | a camera, file, pipe or other process as the source of a pipeline | handing on a picture copies no pixels | MP4 only on macOS; no RTSP, but pipes from a program that can do it |
+| `video::modes()`, `open_always()` | what a camera can do; and a source that goes on when the camera fails | | the cameras of Linux only with a made-up driver so far |
 | `video::Chain`, `Motion`, `ToTensor` | filters, motion, input for a network | half the size 0.06 ms, brightness 0.9 ms, blur 2.1 ms | by the CPU: use `through()` to keep them out of the reactor |
 | `video::Streamer`, `Broadcast` | live pictures for browsers, also many at once | JPEG 5.5 ms | MJPEG: simple, but a lot of data |
 | `video::Live`, `LiveEncoder`, `serve_live()` | the same in several qualities and codecs; each viewer gets what its connection can take | 2000 viewers with 2 Mbps: 67 % of a core, p50 17 ms from camera to viewer, 8 KB each | H.264 and H.265 on macOS, elsewhere JPEG or an encoder of yours; browsers want HTTPS for them |
@@ -250,7 +251,7 @@ Drivers for PostgreSQL, MySQL, SQLite and Redis: [qbuem-db](https://github.com/q
 include(FetchContent)
 FetchContent_Declare(qbuem-stack
     GIT_REPOSITORY https://github.com/qbuem/qbuem-stack.git
-    GIT_TAG        v4.3.0)
+    GIT_TAG        v4.4.0)
 FetchContent_MakeAvailable(qbuem-stack)
 target_link_libraries(app PRIVATE qbuem-stack::qbuem)
 ```

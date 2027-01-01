@@ -10,15 +10,21 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
-## [Unreleased]
+## [4.4.0] — Many things, so many at once, and pictures that do not stop
 
-Compile your programs again, also with the shared library: this is in the headers.
+Nothing has to be changed in programs, but compile them again, also with the shared library: much of this is in the headers.
+One thing behaves differently: a full `video::SharedOutput` drops the oldest picture that waits, and no longer the new one.
 
+- **New: `for_all()` and `try_all()`**, the same for many items, one after the other or so many at once: `co_await for_all(ids, load, {.at_once = 4})`. The results have the order of the items.
+  `for_all()` ends with the first error, `try_all()` gives a `Result` for each. See [the guide](docs/guide/02-core-and-async.md#the-same-for-many-items-so-many-at-once).
+- **New: `video::modes()`** lists the sizes, pixels and rates of a camera without switching it on, on macOS and Linux. `Mode::options()` opens one of them, and `Source::fps()` says what a source is set to.
+- **New: `video::open_always()`** for programs that run for a long time: it opens a camera again when it fails, and gives black pictures, or the last one, until then. They are marked with `Frame::standby`.
+  `with_standby()` and `reconnecting()` are its parts. Files can be played so many times, or for ever. See [the guide](docs/guide/10-video.md).
 - **Fixed: a `Task` that you keep yourself may be destroyed after its `Dispatcher`**, whatever it waits for. 4.3.0 said so, but it was true only for coroutines that were spawned, or awaited by one that was.
   If you had begun it with `start()` or `resume()`, and it slept, waited for a socket, or had a time limit, its end was a use of freed memory.
   A task that is begun so and has to wait takes 3.3 ns more (M1 Pro: 48.2 instead of 44.9 ns with the wait). For all others nothing changes: the median of 27 measured values is the same.
-- **New: `for_all()` and `try_all()`**, the same for many items, one after the other or so many at once: `co_await for_all(ids, load, {.at_once = 4})`. The results have the order of the items.
-  `for_all()` ends with the first error, `try_all()` gives a `Result` for each. See [the guide](docs/guide/02-core-and-async.md#the-same-for-many-items-so-many-at-once).
+- **Fixed: a `Task` that was begun with `start()` and then detached was never freed**, and an exception in it was lost without a word.
+- **Fixed**: on macOS a rate that the camera does not have was ignored. Now it takes the nearest, as `Options` say.
 
 ## [4.3.0] — Who lives how long
 
