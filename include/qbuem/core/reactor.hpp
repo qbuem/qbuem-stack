@@ -63,7 +63,7 @@ namespace qbuem {
 enum class EventType { Read, Write, Error };
 
 namespace detail {
-std::atomic<std::size_t> *detached_here() noexcept; // see task.hpp
+std::atomic<std::size_t> *detached_here() noexcept; // see task.hpp, which does not know this file. NOLINT(readability-redundant-declaration)
 /// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
 inline thread_local int t_immediate_io = 0;
 

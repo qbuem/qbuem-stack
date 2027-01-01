@@ -113,7 +113,7 @@ bool guarded(F &&f) noexcept {
 }
 
 /// Where the dispatcher of this thread counts coroutines that belong to nobody, or null.
-std::atomic<std::size_t> *detached_here() noexcept;
+std::atomic<std::size_t> *detached_here() noexcept; // NOLINT(readability-redundant-declaration)
 
 /// What the promises of all tasks have in common.
 struct TaskPromise {

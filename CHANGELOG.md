@@ -10,13 +10,16 @@ pre-release internal iteration and is not tracked here.
 
 ---
 
-## [Unreleased]
+## [4.3.0] — Who lives how long
+
+Nothing has to be changed in programs, but compile them again, also with the shared library: much of this is in the headers.
 
 - **Fixed: a dispatcher may be destroyed before what runs on it.** It was a use of freed memory, mostly a crash at the end of a program, if a pipeline, an inbox, a link, a channel, a server, a connection or
   a pool was declared before its `Dispatcher` and so destroyed after it. Now the dispatcher stops the pipelines, graphs and actions that were started on it, and their workers end. Whatever else
   still waits does not go on, and waking, closing or destroying it does no harm. This holds for `App` as well.
 - [A chapter of the guide](docs/guide/25-lifetimes.md) says for all parts who owns what, in which order to declare and to end, and what may not be kept.
 - `Dispatcher::stop_at_end()` does the same for coroutines of your own, and `Reactor::end()` is what a reactor does when there will be no loop any more.
+- `TaskGroup` takes 2 to 5 ns more per task (M1), as detached coroutines are counted now. The median of 126 values that are measured did not change.
 
 ## [4.2.1] — Unix sockets, and faster questions between processes
 
