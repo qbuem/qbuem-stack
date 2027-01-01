@@ -47,6 +47,11 @@ public:
   v4l2_pix_format now{};
   std::map<uint32_t, int32_t> values{{V4L2_CID_BRIGHTNESS, 128}, {V4L2_CID_EXPOSURE_AUTO, 3}, {V4L2_CID_GAIN, 1}};
   uint32_t rate = 0;
+  uint32_t fastest = 120;
+  bool has_rate = true; ///< Says so.
+  /// What it tells about sizes and times. Without them it does not know these questions.
+  std::map<uint32_t, std::vector<v4l2_frmsizeenum>> sizes;
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<v4l2_frmivalenum>> times; ///< By format and width.
   std::atomic<int> signal_lost{0}; ///< So many pictures get lost on the way.
 
   FakeDriver() {
@@ -150,8 +155,39 @@ public:
       return 0;
     }
     case VIDIOC_S_PARM: {
-      const auto &t = static_cast<v4l2_streamparm *>(argument)->parm.capture.timeperframe;
-      rate = t.denominator / t.numerator;
+      auto &c = static_cast<v4l2_streamparm *>(argument)->parm.capture;
+      rate = c.timeperframe.denominator / c.timeperframe.numerator;
+      if (rate > fastest) c.timeperframe = {.numerator = 1, .denominator = fastest};
+      c.capability = has_rate ? V4L2_CAP_TIMEPERFRAME : 0;
+      return 0;
+    }
+    case VIDIOC_G_PARM: {
+      auto &c = static_cast<v4l2_streamparm *>(argument)->parm.capture;
+      c.timeperframe = {.numerator = 1001, .denominator = 30'000};
+      c.capability = has_rate ? V4L2_CAP_TIMEPERFRAME : 0;
+      return 0;
+    }
+    case VIDIOC_TRY_FMT: {
+      auto &p = static_cast<v4l2_format *>(argument)->fmt.pix;
+      if (p.pixelformat == V4L2_PIX_FMT_MJPEG) p.pixelformat = formats.back(); // does not keep what it has said
+      return 0;
+    }
+    case VIDIOC_ENUM_FRAMESIZES: {
+      auto &s = *static_cast<v4l2_frmsizeenum *>(argument);
+      if (sizes.empty()) return fail(ENOTTY);
+      const auto &all = sizes[s.pixel_format];
+      const uint32_t i = s.index;
+      if (i >= all.size()) return fail(EINVAL);
+      s = all[i];
+      return 0;
+    }
+    case VIDIOC_ENUM_FRAMEINTERVALS: {
+      auto &t = *static_cast<v4l2_frmivalenum *>(argument);
+      if (times.empty()) return fail(ENOTTY);
+      const auto &all = times[{t.pixel_format, t.width}];
+      const uint32_t i = t.index;
+      if (i >= all.size()) return fail(EINVAL);
+      t = all[i];
       return 0;
     }
     case VIDIOC_REQBUFS: {
@@ -284,6 +320,133 @@ TEST(VideoV4l2, ChoosesAFormat) {
   Rig other;
   ASSERT_FALSE(other.open({.pixels = Pixels::Gray})) << "a wish";
   EXPECT_EQ(other.source->format().pixels, Pixels::Nv12);
+}
+
+TEST(VideoV4l2, SaysHowFastItReallyIs) {
+  const auto with = [](double wish, auto change) {
+    Rig r;
+    change(*r.driver);
+    EXPECT_FALSE(r.open({.fps = wish}));
+    return r.source->fps();
+  };
+  const auto nothing = [](FakeDriver &) {};
+  EXPECT_NEAR(with(25, nothing), 25, 1e-9);
+  EXPECT_NEAR(with(500, nothing), 120, 1e-9) << "the driver has made something else of it";
+  EXPECT_NEAR(with(0, nothing), 29.97, 0.001) << "what it has";
+  EXPECT_NEAR(with(25, [](FakeDriver &d) { d.refuse[VIDIOC_S_PARM] = EINVAL; }), 29.97, 0.001);
+  EXPECT_EQ(with(25, [](FakeDriver &d) { d.refuse = {{VIDIOC_S_PARM, ENOTTY}, {VIDIOC_G_PARM, ENOTTY}}; }), 0);
+  EXPECT_EQ(with(25, [](FakeDriver &d) { d.has_rate = false; }), 0) << "then the numbers mean nothing";
+  EXPECT_EQ(with(500, [](FakeDriver &d) { d.fastest = 0; }), 0);
+}
+
+namespace {
+
+v4l2_frmsizeenum size(uint32_t w, uint32_t h) {
+  v4l2_frmsizeenum s{};
+  s.type = V4L2_FRMSIZE_TYPE_DISCRETE;
+  s.discrete = {.width = w, .height = h};
+  return s;
+}
+v4l2_frmsizeenum sizes(v4l2_frmsize_stepwise between) {
+  v4l2_frmsizeenum s{};
+  s.type = V4L2_FRMSIZE_TYPE_STEPWISE;
+  s.stepwise = between;
+  return s;
+}
+v4l2_frmivalenum time(uint32_t n, uint32_t d) {
+  v4l2_frmivalenum t{};
+  t.type = V4L2_FRMIVAL_TYPE_DISCRETE;
+  t.discrete = {.numerator = n, .denominator = d};
+  return t;
+}
+v4l2_frmivalenum times(v4l2_fract shortest, v4l2_fract longest) {
+  v4l2_frmivalenum t{};
+  t.type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
+  t.stepwise = {.min = shortest, .max = longest, .step = {.numerator = 1, .denominator = 1}};
+  return t;
+}
+
+} // namespace
+
+TEST(VideoV4l2, SaysWhatItCanDo) {
+  FakeDriver d;
+  constexpr uint32_t kYuyv = V4L2_PIX_FMT_YUYV;
+  constexpr uint32_t kJpeg = V4L2_PIX_FMT_MJPEG;
+  d.formats = {kJpeg, kYuyv, v4l2_fourcc('H', '2', '6', '4'), V4L2_PIX_FMT_JPEG};
+  d.sizes = {{kYuyv, {size(640, 480), size(1280, 720), size(0, 0), size(641, 480)}},
+             {kJpeg, {size(1280, 720), size(1920, 1080), size(20'000, 10)}},
+             {V4L2_PIX_FMT_JPEG, {size(1920, 1080)}}};
+  d.times = {{{kYuyv, 640}, {time(1, 15), time(1, 30), time(1001, 30'000), time(1, 30), time(0, 30), time(1, 0)}},
+             {{kYuyv, 1280}, {time(1, 10)}},
+             {{kJpeg, 1920}, {time(1, 30)}},
+             {{V4L2_PIX_FMT_JPEG, 1920}, {time(1, 60)}},
+             {{kJpeg, 1280}, {times({.numerator = 1, .denominator = 60}, {.numerator = 1, .denominator = 5})}}};
+  const auto all = *video::detail::v4l2_modes(d, "/dev/video7");
+  ASSERT_EQ(all.size(), 4U) << "what is empty, too large, odd or compressed in another way is left out";
+  EXPECT_EQ(all[0].format, (Format{1920, 1080, Pixels::Jpeg}));
+  EXPECT_EQ(all[0].rates, (std::vector<double>{60, 30})) << "two names for one thing";
+  EXPECT_EQ(all[1].format, (Format{1280, 720, Pixels::Yuyv})) << "less work than the other of this size";
+  EXPECT_EQ(all[1].rates, (std::vector<double>{10}));
+  EXPECT_EQ(all[2].format, (Format{1280, 720, Pixels::Jpeg}));
+  EXPECT_TRUE(all[2].rates.empty());
+  EXPECT_NEAR(all[2].min_fps, 5, 1e-9);
+  EXPECT_NEAR(all[2].max_fps, 60, 1e-9);
+  EXPECT_EQ(all[3].format, (Format{640, 480, Pixels::Yuyv}));
+  ASSERT_EQ(all[3].rates.size(), 3U);
+  EXPECT_NEAR(all[3].rates[1], 29.97, 0.001);
+  EXPECT_EQ(all[3].min_fps, 15);
+  EXPECT_EQ(d.open_fds, 0);
+  EXPECT_FALSE(d.on);
+  EXPECT_EQ(d.now.width, 640U) << "nothing has been changed";
+  // And it can be opened like that.
+  for (const auto &m : all) {
+    if (m.format.width > 1280) continue; // this driver only says that it can
+    Rig r;
+    r.driver->formats = d.formats;
+    ASSERT_FALSE(r.open(m.options(m.min_fps)));
+    EXPECT_EQ(r.source->format(), m.format);
+    EXPECT_NEAR(r.source->fps(), m.min_fps, 0.001);
+  }
+}
+
+TEST(VideoV4l2, SaysWhatItCanDoBetweenTwoSizes) {
+  const auto with = [](v4l2_frmsize_stepwise s) {
+    FakeDriver d;
+    d.formats = {V4L2_PIX_FMT_NV12};
+    d.sizes = {{V4L2_PIX_FMT_NV12, {sizes(s)}}};
+    std::vector<std::pair<uint32_t, uint32_t>> found;
+    const auto all = *video::detail::v4l2_modes(d, "/dev/video7");
+    for (const auto &m : all) {
+      EXPECT_EQ(m.max_fps, 0) << "nobody knows";
+      found.emplace_back(m.format.width, m.format.height);
+    }
+    return found;
+  };
+  using Sizes = std::vector<std::pair<uint32_t, uint32_t>>;
+  EXPECT_EQ(with({.min_width = 320, .max_width = 1296, .step_width = 16, .min_height = 240, .max_height = 972, .step_height = 4}),
+            (Sizes{{1296, 972}, {1280, 960}, {1280, 720}, {1024, 768}, {800, 600}, {640, 480}, {640, 360}, {320, 240}}));
+  EXPECT_EQ(with({.min_width = 100, .max_width = 700, .step_width = 0, .min_height = 100, .max_height = 500, .step_height = 0}),
+            (Sizes{{700, 500}, {640, 480}, {640, 360}, {320, 240}, {100, 100}})) << "a step of 0 is one of 1";
+  EXPECT_EQ(with({.min_width = 64, .max_width = 64, .step_width = 1, .min_height = 64, .max_height = 64, .step_height = 1}), (Sizes{{64, 64}}));
+}
+
+TEST(VideoV4l2, SaysWhatItCanDoAlthoughTheDriverTellsLittle) {
+  FakeDriver d; // knows neither sizes nor times
+  const auto all = *video::detail::v4l2_modes(d, "/dev/video7");
+  ASSERT_EQ(all.size(), 2U) << "and MJPEG it does not keep";
+  EXPECT_EQ(all[0].format, (Format{640, 480, Pixels::Nv12}));
+  EXPECT_EQ(all[1].format, (Format{640, 480, Pixels::Yuyv}));
+  EXPECT_EQ(all[0].max_fps, 0);
+  d.refuse[VIDIOC_G_FMT] = EINVAL;
+  EXPECT_TRUE(video::detail::v4l2_modes(d, "/dev/video7")->empty());
+  d.caps = V4L2_CAP_META_CAPTURE | V4L2_CAP_STREAMING;
+  EXPECT_EQ(video::detail::v4l2_modes(d, "/dev/video7").error(), std::errc::not_supported);
+  d.refuse[VIDIOC_QUERYCAP] = ENOTTY;
+  EXPECT_EQ(video::detail::v4l2_modes(d, "/dev/video7").error(), std::errc::no_such_device);
+  EXPECT_EQ(video::detail::v4l2_modes(d, "/dev/video8").error(), std::errc::no_such_file_or_directory);
+  EXPECT_EQ(d.open_fds, 0);
+  EXPECT_EQ(video::modes("/dev/video no such").error(), std::errc::no_such_file_or_directory);
+  EXPECT_EQ(video::modes("camera:no such name").error(), std::errc::no_such_device);
 }
 
 TEST(VideoV4l2, RefusesWhatIsNoCamera) {
@@ -567,6 +730,9 @@ TEST(VideoV4l2, ListsCameras) {
   EXPECT_EQ(tried("2"), "none");
   EXPECT_EQ(tried("cam"), "video0");
   EXPECT_EQ(tried("dog"), "none");
+  kernel->last.clear();
+  EXPECT_TRUE(video::detail::v4l2_camera_modes("1", *kernel, dir.string())->empty()) << "it tells nothing";
+  EXPECT_TRUE(kernel->last.ends_with("video10"));
   std::filesystem::remove_all(dir);
   EXPECT_FALSE(video::open("camera:no such name"));
 }

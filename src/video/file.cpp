@@ -30,19 +30,21 @@ class Player final : public detail::Base {
   struct Shared {
     std::unique_ptr<Reader> reader;
     std::atomic<double> loop{0};
+    uint32_t again = 0; ///< So often, without `loop`.
     bool rewound = false; ///< Nothing has been read since then: an empty file is not repeated for ever.
   };
 
 public:
   Player(std::string name, std::unique_ptr<Reader> reader, const Options &o)
       : name_(std::move(name)), format_(reader->format()), shared_(std::make_shared<Shared>()), time_(o.time ? o.time : system_time()),
-        real_time_(o.real_time) {
+        real_time_(o.real_time), skip_late_(o.real_time && o.skip_late) {
     const double fps = o.fps > 0 ? o.fps : reader->fps();
     period_ = std::chrono::duration<double>(1 / std::clamp(fps > 0 ? fps : 30.0, 0.01, 10'000.0));
     shared_->reader = std::move(reader);
+    shared_->again = o.times > 0 ? o.times - 1 : 0;
     controls_.add({.name = "paused", .kind = Control::Kind::Toggle}, paused_)
         .add({.name = "speed", .min = 0.05, .max = 20, .preset = 1}, speed_)
-        .add({.name = "loop", .kind = Control::Kind::Toggle, .preset = o.loop ? 1.0 : 0.0}, shared_->loop);
+        .add({.name = "loop", .kind = Control::Kind::Toggle, .preset = o.loop && o.times == 0 ? 1.0 : 0.0}, shared_->loop);
   }
   ~Player() override { stop(); }
 
@@ -55,6 +57,7 @@ public:
     shared_->reader->cancel();
   }
   Controls &controls() override { return controls_; }
+  [[nodiscard]] double fps() const noexcept override { return 1 / period_.count(); }
 
 private:
   using Item = std::optional<Frame>;
@@ -67,24 +70,48 @@ private:
         s.rewound = false;
         return f;
       }
-      if (s.loop.load(std::memory_order_relaxed) == 0 || s.rewound) return f;
+      const bool loop = s.loop.load(std::memory_order_relaxed) != 0;
+      if ((!loop && s.again == 0) || s.rewound) return f;
       if (const auto r = s.reader->rewind(); !r) return f; // a pipe: it is the end
+      if (!loop) --s.again;
       s.rewound = true;
     }
   }
 
   Task<Item> read() {
     const std::stop_token stopping = stopping_.get_token();
-    while (paused_.load(std::memory_order_relaxed) != 0 && !stopping.stop_requested())
+    while (paused_.load(std::memory_order_relaxed) != 0 && !stopping.stop_requested()) {
+      goes_on_ = false;
       (void)co_await with_stop(time_->sleep_until(time_->now() + 10ms), stopping);
+    }
     if (stopping.stop_requested()) co_return std::nullopt;
+    const auto each = std::chrono::duration_cast<std::chrono::nanoseconds>(period_ / speed_.load(std::memory_order_relaxed));
+    // Only those that are late now: if to read them takes longer than they last, there would be no end.
+    if (const auto late = time_->now() - due_; skip_late_ && goes_on_ && late >= each && late <= 1s) {
+      const auto n = static_cast<uint64_t>(late / each);
+      const auto skipped = co_await thread_.run([s = shared_, n]() -> Result<bool> {
+        for (uint64_t i = 0; i < n; ++i) { // one after the other: there may be no memory for two
+          const auto f = read_one(*s);
+          if (!f) return std::unexpected(f.error());
+          if (!*f) return false;
+        }
+        return true;
+      });
+      if (stopping.stop_requested()) co_return std::nullopt;
+      if (!skipped) co_return fail(skipped.error());
+      if (!*skipped) co_return std::nullopt;
+      drop(n);
+      number_ += n;
+      due_ += each * n;
+    }
     auto f = co_await thread_.run([s = shared_] { return read_one(*s); });
     if (stopping.stop_requested()) co_return std::nullopt;
     if (!f) co_return fail(f.error());
     if (!*f) co_return std::nullopt;
     if (real_time_) {
       const auto now = time_->now();
-      if (now > due_ + 1s) due_ = now; // the first one, or after a pause: do not run after what was missed
+      if (!goes_on_ || now > due_ + 1s) due_ = now; // do not run after what was missed
+      goes_on_ = true;
       if (now < due_) (void)co_await with_stop(time_->sleep_until(due_), stopping);
       if (stopping.stop_requested()) co_return std::nullopt;
       f->taken = due_;
@@ -101,8 +128,10 @@ private:
   std::shared_ptr<Shared> shared_;
   std::shared_ptr<TimeSource> time_;
   bool real_time_;
+  bool skip_late_;
   std::chrono::duration<double> period_{};
   TimeSource::TimePoint due_{};
+  bool goes_on_ = false; ///< Not the first one, nor after a pause: `due_` counts.
   uint64_t number_ = 0;
   std::atomic<double> paused_{0};
   std::atomic<double> speed_{1};

@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <qbuem/channel/async_channel.hpp>
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/core/task.hpp>
@@ -116,6 +117,72 @@ TEST(TaskLife, DetachBeforeAndAfterTheEnd) {
   b.detach();
   h.resume();
   { auto never_started = hold(alive); }
+  EXPECT_EQ(alive.use_count(), 1);
+}
+
+TEST(TaskLife, DetachAfterStart) {
+  const auto alive = std::make_shared<int>(0);
+  auto a = [](std::shared_ptr<int> p) -> Task<void> { co_return (void)p; }(alive);
+  EXPECT_TRUE(a.start());
+  a.detach(); // has ended
+  EXPECT_EQ(alive.use_count(), 1);
+
+  AsyncChannel<int> channel(1);
+  auto b = [](std::shared_ptr<int> p, AsyncChannel<int> &c) -> Task<void> {
+    (void)co_await c.recv();
+    ++*p;
+  }(alive, channel);
+  EXPECT_FALSE(b.start());
+  b.detach(); // ends later
+  EXPECT_EQ(alive.use_count(), 2);
+  EXPECT_TRUE(channel.try_send(1));
+  EXPECT_EQ(*alive, 1);
+  EXPECT_EQ(alive.use_count(), 1);
+}
+
+TEST(TaskLife, DetachAfterStartWhileItEndsInAnotherThread) {
+  const auto alive = std::make_shared<int>(0);
+  for (int i = 0; i < 3000; ++i) {
+    AsyncChannel<int> channel(1);
+    std::atomic<bool> go{false};
+    auto t = [](std::shared_ptr<int> p, AsyncChannel<int> &c) -> Task<void> {
+      (void)co_await c.recv();
+      (void)p;
+    }(alive, channel);
+    EXPECT_FALSE(t.start());
+    std::thread other([&] {
+      while (!go) {}
+      channel.try_send(1);
+    });
+    go = true;
+    for (int k = 0; k < i % 200; ++k) std::atomic_signal_fence(std::memory_order_seq_cst);
+    t.detach();
+    other.join();
+    ASSERT_EQ(alive.use_count(), 1) << i;
+  }
+}
+
+/// The dispatcher counts them, so that what they may use stays.
+TEST(TaskLife, DetachAfterStartInADispatcher) {
+  const auto alive = std::make_shared<int>(0);
+  {
+    Dispatcher d(1);
+    d.spawn([](Dispatcher &disp, std::shared_ptr<int> p) -> Task<void> {
+      const auto waits = [](std::shared_ptr<int> q, int ms) -> Task<void> {
+        if (ms > 0) co_await qbuem::sleep(ms);
+        ++*q;
+      };
+      for (const int ms : {0, 2, 5}) {
+        auto t = waits(p, ms);
+        EXPECT_EQ(t.start(), ms == 0);
+        t.detach();
+      }
+      co_await qbuem::sleep(30);
+      disp.stop();
+    }(d, alive));
+    d.run();
+  }
+  EXPECT_EQ(*alive, 3);
   EXPECT_EQ(alive.use_count(), 1);
 }
 
@@ -275,6 +342,21 @@ TEST(TaskErrors, WhatNobodyAwaits) {
     t.detach();
   }
   EXPECT_EQ(told, std::vector<std::string>{"lost"});
+  told.clear();
+  for (const bool waits : {false, true}) { // start() keeps it for somebody, and then there is nobody
+    AsyncChannel<int> channel(1);
+    auto t = [](AsyncChannel<int> &c, bool first) -> Task<void> {
+      if (first) (void)co_await c.recv();
+      throw std::runtime_error("kept");
+    }(channel, waits);
+    EXPECT_EQ(t.start(), !waits);
+    EXPECT_TRUE(told.empty());
+    t.detach();
+    channel.try_send(1);
+    EXPECT_EQ(told, std::vector<std::string>{"kept"});
+    told.clear();
+  }
+  told.emplace_back("lost");
   {
     Dispatcher d(1);
     d.spawn([]() -> Task<Result<void>> { throw std::runtime_error("spawned"); co_return Result<void>{}; }());

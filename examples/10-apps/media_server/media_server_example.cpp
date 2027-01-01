@@ -135,9 +135,7 @@ int main(int argc, char **argv) {
   }
   if (!w.from.empty()) return relay(w);
 
-  const bool comes_back = w.source.starts_with("camera:") || w.source.starts_with("/dev/") || w.source.find("://") != std::string::npos;
-  const auto open = [&] { return video::open(w.source, {.width = 1280, .height = 720, .fps = 30, .loop = true}); };
-  auto source = video::reconnecting(open, {.attempts = comes_back ? 0 : 1, .at_end = comes_back});
+  const auto source = video::open_always(w.source, {.width = 1280, .height = 720, .fps = 30, .loop = true}); // black while there is no camera
   if (!source) {
     println("{}: {}", w.source, source.error().message());
     return 1;

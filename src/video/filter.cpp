@@ -373,6 +373,7 @@ Result<Frame> Filter::room(const Format &format, const Frame &like) {
   f.number = like.number;
   f.taken = like.taken;
   f.full_range = like.full_range;
+  f.standby = like.standby;
   return f;
 }
 
@@ -703,6 +704,7 @@ Motion::Motion() {
 Result<Motion::Seen> Motion::operator()(const Frame &in) {
   if (!in) return failed(std::errc::invalid_argument);
   if (in.pixels() == Pixels::Jpeg) return failed(std::errc::not_supported);
+  if (in.standby) return Seen{};
   // The mean brightness of spots of 8 x 8 pixels: one pixel says little, because of the noise.
   constexpr uint32_t kSpot = 8;
   const uint32_t w = std::max(in.width() / kSpot, 1U);

@@ -96,6 +96,8 @@ public:
   [[nodiscard]] int starts() const noexcept { return starts_.load(); }
   /// Has stop() been called?
   [[nodiscard]] bool stopped() const noexcept { return stopped_.load(); }
+  /// What fps() will say.
+  void set_fps(double fps) noexcept { fps_.store(fps); }
   /// To add controls of your own.
   ControlSet &more_controls() noexcept { return controls_; }
 
@@ -103,6 +105,8 @@ public:
   [[nodiscard]] std::string name() const override { return "fake"; }
   /// As the constructor was told.
   [[nodiscard]] Format format() const override { return format_; }
+  /// See set_fps().
+  [[nodiscard]] double fps() const noexcept override { return fps_.load(); }
   Result<void> start() override {
     ++starts_;
     const std::scoped_lock lock(mutex_);
@@ -136,6 +140,7 @@ private:
   AsyncChannel<Frame> waiting_;
   std::atomic<double> exposure_{10};
   std::atomic<double> gain_{0};
+  std::atomic<double> fps_{0};
   ControlSet controls_;
   uint64_t drawn_ = 0;
   std::atomic<int> starts_{0};
