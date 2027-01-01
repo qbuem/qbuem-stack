@@ -9,6 +9,7 @@
 
 #include <qbuem/buf/tiled_bitset.hpp>
 #include <qbuem/core/cancel.hpp>
+#include <qbuem/core/for_all.hpp>
 #include <qbuem/core/offload_pool.hpp>
 #include <qbuem/db/connection_pool.hpp>
 #include <qbuem/http/fetch.hpp>
@@ -340,6 +341,40 @@ TEST(NoMemory, GroupsInGroups) {
     if (*orphans != 0) co_return End::Lost;
     const auto r = co_await parents.join();
     co_return is_short || !r ? End::Failed : shared->ended == 3 * kParents ? End::Well : End::Lost;
+  });
+}
+
+TEST(NoMemory, ForAll) {
+  Loop loop;
+  struct Count {
+    int now = 0, ended = 0;
+  } count;
+  at_every_place("for_all", loop, [&]() -> Task<End> {
+    count = {};
+    struct Here {
+      explicit Here(Count &c) : in(c) { ++in.now; }
+      Here(const Here &) = delete;
+      Here &operator=(const Here &) = delete;
+      ~Here() { --in.now; }
+      Count &in;
+    };
+    const auto f = [&count](int i, std::stop_token) -> Task<Result<std::string>> {
+      const Here here(count);
+      co_await sleep(10us);
+      ++count.ended;
+      co_return "a text that is too long for the string itself " + std::to_string(i);
+    };
+    bool is_short = false, is_good = false;
+    try {
+      const ForAllOptions o{.at_once = 3};
+      const auto r = co_await for_all(std::vector<int>{0, 1, 2, 3, 4, 5, 6}, f, o);
+      if (r) is_good = r->size() == 7 && r->back().ends_with('6');
+      else is_short = r.error() == std::errc::not_enough_memory;
+    } catch (const std::bad_alloc &) {
+      is_short = true;
+    }
+    if (count.now != 0) co_return End::Lost; // some go on, although it has ended
+    co_return is_good ? End::Well : is_short ? End::Failed : End::Lost;
   });
 }
 

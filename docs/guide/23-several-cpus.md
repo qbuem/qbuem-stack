@@ -5,6 +5,7 @@ What to do when one CPU is not enough, from the loop that takes too long to the 
 | What is too much | Use | It runs |
 | :-- | :-- | :-- |
 | many things that wait: connections, timers, other services | [`Dispatcher`](02-core-and-async.md) with several threads | on each thread, others while one waits |
+| the same for many items, and each waits for somebody | [`for_all()`](02-core-and-async.md#the-same-for-many-items-so-many-at-once) | in one thread, others while one waits |
 | one thing after the other, each on every item | a [pipeline](03-pipeline.md) | the stages at the same time |
 | one stage is slower than the others | more workers, with `keep_order` if the order matters | several items at the same time |
 | one item takes too long | [`Team`](#one-computation-on-several-cpus) | parts of the item at the same time |

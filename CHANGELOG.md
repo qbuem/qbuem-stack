@@ -17,6 +17,8 @@ Compile your programs again, also with the shared library: this is in the header
 - **Fixed: a `Task` that you keep yourself may be destroyed after its `Dispatcher`**, whatever it waits for. 4.3.0 said so, but it was true only for coroutines that were spawned, or awaited by one that was.
   If you had begun it with `start()` or `resume()`, and it slept, waited for a socket, or had a time limit, its end was a use of freed memory.
   A task that is begun so and has to wait takes 3.3 ns more (M1 Pro: 48.2 instead of 44.9 ns with the wait). For all others nothing changes: the median of 27 measured values is the same.
+- **New: `for_all()` and `try_all()`**, the same for many items, one after the other or so many at once: `co_await for_all(ids, load, {.at_once = 4})`. The results have the order of the items.
+  `for_all()` ends with the first error, `try_all()` gives a `Result` for each. See [the guide](docs/guide/02-core-and-async.md#the-same-for-many-items-so-many-at-once).
 
 ## [4.3.0] — Who lives how long
 

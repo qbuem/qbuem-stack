@@ -127,6 +127,7 @@ How such a class looks: [Beginning and end](03-pipeline.md#beginning-and-end). A
 | :-- | :-- | :-- |
 | answer HTTP requests | `App` | [HTTP](04-http-and-server.md) |
 | do several things while waiting | `Task`, `TaskGroup`, `Dispatcher` | [Tasks](02-core-and-async.md) |
+| do the same for many items, one by one or several at once | `for_all()`, `try_all()` | [Tasks](02-core-and-async.md#the-same-for-many-items-so-many-at-once) |
 | do work in steps with different speeds | `StaticPipeline`, `PipelineGraph` | [Pipelines](03-pipeline.md) |
 | bring together signals with rates of their own | `stream_align()`, `SignalWatch` | [Signals](12-signals.md) |
 | exchange data with another process of the machine | `SHMChannel` and its relatives | [Shared memory](11-shared-memory.md) |

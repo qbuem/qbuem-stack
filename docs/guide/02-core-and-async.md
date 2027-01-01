@@ -216,6 +216,35 @@ Task<Result<std::vector<Row>>> all(std::vector<int> ids) {
 }
 ```
 
+### The same for many items, so many at once
+
+A `TaskGroup` begins all of them, and with 10,000 items that is 10,000 questions to your database at the same moment. `for_all()` has a limit:
+
+```cpp
+#include <qbuem/core/for_all.hpp>
+
+Task<void> report(std::vector<int> ids) {
+  const auto rows = co_await for_all(ids, load);                      // one after the other
+  const auto same = co_await for_all(ids, load, {.at_once = 4});      // four at the same time: as soon as one has ended the next begins
+  const auto each = co_await try_all(ids, load, {.at_once = 4});      // some may fail
+  if (!rows || !same) co_return;                                      // Result<std::vector<Row>>, in the order of ids
+  for (const auto &one : each) if (!one) on_error(one.error().message()); // std::vector<Result<Row>>
+}
+```
+
+| | `for_all()` | `try_all()` |
+| :-- | :-- | :-- |
+| gives | all values, or the first error | a `Result` for each item |
+| after an error | no more are begun. It returns when those under way have ended | goes on |
+
+- **One after the other is the default**, and a number switches between the two. So it can come from a file with settings.
+- **All run in this thread**, one until it waits, then the next. That helps if they wait: 100 items that wait for 5 ms each took 520 ms one after the
+  other, 126 ms with 4 at once and 35 ms with 16 (M1 Pro). For computations it does nothing: take a [`Team`](23-several-cpus.md#one-computation-on-several-cpus).
+- Variables that they share need no lock, as long as nobody keeps a value over a `co_await` and writes it back afterwards, and none of them goes on in another thread.
+- **More is not always faster.** Whoever is asked has a limit, too: the connections of a pool, one GPU. Measure it, and take the smallest number that helps.
+- If the function has a second parameter, it gets a `std::stop_token`. It says that one of the others has failed, or that `options.stop` has come.
+- Inside of `with_timeout()` what is under way is destroyed when the time is over. Nothing goes on by itself, as it would with a `TaskGroup`.
+
 ## Giving up
 
 ```cpp

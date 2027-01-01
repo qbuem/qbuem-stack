@@ -68,6 +68,7 @@ Task<Result<Receipt>> order(Basket b) {
 - **Undoing must be possible twice**, for the same reason.
 - **What cannot be undone comes last**: sending the parcel, the mail.
 - **Steps that do not need each other** run at the same time: [`TaskGroup`](02-core-and-async.md#several-things-at-once).
+- **The same step for many things**, such as all items of an order: [`for_all()`](02-core-and-async.md#the-same-for-many-items-so-many-at-once), with so many at once as the others can bear.
 - **Limit how many run at once.** Each is a job: [Requests that take long](19-long-work.md) has the queue, the states and the time limits for it.
 - **After a crash nobody knows where it was**, unless your program writes down each step before it begins. That belongs into your database, not into this library.
 
