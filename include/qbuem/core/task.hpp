@@ -175,11 +175,8 @@ struct TaskPromise {
 #endif
       // ... or another thread may be there right now. Who comes second goes on.
       if (p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody) return std::noop_coroutine();
-      if (p.detached) { // after start()
-        std::atomic<std::size_t> *const n = p.counted ? p.running : nullptr;
-        p.report_captured();
-        h.destroy();
-        if (n != nullptr) n->fetch_sub(1, std::memory_order_acq_rel);
+      if (p.detached) [[unlikely]] { // after start()
+        end_detached(h, p);
         return std::noop_coroutine();
       }
       return p.continuation;
@@ -192,6 +189,13 @@ struct TaskPromise {
     const bool is_for_somebody = capture || (!counted && continuation);
     if (is_for_somebody || !(counted || detached)) captured = std::current_exception(); // or who awaits it later
     if (!is_for_somebody) report_exception();
+  }
+  /// For one that was detached after start(). Not inline, for this is in every coroutine otherwise.
+  [[gnu::noinline]] static void end_detached(std::coroutine_handle<> h, const TaskPromise &p) noexcept {
+    std::atomic<std::size_t> *const n = p.counted ? p.running : nullptr;
+    p.report_captured();
+    h.destroy();
+    if (n != nullptr) n->fetch_sub(1, std::memory_order_acq_rel);
   }
   /// It was kept for whoever awaits the task, and nobody will.
   void report_captured() const noexcept {
@@ -294,12 +298,7 @@ struct [[nodiscard]] Task {
     if (!handle) return;
     if (auto &p = handle.promise(); p.ahead) { // it may be ending right now, in another thread: who comes second destroys it
       let_go(p);
-      std::atomic<std::size_t> *const n = p.counted ? p.running : nullptr;
-      if (!meet()) {
-        p.report_captured();
-        handle.destroy();
-        if (n != nullptr) n->fetch_sub(1, std::memory_order_acq_rel);
-      }
+      if (!meet()) detail::TaskPromise::end_detached(handle, p);
     } else if (handle.done()) {
       destroy(); // nothing will run that could do it later
     } else {
