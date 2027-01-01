@@ -55,6 +55,7 @@ public:
     shared_->reader->cancel();
   }
   Controls &controls() override { return controls_; }
+  [[nodiscard]] double fps() const noexcept override { return 1 / period_.count(); }
 
 private:
   using Item = std::optional<Frame>;

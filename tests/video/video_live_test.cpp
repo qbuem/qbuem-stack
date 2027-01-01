@@ -760,8 +760,13 @@ TEST(VideoSharedLive, TheSenderComesBack) {
     const auto out = video::SharedLiveOutput::create(n.name, other);
     EXPECT_TRUE(out);
     EXPECT_EQ((co_await running).error(), std::errc::protocol_error);
-    auto end = v.next();
-    EXPECT_FALSE(co_await end);
+    bool over = false; // what came before the end is still given
+    for (int i = 0; i < 1000 && !over; ++i) {
+      auto next = v.next();
+      const auto m = co_await next;
+      over = !m;
+    }
+    EXPECT_TRUE(over);
   });
   ::close(ready[0]);
   ::close(ready[1]);

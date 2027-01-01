@@ -107,6 +107,10 @@ public:
   virtual Controls &controls() = 0;
   /// From any thread.
   [[nodiscard]] virtual SourceStats stats() const noexcept = 0;
+
+  /// Pictures in a second that it is set to, which may not be what you have asked for. Known after start(). 0: not known.
+  /// From any thread. In the dark a camera may send fewer.
+  [[nodiscard]] virtual double fps() const noexcept { return 0; }
 };
 /// Shared, as a stage and those who control it both have it.
 using SourcePtr = std::shared_ptr<Source>;
@@ -126,6 +130,38 @@ struct Device {
 };
 /// The cameras of this machine. Blocks.
 [[nodiscard]] std::vector<Device> cameras();
+
+/// One size and kind of picture that a camera has.
+struct Mode {
+  /// What the camera sends by itself. macOS turns what has no name here, and compressed pictures, into Nv12. It also makes other Pixels
+  /// than these if Options ask for them, except for Gray and Jpeg.
+  Format format;
+  double min_fps = 0; ///< The slowest. 0: not known.
+  double max_fps = 0; ///< The fastest. 0: not known.
+  /// Only these, the fastest first. Empty: all from `min_fps` to `max_fps`.
+  std::vector<double> rates{};
+
+  /// To open() it in this way. `fps` 0: the fastest. Change the rest as you like.
+  [[nodiscard]] Options options(double fps = 0) const {
+    return {.width = format.width, .height = format.height, .fps = fps > 0 ? fps : max_fps, .pixels = format.pixels};
+  }
+};
+/**
+ * @brief What a camera can do, the largest pictures first, and those of one size with the least work for others first.
+ *
+ * Does not switch it on, and somebody else may be using it. Blocks. A driver on Linux may allow every size between two: then these are
+ * the usual ones of them, the smallest and the largest.
+ *
+ * @code
+ * const auto modes = video::modes("camera:");
+ * for (const auto &m : modes.value()) std::println("{} x {} {} up to {}", m.format.width, m.format.height, name_of(m.format.pixels), m.max_fps);
+ * auto source = video::open("camera:", modes->front().options(30));
+ * @endcode
+ *
+ * @param what As for open(): `camera:`, `camera:1`, `camera:NAME`, `/dev/video0`.
+ * @returns `not_supported` for all that is no camera, `no_such_device` if it is not there.
+ */
+[[nodiscard]] Result<std::vector<Mode>> modes(const std::string &what);
 
 /// Settings of reconnecting().
 struct ReconnectOptions {

@@ -1020,6 +1020,9 @@ TEST(VideoSource, PatternAndOwnOpeners) {
   });
   EXPECT_EQ((*video::open("mine:"))->name(), "fake");
   (void)video::cameras(); // none is as good as some
+  EXPECT_NEAR((*video::open("pattern:", {.fps = 12}))->fps(), 12, 1e-9);
+  EXPECT_NEAR((*video::open("pattern:"))->fps(), 30, 1e-9);
+  EXPECT_EQ(video::modes("pattern:").error(), std::errc::not_supported) << "has any";
 }
 
 TEST(VideoSource, BeginningOfAPipeline) {
@@ -1105,6 +1108,8 @@ TEST(VideoReconnect, IsAsTheOneThatIsThere) {
   const auto s = *video::reconnecting([&]() -> Result<video::SourcePtr> { return fake; });
   EXPECT_EQ(s->name(), "fake");
   EXPECT_EQ(s->format(), fake->format());
+  fake->set_fps(25);
+  EXPECT_EQ(s->fps(), 25);
   EXPECT_TRUE(s->start());
   EXPECT_EQ(fake->starts(), 1);
   EXPECT_EQ(s->controls().list().size(), 2U);
@@ -1117,6 +1122,7 @@ TEST(VideoReconnect, IsAsTheOneThatIsThere) {
   const auto none = *video::reconnecting([]() -> Result<video::SourcePtr> { return std::unexpected(std::make_error_code(std::errc::no_such_device)); });
   EXPECT_TRUE(none->start()) << "it tries again";
   EXPECT_TRUE(none->controls().list().empty());
+  EXPECT_EQ(none->fps(), 0);
   EXPECT_EQ(none->controls().get("zoom").error(), std::errc::no_such_device);
   EXPECT_EQ(none->controls().set("zoom", 1).error(), std::errc::no_such_device);
 }

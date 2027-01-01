@@ -18,6 +18,41 @@ Linux has been connected yet. On macOS the built-in camera of a MacBook has been
 1920 x 1080 at 30 pictures a second. A picture was about 0.1 s old when it came, and as old with nothing but the functions of
 Apple: that is the camera. macOS asks for permission the first time, and `start()` waits for the answer.
 
+## What a camera can do
+
+`modes()` tells the sizes, the pixels and how many pictures in a second, without switching the camera on. One of them can be opened as
+it is:
+
+```cpp
+#include <qbuem/video/source.hpp>
+
+#include <print>
+
+Result<video::SourcePtr> choose() { // may take a second: not in a reactor
+  const auto modes = video::modes("camera:");
+  if (!modes) return std::unexpected(modes.error());
+  for (const auto &m : *modes) {
+    std::print("{} x {} {}: {} to {} fps", m.format.width, m.format.height, name_of(m.format.pixels), m.min_fps, m.max_fps);
+    for (const double r : m.rates) std::print(" {}", r); // if there are any, it can do only these
+    std::println("");
+  }
+  for (const auto &m : *modes)
+    if (m.format.width <= 1280 && m.max_fps >= 30) return video::open("camera:", m.options(30)); // the largest are first
+  return video::open("camera:"); // whatever it has
+}
+```
+
+What you ask for in `Options` is a wish, and the camera takes the nearest that it can do. What has become of it is in `format()` and, after
+`start()`, in `fps()`. The camera of a MacBook has nothing below 15 fps: to look at fewer pictures, skip some of them. What can be
+changed while it runs, such as the exposure, is in [`controls()`](#control).
+
+| | Before `open()` | After `start()` |
+|---|---|---|
+| which cameras there are | `cameras()` | `name()` |
+| size and pixels | `modes()` | `format()` |
+| pictures in a second | `modes()` | `fps()` |
+| exposure, focus, gain ... with range and choices | | `controls().list()` |
+
 ```mermaid
 %% title: The parts of video, and how they are mostly joined
 flowchart LR

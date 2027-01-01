@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <unistd.h>
 
@@ -106,6 +108,41 @@ std::vector<Device> cameras() {
 #else
   return {};
 #endif
+}
+
+Mode &detail::mode_of(std::vector<Mode> &all, const Format &format) {
+  const auto it = std::ranges::find(all, format, &Mode::format);
+  return it != all.end() ? *it : all.emplace_back(Mode{.format = format});
+}
+
+void detail::add_rates(Mode &mode, double slowest, double fastest) {
+  constexpr double kSame = 0.01; // 29.97 and 30 are not
+  if (!std::isfinite(fastest) || !(slowest >= 0) || fastest <= 0 || slowest > fastest) return;
+  const bool one = fastest - slowest < kSame;
+  const bool first = mode.max_fps == 0;
+  const bool listed = first || !mode.rates.empty();
+  mode.min_fps = first ? slowest : std::min(mode.min_fps, slowest);
+  mode.max_fps = std::max(mode.max_fps, fastest);
+  if (!one || !listed) return mode.rates.clear();
+  if (std::ranges::any_of(mode.rates, [&](double r) { return std::abs(r - fastest) < kSame; })) return;
+  mode.rates.insert(std::ranges::upper_bound(mode.rates, fastest, std::greater{}), fastest);
+}
+
+void detail::sort_modes(std::vector<Mode> &all) {
+  std::ranges::stable_sort(all, std::greater{}, [](const Mode &m) { return std::pair(uint64_t{m.format.width} * m.format.height, m.format.width); });
+}
+
+Result<std::vector<Mode>> modes(const std::string &what) {
+#if defined(__linux__)
+  Kernel kernel;
+  if (what.starts_with("/dev/video")) return detail::v4l2_modes(kernel, what);
+  if (what.starts_with("camera:")) return detail::v4l2_camera_modes(std::string_view(what).substr(7), kernel, "/dev");
+#elif defined(__APPLE__)
+  if (what.starts_with("camera:")) return detail::camera_modes(std::string_view(what).substr(7));
+#else
+  if (what.starts_with("camera:")) return failed(std::errc::no_such_device);
+#endif
+  return failed(std::errc::not_supported);
 }
 
 Result<SourcePtr> open(const std::string &what, const Options &options) {
@@ -237,6 +274,10 @@ public:
     if (const auto s = controls_.source()) s->stop();
   }
   Controls &controls() override { return controls_; }
+  [[nodiscard]] double fps() const noexcept override {
+    const auto s = controls_.source();
+    return s ? s->fps() : 0;
+  }
 
 private:
   void use(const SourcePtr &s) {
