@@ -11,8 +11,10 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <functional>
 #include <map>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace qbuem::video {
@@ -132,28 +134,56 @@ void detail::sort_modes(std::vector<Mode> &all) {
   std::ranges::stable_sort(all, std::greater{}, [](const Mode &m) { return std::pair(uint64_t{m.format.width} * m.format.height, m.format.width); });
 }
 
-Result<std::vector<Mode>> modes(const std::string &what) {
-#if defined(__linux__)
-  Kernel kernel;
-  if (what.starts_with("/dev/video")) return detail::v4l2_modes(kernel, what);
-  if (what.starts_with("camera:")) return detail::v4l2_camera_modes(std::string_view(what).substr(7), kernel, "/dev");
-#elif defined(__APPLE__)
-  if (what.starts_with("camera:")) return detail::camera_modes(std::string_view(what).substr(7));
-#else
-  if (what.starts_with("camera:")) return failed(std::errc::no_such_device);
-#endif
-  return failed(std::errc::not_supported);
+std::string detail::text_of(const Mode &mode) {
+  std::string s = std::format("{}", mode.format);
+  if (mode.max_fps <= 0) return s;
+  if (mode.rates.empty()) return s + std::format(" {:.4g}-{:.4g} fps", mode.min_fps, mode.max_fps);
+  for (std::size_t i = 0; i < mode.rates.size(); ++i) s += std::format("{} {:.4g}", i == 0 ? "" : ",", mode.rates[i]);
+  return s + " fps";
 }
 
-Result<SourcePtr> open(const std::string &what, const Options &options) {
+namespace {
+
+/// What it gives if nobody asks for anything else.
+Result<std::vector<Mode>> only_mode(const Result<SourcePtr> &source) {
+  if (!source) return std::unexpected(source.error());
+  std::vector<Mode> all;
+  if (const Format f = (*source)->format(); f.valid()) {
+    const double fps = (*source)->fps();
+    detail::add_rates(detail::mode_of(all, f), fps, fps);
+  }
+  return all;
+}
+
+std::optional<Result<SourcePtr>> ask_openers(const std::string &what, const Options &options) {
   std::vector<Opener> others;
   {
     const std::scoped_lock lock(openers().mutex);
     others = openers().all;
   }
   for (const Opener &o : others)
-    if (auto r = o(what, options)) return std::move(*r);
+    if (auto r = o(what, options)) return r;
+  return std::nullopt;
+}
 
+} // namespace
+
+Result<std::vector<Mode>> modes(const std::string &what) {
+  if (const auto r = ask_openers(what, {})) return only_mode(*r);
+#if defined(__linux__)
+  Kernel kernel;
+  if (what.starts_with("/dev/video")) return detail::v4l2_modes(kernel, what);
+  if (what.starts_with("camera:")) return detail::v4l2_camera_modes(std::string_view(what).substr(7), kernel, "/dev");
+#elif defined(__APPLE__)
+  if (what.starts_with("camera:")) return detail::camera_modes(std::string_view(what).substr(7));
+#endif
+  struct stat about{};
+  if (what == "-" || (::stat(what.c_str(), &about) == 0 && !S_ISREG(about.st_mode))) return failed(std::errc::not_supported);
+  return only_mode(open(what));
+}
+
+Result<SourcePtr> open(const std::string &what, const Options &options) {
+  if (auto r = ask_openers(what, options)) return std::move(*r);
   if (auto r = detail::open_shared(what, options)) return std::move(*r);
   if (what == "pattern:") {
     auto pool = FramePool::make({.width = options.width != 0 ? options.width : 640,
@@ -244,14 +274,16 @@ class Reconnecting final : public detail::Base {
   using OpenFn = std::function<Result<SourcePtr>()>;
 
 public:
-  Reconnecting(OpenFn open, const ReconnectOptions &o) : open_(std::make_shared<OpenFn>(std::move(open))), options_(o), time_(o.time ? o.time : system_time()) {}
+  /// @param name Until there is a source that has one.
+  Reconnecting(OpenFn open, const ReconnectOptions &o, std::string name = {})
+      : open_(std::make_shared<OpenFn>(std::move(open))), options_(o), time_(o.time ? o.time : system_time()), name_(std::move(name)) {}
   ~Reconnecting() override { stop(); }
 
   Result<void> begin() {
     auto s = (*open_)();
     if (!s && options_.attempts == 1) return std::unexpected(s.error());
     if (s) use(*s);
-    else last_ = s.error();
+    else lost(s.error());
     tries_ = s ? 0 : 1;
     return {};
   }
@@ -274,6 +306,11 @@ public:
     if (const auto s = controls_.source()) s->stop();
   }
   Controls &controls() override { return controls_; }
+  [[nodiscard]] std::error_code error() const noexcept override {
+    if (const auto e = Base::error(); e || stopping_.stop_requested()) return e;
+    const std::scoped_lock lock(mutex_);
+    return missing_;
+  }
   [[nodiscard]] double fps() const noexcept override {
     const auto s = controls_.source();
     return s ? s->fps() : 0;
@@ -285,8 +322,15 @@ private:
       const std::scoped_lock lock(mutex_);
       name_ = s->name();
       format_ = s->format();
+      missing_.clear();
     }
     controls_.use(s);
+  }
+
+  void lost(std::error_code why) {
+    last_ = why;
+    const std::scoped_lock lock(mutex_);
+    missing_ = why;
   }
 
   Task<std::optional<Frame>> look() {
@@ -302,7 +346,7 @@ private:
         }
         if (stopping.stop_requested()) break;
         drop(s->stats().dropped);
-        last_ = s->error();
+        lost(s->error());
         if (!last_ && !options_.at_end) co_return std::nullopt;
         offset_ = number_ + 1; // the new one begins to count again
         controls_.use(nullptr);
@@ -321,7 +365,7 @@ private:
         return n;
       });
       if (s) use(*s);
-      else last_ = s.error();
+      else lost(s.error());
     }
     co_return std::nullopt;
   }
@@ -334,6 +378,7 @@ private:
   mutable std::mutex mutex_;
   std::string name_;
   Format format_{};
+  std::error_code missing_; ///< Why there is none now.
 
   // Of the reader.
   std::error_code last_;
@@ -350,6 +395,25 @@ Result<SourcePtr> reconnecting(std::function<Result<SourcePtr>()> open, const Re
   auto s = std::make_shared<Reconnecting>(std::move(open), options);
   if (const auto r = s->begin(); !r) return std::unexpected(r.error());
   return s;
+}
+
+Result<SourcePtr> open_always(const std::string &what, const Options &options, StandbyOptions standby) {
+  auto first = open(what, options);
+  struct stat about{};
+  const bool is_file = ::stat(what.c_str(), &about) == 0 && (S_ISREG(about.st_mode) || S_ISFIFO(about.st_mode));
+  const bool comes_back = !is_file && what != "pattern:" && (what.starts_with("/dev/") || what.find(':') < what.find('/'));
+  if (!comes_back) return !first || !standby.at_end ? std::move(first) : Result<SourcePtr>(with_standby(std::move(*first), std::move(standby)));
+  if (!first && (first.error() == std::errc::not_supported || first.error() == std::errc::invalid_argument)) return first;
+  if (!standby.format.valid()) standby.format = {.width = options.width, .height = options.height, .pixels = options.pixels.value_or(Pixels::Nv12)};
+  if (standby.fps <= 0) standby.fps = options.fps;
+  auto again = std::make_shared<Reconnecting>(
+      [what, options, there = first ? std::move(*first) : nullptr]() mutable -> Result<SourcePtr> {
+        if (there) return std::exchange(there, nullptr);
+        return open(what, options);
+      },
+      ReconnectOptions{.at_end = true}, what);
+  if (const auto r = again->begin(); !r) return std::unexpected(r.error());
+  return with_standby(std::move(again), std::move(standby));
 }
 
 } // namespace qbuem::video

@@ -136,14 +136,8 @@ int main(int argc, char **argv) {
     } else what = a;
   }
 
-  // A camera may be pulled out, and another process may end and come back. A file that ends is at its end.
-  const bool comes_back = what.starts_with("shm:") || what.starts_with("camera:") || what.starts_with("/dev/");
-  const video::Options wishes{.width = 640, .height = 480, .loop = true};
-  if (const auto first = video::open(what, wishes); !first) { // a wrong name is not worth waiting for
-    println("{}: {}", what, first.error().message());
-    return 1;
-  }
-  auto opened = video::reconnecting([what, wishes] { return video::open(what, wishes); }, {.attempts = comes_back ? 0 : 1, .at_end = comes_back});
+  // A camera may be pulled out, and another process may end and come back: black until then.
+  const auto opened = video::open_always(what, {.width = 640, .height = 480, .loop = true});
   if (!opened) {
     println("{}: {}", what, opened.error().message());
     return 1;
@@ -235,7 +229,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   Thread work([&d] { d.run(); });
-  println("{}, {} x {}: http://127.0.0.1:{}/ {}", source->name(), source->format().width, source->format().height, port,
+  println("{}, {}: http://127.0.0.1:{}/ {}", source->name(), source->format(), port,
           everybody ? "(everybody who can reach this machine)" : "(only from this machine)");
   std::fflush(stdout);
   const auto r = app.listen(port); // until Ctrl-C

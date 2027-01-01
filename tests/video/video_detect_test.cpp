@@ -149,6 +149,16 @@ TEST(VideoDetect, FromThePictureToTheBoxes) {
     EXPECT_EQ((*things)[1].where, (video::Rect{0, 0, 32, 16}));
 
     Frame f = white(128, 64);
+    f.standby = true;
+    EXPECT_TRUE(d->look(f) && d->look(f)->empty()) << "not from the camera";
+    const auto runs = [&]() -> Task<void> {
+      auto one = (*d)(f);
+      const auto none = co_await one;
+      EXPECT_TRUE(none && none->empty());
+    };
+    auto t = runs();
+    EXPECT_TRUE(t.start()) << "nobody has been asked";
+    f.standby = false;
     EXPECT_TRUE(video::draw_things(f, *things));
     EXPECT_NE(f.plane().row(24)[3 * 60 + 2], 255);
     const Frame second = f; // NOLINT(performance-unnecessary-copy-initialization)

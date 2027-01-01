@@ -364,7 +364,7 @@ TEST(VideoCamera, SaysWhatItCanDo) {
 
   EXPECT_EQ(video::modes("camera:")->size(), 3U);
   EXPECT_EQ(video::modes("camera:2").error(), std::errc::no_such_device);
-  for (const char *no : {"/dev/video0", "pattern:", "clip.mp4", "shm:front", ""}) EXPECT_EQ(video::modes(no).error(), std::errc::not_supported) << no;
+  EXPECT_EQ(video::modes("/dev/video0").error(), std::errc::not_supported);
 }
 
 TEST(VideoCamera, EveryModeCanBeOpened) {

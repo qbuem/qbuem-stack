@@ -168,6 +168,13 @@ struct TaskPromise {
 #endif
       // ... or another thread may be there right now. Who comes second goes on.
       if (p.meet.exchange(Meet::First, std::memory_order_acq_rel) == Meet::Nobody) return std::noop_coroutine();
+      if (p.detached) { // after start()
+        std::atomic<std::size_t> *const n = p.counted ? p.running : nullptr;
+        p.report_captured();
+        h.destroy();
+        if (n != nullptr) n->fetch_sub(1, std::memory_order_acq_rel);
+        return std::noop_coroutine();
+      }
       return p.continuation;
     }
     void await_resume() noexcept {} // not covered: nobody resumes a coroutine from its end
@@ -178,6 +185,15 @@ struct TaskPromise {
     const bool is_for_somebody = capture || (!counted && continuation);
     if (is_for_somebody || !(counted || detached)) captured = std::current_exception(); // or who awaits it later
     if (!is_for_somebody) report_exception();
+  }
+  /// It was kept for whoever awaits the task, and nobody will.
+  void report_captured() const noexcept {
+    if (!captured) return;
+    try {
+      std::rethrow_exception(captured);
+    } catch (...) {
+      report_exception();
+    }
   }
 };
 
@@ -262,8 +278,19 @@ struct [[nodiscard]] Task {
   /// Give up the ownership. The coroutine destroys itself when it ends.
   void detach() noexcept {
     if (!handle) return;
-    if (handle.done()) handle.destroy(); // nothing will run that could do it later
-    else let_go(handle.promise());
+    if (auto &p = handle.promise(); p.ahead) { // it may be ending right now, in another thread: who comes second destroys it
+      let_go(p);
+      std::atomic<std::size_t> *const n = p.counted ? p.running : nullptr;
+      if (!meet()) {
+        p.report_captured();
+        handle.destroy();
+        if (n != nullptr) n->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } else if (handle.done()) {
+      handle.destroy(); // nothing will run that could do it later
+    } else {
+      let_go(p);
+    }
     handle = nullptr;
   }
 
@@ -340,7 +367,7 @@ private:
   /// Counted, so that the dispatcher knows that what it may use has to stay.
   static void let_go(detail::TaskPromise &p) noexcept {
     p.detached = true;
-    if (p.counted || p.starter != nullptr || p.continuation) return;
+    if (p.counted || (p.starter != nullptr && !p.ahead) || p.continuation) return;
     if (auto *const n = detail::detached_here()) {
       n->fetch_add(1, std::memory_order_relaxed);
       p.running = n;

@@ -217,6 +217,7 @@ Task<Result<std::vector<Thing>>> Detector::operator()(Frame frame) const {
     Frame frame;
     accel::Context context;
   };
+  if (frame.standby) co_return std::vector<Thing>();
   auto context = shared_->engine->try_acquire();
   if (!context) co_return failed(std::errc::device_or_resource_busy);
   const auto all = std::make_shared<Look>(shared_, std::move(frame), std::move(*context));
@@ -228,6 +229,7 @@ Task<Result<std::vector<Thing>>> Detector::operator()(Frame frame) const {
 }
 
 Result<std::vector<Thing>> Detector::look(const Frame &frame) const {
+  if (frame.standby) return std::vector<Thing>();
   auto context = shared_->engine->try_acquire();
   if (!context) return failed(std::errc::device_or_resource_busy);
   if (const auto r = shared_->prepare(frame, *context); !r) return std::unexpected(r.error());

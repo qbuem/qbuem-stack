@@ -447,7 +447,6 @@ TEST(VideoV4l2, SaysWhatItCanDoAlthoughTheDriverTellsLittle) {
   EXPECT_EQ(d.open_fds, 0);
   EXPECT_EQ(video::modes("/dev/video no such").error(), std::errc::no_such_file_or_directory);
   EXPECT_EQ(video::modes("camera:no such name").error(), std::errc::no_such_device);
-  EXPECT_EQ(video::modes("pattern:").error(), std::errc::not_supported);
 }
 
 TEST(VideoV4l2, RefusesWhatIsNoCamera) {

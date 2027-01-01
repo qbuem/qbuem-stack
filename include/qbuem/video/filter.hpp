@@ -265,7 +265,7 @@ public:
     Rect where{};     ///< What has changed is in there.
   };
   Motion();
-  /// Nothing for the first picture, and when the size changes.
+  /// Nothing for the first picture, when the size changes, and for Frame::standby, which it forgets.
   Result<Seen> operator()(const Frame &in);
   /// `threshold`: by how much a spot must have changed, 0 to 1. `memory`: how slowly it gets used to something, 0 to 0.99.
   [[nodiscard]] Controls &controls() noexcept { return controls_; }

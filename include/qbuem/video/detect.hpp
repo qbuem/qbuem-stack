@@ -82,7 +82,7 @@ public:
   static Result<Detector> make(std::shared_ptr<accel::Engine> engine, OffloadPool &threads, DetectorOptions options = {});
 
   /**
-   * @brief The best ones first.
+   * @brief The best ones first. Nothing for Frame::standby, and the network is not asked.
    *
    * `device_or_resource_busy` if all contexts are in use, `timed_out` after the deadline of the engine. From any number of threads.
    * It may be destroyed while it waits.

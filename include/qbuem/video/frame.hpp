@@ -19,8 +19,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -34,7 +36,7 @@ enum class Pixels : uint8_t {
   Yuyv, ///< Y Cb Y Cr for two pixels. What simple USB cameras send.
   Rgb,  ///< 3 bytes each.
   Bgra, ///< 4 bytes each.
-  Jpeg, ///< Compressed. One plane with one row; see Decoder in stream.hpp.
+  Jpeg, ///< Compressed. One plane with one row; see decode_jpeg() in stream.hpp.
 };
 /// In lower case, such as "nv12".
 [[nodiscard]] std::string_view name_of(Pixels p) noexcept;
@@ -128,16 +130,17 @@ public:
     buffer.users_.store(1, std::memory_order_relaxed);
   }
   Frame(const Frame &o) noexcept
-      : number(o.number), taken(o.taken), full_range(o.full_range), buffer_(o.buffer_), format_(o.format_), planes_(o.planes_) {
+      : number(o.number), taken(o.taken), full_range(o.full_range), standby(o.standby), buffer_(o.buffer_), format_(o.format_), planes_(o.planes_) {
     if (buffer_ != nullptr) buffer_->users_.fetch_add(1, std::memory_order_relaxed);
   }
   Frame(Frame &&o) noexcept
-      : number(o.number), taken(o.taken), full_range(o.full_range), buffer_(std::exchange(o.buffer_, nullptr)), format_(o.format_),
-        planes_(o.planes_) {}
+      : number(o.number), taken(o.taken), full_range(o.full_range), standby(o.standby), buffer_(std::exchange(o.buffer_, nullptr)),
+        format_(o.format_), planes_(o.planes_) {}
   Frame &operator=(Frame o) noexcept {
     number = o.number;
     taken = o.taken;
     full_range = o.full_range;
+    standby = o.standby;
     std::swap(buffer_, o.buffer_);
     format_ = o.format_;
     planes_ = o.planes_;
@@ -177,6 +180,7 @@ public:
   uint64_t number = 0;        ///< Counted by the source. A gap means that pictures were lost.
   Clock::time_point taken{};  ///< When the picture was taken, or as near to that as the source knows.
   bool full_range = false;    ///< Black is 0 and white 255, not 16 and 235. Of no meaning for Rgb and Bgra.
+  bool standby = false;       ///< Not from the source, which gives nothing: see with_standby(). Nothing to be found in it.
 
 private:
   Buffer *buffer_ = nullptr;
@@ -232,3 +236,13 @@ private:
 };
 
 } // namespace qbuem::video
+
+/// "1280x720 nv12". With width and alignment as for text.
+template <>
+struct std::formatter<qbuem::video::Format> : std::formatter<std::string> {
+  /// For std::format().
+  template <typename Context>
+  auto format(const qbuem::video::Format &f, Context &ctx) const {
+    return std::formatter<std::string>::format(std::format("{}x{} {}", f.width, f.height, name_of(f.pixels)), ctx);
+  }
+};

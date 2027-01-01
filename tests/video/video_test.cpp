@@ -17,8 +17,10 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <random>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -833,6 +835,87 @@ TEST(VideoFile, AtItsOwnPace) {
   hand.join();
 }
 
+TEST(VideoFile, LeavesOutWhatIsTooLate) {
+  const File file("late.y4m", y4m(60)); // 25 a second, and each has its number in it
+  const auto time = std::make_shared<video::ManualClock>();
+  const auto see = [&](const Options &o, std::vector<std::chrono::milliseconds> busy) {
+    const auto s = *video::open(file.path, o);
+    std::vector<uint64_t> numbers;
+    in_reactor([&]() -> Task<void> {
+      for (const auto ms : busy) {
+        auto next = s->next();
+        const auto f = co_await next;
+        if (!f) break;
+        EXPECT_EQ(f->plane().data[0], f->number % 60) << "the number is that of the picture";
+        numbers.push_back(f->number);
+        time->advance(ms);
+      }
+    });
+    EXPECT_FALSE(s->error());
+    EXPECT_EQ(s->stats().frames, numbers.size());
+    EXPECT_EQ(s->stats().dropped, numbers.back() + 1 - numbers.size());
+    return numbers;
+  };
+  using All = std::vector<uint64_t>;
+  EXPECT_EQ(see({.time = time}, {40ms, 200ms, 40ms, 40ms, 40ms}), (All{0, 1, 2, 3, 4})) << "without it none is left out";
+  EXPECT_EQ(see({.time = time, .skip_late = true}, {40ms, 40ms, 40ms}), (All{0, 1, 2})) << "in time";
+  EXPECT_EQ(see({.time = time, .skip_late = true}, {79ms, 41ms, 200ms, 40ms, 40ms}), (All{0, 1, 3, 8, 9}));
+  EXPECT_EQ(see({.time = time, .skip_late = true}, {1h, 40ms, 40ms}), (All{0, 1, 2})) << "the computer has slept";
+  EXPECT_EQ(see({.loop = true, .time = time, .skip_late = true}, {1s, 1s, 1s, 1s}), (All{0, 25, 50, 75})) << "also over the end";
+  EXPECT_EQ(see({.time = time, .skip_late = true}, {1s, 1s, 1s, 1s}), (All{0, 25, 50})) << "the end comes while it leaves out";
+  EXPECT_EQ(see({.real_time = false, .time = time, .skip_late = true}, {1s, 1s}), (All{0, 1})) << "then there is no late";
+}
+
+TEST(VideoFile, SoManyTimes) {
+  const File file("times.y4m", y4m(3));
+  const auto plays = [&](const std::string &path, const Options &o, double loop = -1) {
+    const auto s = *video::open(path, o);
+    if (loop >= 0) EXPECT_TRUE(s->controls().set("loop", loop));
+    int n = 0;
+    in_reactor([&]() -> Task<void> {
+      while (n < 50) {
+        auto next = s->next();
+        const auto f = co_await next;
+        if (!f) break;
+        EXPECT_EQ(f->plane().data[0], n % 3);
+        ++n;
+      }
+    });
+    EXPECT_FALSE(s->error());
+    return n;
+  };
+  EXPECT_EQ(plays(file.path, {.real_time = false}), 3);
+  EXPECT_EQ(plays(file.path, {.real_time = false, .times = 1}), 3);
+  EXPECT_EQ(plays(file.path, {.real_time = false, .times = 4}), 12);
+  EXPECT_EQ(plays(file.path, {.real_time = false, .loop = true, .times = 2}), 6) << "the number says more";
+  EXPECT_EQ(plays(file.path, {.real_time = false, .times = 2}, 1), 50) << "changed while it runs";
+  const File empty("none.y4m", y4m(0));
+  EXPECT_EQ(plays(empty.path, {.real_time = false, .times = 1'000'000'000}), 0);
+}
+
+TEST(VideoFile, APauseIsNotLate) {
+  const File file("pause.y4m", y4m(20));
+  const auto s = *video::open(file.path, {.skip_late = true});
+  in_reactor([&]() -> Task<void> {
+    for (uint64_t i = 0; i < 3; ++i) {
+      auto next = s->next();
+      const auto f = co_await next;
+      EXPECT_EQ(f->number, i);
+      if (i == 2) break;
+      EXPECT_TRUE(s->controls().set("paused", 1));
+      std::thread later([&] {
+        std::this_thread::sleep_for(300ms);
+        EXPECT_TRUE(s->controls().set("paused", 0));
+      });
+      auto after = s->next();
+      const auto g = co_await after;
+      later.join();
+      EXPECT_EQ(g->number, ++i);
+    }
+  });
+  EXPECT_EQ(s->stats().dropped, 0U);
+}
+
 TEST(VideoFile, LoopAndTheEnd) {
   const File file("c.y4m", y4m(3));
   const auto s = video::open(file.path, {.real_time = false, .loop = true});
@@ -1022,7 +1105,61 @@ TEST(VideoSource, PatternAndOwnOpeners) {
   (void)video::cameras(); // none is as good as some
   EXPECT_NEAR((*video::open("pattern:", {.fps = 12}))->fps(), 12, 1e-9);
   EXPECT_NEAR((*video::open("pattern:"))->fps(), 30, 1e-9);
-  EXPECT_EQ(video::modes("pattern:").error(), std::errc::not_supported) << "has any";
+}
+
+TEST(VideoSource, ModesOfWhatIsNoCamera) {
+  const auto text = [](const std::string &what) {
+    const auto all = video::modes(what);
+    return !all ? all.error().message() : all->size() != 1 ? "not one" : std::format("{}", all->front());
+  };
+  EXPECT_EQ(text("pattern:"), "640x480 nv12 30 fps");
+  const File file("modes.y4m", y4m(3));
+  const auto s = *video::open(file.path);
+  const auto one = video::modes(file.path)->at(0);
+  EXPECT_EQ(one.format, s->format());
+  EXPECT_EQ(one.rates, std::vector<double>{25});
+  EXPECT_EQ((*video::open(file.path, one.options()))->format(), one.format);
+
+  // What has been added comes first, also in the place of the camera.
+  const auto on = std::make_shared<bool>(true); // it stays there for the other tests
+  const auto fake = std::make_shared<video::FakeSource>();
+  video::add_opener([on, fake](const std::string &what, const Options &) -> std::optional<Result<video::SourcePtr>> {
+    if (!*on || (what != "camera:" && what != "broken:" && what != "vague:")) return std::nullopt;
+    if (what == "broken:") return std::unexpected(std::make_error_code(std::errc::host_unreachable));
+    if (what == "vague:") return std::make_shared<video::FakeSource>(Format{});
+    return fake;
+  });
+  EXPECT_EQ(text("camera:"), "64x48 nv12");
+  fake->set_fps(29.97);
+  EXPECT_EQ(text("camera:"), "64x48 nv12 29.97 fps");
+  EXPECT_EQ(fake->starts(), 0);
+  EXPECT_EQ(video::modes("broken:").error(), std::errc::host_unreachable);
+  EXPECT_TRUE(video::modes("vague:")->empty()) << "does not know it yet";
+  *on = false;
+
+  EXPECT_EQ(video::modes("/nowhere.y4m").error(), std::errc::no_such_file_or_directory);
+  EXPECT_FALSE(video::modes("shm:nobody_sends_this"));
+  const std::string pipe = file.path + ".pipe.y4m";
+  ASSERT_EQ(::mkfifo(pipe.c_str(), 0600), 0);
+  for (const std::string &no : {std::string("-"), pipe, std::string("what.txt"), std::string()}) EXPECT_EQ(video::modes(no).error(), std::errc::not_supported) << no;
+  ::unlink(pipe.c_str());
+}
+
+TEST(VideoSource, AModeAsText) {
+  EXPECT_EQ(std::format("{}", video::Mode{.format = {1280, 720, Pixels::Nv12}, .min_fps = 15, .max_fps = 30}), "1280x720 nv12 15-30 fps");
+  EXPECT_EQ(std::format("{}", video::Mode{.format = {640, 480, Pixels::Yuyv}, .min_fps = 5, .max_fps = 30, .rates = {30, 29.97, 5}}), "640x480 yuyv 30, 29.97, 5 fps");
+  EXPECT_EQ(std::format("{}", video::Mode{.format = {640, 480, Pixels::Gray}}), "640x480 gray");
+  EXPECT_EQ(std::format("[{:>14}]", Format{640, 480, Pixels::Gray}), "[  640x480 gray]");
+}
+
+TEST(VideoSource, WhetherAModeHasThatRate) {
+  const video::Mode range{.min_fps = 15, .max_fps = 30};
+  EXPECT_TRUE(range.has(15) && range.has(24.5) && range.has(30));
+  EXPECT_FALSE(range.has(10) || range.has(31));
+  const video::Mode list{.min_fps = 5, .max_fps = 29.97, .rates = {29.97, 15, 5}};
+  EXPECT_TRUE(list.has(30) && list.has(15));
+  EXPECT_FALSE(list.has(20));
+  EXPECT_FALSE(video::Mode{}.has(30)) << "nobody knows";
 }
 
 TEST(VideoSource, BeginningOfAPipeline) {
@@ -1146,6 +1283,307 @@ TEST(VideoReconnect, GivesUpAndCanBeStopped) {
     EXPECT_FALSE(co_await other);
   });
   stopper.join();
+}
+
+// ─── Something while there is nothing ─────────────────────────────────────────
+
+TEST(VideoStandby, BlackWhileTheSourceIsSilent) {
+  const auto fake = std::make_shared<video::FakeSource>(Format{64, 48, Pixels::Nv12});
+  const auto s = video::with_standby(fake, {.after = 30ms, .fps = 200});
+  EXPECT_EQ(s->format(), fake->format());
+  EXPECT_EQ(s->name(), "fake");
+  EXPECT_TRUE(s->controls().set("exposure", 20));
+  in_reactor([&]() -> Task<void> {
+    const auto get = [&]() -> Task<Frame> {
+      auto next = s->next();
+      auto f = co_await next;
+      EXPECT_TRUE(f);
+      co_return f ? *f : Frame();
+    };
+    fake->push_pattern(2);
+    auto a = co_await get();
+    EXPECT_FALSE(a.standby);
+    a = co_await get();
+    EXPECT_EQ(a.number, 1U);
+    const auto begin = Clock::now();
+    for (uint64_t i = 2; i < 6; ++i) {
+      const auto b = co_await get();
+      EXPECT_TRUE(b.standby);
+      EXPECT_EQ(b.number, i) << "goes on";
+      EXPECT_EQ(b.plane().row(47)[63], 16);
+      EXPECT_EQ(b.plane(1).row(23)[63], 128);
+      EXPECT_GE(b.taken, begin);
+    }
+    EXPECT_GE(Clock::now() - begin, 30ms + 3 * 5ms);
+    fake->push_pattern();
+    a = co_await get();
+    EXPECT_FALSE(a.standby);
+    EXPECT_EQ(a.number, 6U);
+    fake->end();
+    auto last = s->next();
+    EXPECT_FALSE(co_await last) << "the end is the end";
+  });
+  EXPECT_FALSE(s->error());
+  EXPECT_EQ(s->stats().frames, 7U);
+}
+
+TEST(VideoStandby, AfterAnErrorAndAfterTheEnd) {
+  const auto see = [](bool broken, video::StandbyOptions o) {
+    const auto fake = std::make_shared<video::FakeSource>(Format{32, 16, Pixels::Gray});
+    o.after = 10s; // it does not wait for that: there is nothing to wait for
+    o.fps = 500;
+    const auto s = video::with_standby(fake, o);
+    fake->push(video::picture({32, 16, Pixels::Gray}, 77));
+    if (broken) fake->fail(std::errc::no_such_device);
+    else fake->end();
+    std::string seen;
+    in_reactor([&]() -> Task<void> {
+      for (int i = 0; i < 4; ++i) {
+        auto next = s->next();
+        const auto f = co_await next;
+        if (!f) break;
+        seen += (f->standby ? "s" : "f") + std::to_string(f->plane().row(15)[31]) + " ";
+      }
+      if (broken) EXPECT_EQ(s->error(), std::errc::no_such_device) << "can be seen meanwhile";
+      s->stop();
+      auto next = s->next();
+      EXPECT_FALSE(co_await next);
+      EXPECT_FALSE(s->error());
+    });
+    return seen;
+  };
+  using Show = video::StandbyOptions::Show;
+  EXPECT_EQ(see(true, {}), "f77 s16 s16 s16 ");
+  EXPECT_EQ(see(true, {.show = Show::Last}), "f77 s77 s77 s77 ");
+  EXPECT_EQ(see(true, {.show = Show::Last, .picture = video::picture({32, 16, Pixels::Gray}, 5)}), "f77 s5 s5 s5 ");
+  EXPECT_EQ(see(false, {}), "f77 ");
+  EXPECT_EQ(see(false, {.show = Show::Last, .at_end = true}), "f77 s77 s77 s77 ");
+}
+
+TEST(VideoStandby, BlackInAllPixels) {
+  for (const Pixels p : {Pixels::Gray, Pixels::I420, Pixels::Nv12, Pixels::Yuyv, Pixels::Rgb, Pixels::Bgra, Pixels::Jpeg}) {
+    const auto s = video::with_standby(std::make_shared<video::FakeSource>(), {.after = 0ms, .format = {64, 48, p}});
+    in_reactor([&]() -> Task<void> {
+      auto next = s->next();
+      const auto f = co_await next;
+      EXPECT_TRUE(f);
+      if (!f) co_return;
+      EXPECT_EQ(f->format(), (Format{64, 48, p}));
+      Frame rgb = video::picture({64, 48, Pixels::Rgb}, 99);
+      if (p == Pixels::Jpeg) {
+        Frame plain = video::picture({64, 48, Pixels::I420}, 99);
+        EXPECT_TRUE(video::decode_jpeg({f->plane().data, f->plane().row_bytes}, plain));
+        EXPECT_TRUE(video::convert(plain, rgb));
+      } else {
+        EXPECT_TRUE(video::convert(*f, rgb));
+      }
+      for (const uint32_t y : {0U, 47U})
+        for (uint32_t x = 0; x < 3 * 64; ++x) EXPECT_LE(rgb.plane().row(y)[x], 2) << name_of(p);
+      s->stop();
+    });
+  }
+}
+
+TEST(VideoStandby, TheLastOneIsACopy) { // the camera gets its memory back, and can be opened again
+  for (const Pixels p : {Pixels::Nv12, Pixels::Jpeg}) {
+    const auto fake = std::make_shared<video::FakeSource>(Format{64, 48, p});
+    const auto pool = *video::FramePool::make({64, 48, p}, 1);
+    const auto s = video::with_standby(fake, {.show = video::StandbyOptions::Show::Last, .after = 5ms, .fps = 500});
+    in_reactor([&]() -> Task<void> {
+      {
+        Frame f = pool.try_get();
+        std::memset(f.edit().data, 42, f.edit().row_bytes);
+        fake->push(std::move(f));
+      }
+      for (int i = 0; i < 3; ++i) {
+        auto next = s->next();
+        const auto f = co_await next;
+        EXPECT_TRUE(f);
+        if (!f) break;
+        EXPECT_EQ(f->standby, i > 0);
+        EXPECT_EQ(f->plane().data[63], 42);
+        EXPECT_EQ(f->format().pixels, p);
+      }
+      EXPECT_EQ(pool.free(), 1U);
+      s->stop();
+    });
+  }
+}
+
+TEST(VideoStandby, FromTheBeginningWithACameraThatComesLater) {
+  std::atomic<bool> there{false};
+  const auto fake = std::make_shared<video::FakeSource>(Format{32, 16, Pixels::Nv12});
+  fake->push_pattern(3);
+  const auto camera = *video::reconnecting(
+      [&]() -> Result<video::SourcePtr> {
+        if (there) return fake;
+        return std::unexpected(std::make_error_code(std::errc::no_such_device));
+      },
+      {.first_wait = 2ms, .longest_wait = 5ms});
+  const auto s = video::with_standby(camera, {.after = 1ms, .fps = 300});
+  EXPECT_EQ(s->format(), (Format{640, 480, Pixels::Nv12})) << "nobody knows better";
+  EXPECT_TRUE(s->start());
+  in_reactor([&]() -> Task<void> {
+    uint64_t expected = 0;
+    int real = 0;
+    for (int i = 0; i < 2000 && real < 3; ++i) {
+      if (i == 5) there = true;
+      auto next = s->next();
+      const auto f = co_await next;
+      EXPECT_TRUE(f);
+      if (!f) break;
+      EXPECT_EQ(f->number, expected++);
+      if (!f->standby) ++real;
+      else if (i < 5) EXPECT_EQ(f->width(), 640U);
+    }
+    EXPECT_EQ(real, 3);
+    EXPECT_EQ(s->format().width, 32U);
+  });
+  s->stop();
+}
+
+TEST(VideoStandby, CanBeStoppedAndDestroyedWhileItWaits) {
+  for (int i = 0; i < 20; ++i) {
+    const auto fake = std::make_shared<video::FakeSource>();
+    auto s = video::with_standby(fake, {.after = 10s});
+    std::thread other;
+    in_reactor([&]() -> Task<void> {
+      other = std::thread([&] {
+        std::this_thread::sleep_for(std::chrono::microseconds(100 * i));
+        s->stop();
+      });
+      auto next = s->next();
+      EXPECT_FALSE(co_await next);
+    });
+    other.join();
+    EXPECT_TRUE(fake->stopped());
+  }
+  // Given up by somebody who did not want to wait any longer, and asked again.
+  const auto fake = std::make_shared<video::FakeSource>();
+  auto s = video::with_standby(fake, {.after = 10s});
+  in_reactor([&]() -> Task<void> {
+    auto first = s->next();
+    EXPECT_EQ((co_await with_timeout(std::move(first), 5ms)).error(), std::errc::timed_out);
+    fake->push_pattern();
+    auto next = s->next();
+    const auto f = co_await next;
+    EXPECT_TRUE(f && f->number == 0) << "the picture has not been lost";
+    auto last = s->next();
+    EXPECT_EQ((co_await with_timeout(std::move(last), 5ms)).error(), std::errc::timed_out);
+    s.reset();
+  });
+}
+
+TEST(VideoStandby, FiltersAndOtherProcessesKeepTheMark) {
+  Frame f = video::picture({64, 48, Pixels::Nv12}, 16);
+  f.standby = true;
+  EXPECT_TRUE(f.crop({0, 0, 32, 32})->standby);
+  video::Resize small(32, 24);
+  EXPECT_TRUE(small(f)->standby);
+  Frame other;
+  other = f;
+  EXPECT_TRUE(other.standby);
+  const std::string name = "standby" + std::to_string(::getpid());
+  auto out = video::SharedOutput::create(name, f.format());
+  ASSERT_TRUE(out);
+  const auto in = *video::open("shm:" + name);
+  EXPECT_TRUE(out->send(f));
+  in_reactor([&]() -> Task<void> {
+    auto next = in->next();
+    const auto g = co_await next;
+    EXPECT_TRUE(g && g->standby);
+  });
+}
+
+TEST(VideoAlways, GoesOnWhateverHappens) {
+  struct World {
+    std::shared_ptr<video::FakeSource> now;
+    std::errc why = std::errc::no_such_device;
+    int opened = 0;
+    Options asked;
+  };
+  const auto w = std::make_shared<World>();
+  video::add_opener([w](const std::string &what, const Options &o) -> std::optional<Result<video::SourcePtr>> {
+    if (what != "pulled:out") return std::nullopt;
+    ++w->opened;
+    w->asked = o;
+    if (!w->now) return std::unexpected(std::make_error_code(w->why));
+    return w->now;
+  });
+  w->why = std::errc::not_supported;
+  EXPECT_EQ(video::open_always("pulled:out").error(), std::errc::not_supported) << "that will not change";
+  EXPECT_EQ(video::open_always("nothing of the kind").error(), std::errc::not_supported);
+  w->why = std::errc::no_such_device;
+
+  const auto s = *video::open_always("pulled:out", {.width = 32, .height = 16, .fps = 200, .pixels = Pixels::Gray}, {.after = 5ms});
+  EXPECT_EQ(s->error(), std::errc::no_such_device) << "tells why there is none";
+  EXPECT_EQ(s->name(), "pulled:out") << "nobody knows a better one";
+  in_reactor([&]() -> Task<void> {
+    const auto until = [&](bool standby) -> Task<bool> {
+      for (int i = 0; i < 1000; ++i) {
+        auto next = s->next();
+        const auto f = co_await next;
+        if (!f) co_return false;
+        EXPECT_EQ(f->format(), (Format{32, 16, Pixels::Gray}));
+        if (f->standby == standby) co_return true;
+      }
+      co_return false;
+    };
+    for (int round = 0; round < 3; ++round) {
+      auto dark = until(true);
+      EXPECT_TRUE(co_await dark);
+      w->now = std::make_shared<video::FakeSource>(Format{32, 16, Pixels::Gray});
+      w->now->push_pattern(2);
+      auto back = until(false);
+      EXPECT_TRUE(co_await back);
+      EXPECT_FALSE(s->error());
+      const auto old = std::exchange(w->now, nullptr);
+      if (round == 1) old->end(); // as shm: does when the other process has ended
+      else old->fail(std::errc::io_error);
+    }
+  });
+  EXPECT_EQ(w->asked.fps, 200);
+  s->stop();
+  EXPECT_FALSE(s->error());
+
+  // It opens a source that is there only once, and not a second time to look.
+  w->now = std::make_shared<video::FakeSource>();
+  w->opened = 0;
+  EXPECT_TRUE(video::open_always("pulled:out"));
+  EXPECT_EQ(w->opened, 1);
+}
+
+TEST(VideoAlways, FilesEnd) {
+  const File file("always.y4m", y4m(3));
+  const auto count = [&](video::StandbyOptions o) {
+    const auto s = *video::open_always(file.path, {.real_time = false}, std::move(o));
+    int n = 0;
+    in_reactor([&]() -> Task<void> {
+      while (n < 10) {
+        auto next = s->next();
+        const auto f = co_await next;
+        if (!f) break;
+        EXPECT_EQ(f->standby, n >= 3);
+        ++n;
+      }
+      s->stop();
+    });
+    return n;
+  };
+  EXPECT_EQ(count({}), 3);
+  EXPECT_EQ(count({.show = video::StandbyOptions::Show::Last, .fps = 500, .at_end = true}), 10);
+  EXPECT_EQ(video::open_always("/nowhere.y4m").error(), std::errc::no_such_file_or_directory);
+  EXPECT_TRUE(video::open_always("pattern:"));
+}
+
+TEST(VideoFilter, MotionForgetsWhatIsNotFromTheCamera) {
+  video::Motion motion;
+  Frame a = video::picture({64, 64, Pixels::Gray}, 200);
+  Frame black = video::picture({64, 64, Pixels::Gray}, 16);
+  black.standby = true;
+  EXPECT_TRUE(motion(a));
+  EXPECT_EQ(motion(black)->share, 0);
+  EXPECT_EQ(motion(a)->share, 0) << "the same as before";
 }
 
 // ─── Streams ──────────────────────────────────────────────────────────────────
@@ -1354,6 +1792,77 @@ TEST(VideoShared, NewerOnesWhileItWaits) {
   EXPECT_FALSE(video::open(n.what));
 }
 
+TEST(VideoShared, TheOldestGoesWhenThereIsNoRoom) {
+  const SharedName n;
+  const Format f{.width = 32, .height = 32, .pixels = Pixels::Gray};
+  auto out = *video::SharedOutput::create(n.name, f, 4);
+  const auto in = *video::open(n.what, {.newest = false});
+  const auto send = [&](uint64_t from, uint64_t to) {
+    for (uint64_t i = from; i <= to; ++i) EXPECT_TRUE(out.send(video::picture(f, static_cast<uint8_t>(i), i))) << i;
+  };
+  in_reactor([&]() -> Task<void> {
+    const auto get = [&](uint64_t number) -> Task<Frame> {
+      auto next = in->next();
+      const auto got = co_await next;
+      EXPECT_TRUE(got);
+      if (!got) co_return Frame();
+      EXPECT_EQ(got->number, number);
+      EXPECT_EQ(got->plane().row(31)[31], number);
+      co_return *got;
+    };
+    send(0, 9); // while the receiver does something else
+    EXPECT_EQ(out.dropped(), 6U);
+    auto a = co_await get(6);
+    auto b = co_await get(7);
+    send(10, 15); // it has two in use, and they stay as they are
+    EXPECT_EQ(a.plane().data[0], 6);
+    EXPECT_EQ(b.plane().data[0], 7);
+    EXPECT_EQ(out.dropped(), 12U);
+    auto c = co_await get(14);
+    auto d = co_await get(15);
+    EXPECT_FALSE(out.send(video::picture(f, 16, 16))) << "all four are in use";
+    EXPECT_FALSE(out.room());
+    a.reset();
+    send(17, 18);
+    (void)co_await get(18);
+  });
+}
+
+TEST(VideoShared, NoPictureIsChangedWhileSomebodyLooks) { // although the sender takes back what nobody has taken
+  const SharedName n;
+  const Format f{.width = 64, .height = 64, .pixels = Pixels::Gray};
+  auto out = *video::SharedOutput::create(n.name, f, 3);
+  const auto in = *video::open(n.what, {.newest = false});
+  constexpr uint64_t kAll = 20'000;
+  std::thread sender([&] {
+    for (uint64_t i = 1; i <= kAll; ++i) {
+      if (Frame r = out.room()) {
+        std::memset(r.edit().data, static_cast<int>(i % 251), r.edit().stride * r.edit().rows);
+        r.number = i;
+        (void)out.send(r);
+      }
+    }
+    while (!out.send(video::picture(f, static_cast<uint8_t>((kAll + 1) % 251), kAll + 1))) std::this_thread::yield();
+  });
+  in_reactor([&]() -> Task<void> {
+    uint64_t last = 0;
+    while (last <= kAll) {
+      auto next = in->next();
+      const auto got = co_await next;
+      EXPECT_TRUE(got);
+      if (!got) break;
+      EXPECT_GT(got->number, last);
+      last = got->number;
+      const auto p = got->plane();
+      int wrong = 0;
+      for (uint32_t y = 0; y < p.rows; ++y)
+        for (uint32_t x = 0; x < p.row_bytes; ++x) wrong += p.row(y)[x] != last % 251 ? 1 : 0;
+      EXPECT_EQ(wrong, 0) << last;
+    }
+  });
+  sender.join();
+}
+
 /// The same picture may be sent several times; the notes about it are what runs out then.
 TEST(VideoShared, NoRoomForNotes) {
   const SharedName n;
@@ -1420,14 +1929,23 @@ TEST(VideoShared, ReceiverThatCrashesGivesEverythingBack) {
     const auto in = video::open(n.what, {.newest = false});
     const char c = in ? 'y' : 'n';
     (void)!::write(pipe[1], &c, 1);
-    ::pause(); // with whatever is sent to it
+    std::vector<Frame> held;
+    in_reactor([&]() -> Task<void> {
+      while (held.size() < 4) {
+        auto next = (*in)->next();
+        if (auto got = co_await next) held.push_back(std::move(*got));
+      }
+    });
+    (void)!::write(pipe[1], &c, 1);
+    ::pause(); // with all of them
     ::_exit(0);
   }
   char c = 0;
   ASSERT_EQ(::read(pipe[0], &c, 1), 1);
   ASSERT_EQ(c, 'y');
   for (uint64_t i = 0; i < 4; ++i) EXPECT_TRUE(out->send(video::picture(f, 0, i)));
-  EXPECT_FALSE(out->send(video::picture(f)));
+  ASSERT_EQ(::read(pipe[0], &c, 1), 1);
+  EXPECT_FALSE(out->send(video::picture(f))) << "it has all of them";
   ::kill(child, SIGKILL);
   ::waitpid(child, nullptr, 0);
   EXPECT_TRUE(out->room());

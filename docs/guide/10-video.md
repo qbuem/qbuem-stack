@@ -31,13 +31,9 @@ it is:
 Result<video::SourcePtr> choose() { // may take a second: not in a reactor
   const auto modes = video::modes("camera:");
   if (!modes) return std::unexpected(modes.error());
-  for (const auto &m : *modes) {
-    std::print("{} x {} {}: {} to {} fps", m.format.width, m.format.height, name_of(m.format.pixels), m.min_fps, m.max_fps);
-    for (const double r : m.rates) std::print(" {}", r); // if there are any, it can do only these
-    std::println("");
-  }
+  for (const auto &m : *modes) std::println("{}", m); // 1280x720 nv12 15-30 fps
   for (const auto &m : *modes)
-    if (m.format.width <= 1280 && m.max_fps >= 30) return video::open("camera:", m.options(30)); // the largest are first
+    if (m.format.width <= 1280 && m.has(30)) return video::open("camera:", m.options(30)); // the largest are first
   return video::open("camera:"); // whatever it has
 }
 ```
@@ -46,12 +42,64 @@ What you ask for in `Options` is a wish, and the camera takes the nearest that i
 `start()`, in `fps()`. The camera of a MacBook has nothing below 15 fps: to look at fewer pictures, skip some of them. What can be
 changed while it runs, such as the exposure, is in [`controls()`](#control).
 
+If a mode has `rates`, the camera can do only these; otherwise all from `min_fps` to `max_fps`.
+
 | | Before `open()` | After `start()` |
 |---|---|---|
 | which cameras there are | `cameras()` | `name()` |
 | size and pixels | `modes()` | `format()` |
 | pictures in a second | `modes()` | `fps()` |
 | exposure, focus, gain ... with range and choices | | `controls().list()` |
+
+### Something else in the place of the camera
+
+Take the name from the command line or a file with settings, and the program runs with any source: `camera:`, `pattern:`, `clip.y4m`, or one of
+your own, for which `add_opener()` is asked first, even for `camera:`. `modes()` knows them all: what is no camera has one mode.
+
+A camera leaves out what a program is too slow for. A file does not, unless you say `skip_late`. With it a recording is as good as a camera to
+find out what a program does under load, and it is the same each time:
+
+```cpp
+#include <qbuem/video/source.hpp>
+
+Result<video::SourcePtr> input(const std::string &what) {
+  return video::open(what, {.loop = true, .skip_late = true}); // a camera does not look at these two
+}
+```
+
+| A file, or one picture | |
+|---|---|
+| once | nothing to say |
+| three times | `.times = 3` |
+| for ever | `.loop = true`, and the control `loop` while it runs |
+| once, and then the last picture stays | `with_standby()` with `Show::Last` and `.at_end = true` |
+
+### A camera that is pulled out
+
+For a program that runs for a long time, use `open_always()` in the place of `open()`. It gives pictures until `stop()`: when the camera fails it
+opens it again, and until then the pictures are black. The program may also start before there is a camera.
+
+```cpp
+#include <qbuem/video/source.hpp>
+
+Task<void> watch() {
+  auto camera = video::open_always("camera:", {.width = 1280, .height = 720, .fps = 30});
+  if (!camera) co_return; // there is no such thing as this name
+  while (auto frame = co_await (*camera)->next())
+    if (!frame->standby) std::println("{}", frame->number); // one from the camera
+}
+```
+
+`Frame::standby` tells the two apart, also after filters and in another process. `Detector` and `Motion` find nothing in such a picture and do
+not look at it. What is wrong is in `error()` as long as there is no camera: on macOS, for example, that nobody has allowed it.
+
+| Instead of black | `StandbyOptions` |
+|---|---|
+| the last picture | `.show = StandbyOptions::Show::Last` |
+| one of your own, such as "no signal" | `.picture` |
+| sooner or later than after half a second | `.after` |
+
+It is made of two parts that can also be used alone: `reconnecting()` opens again, and `with_standby()` gives the other pictures.
 
 ```mermaid
 %% title: The parts of video, and how they are mostly joined
@@ -380,11 +428,14 @@ The file is 0.24 % larger than its pictures.
 Task<void> camera_process(video::Source &camera) {
   auto out = video::SharedOutput::create("front", camera.format());
   if (!out) co_return;
-  while (auto frame = co_await camera.next()) out->send(*frame); // false: nobody there, or too slow
+  while (auto frame = co_await camera.next()) out->send(*frame); // does not wait
 }
 ```
 
-The other one opens `shm:front`. There is one receiver. To write directly into the shared memory, and so copy nothing at
+The other one opens `shm:front`. If it is too slow and there is no room, the oldest picture that it has not taken is dropped, so what it gets next
+is never old. Those that it is using stay as they are; if that is all of them, the new one is dropped and `send()` says `false`.
+
+There is one receiver. To write directly into the shared memory, and so copy nothing at
 all, take the picture from `SharedOutput::room()`. If one of the two crashes, the other goes on, and what it held is free
 again when the next one comes.
 
