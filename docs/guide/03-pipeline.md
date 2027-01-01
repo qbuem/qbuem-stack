@@ -363,7 +363,8 @@ not hear of it. So a filter is `if (!interesting(x)) return no_result();`.
 `MessageBus` distributes by topic, `DynamicRouter` by conditions or in turn. After `Subscription::cancel()`, called in the
 thread of the subscriber, its handler is not called again.
 
-The dispatcher has to outlive pipelines and graphs that run on it: declare it before them.
+Declare the dispatcher before the pipelines and graphs that run on it, so that it outlives them. If it goes first it stops them, and what they had not begun is
+lost: see [Who lives how long](25-lifetimes.md).
 
 ## When something fails
 

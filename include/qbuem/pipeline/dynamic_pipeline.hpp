@@ -155,6 +155,7 @@ public:
     try {
       const std::lock_guard lock(shared_->mu);
       if (shared_->dispatcher != nullptr) return;
+      dispatcher.stop_at_end(shared_, [](void *shared) { stop(*static_cast<Shared *>(shared)); });
       shared_->dispatcher = &dispatcher;
       for (auto &s : shared_->stages) launch(shared_, s);
     } catch (...) { // a stage has no worker
@@ -172,25 +173,7 @@ public:
 
   /// No more input, and what has not been started is thrown away. Does not wait.
   void stop() noexcept {
-    if (!shared_) return;
-    shared_->stop.request_stop();
-    std::shared_ptr<Sender> first; // let go of after the lock
-    std::shared_ptr<Sender> to_output;
-    {
-      const std::lock_guard lock(shared_->mu);
-      first.swap(shared_->first);
-      to_output.swap(shared_->to_output);
-    }
-    // Not with the lock, which whoever is woken may want. From the end, so that none is left out if one is removed meanwhile.
-    for (size_t i = stage_count(); i-- > 0;) {
-      std::shared_ptr<Stage> s;
-      {
-        const std::lock_guard lock(shared_->mu);
-        if (i < shared_->stages.size()) s = shared_->stages[i];
-      }
-      if (s) s->in->close();
-    }
-    shared_->output->close();
+    if (shared_) stop(*shared_);
   }
 
   /// The results: the same channel whatever happens to the stages. Null before the first is added.
@@ -277,6 +260,32 @@ private:
     std::shared_ptr<Sender> to_output;
     Dispatcher *dispatcher = nullptr;
   };
+
+  static void stop(Shared &sh) noexcept {
+    sh.stop.request_stop();
+    std::shared_ptr<Sender> first; // let go of after the lock
+    std::shared_ptr<Sender> to_output;
+    {
+      const std::lock_guard lock(sh.mu);
+      first.swap(sh.first);
+      to_output.swap(sh.to_output);
+    }
+    // Not with the lock, which whoever is woken may want. From the end, so that none is left out if one is removed meanwhile.
+    size_t count = 0;
+    {
+      const std::lock_guard lock(sh.mu);
+      count = sh.stages.size();
+    }
+    for (size_t i = count; i-- > 0;) {
+      std::shared_ptr<Stage> s;
+      {
+        const std::lock_guard lock(sh.mu);
+        if (i < sh.stages.size()) s = sh.stages[i];
+      }
+      if (s) s->in->close();
+    }
+    sh.output->close();
+  }
 
   auto find(std::string_view name) const {
     return std::ranges::find_if(shared_->stages, [&](const auto &s) { return s->name == name; });

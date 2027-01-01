@@ -71,6 +71,7 @@ public:
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     const auto &st = this->state_;
     st->out = out ? std::move(out) : std::make_shared<AsyncChannel<ContextualItem<Out>>>(st->cfg.channel_cap);
+    this->runs_on(dispatcher);
     st->start_workers(dispatcher, st->cfg.workers, [&st](size_t i) { return worker(st, i); });
   }
 

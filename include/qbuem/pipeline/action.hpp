@@ -16,7 +16,7 @@
  * @endcode
  *
  * With one worker the results have the order of the items; with several they do not.
- * The dispatcher has to outlive the action.
+ * Declare the dispatcher before the action. If it is destroyed first, it stops the action.
  * @{
  */
 
@@ -427,6 +427,7 @@ public:
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
     this->state_->dispatcher = &dispatcher;
+    this->runs_on(dispatcher);
     scale_to(this->state_->cfg.min_workers, dispatcher);
   }
 

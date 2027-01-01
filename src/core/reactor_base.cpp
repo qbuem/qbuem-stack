@@ -123,6 +123,30 @@ void ReactorBase::shutdown() noexcept {
   if (Reactor::current() == this) Reactor::set_current(nullptr);
 }
 
+/// What a callback holds may use the reactor when it is destroyed, and even ask for another callback.
+void ReactorBase::drop_callbacks() noexcept {
+  for (int round = 0; round < 64 && (callbacks_ != 0 || timers_.count() != 0); ++round) {
+    for (size_t c = 0; c < watches_.size(); ++c) {
+      if (!watches_[c]) continue;
+      for (size_t k = 0; k < kChunk; ++k) {
+        Watch &w = (*watches_[c])[k]; // stays where it is if there come to be more
+        for (const size_t i : {size_t{0}, size_t{1}})
+          if (w.callback[i]) set_callback(w, i, nullptr);
+      }
+    }
+    for (uint32_t i = 0; i < timers_.capacity(); ++i)
+      if (timers_.callback_at(i) != nullptr) timers_.cancel(timers_.id_at(i));
+  }
+}
+
+void ReactorBase::end() noexcept {
+  shutdown();
+  while (!signals_.empty()) (void)unregister_signal(signals_.back()->sig);
+  drop_callbacks();
+  for (int round = 0; round < 64 && run_leftovers() > 0; ++round) {} // of those that were in the callbacks
+  close_all();
+}
+
 // ─── File descriptors ────────────────────────────────────────────────────────
 
 ReactorBase::Watch *ReactorBase::find(int fd) noexcept {

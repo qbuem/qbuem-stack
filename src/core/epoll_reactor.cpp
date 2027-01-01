@@ -9,6 +9,7 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
+#include <utility>
 
 namespace qbuem {
 
@@ -52,9 +53,12 @@ EpollReactor::EpollReactor() : ReactorBase(/*keeps_interest=*/true), epoll_(epol
 
 EpollReactor::~EpollReactor() {
   shutdown();
-  close(timer_);
-  close(wake_);
-  close(epoll_);
+  EpollReactor::close_all();
+}
+
+void EpollReactor::close_all() noexcept {
+  for (int *fd : {&timer_, &wake_, &epoll_})
+    if (*fd >= 0) close(std::exchange(*fd, -1));
 }
 
 std::error_code EpollReactor::arm(const Request &r, uint8_t &changed) {

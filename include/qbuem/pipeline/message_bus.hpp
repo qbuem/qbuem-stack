@@ -102,13 +102,14 @@ public:
 
   /// For subscribe_accumulate(), and for handlers when try_publish() is used.
   void start(Dispatcher &dispatcher) {
-    std::vector<Task<void>> waiting;
+    std::vector<Accumulating> waiting;
+    dispatcher.stop_at_end(home_, [](void *home) { static_cast<Home *>(home)->dispatcher.store(nullptr); });
     {
       const std::lock_guard lock(mu_);
-      dispatcher_ = &dispatcher;
+      home_->dispatcher.store(&dispatcher);
       waiting.swap(waiting_);
     }
-    for (auto &t : waiting) dispatcher.spawn(std::move(t)); // one that cannot be started closes its channel, like one that has ended
+    for (auto &w : waiting) w.start(dispatcher); // one that cannot be started closes its channel, like one that has ended
   }
 
   /**
@@ -145,16 +146,17 @@ public:
     auto s = std::make_shared<Subscriber>();
     s->stream = std::make_unique<StreamOf<In>>(channel);
     s->keep = std::shared_ptr<void>(channel.get(), [channel](void *) { channel->close(); });
-    auto run = [](auto f, std::shared_ptr<AsyncChannel<In>> ch) -> Task<void> {
+    Task<void> task = [](auto f, std::shared_ptr<AsyncChannel<In>> ch) -> Task<void> {
       try {
         (void)co_await f(std::move(ch));
       } catch (...) {
         detail::report_exception();
       }
     }(std::move(fn), std::shared_ptr<AsyncChannel<In>>(channel.get(), [channel](auto *) { channel->close(); }));
+    Accumulating run{std::move(task), channel, [](void *ch) { static_cast<AsyncChannel<In> *>(ch)->close(); }};
     {
       const std::lock_guard lock(mu_);
-      if (dispatcher_ != nullptr) dispatcher_->spawn(std::move(run));
+      if (Dispatcher *d = home_->dispatcher.load()) run.start(*d);
       else waiting_.push_back(std::move(run));
     }
     return add(std::move(topic), std::move(s));
@@ -366,6 +368,17 @@ private:
     std::atomic<bool> closed{false};
   };
 
+  /// The function of subscribe_accumulate().
+  struct Accumulating {
+    Task<void> task;
+    std::weak_ptr<void> channel;
+    void (*close)(void *) = nullptr;
+    void start(Dispatcher &d) {
+      d.stop_at_end(std::move(channel), close);
+      d.spawn(std::move(task));
+    }
+  };
+
   struct Added {
     std::shared_ptr<Topic> topic;
     size_t id;
@@ -422,11 +435,7 @@ private:
 
   template <typename T>
   bool call_later(const std::shared_ptr<Subscriber> &s, const T &msg, const Context &ctx) {
-    Dispatcher *d = nullptr;
-    {
-      const std::shared_lock lock(mu_);
-      d = dispatcher_;
-    }
+    Dispatcher *const d = home_->dispatcher.load(std::memory_order_acquire);
     if (d == nullptr) return false;
     if (s->running.fetch_add(1, std::memory_order_relaxed) >= s->cap) {
       s->running.fetch_sub(1, std::memory_order_relaxed);
@@ -450,8 +459,12 @@ private:
 
   mutable std::shared_mutex mu_;
   std::unordered_map<std::string, std::shared_ptr<Topic>, StringHash, std::equal_to<>> topics_;
-  Dispatcher *dispatcher_ = nullptr;
-  std::vector<Task<void>> waiting_; ///< Accumulating functions before start().
+  /// The dispatcher takes itself out when it ends.
+  struct Home {
+    std::atomic<Dispatcher *> dispatcher{nullptr};
+  };
+  const std::shared_ptr<Home> home_ = std::make_shared<Home>();
+  std::vector<Accumulating> waiting_; ///< Accumulating functions before start().
 };
 
 /// A StaticPipeline with the interface of an Action.

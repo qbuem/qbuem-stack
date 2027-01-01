@@ -25,6 +25,7 @@ public:
 private:
   std::error_code arm(const Request &r, uint8_t &changed) override;
   void disarm(int fd, Side side, uint8_t others, uint32_t generation) override;
+  void close_all() noexcept override;
   int wait(int64_t timeout_ns) override;
   void wake() noexcept override;
 

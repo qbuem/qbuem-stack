@@ -18,6 +18,7 @@ each function are in the comments of its header, and in the reference that Doxyg
 - [Several CPUs, several chips](23-several-cpus.md): fast and slow CPUs, one computation on all of them, order, one address for modules on many chips, their clocks
 - [Requests that take long](19-long-work.md): states, back-pressure, tries, time limits, cancelling, crashes
 - [When things go wrong](24-failures.md): full queues, services that are gone, no memory, exceptions; `retry()` and what is lost when
+- [Who lives how long](25-lifetimes.md): who owns what, in which order to declare and to end, references and views
 - [Orchestration](20-orchestration.md): of steps, and of programs with launchd, systemd, containers, Kubernetes
 - [Is it enough for your project?](18-fit.md) By kind of project, and what has not been shown
 

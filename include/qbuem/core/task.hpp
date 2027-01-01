@@ -112,6 +112,9 @@ bool guarded(F &&f) noexcept {
   return &mark;
 }
 
+/// Where the dispatcher of this thread counts coroutines that belong to nobody, or null.
+std::atomic<std::size_t> *detached_here() noexcept; // NOLINT(readability-redundant-declaration)
+
 /// What the promises of all tasks have in common.
 struct TaskPromise {
   union {
@@ -126,7 +129,7 @@ struct TaskPromise {
   bool split = false;   ///< By start(): whoever awaits it may be anywhere. Not changed afterwards.
   bool ahead = false;   ///< The same, and not awaited so far. Of no concern to the coroutine.
   bool detached = false;
-  bool counted = false; ///< See Task::release_counted().
+  bool counted = false; ///< See Task::release_counted() and detach().
   bool capture = false; ///< See Task::capture_exceptions().
 
   // Not left to the compiler: GCC would put frames on the stack that are used after it is gone.
@@ -260,7 +263,7 @@ struct [[nodiscard]] Task {
   void detach() noexcept {
     if (!handle) return;
     if (handle.done()) handle.destroy(); // nothing will run that could do it later
-    else handle.promise().detached = true;
+    else let_go(handle.promise());
     handle = nullptr;
   }
 
@@ -333,6 +336,16 @@ private:
   }
   void reset() noexcept {
     if (handle && !handle.promise().detached) handle.destroy();
+  }
+  /// Counted, so that the dispatcher knows that what it may use has to stay.
+  static void let_go(detail::TaskPromise &p) noexcept {
+    p.detached = true;
+    if (p.counted || p.starter != nullptr || p.continuation) return;
+    if (auto *const n = detail::detached_here()) {
+      n->fetch_add(1, std::memory_order_relaxed);
+      p.running = n;
+      p.counted = true;
+    }
   }
 };
 
