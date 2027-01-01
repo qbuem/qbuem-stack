@@ -10,7 +10,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <system_error>
+#include <utility>
 
 namespace qbuem {
 
@@ -29,16 +32,57 @@ std::unique_ptr<Reactor> make_reactor([[maybe_unused]] ReactorKind kind) {
 Dispatcher::Dispatcher(size_t thread_count, ReactorKind kind) {
   thread_count = std::max<size_t>(thread_count, 1); // hardware_concurrency() may be 0
   reactors_.reserve(thread_count);
-  for (size_t i = 0; i < thread_count; ++i) reactors_.push_back(make_reactor(kind));
+  for (size_t i = 0; i < thread_count; ++i) {
+    reactors_.push_back(make_reactor(kind));
+    reactors_.back()->detached_ = &kept_->detached;
+  }
 }
 
 Dispatcher::~Dispatcher() {
   // What is left on one reactor may post to another, so all of them have to be there still.
-  for (int round = 0; round < 64; ++round) {
-    size_t n = 0;
-    for (auto &r : reactors_) n += r->run_leftovers();
-    if (n == 0) break;
+  const auto run_all = [this] {
+    for (int round = 0; round < 64; ++round) {
+      size_t n = 0;
+      for (auto &r : reactors_) n += r->run_leftovers();
+      if (n == 0) break;
+    }
+  };
+  for (bool more = true; more;) { // what runs then may even start others
+    std::vector<AtEnd> all;
+    {
+      const std::lock_guard lock(at_end_mutex_);
+      all.swap(at_end_);
+    }
+    for (const AtEnd &a : all)
+      if (const auto what = a.what.lock()) (void)detail::guarded([&] { a.stop(what.get()); });
+    run_all();
+    const std::lock_guard lock(at_end_mutex_);
+    more = !at_end_.empty();
   }
+  for (auto &r : reactors_) r->end();
+  keep(std::move(kept_));
+}
+
+/// Destroys it, or that is done by a later call, when all its coroutines have ended. Needs no memory.
+void Dispatcher::keep(std::unique_ptr<Kept> kept) noexcept {
+  static constinit std::atomic<Kept *> all{nullptr}; // nothing to destroy at the end: dispatchers may be static, too
+  // Whoever has taken the list has it alone. Another that comes meanwhile finds none, and the next one looks again.
+  for (Kept *k = all.exchange(nullptr, std::memory_order_acquire); k != nullptr || kept;) {
+    std::unique_ptr<Kept> one = kept ? std::move(kept) : std::unique_ptr<Kept>(std::exchange(k, k->next));
+    if (one->in_flight.load(std::memory_order_acquire) == 0 && one->detached.load(std::memory_order_acquire) == 0) continue;
+    Kept *const stays = one.release();
+    stays->next = all.load(std::memory_order_relaxed);
+    while (!all.compare_exchange_weak(stays->next, stays, std::memory_order_release, std::memory_order_relaxed)) {}
+  }
+}
+
+void Dispatcher::stop_at_end(std::weak_ptr<void> what, void (*stop)(void *)) {
+  const std::lock_guard lock(at_end_mutex_);
+  if (at_end_.size() >= look_through_at_) {
+    std::erase_if(at_end_, [](const AtEnd &a) { return a.what.expired(); });
+    look_through_at_ = std::max<size_t>(16, at_end_.size() * 2);
+  }
+  at_end_.push_back({std::move(what), stop});
 }
 
 void Dispatcher::run() {
@@ -120,16 +164,16 @@ void Dispatcher::spawn_on(size_t reactor_idx, Task<Result<void>> task) {
 template <typename T>
 void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
   if (reactor_idx >= reactors_.size() || !task.handle) return;
-  std::coroutine_handle<> h = task.release_counted(in_flight_);
+  std::coroutine_handle<> h = task.release_counted(kept_->in_flight);
   if (!h) { // it is under way: only a coroutine can wait for its end
     Task<void> rest = [](Task<T> t) -> Task<void> { (void)co_await std::move(t); }(std::move(task));
-    h = rest.release_counted(in_flight_);
+    h = rest.release_counted(kept_->in_flight);
   }
-  in_flight_.fetch_add(1, std::memory_order_relaxed);
+  kept_->in_flight.fetch_add(1, std::memory_order_relaxed);
   try {
     reactors_[reactor_idx]->post([h] { h.resume(); });
   } catch (...) { // it will never begin
-    in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    kept_->in_flight.fetch_sub(1, std::memory_order_acq_rel);
     h.destroy();
     throw;
   }
@@ -137,11 +181,11 @@ void Dispatcher::spawn_at(size_t reactor_idx, Task<T> task) {
 
 size_t Dispatcher::drain(std::chrono::milliseconds timeout) {
   const auto deadline = detail::later(std::chrono::steady_clock::now(), timeout);
-  while (in_flight_.load(std::memory_order_acquire) > 0 &&
+  while (kept_->in_flight.load(std::memory_order_acquire) > 0 &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
-  const size_t remaining = in_flight_.load(std::memory_order_acquire);
+  const size_t remaining = kept_->in_flight.load(std::memory_order_acquire);
   stop();
   return remaining;
 }

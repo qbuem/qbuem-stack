@@ -20,7 +20,7 @@
  * ends when all of them have ended. A result that no edge takes is dropped. To make one item of what the branches have made
  * of the same one see Gather in join.hpp.
  *
- * The dispatcher has to outlive the graph: declare it first.
+ * Declare the dispatcher before the graph. If it is destroyed first, it stops the graph.
  * @{
  */
 
@@ -143,6 +143,7 @@ public:
 private:
   void launch(Dispatcher &dispatcher, size_t &missing) {
     auto &nodes = shared_->nodes;
+    dispatcher.stop_at_end(shared_, [](void *shared) { stop(*static_cast<Shared *>(shared)); });
     // The input of a node is closed when all who send to it have ended; push() is one of them.
     for (const Edge &e : edges_) {
       const auto &to = nodes.at(e.to);
@@ -201,10 +202,7 @@ public:
 
   /// No more input, and what has not been started is thrown away. Does not wait.
   void stop() noexcept {
-    if (!shared_) return;
-    shared_->stop.request_stop();
-    for (auto &[name, n] : shared_->nodes) n->in->close();
-    shared_->output->close();
+    if (shared_) stop(*shared_);
   }
 
   /// The results of the nodes that sink() has named.
@@ -284,6 +282,11 @@ private:
     ServiceRegistry *registry = nullptr;
     ItemErrorFn on_error;
   };
+  static void stop(Shared &sh) noexcept {
+    sh.stop.request_stop();
+    for (auto &[name, n] : sh.nodes) n->in->close();
+    sh.output->close();
+  }
 
   /// From a source on that has no room.
   static Task<Result<void>> push(std::shared_ptr<Shared> sh, ContextualItem<T> item, size_t i) {

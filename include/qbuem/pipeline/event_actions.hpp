@@ -53,6 +53,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
+    this->runs_on(dispatcher);
     this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_, cfg_); });
   }
 
@@ -109,6 +110,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<T>>> out = nullptr) {
     this->state_->out = std::move(out);
+    this->runs_on(dispatcher);
     this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_, cfg_); });
   }
 
@@ -204,6 +206,7 @@ public:
   /// @param out Gets the results; null: nobody does.
   void start(Dispatcher &dispatcher, std::shared_ptr<AsyncChannel<ContextualItem<Out>>> out = nullptr) {
     this->state_->out = std::move(out);
+    this->runs_on(dispatcher);
     this->state_->start_workers(dispatcher, 1, [this](size_t) { return run(this->state_); });
   }
 

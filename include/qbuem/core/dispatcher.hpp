@@ -23,6 +23,7 @@
 #include <coroutine>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -77,6 +78,9 @@ public:
 
   /**
    * @brief After run() has returned.
+   *
+   * Pipelines, graphs and actions that were started on it and are still there are stopped first. Coroutines that wait for
+   * something else stay as they are, and whoever wakes them later does no harm: they do not go on.
    *
    * What was spawned and is resumed by a thread that is not one of these may still be on its last
    * steps then: `drain()` first, which waits for that.
@@ -237,7 +241,7 @@ public:
    * implementing graceful shutdown (see `drain()`).
    */
   [[nodiscard]] size_t in_flight() const noexcept {
-    return in_flight_.load(std::memory_order_acquire);
+    return kept_->in_flight.load(std::memory_order_acquire);
   }
 
   /**
@@ -260,7 +264,29 @@ public:
    */
   size_t drain(std::chrono::milliseconds timeout = std::chrono::seconds{5});
 
+  /**
+   * @brief `stop(what)` when this is about to be destroyed and `what` still exists: its coroutines can run to their end then.
+   *
+   * For whatever spawns coroutines that wait until they are told to end. From any thread.
+   *
+   * @param what What the coroutines have in common. It is not kept alive.
+   * @throws std::bad_alloc
+   */
+  void stop_at_end(std::weak_ptr<void> what, void (*stop)(void *));
+
 private:
+  struct AtEnd {
+    std::weak_ptr<void> what;
+    void (*stop)(void *);
+  };
+  /// What spawned coroutines may still use when the dispatcher is gone. Kept as long as there are any.
+  struct Kept {
+    std::atomic<size_t> in_flight{0};
+    std::atomic<size_t> detached{0}; ///< By Task::detach(), in one of the threads.
+    std::vector<std::unique_ptr<Reactor>> reactors;
+    Kept *next = nullptr; ///< In the list of those whose dispatcher is gone.
+  };
+  static void keep(std::unique_ptr<Kept> kept) noexcept;
   size_t next_worker() noexcept {
     const size_t n = next_post_idx_.fetch_add(1, std::memory_order_relaxed);
     return n % reactors_.size();
@@ -276,16 +302,13 @@ private:
   /** @brief Round-robin counter for `post()`. */
   std::atomic<size_t> next_post_idx_{0};
 
-  /** @brief Count of spawned coroutines that have not yet completed. */
-  std::atomic<size_t> in_flight_{0};
+  std::mutex at_end_mutex_;
+  std::vector<AtEnd> at_end_;
+  size_t look_through_at_ = 16; ///< With so many in the list those that are gone are taken out.
 
-  /**
-   * @brief List of worker Reactor instances.
-   *
-   * The Reactor at index i is owned by the worker thread at index i.
-   * Lifetime is tied to the Dispatcher.
-   */
-  std::vector<std::unique_ptr<Reactor>> reactors_;
+  std::unique_ptr<Kept> kept_ = std::make_unique<Kept>();
+  /** @brief The reactor at index i is that of the worker thread at index i. */
+  std::vector<std::unique_ptr<Reactor>> &reactors_ = kept_->reactors;
 };
 
 } // namespace qbuem

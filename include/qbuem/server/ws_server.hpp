@@ -621,7 +621,7 @@ public:
   WsServer(const WsServer&)            = delete;
   WsServer& operator=(const WsServer&) = delete;
 
-  /** @brief Ends all connections. The reactor must still exist. */
+  /** @brief Ends all connections. On the thread of the reactor, or when that has ended. */
   ~WsServer() {
     while (!conns_.empty()) { // each takes itself out
       const Conn c = conns_.begin()->second;

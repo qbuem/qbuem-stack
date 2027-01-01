@@ -232,6 +232,11 @@ IOUringReactor::IOUringReactor() : ReactorBase(/*keeps_interest=*/false) {
 
 IOUringReactor::~IOUringReactor() { shutdown(); }
 
+void IOUringReactor::close_all() noexcept {
+  impl_->destroy();
+  if (impl_->wake_fd >= 0) close(std::exchange(impl_->wake_fd, -1));
+}
+
 std::error_code IOUringReactor::arm(const Request &r, uint8_t & /*changed*/) {
   // Awaiters wait once. Ending a multishot poll for each of them would cost more than the wait.
   try {

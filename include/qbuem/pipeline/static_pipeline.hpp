@@ -20,7 +20,7 @@
  * writes. The results of the last stage are in output(): somebody has to take them out, or the
  * pipeline comes to a halt when it is full. Alternatively give it a sink.
  *
- * The dispatcher has to outlive the pipeline.
+ * Declare the dispatcher before the pipeline. If it is destroyed first, it stops the pipeline.
  * @{
  */
 
@@ -308,6 +308,7 @@ public:
       return unexpected(std::make_error_code(std::errc::operation_not_permitted));
     // From the end, so that the first item finds everything in place.
     try {
+      dispatcher.stop_at_end(shared_, [](void *shared) { stop(*static_cast<Shared *>(shared)); });
       for (auto it = shared_->stages.rbegin(); it != shared_->stages.rend(); ++it) {
         if (auto r = (*it)->start(dispatcher); !r) {
           stop();
@@ -331,12 +332,7 @@ public:
   Task<void> drain() { return drain(shared_); }
 
   /// No more input, and what has not been started is thrown away. Does not wait.
-  void stop() {
-    shared_->state.store(State::Stopped);
-    for (auto &s : shared_->stages) s->stop();
-    shared_->head->close();
-    shared_->tail->close();
-  }
+  void stop() { stop(*shared_); }
 
   /// Waits while the input is full. An error after drain() or stop().
   StageStep<void> push(In item, Context ctx = {}) override {
@@ -363,6 +359,12 @@ private:
     std::vector<std::shared_ptr<detail::AnyStage>> stages;
     std::atomic<State> state{State::Created};
   };
+  static void stop(Shared &sh) {
+    sh.state.store(State::Stopped);
+    for (auto &s : sh.stages) s->stop();
+    sh.head->close();
+    sh.tail->close();
+  }
 
   static Task<void> drain(std::shared_ptr<Shared> s) {
     State expected = State::Running;

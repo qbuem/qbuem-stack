@@ -29,6 +29,7 @@ namespace qbuem {
 class ReactorBase : public Reactor {
 public:
   size_t run_leftovers() noexcept final;
+  void end() noexcept final;
   /** @brief Timers that can wait at the same time in one reactor. */
   static constexpr uint32_t kMaxTimers = (1U << 20) - 1;
 
@@ -146,6 +147,9 @@ protected:
   /// Deliver an event in the next round without the kernel's help.
   void inject_event(const Event &e) { injected_.push_back(e); }
 
+  /// Give back what belongs to the system. Nothing waits any more, but the other functions may still be called.
+  virtual void close_all() noexcept {}
+
   /// Backends call this first in their destructor: it runs what was posted and not yet run, so
   /// that spawned coroutines that never started are not leaked.
   void shutdown() noexcept;
@@ -188,6 +192,7 @@ private:
   int run_soon_list();
   static void append(Soon *s, Soon *&first, Soon *&last) noexcept;
   void begin_turn() noexcept;
+  void drop_callbacks() noexcept;
   void take_inbox() noexcept;
   void set_callback(Watch &w, size_t i, EventCallback fn);
   int run_signals();

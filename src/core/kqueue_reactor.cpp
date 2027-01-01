@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdexcept>
 #include <unistd.h>
+#include <utility>
 
 namespace qbuem {
 
@@ -31,7 +32,11 @@ KqueueReactor::KqueueReactor() : ReactorBase(/*keeps_interest=*/true), kq_(kqueu
 
 KqueueReactor::~KqueueReactor() {
   shutdown();
-  close(kq_);
+  KqueueReactor::close_all();
+}
+
+void KqueueReactor::close_all() noexcept {
+  if (kq_ >= 0) close(std::exchange(kq_, -1));
 }
 
 std::error_code KqueueReactor::arm(const Request &r, uint8_t & /*changed*/) {

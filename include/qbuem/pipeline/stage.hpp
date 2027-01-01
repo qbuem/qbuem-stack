@@ -244,9 +244,7 @@ public:
 
   /// No more input, and what has not been started is thrown away. Does not wait.
   void stop() noexcept {
-    if (!state_ || !state_->in) return; // none if the constructor of the stage has thrown
-    state_->stop.request_stop();
-    state_->in->close();
+    if (state_ && state_->in) stop(*state_); // none if the constructor of the stage has thrown
   }
 
   [[nodiscard]] std::shared_ptr<ItemChannel<In>> input() const { return state_->in; }
@@ -255,10 +253,18 @@ public:
 
 protected:
   explicit StageHandle(std::shared_ptr<State> state) : state_(std::move(state)) {}
+  /// For start(), before the first worker: if `dispatcher` goes first, it stops this.
+  void runs_on(Dispatcher &dispatcher) {
+    dispatcher.stop_at_end(state_, [](void *state) { stop(*static_cast<State *>(state)); });
+  }
 
   std::shared_ptr<State> state_;
 
 private:
+  static void stop(State &st) noexcept {
+    st.stop.request_stop();
+    st.in->close();
+  }
   static Task<void> drain(std::shared_ptr<State> st) {
     st->in->close();
     co_await st->workers.idle();

@@ -63,6 +63,7 @@ namespace qbuem {
 enum class EventType { Read, Write, Error };
 
 namespace detail {
+std::atomic<std::size_t> *detached_here() noexcept; // see task.hpp
 /// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
 inline thread_local int t_immediate_io = 0;
 
@@ -156,6 +157,15 @@ public:
    * @returns How much it was.
    */
   virtual size_t run_leftovers() noexcept { return 0; }
+
+  /**
+   * @brief There will be no loop any more: runs what has been posted, lets go of all callbacks and gives back what it has
+   *        of the system.
+   *
+   * After that the object can still be called, and nothing comes of it. So what was waiting here can be destroyed, or be
+   * woken, later than the loop has ended. Dispatcher does this for its reactors.
+   */
+  virtual void end() noexcept { (void)run_leftovers(); }
 
   /** @brief "kqueue", "epoll" or "io_uring". */
   [[nodiscard]] virtual std::string_view name() const noexcept { return "custom"; }
@@ -522,6 +532,9 @@ protected:
   }
 
 private:
+  friend class Dispatcher;
+  friend std::atomic<std::size_t> *detail::detached_here() noexcept;
+  std::atomic<std::size_t> *detached_ = nullptr; ///< Of the dispatcher, if it has one.
   std::vector<const void *> cancelled_;
   std::shared_ptr<Link> link_;
 };
