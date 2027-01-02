@@ -50,6 +50,7 @@ struct Note {
   int64_t taken;
   uint32_t bytes; ///< Of a Jpeg.
   bool full_range;
+  bool standby; ///< Where there was nothing before, so one of an older version has it as 0.
 };
 using Notes = shm::SHMChannel<Note>;
 
@@ -154,7 +155,8 @@ Result<SharedOutput> SharedOutput::create(std::string_view name, const Format &f
 
 Frame SharedOutput::room() noexcept {
   State &s = *state_;
-  for (int look = 0; look < 2; ++look) {
+  bool forgotten = false;
+  for (std::size_t look = 0; look < 2 + s.slots.size(); ++look) {
     for (State::Slot &slot : s.slots) {
       Place &p = s.header->places[slot.index];
       uint32_t none = 0;
@@ -164,10 +166,25 @@ Frame SharedOutput::room() noexcept {
       return {slot, s.format, planes_at(s.memory(slot.index), s.format)};
     }
     // Perhaps the receiver has ended with all of them, or left while one was sent.
-    if (has_receiver() && !shm::detail::user_has_ended(s.header->receiver)) break;
-    forget_receiver(*s.header, s.slots.size());
+    if (has_receiver() && !shm::detail::user_has_ended(s.header->receiver)) {
+      if (!drop_oldest()) break; // it has all of them in use
+    } else {
+      if (std::exchange(forgotten, true)) break;
+      forget_receiver(*s.header, s.slots.size());
+    }
   }
   return {};
+}
+
+/// The receiver has not looked at it yet, and now it will not. What it has taken stays as it is.
+bool SharedOutput::drop_oldest() noexcept {
+  State &s = *state_;
+  const auto note = s.notes->try_recv();
+  if (!note) return false;
+  const Note &n = *note->get();
+  if (n.index < s.slots.size() && s.header->places[n.index].round.load(std::memory_order_relaxed) == n.round) let_go(*s.header, n.index, kReceiver);
+  s.dropped.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 bool SharedOutput::send(const Frame &frame) noexcept {
@@ -200,7 +217,8 @@ bool SharedOutput::send(const Frame &frame) noexcept {
                   .number = frame.number,
                   .taken = frame.taken.time_since_epoch().count(),
                   .bytes = frame.plane().row_bytes,
-                  .full_range = frame.full_range};
+                  .full_range = frame.full_range,
+                  .standby = frame.standby};
   if (s.notes->try_send(note)) return true;
   if (!again) let_go(*s.header, index, kReceiver);
   s.dropped.fetch_add(1, std::memory_order_relaxed);
@@ -298,6 +316,7 @@ private:
     f.number = n.number;
     f.taken = Frame::Clock::time_point(Frame::Clock::duration(n.taken));
     f.full_range = n.full_range;
+    f.standby = n.standby;
     return f;
   }
 

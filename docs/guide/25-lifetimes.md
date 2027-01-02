@@ -34,7 +34,10 @@ if (!numbers.start(threads)) return;
 | :-- | :-- |
 | Pipelines, graphs, actions, accumulating subscribers of a `MessageBus` | The dispatcher stops them first, as their own `stop()` would. Their workers end, and what they hold is freed. Items that had not been begun are lost. |
 | Coroutines of yours that wait for a channel, an answer, shared memory, a socket, a timer | They do not go on any more. Whoever wakes or closes what they wait for does no harm. Their memory stays until the program ends, as nobody knows whether what they refer to still exists. |
+| A `Task` that you have kept yourself after `start()` or `resume()`, and that waits for any of these | It does not go on any more. It may be destroyed then, and what it holds is freed. In 4.3.0 that was still a use of freed memory in most cases. |
 | Inboxes, doors, links, servers, connections, pools, viewers | They can be used and destroyed. `tell()`, `close()` and `stop()` do no harm, and nobody answers. |
+
+While there are such coroutines, the dispatcher leaves its reactors in memory, closed.
 
 It is a safety net and not a way to end: what was on its way is lost. So keep to the order above, and `drain()` first. And it is for reactors of a `Dispatcher` or an `App`: one that you have made yourself, with `make_reactor()`, has to outlive everything that waits on it.
 

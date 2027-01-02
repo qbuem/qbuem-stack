@@ -116,6 +116,7 @@ public:
 
   [[nodiscard]] std::string name() const override { return name_; }
   [[nodiscard]] Format format() const override { return format_; }
+  [[nodiscard]] double fps() const noexcept override { return fps_.load(std::memory_order_relaxed); }
   Controls &controls() override { return controls_; }
 
   Result<void> start() override {
@@ -142,6 +143,8 @@ public:
       }
       [session_ startRunning];
       if (!session_.running) return failed(std::errc::io_error);
+      const double each = CMTimeGetSeconds(device_.activeVideoMinFrameDuration);
+      if (std::isfinite(each) && each > 0) fps_.store(1 / each, std::memory_order_relaxed);
     }
     on_ = true;
     return {};
@@ -185,15 +188,20 @@ private:
     format_ = {.width = static_cast<uint32_t>(d.width), .height = static_cast<uint32_t>(d.height), .pixels = options_.pixels.value_or(Pixels::Nv12)};
   }
 
-  /// The camera is locked.
+  /// The nearest that it can do: others throw an exception. The camera is locked.
   void set_rate(double fps) {
+    AVFrameRateRange *best = nil;
+    double off = 0;
     for (AVFrameRateRange *r in device_.activeFormat.videoSupportedFrameRateRanges) {
-      if (fps < r.minFrameRate - 0.5 || fps > r.maxFrameRate + 0.5) continue; // others throw an exception
-      const CMTime t = fps >= r.maxFrameRate ? r.minFrameDuration : fps <= r.minFrameRate ? r.maxFrameDuration : CMTimeMakeWithSeconds(1 / fps, 1'000'000);
-      device_.activeVideoMinFrameDuration = t;
-      device_.activeVideoMaxFrameDuration = t;
-      return;
+      const double d = std::max({r.minFrameRate - fps, fps - r.maxFrameRate, 0.0});
+      if (best != nil && d >= off) continue;
+      best = r;
+      off = d;
     }
+    if (best == nil) return;
+    const CMTime t = fps >= best.maxFrameRate ? best.minFrameDuration : fps <= best.minFrameRate ? best.maxFrameDuration : CMTimeMakeWithSeconds(1 / fps, 1'000'000);
+    device_.activeVideoMinFrameDuration = t;
+    device_.activeVideoMaxFrameDuration = t;
   }
 
   /// These are all that macOS lets a program do with a camera.
@@ -274,6 +282,7 @@ private:
   Options options_;
   std::string name_;
   Format format_{};
+  std::atomic<double> fps_{0};
   AsyncChannel<Frame> waiting_;
   AVCaptureDevice *device_ = nil;
   AVCaptureDeviceFormat *wanted_ = nil;
@@ -304,19 +313,55 @@ std::vector<Device> list_cameras() {
   return all;
 }
 
+namespace {
+
+/// By its number, or how its name begins. Nil if there is none.
+AVCaptureDevice *find(std::string_view which) {
+  std::size_t n = 0;
+  const auto number = std::from_chars(which.data(), which.data() + which.size(), n);
+  const bool counted = which.empty() || (number.ec == std::errc() && number.ptr == which.data() + which.size());
+  std::size_t i = 0;
+  for (AVCaptureDevice *d in all_devices())
+    if (counted ? i++ == n : std::string_view(d.localizedName.UTF8String).starts_with(which)) return d;
+  return nil;
+}
+
+/// What the camera sends. What has no name here, and compressed pictures, the system turns into Nv12.
+Pixels pixels_from(OSType code) noexcept {
+  for (const Pixels p : {Pixels::Nv12, Pixels::I420, Pixels::Yuyv, Pixels::Bgra, Pixels::Rgb})
+    if (code == code_of(p, false) || code == code_of(p, true)) return p;
+  return Pixels::Nv12;
+}
+
+} // namespace
+
 Result<SourcePtr> open_camera(std::string_view which, const Options &options) {
   @autoreleasepool {
-    std::size_t n = 0;
-    const auto number = std::from_chars(which.data(), which.data() + which.size(), n);
-    const bool counted = which.empty() || (number.ec == std::errc() && number.ptr == which.data() + which.size());
-    std::size_t i = 0;
-    for (AVCaptureDevice *d in all_devices()) {
-      if (counted ? i++ != n : !std::string_view(d.localizedName.UTF8String).starts_with(which)) continue;
-      auto camera = std::make_shared<MacCamera>(options);
-      if (const auto r = camera->open(d); !r) return std::unexpected(r.error());
-      return camera;
+    AVCaptureDevice *d = find(which);
+    if (d == nil) return failed(std::errc::no_such_device);
+    auto camera = std::make_shared<MacCamera>(options);
+    if (const auto r = camera->open(d); !r) return std::unexpected(r.error());
+    return camera;
+  }
+}
+
+Result<std::vector<Mode>> camera_modes(std::string_view which) {
+  @autoreleasepool {
+    AVCaptureDevice *d = find(which);
+    if (d == nil) return failed(std::errc::no_such_device);
+    std::vector<Mode> all;
+    for (AVCaptureDeviceFormat *f in d.formats) {
+      const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(f.formatDescription);
+      if (size.width <= 0 || size.height <= 0) continue;
+      const Format format{.width = static_cast<uint32_t>(size.width),
+                          .height = static_cast<uint32_t>(size.height),
+                          .pixels = pixels_from(CMFormatDescriptionGetMediaSubType(f.formatDescription))};
+      if (!format.valid()) continue;
+      Mode &m = mode_of(all, format);
+      for (AVFrameRateRange *r in f.videoSupportedFrameRateRanges) add_rates(m, r.minFrameRate, r.maxFrameRate);
     }
-    return failed(std::errc::no_such_device);
+    sort_modes(all);
+    return all;
   }
 }
 

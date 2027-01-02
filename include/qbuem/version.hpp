@@ -12,9 +12,9 @@
 #include <string_view>
 
 #define QBUEM_VERSION_MAJOR 4
-#define QBUEM_VERSION_MINOR 3
+#define QBUEM_VERSION_MINOR 4
 #define QBUEM_VERSION_PATCH 0
-#define QBUEM_VERSION_STRING "4.3.0"
+#define QBUEM_VERSION_STRING "4.4.0"
 
 namespace qbuem {
 

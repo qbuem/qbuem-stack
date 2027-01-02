@@ -69,7 +69,9 @@ void Dispatcher::keep(std::unique_ptr<Kept> kept) noexcept {
   // Whoever has taken the list has it alone. Another that comes meanwhile finds none, and the next one looks again.
   for (Kept *k = all.exchange(nullptr, std::memory_order_acquire); k != nullptr || kept;) {
     std::unique_ptr<Kept> one = kept ? std::move(kept) : std::unique_ptr<Kept>(std::exchange(k, k->next));
-    if (one->in_flight.load(std::memory_order_acquire) == 0 && one->detached.load(std::memory_order_acquire) == 0) continue;
+    if (one->in_flight.load(std::memory_order_acquire) == 0 && one->detached.load(std::memory_order_acquire) == 0 &&
+        std::ranges::all_of(one->reactors, [](const auto &r) { return r->held_.load(std::memory_order_acquire) == 0; }))
+      continue;
     Kept *const stays = one.release();
     stays->next = all.load(std::memory_order_relaxed);
     while (!all.compare_exchange_weak(stays->next, stays, std::memory_order_release, std::memory_order_relaxed)) {}

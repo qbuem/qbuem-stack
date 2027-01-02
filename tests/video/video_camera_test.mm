@@ -38,12 +38,19 @@ using video::Pixels;
   CMVideoFormatDescriptionRef _about;
 }
 - (instancetype)initWithWidth:(int)w height:(int)h slowest:(double)slowest fastest:(double)fastest {
+  return [self initWithKind:kCVPixelFormatType_422YpCbCr8 width:w height:h rates:@[ @[ @(slowest), @(fastest) ] ]];
+}
+- (instancetype)initWithKind:(OSType)kind width:(int)w height:(int)h rates:(NSArray<NSArray<NSNumber *> *> *)rates {
   self = [super init];
-  CMVideoFormatDescriptionCreate(nullptr, kCVPixelFormatType_422YpCbCr8, w, h, nullptr, &_about);
-  FakeRange *r = [FakeRange new];
-  r.minFrameRate = slowest;
-  r.maxFrameRate = fastest;
-  self.videoSupportedFrameRateRanges = @[ r ];
+  CMVideoFormatDescriptionCreate(nullptr, kind, w, h, nullptr, &_about);
+  NSMutableArray *all = [NSMutableArray new];
+  for (NSArray<NSNumber *> *each in rates) {
+    FakeRange *r = [FakeRange new];
+    r.minFrameRate = each[0].doubleValue;
+    r.maxFrameRate = each[1].doubleValue;
+    [all addObject:r];
+  }
+  self.videoSupportedFrameRateRanges = all;
   return self;
 }
 - (void)dealloc {
@@ -295,13 +302,82 @@ TEST(VideoCamera, IsSetWhenItStarts) {
     EXPECT_TRUE(s->start());
     EXPECT_TRUE(s->start()) << "once more is nothing";
     EXPECT_EQ(d.activeFormat, d.formats[2]);
+    EXPECT_NEAR(s->fps() * CMTimeGetSeconds(d.activeVideoMinFrameDuration), 1, 1e-4) << "says what it has done";
     return CMTimeGetSeconds(d.activeVideoMinFrameDuration);
   };
   EXPECT_NEAR(each(60), 1 / 60., 1e-5);
   EXPECT_NEAR(each(15), 1 / 15., 1e-5);
   EXPECT_NEAR(each(25), 1 / 25., 1e-5);
-  EXPECT_FALSE(std::isfinite(each(200))) << "it cannot do that, and is not asked to";
+  EXPECT_NEAR(each(200), 1 / 60., 1e-5) << "the nearest";
+  EXPECT_NEAR(each(10), 1 / 15., 1e-5);
   EXPECT_EQ(d.locks, 0);
+}
+
+TEST(VideoCamera, TakesTheNearestOfSeveralRates) { // as USB cameras have them
+  Mac mac;
+  FakeDevice *d = mac.device(0);
+  const auto each = [&](NSArray *rates, double fps) {
+    d.formats = @[ [[FakeFormat alloc] initWithKind:kCVPixelFormatType_422YpCbCr8 width:640 height:480 rates:rates] ];
+    d.activeVideoMinFrameDuration = kCMTimeInvalid;
+    const auto s = *video::open("camera:", {.width = 640, .height = 480, .fps = fps});
+    EXPECT_EQ(s->fps(), 0) << "not known before it starts";
+    EXPECT_TRUE(s->start());
+    return s->fps();
+  };
+  NSArray *three = @[ @[ @30, @30 ], @[ @15, @15 ], @[ @5, @5 ] ];
+  EXPECT_NEAR(each(three, 14), 15, 0.01);
+  EXPECT_NEAR(each(three, 1), 5, 0.01);
+  EXPECT_NEAR(each(three, 100), 30, 0.01);
+  EXPECT_EQ(each(@[], 30), 0) << "a camera that says nothing";
+}
+
+TEST(VideoCamera, SaysWhatItCanDo) {
+  Mac mac;
+  const auto of = [&](NSArray *formats) {
+    mac.device(1).formats = formats;
+    return *video::modes("camera:Front");
+  };
+  const auto make = [](OSType kind, int w, int h, NSArray *rates) { return [[FakeFormat alloc] initWithKind:kind width:w height:h rates:rates]; };
+  const auto all = of(@[
+    make(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 640, 480, @[ @[ @15, @60 ] ]),
+    make(kCVPixelFormatType_422YpCbCr8_yuvs, 1080, 1920, @[ @[ @5, @5 ], @[ @30, @30 ], @[ @15, @15 ] ]),
+    make(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1920, 1080, @[ @[ @15, @30 ] ]),
+    make(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 1920, 1080, @[ @[ @1, @24 ] ]), // the same for a program
+    make(kCMVideoCodecType_JPEG, 1280, 720, @[]),
+  ]);
+  ASSERT_EQ(all.size(), 4U);
+  EXPECT_EQ(all[0].format, (video::Format{1920, 1080, Pixels::Nv12}));
+  EXPECT_EQ(std::pair(all[0].min_fps, all[0].max_fps), std::pair(1., 30.));
+  EXPECT_TRUE(all[0].rates.empty());
+  EXPECT_EQ(all[1].format, (video::Format{1080, 1920, Pixels::Yuyv}));
+  EXPECT_EQ(all[1].rates, (std::vector<double>{30, 15, 5}));
+  EXPECT_EQ(std::pair(all[1].min_fps, all[1].max_fps), std::pair(5., 30.));
+  EXPECT_EQ(all[2].format, (video::Format{1280, 720, Pixels::Nv12})) << "the system takes the compression away";
+  EXPECT_EQ(all[2].max_fps, 0) << "it did not say";
+  EXPECT_EQ(all[3].format.width, 640U);
+
+  const auto other = of(@[ make(kCVPixelFormatType_422YpCbCr8, 640, 480, @[ @[ @5, @30 ] ]), make(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 20000, 480, @[]) ]);
+  ASSERT_EQ(other.size(), 1U) << "one is too large";
+  EXPECT_EQ(other[0].format.pixels, Pixels::Nv12) << "has no name here, and the system makes that of it";
+  EXPECT_TRUE(of(@[]).empty());
+  EXPECT_EQ(mac.w.session, nil) << "nothing is switched on";
+
+  EXPECT_EQ(video::modes("camera:")->size(), 3U);
+  EXPECT_EQ(video::modes("camera:2").error(), std::errc::no_such_device);
+  EXPECT_EQ(video::modes("/dev/video0").error(), std::errc::not_supported);
+}
+
+TEST(VideoCamera, EveryModeCanBeOpened) {
+  Mac mac;
+  const auto all = *video::modes("camera:");
+  ASSERT_EQ(all.size(), 3U);
+  for (const auto &m : all)
+    for (const double fps : {m.min_fps, m.max_fps, 0.}) {
+      const auto s = *video::open("camera:", m.options(fps));
+      EXPECT_EQ(s->format(), m.format);
+      ASSERT_TRUE(s->start());
+      EXPECT_NEAR(s->fps(), fps > 0 ? fps : m.max_fps, 0.01);
+    }
 }
 
 TEST(VideoCamera, WhatCannotBeOpened) {

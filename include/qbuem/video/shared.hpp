@@ -14,8 +14,8 @@
  * auto source = video::open("shm:front");
  * @endcode
  *
- * One process sends and one receives; for more use one SharedOutput for each. The sender never waits: a picture for which
- * there is no room is dropped. If the receiver ends or crashes, what it had is free again, and another one can come.
+ * One process sends and one receives; for more use one SharedOutput for each. The sender never waits: if there is no room, the
+ * oldest picture that the receiver has not taken is dropped. If it has all of them in use, the new one is. If the receiver ends or crashes, what it had is free again, and another one can come.
  */
 
 #include <qbuem/common.hpp>
@@ -41,7 +41,8 @@ public:
   /// The receiver gets what has been sent, and then the end.
   ~SharedOutput() = default;
 
-  /// Memory that the other process sees. What is written there need not be copied by send(). Empty if there is none.
+  /// Memory that the other process sees. What is written there need not be copied by send(). Drops the oldest picture that waits if there
+  /// is no other. Empty if the receiver has all of them in use.
   [[nodiscard]] Frame room() noexcept;
   /// False if nobody receives, there is no room, or the format is another one. Copies, unless the picture is from room();
   /// do not change that any more then.
@@ -56,6 +57,7 @@ public:
 
 private:
   struct State;
+  bool drop_oldest() noexcept;
   explicit SharedOutput(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
   std::shared_ptr<State> state_;
 };

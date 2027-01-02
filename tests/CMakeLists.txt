@@ -48,6 +48,7 @@ qbuem_test(message_logger core/message_logger_test.cpp)
 qbuem_test(io_uring_transfer core/io_uring_transfer_test.cpp)
 qbuem_test(reactor_conformance core/reactor_conformance_test.cpp)
 qbuem_test(team core/team_test.cpp)
+qbuem_test(for_all core/for_all_test.cpp)
 
 # channel
 qbuem_test(batch_channel channel/batch_channel_test.cpp)

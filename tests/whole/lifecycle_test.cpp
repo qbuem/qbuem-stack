@@ -3,7 +3,9 @@
 
 #include <qbuem/channel/async_channel.hpp>
 #include <qbuem/core/awaiters.hpp>
+#include <qbuem/core/cancel.hpp>
 #include <qbuem/core/dispatcher.hpp>
+#include <qbuem/core/offload_pool.hpp>
 #include <qbuem/pipeline/action.hpp>
 #include <qbuem/pipeline/batch_action.hpp>
 #include <qbuem/pipeline/dynamic_pipeline.hpp>
@@ -17,10 +19,14 @@
 
 #include "reactor_kinds.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <fcntl.h>
 #include <memory>
 #include <optional>
+#include <stop_token>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -229,6 +235,69 @@ TEST_P(Lifecycle, CoroutinesThatAreDestroyedLater) {
     channel->close();
   }
   EXPECT_EQ(token.use_count(), 1);
+}
+
+/// Somebody has a task, and nothing of the dispatcher knows about it. Whatever it waits for: it may be woken and destroyed later.
+TEST_P(Lifecycle, TasksThatSomebodyHas) {
+  std::array<int, 2> ends{};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends.data()), 0);
+  for (const int fd : ends) ASSERT_EQ(::fcntl(fd, F_SETFL, O_NONBLOCK), 0);
+  static auto *const left = new std::vector<std::coroutine_handle<>>; // those stay until the end: for LeakSanitizer
+  enum class Then : uint8_t { Destroy, Wake, Detach };
+  for (const bool with_start : {true, false}) {
+    for (const Then then : {Then::Destroy, Then::Wake, Then::Detach}) {
+      const auto token = std::make_shared<int>();
+      AsyncChannel<int> empty(1), full(1);
+      ASSERT_TRUE(full.try_send(1));
+      std::stop_source stop;
+      std::atomic<bool> may_end{false};
+      std::atomic<int> began{0};
+      OffloadPool pool(1); // waits for its work before the rest goes
+      const auto soon = [] { return std::chrono::steady_clock::now() + 1h; };
+      std::array<char, 8> text{};
+      std::vector<Task<void>> tasks;
+      const auto add = [&](auto wait) {
+        tasks.push_back([](Token, std::atomic<int> &n, auto f) -> Task<void> {
+          ++n;
+          co_await f();
+        }(token, began, wait));
+      };
+      add([]() -> Task<void> { co_await sleep(1h); });
+      add([&]() -> Task<void> { (void)co_await empty.recv(); });
+      add([&]() -> Task<void> { (void)co_await empty.recv_until(soon()); });
+      add([&]() -> Task<void> { (void)co_await full.send(1); });
+      add([&]() -> Task<void> { (void)co_await AsyncRead{ends[0], text.data(), text.size()}; });
+      add([&]() -> Task<void> { (void)co_await with_timeout(empty.recv(), 1h); });
+      add([&]() -> Task<void> { (void)co_await with_stop(empty.recv(), stop.get_token()); });
+      add([&]() -> Task<void> { (void)co_await pool.run([&] { while (!may_end) std::this_thread::sleep_for(1ms); }); });
+      with_dispatcher(
+          [&](Dispatcher &d) {
+            d.post([&] {
+              for (auto &t : tasks) {
+                if (with_start) (void)t.start();
+                else (void)t.resume();
+              }
+            });
+          },
+          [&](Dispatcher &) { while (began != static_cast<int>(tasks.size())) std::this_thread::yield(); });
+      if (then == Then::Detach)
+        for (auto &t : tasks) {
+          left->push_back(t.handle);
+          t.detach();
+        }
+      if (then != Then::Destroy) {
+        empty.close();
+        full.close();
+        stop.request_stop();
+      }
+      may_end = true;
+      tasks.clear();
+      if (then != Then::Detach) {
+        EXPECT_EQ(token.use_count(), 1);
+      }
+    }
+  }
+  for (const int fd : ends) ::close(fd);
 }
 
 /// Like those of the library for each connection: nobody has them, and in_flight() does not count them.

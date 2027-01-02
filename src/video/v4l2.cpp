@@ -206,6 +206,80 @@ void add_controls(const std::shared_ptr<Camera> &camera, ControlSet &out) {
   }
 }
 
+/// What a driver says that it can send.
+std::vector<uint32_t> codes(const Camera &camera) {
+  std::vector<uint32_t> all;
+  for (uint32_t i = 0; i < 256; ++i) {
+    v4l2_fmtdesc d{};
+    d.index = i;
+    d.type = kCapture;
+    if (camera.call(VIDIOC_ENUM_FMT, &d) < 0) break;
+    all.push_back(d.pixelformat);
+  }
+  return all;
+}
+
+/// Pictures in a second. 0 if that is no time.
+double rate_of(const v4l2_fract &each) noexcept {
+  return each.numerator == 0 ? 0 : static_cast<double>(each.denominator) / each.numerator;
+}
+
+using Size = std::pair<uint32_t, uint32_t>;
+
+/// The smallest, the largest, and the usual ones between them.
+std::vector<Size> sizes_between(const v4l2_frmsize_stepwise &s) {
+  constexpr std::array<Size, 11> kUsual{{{320, 240}, {640, 360}, {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 960}, {1920, 1080}, {2560, 1440}, {3840, 2160}, {4096, 3072}}};
+  const auto fits = [](uint32_t v, uint32_t min, uint32_t max, uint32_t step) { return v >= min && v <= max && (v - min) % std::max(step, 1U) == 0; };
+  std::vector<Size> all{{s.min_width, s.min_height}, {s.max_width, s.max_height}};
+  for (const auto &[w, h] : kUsual)
+    if (fits(w, s.min_width, s.max_width, s.step_width) && fits(h, s.min_height, s.max_height, s.step_height)) all.emplace_back(w, h);
+  return all;
+}
+
+std::vector<Size> sizes(const Camera &camera, uint32_t code) {
+  std::vector<Size> all;
+  for (uint32_t i = 0; i < 256; ++i) {
+    v4l2_frmsizeenum s{};
+    s.index = i;
+    s.pixel_format = code;
+    if (camera.call(VIDIOC_ENUM_FRAMESIZES, &s) < 0) break;
+    if (s.type != V4L2_FRMSIZE_TYPE_DISCRETE) return sizes_between(s.stepwise);
+    all.emplace_back(s.discrete.width, s.discrete.height);
+  }
+  if (!all.empty()) return all;
+  // A simple driver does not tell them: what it would do now.
+  v4l2_format f{};
+  f.type = kCapture;
+  if (camera.call(VIDIOC_G_FMT, &f) < 0) return all;
+  f.fmt.pix.pixelformat = code;
+  f.fmt.pix.bytesperline = 0;
+  f.fmt.pix.sizeimage = 0;
+  if (camera.call(VIDIOC_TRY_FMT, &f) == 0 && f.fmt.pix.pixelformat == code) all.emplace_back(f.fmt.pix.width, f.fmt.pix.height);
+  return all;
+}
+
+void ask_rates(const Camera &camera, uint32_t code, Mode &mode) {
+  for (uint32_t i = 0; i < 64; ++i) {
+    v4l2_frmivalenum r{};
+    r.index = i;
+    r.pixel_format = code;
+    r.width = mode.format.width;
+    r.height = mode.format.height;
+    if (camera.call(VIDIOC_ENUM_FRAMEINTERVALS, &r) < 0) return;
+    if (r.type != V4L2_FRMIVAL_TYPE_DISCRETE) return detail::add_rates(mode, rate_of(r.stepwise.max), rate_of(r.stepwise.min)); // these are times
+    detail::add_rates(mode, rate_of(r.discrete), rate_of(r.discrete));
+  }
+}
+
+/// What it can do as a camera: `not_supported` if it is something else.
+Result<v4l2_capability> ask_camera(const Camera &camera) {
+  v4l2_capability cap{};
+  if (camera.call(VIDIOC_QUERYCAP, &cap) < 0) return failed(std::errc::no_such_device); // some other device
+  const uint32_t can = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 ? cap.device_caps : cap.capabilities;
+  if ((can & V4L2_CAP_VIDEO_CAPTURE) == 0 || (can & V4L2_CAP_STREAMING) == 0) return failed(std::errc::not_supported);
+  return cap;
+}
+
 class V4l2Source final : public detail::Base {
 public:
   V4l2Source(std::string path, const Options &o) : path_(std::move(path)), options_(o) {}
@@ -219,18 +293,11 @@ public:
     const int fd = kernel->open(path_.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return failed_call(errno);
     camera_ = std::make_shared<Camera>(std::move(kernel), fd);
-    v4l2_capability cap{};
-    if (camera_->call(VIDIOC_QUERYCAP, &cap) < 0) return failed(std::errc::no_such_device); // some other device
-    const uint32_t can = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 ? cap.device_caps : cap.capabilities;
-    if ((can & V4L2_CAP_VIDEO_CAPTURE) == 0 || (can & V4L2_CAP_STREAMING) == 0) return failed(std::errc::not_supported);
-    name_ = plain(cap.card, sizeof(cap.card));
+    const auto cap = ask_camera(*camera_);
+    if (!cap) return std::unexpected(cap.error());
+    name_ = plain(cap->card, sizeof(cap->card));
     if (auto ok = choose(); !ok) return ok;
-    if (options_.fps > 0) {
-      v4l2_streamparm p{};
-      p.type = kCapture;
-      p.parm.capture.timeperframe = {.numerator = 1000, .denominator = static_cast<uint32_t>(std::lround(std::clamp(options_.fps, 0.001, 1e6) * 1000))};
-      (void)camera_->call(VIDIOC_S_PARM, &p); // a wish
-    }
+    set_rate();
     if (auto ok = camera_->map(std::clamp<uint32_t>(options_.buffers, 2, 32)); !ok) return ok;
     for (const auto &s : camera_->slots())
       if (s.size < least_) return failed(std::errc::not_supported); // the driver says one thing and does another
@@ -241,6 +308,7 @@ public:
   [[nodiscard]] std::string name() const override { return name_; }
   [[nodiscard]] Format format() const override { return format_; }
   Controls &controls() override { return controls_; }
+  [[nodiscard]] double fps() const noexcept override { return fps_; }
 
   Result<void> start() override {
     const std::scoped_lock lock(switch_);
@@ -264,15 +332,21 @@ public:
   void stop() noexcept override { stopping_.request_stop(); }
 
 private:
-  Result<void> choose() {
-    std::vector<uint32_t> there;
-    for (uint32_t i = 0; i < 256; ++i) {
-      v4l2_fmtdesc d{};
-      d.index = i;
-      d.type = kCapture;
-      if (camera_->call(VIDIOC_ENUM_FMT, &d) < 0) break;
-      there.push_back(d.pixelformat);
+  /// A wish. The driver writes what it has made of it into the same place.
+  void set_rate() {
+    v4l2_streamparm p{};
+    p.type = kCapture;
+    p.parm.capture.timeperframe = {.numerator = 1000, .denominator = static_cast<uint32_t>(std::lround(std::clamp(options_.fps, 0.001, 1e6) * 1000))};
+    if (options_.fps <= 0 || camera_->call(VIDIOC_S_PARM, &p) < 0) {
+      p = {};
+      p.type = kCapture;
+      if (camera_->call(VIDIOC_G_PARM, &p) < 0) return;
     }
+    if ((p.parm.capture.capability & V4L2_CAP_TIMEPERFRAME) != 0) fps_ = rate_of(p.parm.capture.timeperframe);
+  }
+
+  Result<void> choose() {
+    const std::vector<uint32_t> there = codes(*camera_);
     v4l2_format now{};
     now.type = kCapture;
     if (auto ok = camera_->ask(VIDIOC_G_FMT, now); !ok) return ok;
@@ -416,6 +490,7 @@ private:
   Options options_;
   std::string name_;
   Format format_{};
+  double fps_ = 0; ///< Not changed after begin().
   std::size_t stride_ = 0;
   std::size_t least_ = 0; ///< Bytes of a complete picture.
   bool full_range_ = false;
@@ -466,14 +541,49 @@ std::vector<Device> detail::list_v4l2(Kernel &kernel, const std::string &directo
   return all;
 }
 
-Result<SourcePtr> detail::open_v4l2_camera(std::string_view which, const Options &options, std::shared_ptr<Kernel> kernel, const std::string &directory) {
+Result<std::vector<Mode>> detail::v4l2_modes(Kernel &kernel, const std::string &path) {
+  const int fd = kernel.open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return failed_call(errno);
+  const Camera camera(std::shared_ptr<Kernel>(std::shared_ptr<Kernel>(), &kernel), fd); // which is not owned
+  if (const auto cap = ask_camera(camera); !cap) return std::unexpected(cap.error());
+  const std::vector<uint32_t> there = codes(camera);
+  std::vector<Mode> all;
+  for (const Known &k : kKnown) {
+    if (std::ranges::find(there, k.code) == there.end()) continue;
+    for (const auto &[width, height] : sizes(camera, k.code)) {
+      const Format format{.width = width, .height = height, .pixels = k.pixels};
+      if (format.valid()) ask_rates(camera, k.code, mode_of(all, format));
+    }
+  }
+  sort_modes(all);
+  return all;
+}
+
+namespace {
+
+/// The path of a camera: by its number, or how its name begins.
+Result<std::string> find_v4l2(std::string_view which, Kernel &kernel, const std::string &directory) {
   std::size_t n = 0;
   const auto number = std::from_chars(which.data(), which.data() + which.size(), n);
   const bool counted = which.empty() || (number.ec == std::errc() && number.ptr == which.data() + which.size());
-  const auto all = list_v4l2(*kernel, directory);
+  const auto all = detail::list_v4l2(kernel, directory);
   for (std::size_t i = 0; i < all.size(); ++i)
-    if (counted ? i == n : all[i].name.starts_with(which)) return open_v4l2(all[i].what, options, std::move(kernel));
+    if (counted ? i == n : all[i].name.starts_with(which)) return all[i].what;
   return failed(std::errc::no_such_device);
+}
+
+} // namespace
+
+Result<SourcePtr> detail::open_v4l2_camera(std::string_view which, const Options &options, std::shared_ptr<Kernel> kernel, const std::string &directory) {
+  const auto path = find_v4l2(which, *kernel, directory);
+  if (!path) return std::unexpected(path.error());
+  return open_v4l2(*path, options, std::move(kernel));
+}
+
+Result<std::vector<Mode>> detail::v4l2_camera_modes(std::string_view which, Kernel &kernel, const std::string &directory) {
+  const auto path = find_v4l2(which, kernel, directory);
+  if (!path) return std::unexpected(path.error());
+  return v4l2_modes(kernel, *path);
 }
 
 #endif

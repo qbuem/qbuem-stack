@@ -70,17 +70,28 @@ private:
   std::atomic<uint64_t> dropped_{0};
 };
 
+/// That of this format, which is added if it is not there.
+Mode &mode_of(std::vector<Mode> &all, const Format &format);
+/// It can do these, too. Nonsense is left out.
+void add_rates(Mode &mode, double slowest, double fastest);
+/// In the order that modes() promises. Those of one size stay as they are.
+void sort_modes(std::vector<Mode> &all);
+
 /// Nothing if it is not for them.
 std::optional<Result<SourcePtr>> open_shared(const std::string &what, const Options &options);
 #ifdef __linux__
 /// `directory`: /dev.
 std::vector<Device> list_v4l2(Kernel &kernel, const std::string &directory);
+/// Opens it, asks, and closes it.
+Result<std::vector<Mode>> v4l2_modes(Kernel &kernel, const std::string &path);
+Result<std::vector<Mode>> v4l2_camera_modes(std::string_view which, Kernel &kernel, const std::string &directory);
 /// `which`: its number in that list, or how its name begins. Empty: the first.
 Result<SourcePtr> open_v4l2_camera(std::string_view which, const Options &options, std::shared_ptr<Kernel> kernel, const std::string &directory);
 #endif
 #ifdef __APPLE__
 Result<SourcePtr> open_camera(std::string_view which, const Options &options);
 std::vector<Device> list_cameras();
+Result<std::vector<Mode>> camera_modes(std::string_view which);
 Result<std::unique_ptr<Encoder>> toolbox_encoder(Codec codec, const EncoderOptions &options);
 Result<std::unique_ptr<Reader>> read_movie(const std::string &path, const Options &options);
 #endif
