@@ -112,10 +112,15 @@ bool guarded(F &&f) noexcept {
   return &mark;
 }
 
-/// Where the dispatcher of this thread counts coroutines that belong to nobody, or null.
-std::atomic<std::size_t> *detached_here() noexcept; // NOLINT(readability-redundant-declaration)
-/// Where the reactor of this thread counts those that wait and belong to a Task object, or null.
-std::atomic<std::size_t> *held_here() noexcept; // NOLINT(readability-redundant-declaration)
+/// Where coroutines are counted that wait in this thread. Set by Reactor::set_current(), and null without a dispatcher.
+struct Counters {
+  std::atomic<std::size_t> *detached = nullptr; ///< Those that belong to nobody.
+  std::atomic<std::size_t> *held = nullptr;     ///< Those that belong to a Task object.
+};
+inline constinit thread_local Counters t_counters;
+// Not inline, like this_thread(). And here, so that a program that uses only tasks needs no library for them.
+[[gnu::noinline]] inline std::atomic<std::size_t> *detached_here() noexcept { return t_counters.detached; }
+[[gnu::noinline]] inline std::atomic<std::size_t> *held_here() noexcept { return t_counters.held; }
 
 /// What the promises of all tasks have in common.
 struct TaskPromise {

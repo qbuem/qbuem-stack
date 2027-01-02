@@ -63,8 +63,6 @@ namespace qbuem {
 enum class EventType { Read, Write, Error };
 
 namespace detail {
-std::atomic<std::size_t> *detached_here() noexcept; // see task.hpp, which does not know this file. NOLINT(readability-redundant-declaration)
-std::atomic<std::size_t> *held_here() noexcept; // NOLINT(readability-redundant-declaration)
 /// Calls that succeeded without waiting since the loop last ran something. See `AsyncIo`.
 inline thread_local int t_immediate_io = 0;
 
@@ -534,8 +532,6 @@ protected:
 
 private:
   friend class Dispatcher;
-  friend std::atomic<std::size_t> *detail::detached_here() noexcept;
-  friend std::atomic<std::size_t> *detail::held_here() noexcept;
   std::atomic<std::size_t> *detached_ = nullptr; ///< Of the dispatcher, if it has one.
   std::atomic<std::size_t> held_{0}; ///< Coroutines that wait, began here and belong to a Task object.
   std::vector<const void *> cancelled_;

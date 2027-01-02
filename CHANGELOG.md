@@ -24,6 +24,7 @@ One thing behaves differently: a full `video::SharedOutput` drops the oldest pic
   If you had begun it with `start()` or `resume()`, and it slept, waited for a socket, or had a time limit, its end was a use of freed memory.
   A task that is begun so and has to wait takes 3.3 ns more (M1 Pro: 48.2 instead of 44.9 ns with the wait). For all others nothing changes: the median of 27 measured values is the same.
 - **Fixed: a `Task` that was begun with `start()` and then detached was never freed**, and an exception in it was lost without a word.
+- **Fixed**: a program that links `qbuem-stack::task` alone and calls `Task::detach()` could not be linked. Since 4.3.0.
 - **Fixed**: on macOS a rate that the camera does not have was ignored. Now it takes the nearest, as `Options` say.
 
 ## [4.3.0] — Who lives how long
